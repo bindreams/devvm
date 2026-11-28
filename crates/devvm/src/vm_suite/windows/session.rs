@@ -53,9 +53,13 @@ fn windows_a_command_after_the_agent_is_stopped_fails_in_the_preamble_instead_of
     assert_eq!(facts(&*up, RunAs::User), user_facts());
 
     step("stopping the agent");
-    // The agent that serves this command ends with it: the connection is lost, or the command ends with a status that
-    // is not its own. Either is the end of the agent.
-    let _ = ran(&*up, "the command that stops the agent", &pwsh(RunAs::User, STOP_AGENT));
+    // The agent runs at High, so only an elevated command can end it. The agent that serves this command ends with it:
+    // the connection is lost, or the command ends with a status that is not its own. Either is the end of the agent.
+    let _ = ran(
+        &*up,
+        "the command that stops the agent",
+        &pwsh(RunAs::Elevated, STOP_AGENT),
+    );
 
     step("running a command after the agent stopped");
     // The first command after the agent stopped is asserted as it comes, with no retry: a lost connection fails the test.

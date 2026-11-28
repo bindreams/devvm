@@ -15,7 +15,7 @@ $brokerExe = @@BROKER_EXE@@
 $brokerDir = Split-Path -Parent $brokerExe
 $work = Join-Path $env:TEMP 'devvm-dl'
 
-# Downloads and checks the sha256 before anything is extracted.
+# Downloads and checks the sha256 before anything is extracted or run.
 function Get-Pinned([string]$Url, [string]$Sha256, [string]$To) {
     Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $To
     $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $To).Hash.ToLowerInvariant()
@@ -104,13 +104,13 @@ try {
     }
 
     Send-Line 'DEVVM-PROGRESS=installing ssh-broker'
-    Get-Pinned @@SSH_BROKER_URL@@ @@SSH_BROKER_SHA256@@ "$work\ssh-broker.zip"
-    Expand-Archive -LiteralPath "$work\ssh-broker.zip" -DestinationPath "$work\ssh-broker" -Force
-    # `apply` refuses an install directory it did not make, so the config goes in after it; it starts the agent in this
-    # session.
+    # A truncated exe started from a console waits on a dialog nobody sees, so it runs only after its check.
+    Get-Pinned @@SSH_BROKER_URL@@ @@SSH_BROKER_SHA256@@ "$work\ssh-broker.exe"
+    # `install` refuses an install directory it did not make, so the config goes in after it; it starts the agent in
+    # this session and makes sshd accept SSH_BROKER_ELEVATION.
     if (Test-Path -LiteralPath $brokerDir) { Remove-Item -LiteralPath $brokerDir -Recurse -Force }
-    & "$work\ssh-broker\ssh-broker.exe" apply
-    Assert-Exit 'ssh-broker apply'
+    & "$work\ssh-broker.exe" install
+    Assert-Exit 'ssh-broker install'
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'broker-config.yaml') -Destination "$brokerDir\config.yaml" -Force
 
     # The boot task (every boot, as SYSTEM) and the elevated helper's task (started once per request, as `user` with the

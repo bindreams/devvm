@@ -379,22 +379,33 @@ fn the_boot_task_waits_for_the_agent_socket_and_the_agent_survives_a_silent_conn
     #[fixture(shared_windows_guest)] guest: &SharedWindowsGuest,
 ) {
     // sshd answers only after the boot task saw the agent's socket accept, so reaching the guest at all, in the user's
-    // session, is the boot task's wait having ended. A connect that sends nothing must not end the agent.
+    // session, is the boot task's wait having ended. A connect that sends nothing must not end the agent. The agent of
+    // an administrator runs at High, and only a process at High may connect to its socket.
     let silent = "$socket = [Net.Sockets.Socket]::new('Unix', 'Stream', 'Unspecified'); \
-                  $socket.Connect([Net.Sockets.UnixDomainSocketEndPoint]::new((Join-Path $env:LOCALAPPDATA 'ssh-broker\\agent.sock'))); \
+                  $socket.Connect([Net.Sockets.UnixDomainSocketEndPoint]::new((Join-Path $env:LOCALAPPDATA 'ssh-broker-elevated\\agent.sock'))); \
                   $socket.Close(); 'connected'";
-    assert_eq!(printed(&guest.vm, silent), "connected");
+    assert_eq!(printed_as(&guest.vm, RunAs::Elevated, silent), "connected");
 
     assert_eq!(
         printed(&guest.vm, "[Diagnostics.Process]::GetCurrentProcess().SessionId"),
         "1"
     );
-    assert_eq!(printed(&guest.vm, silent), "connected", "the agent still accepts");
+    assert_eq!(
+        printed_as(&guest.vm, RunAs::Elevated, silent),
+        "connected",
+        "the agent still accepts"
+    );
 }
 
 #[skuld::test]
-fn ssh_broker_verify_passes_on_the_clean_guest(#[fixture(shared_windows_guest)] guest: &SharedWindowsGuest) {
-    let output = ran(&guest.vm, "ssh-broker verify", &Command::new([BROKER_EXE, "verify"])).unwrap();
+fn ssh_broker_doctor_passes_on_the_clean_guest(#[fixture(shared_windows_guest)] guest: &SharedWindowsGuest) {
+    // Below High an administrator's `doctor` checks no agent and fails its `socket reachable` row.
+    let doctor = Command {
+        argv: vec![BROKER_EXE.to_owned(), "doctor".to_owned()],
+        run_as: RunAs::Elevated,
+        cwd: None,
+    };
+    let output = ran(&guest.vm, "ssh-broker doctor", &doctor).unwrap();
 
     assert_eq!(
         output.status,

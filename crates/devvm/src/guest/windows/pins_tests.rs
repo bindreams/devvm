@@ -38,6 +38,6 @@ fn the_pins_are_the_measured_releases() {
     assert!(
         SSH_BROKER
             .url
-            .ends_with("/v0.1.0/ssh-broker-0.1.0-x86_64-pc-windows-msvc.zip")
+            .ends_with("/v0.2.0/ssh-broker-x86_64-pc-windows-msvc.exe")
     );
 }

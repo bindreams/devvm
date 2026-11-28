@@ -109,13 +109,14 @@ function Remove-StaleRequests([string]$Root) {
 }
 
 # Whether the agent of `user` accepts a connection on its socket, which is in the user's profile (found by SID: the
-# profile list names it). A connect that succeeds is the condition under which the shim does not fail open.
+# profile list names it). `user` is an administrator, so the agent runs at High and binds in the elevated folder. A
+# connect that succeeds is the condition under which the shim does not fail open.
 function Test-AgentSocket([string]$Sid) {
     $profile = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$Sid" -ErrorAction SilentlyContinue).ProfileImagePath
     if (-not $profile) { return $false }
     $socket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::Unix, [Net.Sockets.SocketType]::Stream, [Net.Sockets.ProtocolType]::Unspecified)
     try {
-        $socket.Connect([Net.Sockets.UnixDomainSocketEndPoint]::new((Join-Path $profile 'AppData\Local\ssh-broker\agent.sock')))
+        $socket.Connect([Net.Sockets.UnixDomainSocketEndPoint]::new((Join-Path $profile 'AppData\Local\ssh-broker-elevated\agent.sock')))
         return $true
     } catch [Net.Sockets.SocketException] {
         return $false

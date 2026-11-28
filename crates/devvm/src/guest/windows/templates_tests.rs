@@ -10,7 +10,7 @@ use crate::ErrorKind;
 use crate::guest::GuestOs;
 use crate::guest::windows::WindowsGuest;
 use crate::guest::windows::elevate::{self, caller_script};
-use crate::guest::windows::pins::{ALL, Pin};
+use crate::guest::windows::pins::{ALL, Pin, SSH_BROKER, VIRTIO_WIN};
 use crate::guest::windows::wrap::{BROKER_EXE, PWSH_EXE, literal};
 use crate::media::SeedFile;
 use crate::recipe::ProductKey;
@@ -516,7 +516,7 @@ fn the_bootstrap_removes_the_recovery_partitions_behind_c_and_fails_when_any_par
 ",
     );
     assert!(check.contains("GptType") && check.contains("Size"), "{check}");
-    assert_before(&bootstrap, "ssh-broker.exe\" apply", "reagentc.exe /disable");
+    assert_before(&bootstrap, "ssh-broker.exe\" install", "reagentc.exe /disable");
     assert_before(&bootstrap, "reagentc.exe /disable", "Send-Line \"DEVVM-LICENSE=");
     assert!(
         !bootstrap.contains("Resize-Partition"),
@@ -589,7 +589,7 @@ fn the_guest_activates_an_unlicensed_product_when_the_host_or_its_license_family
 fn the_license_is_read_after_the_installs_and_the_tasks_and_before_the_work_directory_goes() {
     let bootstrap = rendered("bootstrap.ps1");
     let tasks = "-Principal (New-ScheduledTaskPrincipal -UserId $userSid";
-    assert_before(&bootstrap, "ssh-broker.exe\" apply", "$filter = ");
+    assert_before(&bootstrap, "ssh-broker.exe\" install", "$filter = ");
     assert_before(&bootstrap, tasks, "$filter = ");
     assert_before(&bootstrap, "$filter = ", "Remove-Item -LiteralPath $work");
     assert_before(&bootstrap, "Send-Line \"DEVVM-LICENSE=", "Send-Line 'DEVVM-BASE-DONE'");
@@ -725,13 +725,24 @@ fn the_native_helper_is_compiled_once_by_the_bootstrap_and_only_loaded_by_the_sc
 #[skuld::test]
 fn every_download_is_checked_against_its_pin_before_it_is_used() {
     let bootstrap = rendered("bootstrap.ps1");
-    for pin in ALL.iter().filter(|pin| pin.url.ends_with(".zip")) {
+    // The host fetches virtio-win; the guest downloads every other pin.
+    for pin in ALL.iter().filter(|pin| pin.url != VIRTIO_WIN.url) {
         assert!(
             bootstrap.contains(&format!("Get-Pinned {} {}", literal(pin.url), literal(pin.sha256))),
             "{}",
             pin.what
         );
     }
+    // A truncated exe started from a console never returns: it is run only after its check, from where it was checked.
+    assert_before(
+        &bootstrap,
+        &format!(
+            "Get-Pinned {} {} \"$work\\ssh-broker.exe\"",
+            literal(SSH_BROKER.url),
+            literal(SSH_BROKER.sha256)
+        ),
+        "& \"$work\\ssh-broker.exe\" install",
+    );
     assert_before(
         &bootstrap,
         "Get-FileHash",
@@ -804,7 +815,7 @@ fn the_bootstrap_puts_the_pwsh_directory_on_the_machine_path() {
     assert!(bootstrap.contains("GetEnvironmentVariable('Path', 'Machine')"));
     assert!(bootstrap.contains("SetEnvironmentVariable('Path', \"$machinePath;$pwshDir\", 'Machine')"));
     // Before the broker starts the agent that the commands run under.
-    assert_before(&bootstrap, "SetEnvironmentVariable", "ssh-broker.exe\" apply");
+    assert_before(&bootstrap, "SetEnvironmentVariable", "ssh-broker.exe\" install");
 }
 
 #[skuld::test]
@@ -1004,7 +1015,8 @@ try {",
 fn the_boot_task_waits_for_a_connect_to_the_agent_socket_not_for_a_process() {
     let task = rendered("boot-task.ps1");
     assert!(task.contains("UnixDomainSocketEndPoint") && task.contains(".Connect("));
-    assert!(task.contains(r"AppData\Local\ssh-broker\agent.sock"));
+    // An administrator's agent runs at High and binds in the elevated folder; the plain one holds only `request.sock`.
+    assert!(task.contains(r"AppData\Local\ssh-broker-elevated\agent.sock"));
     assert!(task.contains("ProfileList\\$Sid"), "the profile is found by SID");
     assert!(!task.contains("Get-Process") && !task.contains("Wait-Process") && !task.contains("Get-ScheduledTask"));
     // A condition re-checked until it holds: no count, no time bound.
