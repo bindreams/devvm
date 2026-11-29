@@ -41,8 +41,21 @@ function Protect-HostKey([string]$Path) {
 function Install-Broker([string]$Exe) {
     # Windows PowerShell 5.1 under `Stop` ends the script at the first line of a redirected stderr.
     $ErrorActionPreference = 'Continue'
+    $operational = 'Microsoft-Windows-TaskScheduler/Operational'
+    & wevtutil.exe sl $operational /e:true
+    $started = Get-Date
+    Send-Line "DEVVM-DIAG=install started $($started.ToString('o'))"
     $said = @(& $Exe install 2>&1)
     $ErrorActionPreference = 'Stop'
+    Send-Line "DEVVM-DIAG=install returned $((Get-Date).ToString('o')) status $LASTEXITCODE"
+    $ids = 100, 101, 102, 103, 106, 110, 129, 140, 141, 200, 201, 203
+    $events = @(Get-WinEvent -FilterHashtable @{ LogName = $operational; StartTime = $started.AddMinutes(-1); Id = $ids } -ErrorAction SilentlyContinue |
+        Where-Object { $_.Message -like '*ssh-broker-install-sshd*' } | Sort-Object TimeCreated)
+    Send-Line "DEVVM-DIAG=$($events.Count) Task Scheduler events for ssh-broker-install-sshd"
+    foreach ($e in $events) {
+        Send-Line "DEVVM-DIAG=$($e.TimeCreated.ToString('o')) id $($e.Id): $($e.Message -replace '\s+', ' ')"
+    }
+    foreach ($line in $said) { Send-Line "DEVVM-DIAG=said: $line" }
     Assert-Exit 'ssh-broker install' $said
     $warnings = @($said | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | ForEach-Object { "$_" } |
         Where-Object { $_ -ne 'sshd is not running; it reads the change when it starts' })
