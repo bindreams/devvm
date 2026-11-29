@@ -53,8 +53,8 @@ function Find-VolumeRoot([string]$Label) {
     }
 }
 
-# A file descriptor that inherits nothing, as sshd demands of its files: SYSTEM and Administrators get full control, and
-# the SIDs in $ReadSids may read. It names no owner.
+# A file security descriptor that inherits nothing, as sshd demands: SYSTEM and Administrators get full control, the
+# SIDs in $ReadSids may read. It names no owner.
 function New-ProtectedFileSecurity([string[]]$ReadSids = @()) {
     $rights = [Security.AccessControl.FileSystemRights]
     $allow = [Security.AccessControl.AccessControlType]::Allow

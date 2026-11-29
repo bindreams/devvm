@@ -17,6 +17,9 @@ use crate::recipe::ProductKey;
 
 const PASSWORD: &str = "SENTINEL-Pw-1";
 
+/// The bootstrap's call of `install`, whose warning gate `templates_pwsh_tests.rs` runs.
+const INSTALL: &str = "Install-Broker \"$work\\ssh-broker.exe\"";
+
 pub(super) fn inputs() -> AnswerInputs<'static> {
     AnswerInputs {
         password: PASSWORD,
@@ -516,7 +519,7 @@ fn the_bootstrap_removes_the_recovery_partitions_behind_c_and_fails_when_any_par
 ",
     );
     assert!(check.contains("GptType") && check.contains("Size"), "{check}");
-    assert_before(&bootstrap, "ssh-broker.exe\" install", "reagentc.exe /disable");
+    assert_before(&bootstrap, INSTALL, "reagentc.exe /disable");
     assert_before(&bootstrap, "reagentc.exe /disable", "Send-Line \"DEVVM-LICENSE=");
     assert!(
         !bootstrap.contains("Resize-Partition"),
@@ -589,7 +592,7 @@ fn the_guest_activates_an_unlicensed_product_when_the_host_or_its_license_family
 fn the_license_is_read_after_the_installs_and_the_tasks_and_before_the_work_directory_goes() {
     let bootstrap = rendered("bootstrap.ps1");
     let tasks = "-Principal (New-ScheduledTaskPrincipal -UserId $userSid";
-    assert_before(&bootstrap, "ssh-broker.exe\" install", "$filter = ");
+    assert_before(&bootstrap, INSTALL, "$filter = ");
     assert_before(&bootstrap, tasks, "$filter = ");
     assert_before(&bootstrap, "$filter = ", "Remove-Item -LiteralPath $work");
     assert_before(&bootstrap, "Send-Line \"DEVVM-LICENSE=", "Send-Line 'DEVVM-BASE-DONE'");
@@ -733,7 +736,7 @@ fn every_download_is_checked_against_its_pin_before_it_is_used() {
             pin.what
         );
     }
-    // A truncated exe started from a console never returns: it is run only after its check, from where it was checked.
+    // A truncated exe started from a console never returns.
     assert_before(
         &bootstrap,
         &format!(
@@ -741,7 +744,7 @@ fn every_download_is_checked_against_its_pin_before_it_is_used() {
             literal(SSH_BROKER.url),
             literal(SSH_BROKER.sha256)
         ),
-        "& \"$work\\ssh-broker.exe\" install",
+        INSTALL,
     );
     assert_before(
         &bootstrap,
@@ -805,8 +808,7 @@ fn sshd_config_names_only_the_seeded_ed25519_host_key_and_sshd_is_manual() {
     assert!(bootstrap.contains("Protect-File \"$ssh\\sshd_config\""));
 }
 
-/// ssh-broker's `doctor` judges the elevated channel by `sshd -T`: the variable is accepted for every account, so above
-/// the first `Match`.
+/// ssh-broker's `doctor` reads `sshd -T`; the variable must be accepted for every account.
 #[skuld::test]
 fn sshd_config_accepts_ssh_broker_elevation_above_the_first_match() {
     let config = rendered("sshd_config");
@@ -819,18 +821,16 @@ fn sshd_config_accepts_ssh_broker_elevation_above_the_first_match() {
     assert!(accept < first_match, "the AcceptEnv is inside a Match block:\n{config}");
 }
 
-/// `install`'s sshd step asks `sshd -T`, which exits when sshd has no host key. A key is made for it once the config is
-/// in place, and every host key goes after `install`: the instance's comes from its seed.
+/// `install`'s sshd step asks `sshd -T`, which exits when sshd has no host key. The base keeps no key: the instance's
+/// comes from its seed.
 #[skuld::test]
 fn the_bootstrap_gives_install_a_host_key_and_the_base_keeps_none() {
     let bootstrap = rendered("bootstrap.ps1");
-    let install = "ssh-broker.exe\" install";
     let removal = "Get-ChildItem -LiteralPath $ssh -Filter 'ssh_host_*' -Force | Remove-Item -Force";
     let protect = "Protect-HostKey \"$ssh\\ssh_host_ed25519_key\"";
     assert_before(&bootstrap, "Protect-File \"$ssh\\sshd_config\"", "ssh-keygen.exe\" -A");
     assert_before(&bootstrap, "ssh-keygen.exe\" -A", protect);
-    assert_before(&bootstrap, protect, install);
-    // The boot task's descriptor (lib.ps1), owned by Administrators: ssh-keygen leaves `user` the owner.
+    assert_before(&bootstrap, protect, INSTALL);
     let function = section(&bootstrap, "function Protect-HostKey", "\n}\n");
     assert_before(
         function,
@@ -842,45 +842,9 @@ fn the_bootstrap_gives_install_a_host_key_and_the_base_keeps_none() {
         !bootstrap.contains("Protect-File \"$ssh\\ssh_host_ed25519_key\""),
         "{bootstrap}"
     );
-    assert_before(&bootstrap, install, removal);
+    assert_before(&bootstrap, INSTALL, removal);
     assert_eq!(bootstrap.matches(removal).count(), 1, "{bootstrap}");
     assert_before(&bootstrap, removal, "Send-Line 'DEVVM-BASE-DONE'");
-}
-
-/// `install` exits 0 after a step it could not finish and says what on stderr. sshd is stopped in the base, so the one
-/// line it may say is that sshd reads the change when it starts; any other fails the build, naming the line.
-#[skuld::test]
-fn the_bootstrap_fails_on_any_install_warning_but_the_stopped_sshd() {
-    let bootstrap = rendered("bootstrap.ps1");
-    let run = section(&bootstrap, "& \"$work\\ssh-broker.exe\" install", "Copy-Item");
-    assert!(run.starts_with("& \"$work\\ssh-broker.exe\" install 2>&1"), "{run}");
-    assert!(run.contains("[Management.Automation.ErrorRecord]"), "{run}");
-    assert!(
-        run.contains("'sshd is not running; it reads the change when it starts'"),
-        "{run}"
-    );
-    assert!(run.contains("throw \"ssh-broker install warned: $("), "{run}");
-    // A failed install throws with what it said, which names the step that failed.
-    assert!(run.contains("Assert-Exit 'ssh-broker install' $said"), "{run}");
-    let lib = rendered("lib.ps1");
-    let assert_exit = section(&lib, "function Assert-Exit", "\n}\n");
-    assert!(
-        assert_exit.contains("$message += \": $(@($Said | ForEach-Object { \"$_\" }) -join ' | ')\""),
-        "{assert_exit}"
-    );
-    // Windows PowerShell 5.1 under `Stop` ends the script at a redirected stderr line before it can be read.
-    let before = section(
-        &bootstrap,
-        "DEVVM-PROGRESS=installing ssh-broker",
-        "& \"$work\\ssh-broker.exe\" install",
-    );
-    assert!(before.contains("$ErrorActionPreference = 'Continue'"), "{before}");
-    assert!(run.contains("$ErrorActionPreference = 'Stop'"), "{run}");
-    assert_before(
-        run,
-        "$ErrorActionPreference = 'Stop'",
-        "Assert-Exit 'ssh-broker install'",
-    );
 }
 
 #[skuld::test]
@@ -891,7 +855,7 @@ fn the_bootstrap_puts_the_pwsh_directory_on_the_machine_path() {
     assert!(bootstrap.contains("GetEnvironmentVariable('Path', 'Machine')"));
     assert!(bootstrap.contains("SetEnvironmentVariable('Path', \"$machinePath;$pwshDir\", 'Machine')"));
     // Before the broker starts the agent that the commands run under.
-    assert_before(&bootstrap, "SetEnvironmentVariable", "ssh-broker.exe\" install");
+    assert_before(&bootstrap, "SetEnvironmentVariable", INSTALL);
 }
 
 #[skuld::test]

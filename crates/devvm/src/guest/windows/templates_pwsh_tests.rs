@@ -182,6 +182,93 @@ fn the_first_logon_command_parses_in_windows_powershell(#[fixture(pwsh_wrap)] _g
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "", "{script}");
 }
 
+// The shipped scripts' functions ======================================================================================
+
+/// The answer disk's file `name` as rendered, written to `dir`.
+fn write_shipped(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let files = answer_disk_files(&inputs()).unwrap();
+    let file = files.iter().find(|file| file.name == name).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, &file.bytes).unwrap();
+    path
+}
+
+/// PowerShell, for the top level of a script, that defines the functions `names` of the script at `path` as shipped and
+/// runs nothing else of it. It throws if the script does not parse or lacks one of them.
+fn shipped_functions(path: &std::path::Path, names: &[&str]) -> String {
+    r#"$tokens = $null; $errors = $null
+$tree = [Management.Automation.Language.Parser]::ParseFile(@@PATH@@, [ref]$tokens, [ref]$errors)
+if ($errors) { throw "@@NAME@@ does not parse: $($errors | Out-String)" }
+$shipped = @@NAMES@@
+$found = @($tree.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $false) | Where-Object { $_.Name -in $shipped })
+foreach ($function in $found) { Invoke-Expression $function.Extent.Text }
+if ($found.Count -ne $shipped.Count) { throw "@@NAME@@ lacks one of: $shipped" }
+"#
+    .replace("@@NAMES@@", &names.iter().map(|name| literal(name)).collect::<Vec<_>>().join(", "))
+    .replace("@@NAME@@", &path.file_name().unwrap().to_string_lossy())
+    .replace("@@PATH@@", &literal(&path.display().to_string()))
+}
+
+// The bootstrap's install of ssh-broker ===============================================================================
+
+/// `Install-Broker` as shipped, in Windows PowerShell 5.1 under the bootstrap's `Stop`, given a stub `ssh-broker.exe` (a
+/// batch file) that writes `stdout` and `stderr`, a line each, and ends with `status`. Returns `returned`, or
+/// `threw:<message>`.
+fn install_broker(stdout: &[&str], stderr: &[&str], status: i32) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = write_shipped(dir.path(), "lib.ps1");
+    let bootstrap = write_shipped(dir.path(), "bootstrap.ps1");
+    let stub = dir.path().join("ssh-broker.cmd");
+    let mut batch = String::from("@echo off\r\n");
+    for line in stdout {
+        batch.push_str(&format!("echo {line}\r\n"));
+    }
+    for line in stderr {
+        batch.push_str(&format!("1>&2 echo {line}\r\n"));
+    }
+    batch.push_str(&format!("exit /b {status}\r\n"));
+    std::fs::write(&stub, batch).unwrap();
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'
+{}{}try {{ Install-Broker {}; 'returned' }} catch {{ \"threw:$($_.Exception.Message)\" }}
+",
+        shipped_functions(&lib, &["Assert-Exit"]),
+        shipped_functions(&bootstrap, &["Install-Broker"]),
+        literal(&stub.display().to_string())
+    );
+    let output = run_windows_powershell(&script);
+    assert_eq!(output.status.code(), Some(0), "{}", shown(&output));
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+const STOPPED_SSHD: &str = "sshd is not running; it reads the change when it starts";
+
+#[skuld::test]
+fn an_install_that_says_only_that_the_stopped_sshd_reads_the_change_later_passes(#[fixture(pwsh_wrap)] _group: &Group) {
+    assert_eq!(install_broker(&["installed"], &[STOPPED_SSHD], 0), "returned");
+}
+
+#[skuld::test]
+fn an_install_that_writes_only_to_stdout_passes(#[fixture(pwsh_wrap)] _group: &Group) {
+    assert_eq!(install_broker(&["installed", "agent started"], &[], 0), "returned");
+}
+
+#[skuld::test]
+fn an_install_that_warns_of_anything_else_fails_naming_the_warning(#[fixture(pwsh_wrap)] _group: &Group) {
+    assert_eq!(
+        install_broker(&["installed"], &[STOPPED_SSHD, "the agent did not start"], 0),
+        "threw:ssh-broker install warned: the agent did not start"
+    );
+}
+
+#[skuld::test]
+fn a_failed_install_fails_with_its_status_and_what_it_said(#[fixture(pwsh_wrap)] _group: &Group) {
+    assert_eq!(
+        install_broker(&["copying"], &["access is denied"], 3),
+        "threw:ssh-broker install ended with status 3: copying | access is denied"
+    );
+}
+
 // The boot task's decisions ===========================================================================================
 
 /// What the boot task's rename decision starts from: the computer's name, the seed's `meta.json` (absent: no disk file),
@@ -217,10 +304,7 @@ impl Default for Rename<'_> {
 /// paths the script reads.
 fn boot_task(start: &Rename, call: &str) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
-    let script_path = dir.path().join("boot-task.ps1");
-    let files = answer_disk_files(&inputs()).unwrap();
-    let task = files.iter().find(|file| file.name == "boot-task.ps1").unwrap();
-    std::fs::write(&script_path, &task.bytes).unwrap();
+    let task = write_shipped(dir.path(), "boot-task.ps1");
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
     if let Some(meta) = start.meta {
@@ -234,15 +318,8 @@ fn boot_task(start: &Rename, call: &str) -> Vec<String> {
     let script = r#"$ErrorActionPreference = 'Stop'
 $log = [Collections.Generic.List[string]]::new()
 $statuses = [Collections.Generic.Queue[int]]::new([int[]]@(@@STATUSES@@))
-$tokens = $null; $errors = $null
-$tree = [Management.Automation.Language.Parser]::ParseFile(@@TASK@@, [ref]$tokens, [ref]$errors)
-if ($errors) { throw "the boot task does not parse: $($errors | Out-String)" }
-$noisy = @@NOISY@@
+@@SHIPPED@@$noisy = @@NOISY@@
 function Stray { if ($noisy) { 'stray output' } }
-$shipped = 'Restart-Now', 'Set-ComputerNameFromSeed', 'Test-RemovalPending', 'Get-Verbatim', 'Test-Link', 'Remove-Entry', 'Remove-Request', 'Remove-StaleRequests'
-$found = @($tree.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $false))
-foreach ($function in $found) { if ($function.Name -in $shipped) { Invoke-Expression $function.Extent.Text } }
-if (@($found | Where-Object { $_.Name -in $shipped }).Count -ne $shipped.Count) { throw "the boot task lacks one of: $shipped" }
 function Rename-Computer { param([string]$NewName, [switch]$Force) $log.Add("rename:$NewName"); Stray }
 function Save-ComputerName { $log.Add('flush'); Stray }
 function Write-Whole([string]$Target, [byte[]]$Bytes, [string[]]$ReadSids = @()) {
@@ -267,10 +344,25 @@ $log
 "#
     .replace("@@STATUSES@@", &statuses)
     .replace("@@NOISY@@", if start.noisy { "$true" } else { "$false" })
-    .replace("@@TASK@@", &literal(&script_path.display().to_string()))
     .replace("@@COMPUTER@@", &literal(start.computer))
     .replace("@@DISK@@", &literal(&disk.display().to_string()))
     .replace("@@MARKER@@", &literal(&marker.display().to_string()))
+    .replace(
+        "@@SHIPPED@@",
+        &shipped_functions(
+            &task,
+            &[
+                "Restart-Now",
+                "Set-ComputerNameFromSeed",
+                "Test-RemovalPending",
+                "Get-Verbatim",
+                "Test-Link",
+                "Remove-Entry",
+                "Remove-Request",
+                "Remove-StaleRequests",
+            ],
+        ),
+    )
     // Last, so the call is never scanned for a placeholder.
     .replace("@@CALL@@", call);
     let output = run(&script, "none", None);
@@ -868,10 +960,7 @@ $log.Add('not found: ' + (Test-RemovalPending ([IO.FileNotFoundException]::new('
 
 /// Compiles the native helper into `dir` as the bootstrap does, so a rendered runner there can load it.
 fn compile_native_helper(dir: &std::path::Path) {
-    let source = dir.join(NATIVE_SOURCE);
-    let files = answer_disk_files(&inputs()).unwrap();
-    let native = files.iter().find(|file| file.name == NATIVE_SOURCE).unwrap();
-    std::fs::write(&source, &native.bytes).unwrap();
+    let source = write_shipped(dir, NATIVE_SOURCE);
     let compile = format!(
         "$ErrorActionPreference = 'Stop'; Add-Type -TypeDefinition (Get-Content -LiteralPath {} -Raw) -OutputAssembly {}",
         literal(&source.display().to_string()),

@@ -15,7 +15,8 @@ $brokerExe = @@BROKER_EXE@@
 $brokerDir = Split-Path -Parent $brokerExe
 $work = Join-Path $env:TEMP 'devvm-dl'
 
-# Downloads and checks the sha256 before anything is extracted or run.
+# Downloads and checks the sha256 before anything is extracted or run: a truncated exe started from a console waits on a
+# dialog nobody sees.
 function Get-Pinned([string]$Url, [string]$Sha256, [string]$To) {
     Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $To
     $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $To).Hash.ToLowerInvariant()
@@ -28,12 +29,24 @@ function Protect-File([string]$Path) {
     Assert-Exit "icacls on $Path"
 }
 
-# The descriptor the boot task gives the seeded host key, owned by Administrators. ssh-keygen leaves `user` the key's
-# owner, with a grant of its own, and `sshd -T` refused that key as too open.
+# The boot task's host-key descriptor, owned by Administrators: `sshd -T` rejects the key as ssh-keygen leaves it, owned
+# by `user` with a grant to `user`, as too open.
 function Protect-HostKey([string]$Path) {
     $security = New-ProtectedFileSecurity
     $security.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
     [IO.File]::SetAccessControl($Path, $security)
+}
+
+# `install` exits 0 after an unfinished step and reports it only on stderr. The stopped-sshd notice is expected.
+function Install-Broker([string]$Exe) {
+    # Windows PowerShell 5.1 under `Stop` ends the script at the first line of a redirected stderr.
+    $ErrorActionPreference = 'Continue'
+    $said = @(& $Exe install 2>&1)
+    $ErrorActionPreference = 'Stop'
+    Assert-Exit 'ssh-broker install' $said
+    $warnings = @($said | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | ForEach-Object { "$_" } |
+        Where-Object { $_ -ne 'sshd is not running; it reads the change when it starts' })
+    if ($warnings.Count -gt 0) { throw "ssh-broker install warned: $($warnings -join ' | ')" }
 }
 
 $failed = $false
@@ -110,24 +123,15 @@ try {
     }
 
     Send-Line 'DEVVM-PROGRESS=installing ssh-broker'
-    # A truncated exe started from a console waits on a dialog nobody sees, so it runs only after its check.
     Get-Pinned @@SSH_BROKER_URL@@ @@SSH_BROKER_SHA256@@ "$work\ssh-broker.exe"
     # `install` refuses an install directory it did not make, so the config goes in after it. It starts the agent in
-    # this session. Its sshd step reads `sshd -T`, which exits when sshd has no host key, so keys are made for it here and
-    # removed after: the instance's comes from its seed.
+    # this session. Its sshd step runs `sshd -T`, which fails without a host key; the keys are temporary, as an
+    # instance's comes from its seed.
     if (Test-Path -LiteralPath $brokerDir) { Remove-Item -LiteralPath $brokerDir -Recurse -Force }
     & "$sshd\ssh-keygen.exe" -A
     Assert-Exit 'ssh-keygen -A'
     Protect-HostKey "$ssh\ssh_host_ed25519_key"
-    # Windows PowerShell 5.1 under `Stop` ends the script at the first line of a redirected stderr.
-    $ErrorActionPreference = 'Continue'
-    $said = @(& "$work\ssh-broker.exe" install 2>&1)
-    $ErrorActionPreference = 'Stop'
-    Assert-Exit 'ssh-broker install' $said
-    # `install` exits 0 after a step it could not finish, and says so on stderr. sshd is stopped here by design.
-    $warnings = @($said | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | ForEach-Object { "$_" } |
-        Where-Object { $_ -ne 'sshd is not running; it reads the change when it starts' })
-    if ($warnings.Count -gt 0) { throw "ssh-broker install warned: $($warnings -join ' | ')" }
+    Install-Broker "$work\ssh-broker.exe"
     Get-ChildItem -LiteralPath $ssh -Filter 'ssh_host_*' -Force | Remove-Item -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'broker-config.yaml') -Destination "$brokerDir\config.yaml" -Force
 
