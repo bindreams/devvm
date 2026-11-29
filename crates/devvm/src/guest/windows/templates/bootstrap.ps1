@@ -123,7 +123,7 @@ try {
     $ErrorActionPreference = 'Continue'
     $said = @(& "$work\ssh-broker.exe" install 2>&1)
     $ErrorActionPreference = 'Stop'
-    if ($LASTEXITCODE -ne 0) { throw "ssh-broker install ended with status $LASTEXITCODE`: $(@($said | ForEach-Object { "$_" }) -join ' | ')" }
+    Assert-Exit 'ssh-broker install' $said
     # `install` exits 0 after a step it could not finish, and says so on stderr. sshd is stopped here by design.
     $warnings = @($said | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | ForEach-Object { "$_" } |
         Where-Object { $_ -ne 'sshd is not running; it reads the change when it starts' })

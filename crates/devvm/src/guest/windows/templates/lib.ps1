@@ -69,7 +69,11 @@ function New-ProtectedFileSecurity([string[]]$ReadSids = @()) {
     $security
 }
 
-# Fails the script when the last native command did not end with status 0.
-function Assert-Exit([string]$What) {
-    if ($LASTEXITCODE -ne 0) { throw "$What ended with status $LASTEXITCODE" }
+# Fails the script when the last native command did not end with status 0. `$Said` is that command's captured output,
+# carried in the error.
+function Assert-Exit([string]$What, [object[]]$Said = @()) {
+    if ($LASTEXITCODE -eq 0) { return }
+    $message = "$What ended with status $LASTEXITCODE"
+    if ($Said.Count -gt 0) { $message += ": $(@($Said | ForEach-Object { "$_" }) -join ' | ')" }
+    throw $message
 }
