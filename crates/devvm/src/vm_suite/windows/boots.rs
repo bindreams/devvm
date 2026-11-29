@@ -60,6 +60,8 @@ fn restart_in_place(engine: &Arc<Engine>, instance: &Instance) {
     match ran(instance, "shutdown /r", &restart) {
         // The agent goes down under the command and ssh-broker says so with 255: the guest is going down.
         Ok(output) if output.status == ExitStatus::Code(255) && output.stderr_lossy().contains(AGENT_ENDED) => {}
+        // ssh-broker 0.2.0's shim exits 254, saying nothing, when its connection to the agent breaks.
+        Ok(output) if output.status == ExitStatus::Code(254) && output.stderr.is_empty() => {}
         Ok(output) => {
             assert_eq!(
                 output.status,

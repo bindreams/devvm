@@ -5,7 +5,9 @@ use std::path::Path;
 use std::process::Stdio;
 
 use super::bounds::BOOT_BOUND;
-use super::{FACTS, PACE, SharedWindowsGuest, WindowsBase, facts, printed, pwsh, ran, user_facts, windows_options};
+use super::{
+    FACTS, PACE, SharedWindowsGuest, WindowsBase, facts, printed, printed_as, pwsh, ran, user_facts, windows_options,
+};
 use super::{shared_windows_guest, windows_base, windows_iso, windows_recipe};
 use crate::guest::GuestOs;
 use crate::guest::windows::WindowsGuest;
@@ -42,6 +44,9 @@ fn windows_elevated_run_is_high_integrity_without_uac_auto_approve(
 
 /// Ends the agent of ssh-broker in the user's session: the process `ssh-broker.exe agent`, and not the `ssh-broker.exe
 /// -c ...` that sshd runs for each command.
+/// Disables ssh-broker's agent task (`ssh-broker-agent`, which `install` registers), leaving the running agent alone.
+const DISABLE_AGENT_TASK: &str = "Disable-ScheduledTask -TaskName ssh-broker-agent | Out-Null";
+
 const STOP_AGENT: &str = r#"Get-CimInstance Win32_Process -Filter "Name = 'ssh-broker.exe'" | Where-Object { $_.CommandLine -match 'ssh-broker\.exe"?\s+agent(\s|$)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"#;
 
 #[skuld::test]
@@ -51,6 +56,11 @@ fn windows_a_command_after_the_agent_is_stopped_fails_in_the_preamble_instead_of
     step("booting an instance");
     let up = Up::new(&base.image, "w-agent-stopped", &windows_options()).unwrap();
     assert_eq!(facts(&*up, RunAs::User), user_facts());
+
+    step("disabling the agent's logon task");
+    // The task restarts a failed agent a minute later; disabled, it starts none, so the next command finds no agent
+    // however long it takes to arrive. The instance is removed after the test.
+    printed_as(&*up, RunAs::Elevated, DISABLE_AGENT_TASK);
 
     step("stopping the agent");
     // The agent runs at High, so only an elevated command can end it. The agent that serves this command ends with it:

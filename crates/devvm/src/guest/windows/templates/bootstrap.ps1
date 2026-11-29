@@ -87,9 +87,7 @@ try {
     # The boot task starts sshd, after the seed is in place and the agent is up.
     Set-Service -Name sshd -StartupType Manual
     New-NetFirewallRule -Name devvm-sshd -DisplayName 'devvm sshd' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -Profile Any | Out-Null
-    # The base holds no host key: the instance's comes from its seed.
     New-Item -ItemType Directory -Force -Path $ssh | Out-Null
-    Get-ChildItem -LiteralPath $ssh -Filter 'ssh_host_*' -Force | Remove-Item -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'sshd_config') -Destination "$ssh\sshd_config" -Force
     Protect-File "$ssh\sshd_config"
 
@@ -106,11 +104,23 @@ try {
     Send-Line 'DEVVM-PROGRESS=installing ssh-broker'
     # A truncated exe started from a console waits on a dialog nobody sees, so it runs only after its check.
     Get-Pinned @@SSH_BROKER_URL@@ @@SSH_BROKER_SHA256@@ "$work\ssh-broker.exe"
-    # `install` refuses an install directory it did not make, so the config goes in after it; it starts the agent in
-    # this session and makes sshd accept SSH_BROKER_ELEVATION.
+    # `install` refuses an install directory it did not make, so the config goes in after it. It starts the agent in
+    # this session. Its sshd step reads `sshd -T`, which exits when sshd has no host key, so keys are made for it here and
+    # removed after: the instance's comes from its seed.
     if (Test-Path -LiteralPath $brokerDir) { Remove-Item -LiteralPath $brokerDir -Recurse -Force }
-    & "$work\ssh-broker.exe" install
+    & "$sshd\ssh-keygen.exe" -A
+    Assert-Exit 'ssh-keygen -A'
+    Protect-File "$ssh\ssh_host_ed25519_key"
+    # Windows PowerShell 5.1 under `Stop` ends the script at the first line of a redirected stderr.
+    $ErrorActionPreference = 'Continue'
+    $said = @(& "$work\ssh-broker.exe" install 2>&1)
+    $ErrorActionPreference = 'Stop'
     Assert-Exit 'ssh-broker install'
+    # `install` exits 0 after a step it could not finish, and says so on stderr. sshd is stopped here by design.
+    $warnings = @($said | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | ForEach-Object { "$_" } |
+        Where-Object { $_ -ne 'sshd is not running; it reads the change when it starts' })
+    if ($warnings.Count -gt 0) { throw "ssh-broker install warned: $($warnings -join ' | ')" }
+    Get-ChildItem -LiteralPath $ssh -Filter 'ssh_host_*' -Force | Remove-Item -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'broker-config.yaml') -Destination "$brokerDir\config.yaml" -Force
 
     # The boot task (every boot, as SYSTEM) and the elevated helper's task (started once per request, as `user` with the

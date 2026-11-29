@@ -801,10 +801,64 @@ fn sshd_config_names_only_the_seeded_ed25519_host_key_and_sshd_is_manual() {
         !bootstrap.contains("Start-Service"),
         "the boot task starts sshd, never the base build"
     );
-    // The base holds no host key, and the config is protected like the keys.
-    assert!(bootstrap.contains("Get-ChildItem -LiteralPath $ssh -Filter 'ssh_host_*' -Force | Remove-Item -Force"));
-    assert_before(&bootstrap, "Remove-Item -Force", "sshd_config");
+    // The config is protected like the keys.
     assert!(bootstrap.contains("Protect-File \"$ssh\\sshd_config\""));
+}
+
+/// ssh-broker's `doctor` judges the elevated channel by `sshd -T`: the variable is accepted for every account, so above
+/// the first `Match`.
+#[skuld::test]
+fn sshd_config_accepts_ssh_broker_elevation_above_the_first_match() {
+    let config = rendered("sshd_config");
+    let lines: Vec<&str> = config.lines().map(str::trim).collect();
+    let accept = lines
+        .iter()
+        .position(|line| *line == "AcceptEnv SSH_BROKER_ELEVATION")
+        .unwrap_or_else(|| panic!("sshd_config does not accept SSH_BROKER_ELEVATION:\n{config}"));
+    let first_match = lines.iter().position(|line| line.starts_with("Match ")).unwrap();
+    assert!(accept < first_match, "the AcceptEnv is inside a Match block:\n{config}");
+}
+
+/// `install`'s sshd step asks `sshd -T`, which exits when sshd has no host key. A key is made for it once the config is
+/// in place, and every host key goes after `install`: the instance's comes from its seed.
+#[skuld::test]
+fn the_bootstrap_gives_install_a_host_key_and_the_base_keeps_none() {
+    let bootstrap = rendered("bootstrap.ps1");
+    let install = "ssh-broker.exe\" install";
+    let removal = "Get-ChildItem -LiteralPath $ssh -Filter 'ssh_host_*' -Force | Remove-Item -Force";
+    assert_before(&bootstrap, "Protect-File \"$ssh\\sshd_config\"", "ssh-keygen.exe\" -A");
+    assert_before(&bootstrap, "ssh-keygen.exe\" -A", install);
+    assert_before(&bootstrap, install, removal);
+    assert_eq!(bootstrap.matches(removal).count(), 1, "{bootstrap}");
+    assert_before(&bootstrap, removal, "Send-Line 'DEVVM-BASE-DONE'");
+}
+
+/// `install` exits 0 after a step it could not finish and says what on stderr. sshd is stopped in the base, so the one
+/// line it may say is that sshd reads the change when it starts; any other fails the build, naming the line.
+#[skuld::test]
+fn the_bootstrap_fails_on_any_install_warning_but_the_stopped_sshd() {
+    let bootstrap = rendered("bootstrap.ps1");
+    let run = section(&bootstrap, "& \"$work\\ssh-broker.exe\" install", "Copy-Item");
+    assert!(run.starts_with("& \"$work\\ssh-broker.exe\" install 2>&1"), "{run}");
+    assert!(run.contains("[Management.Automation.ErrorRecord]"), "{run}");
+    assert!(
+        run.contains("'sshd is not running; it reads the change when it starts'"),
+        "{run}"
+    );
+    assert!(run.contains("throw \"ssh-broker install warned: $("), "{run}");
+    // Windows PowerShell 5.1 under `Stop` ends the script at a redirected stderr line before it can be read.
+    let before = section(
+        &bootstrap,
+        "DEVVM-PROGRESS=installing ssh-broker",
+        "& \"$work\\ssh-broker.exe\" install",
+    );
+    assert!(before.contains("$ErrorActionPreference = 'Continue'"), "{before}");
+    assert!(run.contains("$ErrorActionPreference = 'Stop'"), "{run}");
+    assert_before(
+        run,
+        "$ErrorActionPreference = 'Stop'",
+        "Assert-Exit 'ssh-broker install'",
+    );
 }
 
 #[skuld::test]
