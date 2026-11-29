@@ -10,12 +10,15 @@ use crate::ErrorKind;
 use crate::guest::GuestOs;
 use crate::guest::windows::WindowsGuest;
 use crate::guest::windows::elevate::{self, caller_script};
-use crate::guest::windows::pins::{ALL, Pin};
+use crate::guest::windows::pins::{ALL, Pin, SSH_BROKER, VIRTIO_WIN};
 use crate::guest::windows::wrap::{BROKER_EXE, PWSH_EXE, literal};
 use crate::media::SeedFile;
 use crate::recipe::ProductKey;
 
 const PASSWORD: &str = "SENTINEL-Pw-1";
+
+/// The bootstrap's call of `install`, whose warning gate `templates_pwsh_tests.rs` runs.
+const INSTALL: &str = "Install-Broker \"$work\\ssh-broker.exe\"";
 
 pub(super) fn inputs() -> AnswerInputs<'static> {
     AnswerInputs {
@@ -516,7 +519,7 @@ fn the_bootstrap_removes_the_recovery_partitions_behind_c_and_fails_when_any_par
 ",
     );
     assert!(check.contains("GptType") && check.contains("Size"), "{check}");
-    assert_before(&bootstrap, "ssh-broker.exe\" apply", "reagentc.exe /disable");
+    assert_before(&bootstrap, INSTALL, "reagentc.exe /disable");
     assert_before(&bootstrap, "reagentc.exe /disable", "Send-Line \"DEVVM-LICENSE=");
     assert!(
         !bootstrap.contains("Resize-Partition"),
@@ -589,7 +592,7 @@ fn the_guest_activates_an_unlicensed_product_when_the_host_or_its_license_family
 fn the_license_is_read_after_the_installs_and_the_tasks_and_before_the_work_directory_goes() {
     let bootstrap = rendered("bootstrap.ps1");
     let tasks = "-Principal (New-ScheduledTaskPrincipal -UserId $userSid";
-    assert_before(&bootstrap, "ssh-broker.exe\" apply", "$filter = ");
+    assert_before(&bootstrap, INSTALL, "$filter = ");
     assert_before(&bootstrap, tasks, "$filter = ");
     assert_before(&bootstrap, "$filter = ", "Remove-Item -LiteralPath $work");
     assert_before(&bootstrap, "Send-Line \"DEVVM-LICENSE=", "Send-Line 'DEVVM-BASE-DONE'");
@@ -725,13 +728,24 @@ fn the_native_helper_is_compiled_once_by_the_bootstrap_and_only_loaded_by_the_sc
 #[skuld::test]
 fn every_download_is_checked_against_its_pin_before_it_is_used() {
     let bootstrap = rendered("bootstrap.ps1");
-    for pin in ALL.iter().filter(|pin| pin.url.ends_with(".zip")) {
+    // The host fetches virtio-win; the guest downloads every other pin.
+    for pin in ALL.iter().filter(|pin| pin.url != VIRTIO_WIN.url) {
         assert!(
             bootstrap.contains(&format!("Get-Pinned {} {}", literal(pin.url), literal(pin.sha256))),
             "{}",
             pin.what
         );
     }
+    // A truncated exe started from a console never returns.
+    assert_before(
+        &bootstrap,
+        &format!(
+            "Get-Pinned {} {} \"$work\\ssh-broker.exe\"",
+            literal(SSH_BROKER.url),
+            literal(SSH_BROKER.sha256)
+        ),
+        INSTALL,
+    );
     assert_before(
         &bootstrap,
         "Get-FileHash",
@@ -790,10 +804,47 @@ fn sshd_config_names_only_the_seeded_ed25519_host_key_and_sshd_is_manual() {
         !bootstrap.contains("Start-Service"),
         "the boot task starts sshd, never the base build"
     );
-    // The base holds no host key, and the config is protected like the keys.
-    assert!(bootstrap.contains("Get-ChildItem -LiteralPath $ssh -Filter 'ssh_host_*' -Force | Remove-Item -Force"));
-    assert_before(&bootstrap, "Remove-Item -Force", "sshd_config");
+    // The config is protected like the keys.
     assert!(bootstrap.contains("Protect-File \"$ssh\\sshd_config\""));
+}
+
+/// ssh-broker's `doctor` reads `sshd -T`; the variable must be accepted for every account.
+#[skuld::test]
+fn sshd_config_accepts_ssh_broker_elevation_above_the_first_match() {
+    let config = rendered("sshd_config");
+    let lines: Vec<&str> = config.lines().map(str::trim).collect();
+    let accept = lines
+        .iter()
+        .position(|line| *line == "AcceptEnv SSH_BROKER_ELEVATION")
+        .unwrap_or_else(|| panic!("sshd_config does not accept SSH_BROKER_ELEVATION:\n{config}"));
+    let first_match = lines.iter().position(|line| line.starts_with("Match ")).unwrap();
+    assert!(accept < first_match, "the AcceptEnv is inside a Match block:\n{config}");
+}
+
+/// `install`'s sshd step asks `sshd -T`, which exits when sshd has no host key. The base keeps no key: the instance's
+/// comes from its seed.
+#[skuld::test]
+fn the_bootstrap_gives_install_a_host_key_and_the_base_keeps_none() {
+    let bootstrap = rendered("bootstrap.ps1");
+    let removal = "Get-ChildItem -LiteralPath $ssh -Filter 'ssh_host_*' -Force | Remove-Item -Force";
+    let protect = "Protect-HostKey \"$ssh\\ssh_host_ed25519_key\"";
+    assert_before(&bootstrap, "Protect-File \"$ssh\\sshd_config\"", "ssh-keygen.exe\" -A");
+    assert_before(&bootstrap, "ssh-keygen.exe\" -A", protect);
+    assert_before(&bootstrap, protect, INSTALL);
+    let function = section(&bootstrap, "function Protect-HostKey", "\n}\n");
+    assert_before(
+        function,
+        "$security = New-ProtectedFileSecurity",
+        "$security.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))",
+    );
+    assert_before(function, "SetOwner(", "[IO.File]::SetAccessControl($Path, $security)");
+    assert!(
+        !bootstrap.contains("Protect-File \"$ssh\\ssh_host_ed25519_key\""),
+        "{bootstrap}"
+    );
+    assert_before(&bootstrap, INSTALL, removal);
+    assert_eq!(bootstrap.matches(removal).count(), 1, "{bootstrap}");
+    assert_before(&bootstrap, removal, "Send-Line 'DEVVM-BASE-DONE'");
 }
 
 #[skuld::test]
@@ -804,7 +855,7 @@ fn the_bootstrap_puts_the_pwsh_directory_on_the_machine_path() {
     assert!(bootstrap.contains("GetEnvironmentVariable('Path', 'Machine')"));
     assert!(bootstrap.contains("SetEnvironmentVariable('Path', \"$machinePath;$pwshDir\", 'Machine')"));
     // Before the broker starts the agent that the commands run under.
-    assert_before(&bootstrap, "SetEnvironmentVariable", "ssh-broker.exe\" apply");
+    assert_before(&bootstrap, "SetEnvironmentVariable", INSTALL);
 }
 
 #[skuld::test]
@@ -963,7 +1014,7 @@ fn the_boot_task_creates_each_file_with_its_acl_before_any_byte_is_written() {
     assert!(write.contains("[IO.FileSystemAclExtensions]::Create("), "{write}");
     assert_before(
         write,
-        "SetAccessRuleProtection($true, $false)",
+        "$security = New-ProtectedFileSecurity $ReadSids",
         "[IO.FileSystemAclExtensions]::Create(",
     );
     assert_before(write, "[IO.FileSystemAclExtensions]::Create(", "$stream.Write(");
@@ -976,9 +1027,23 @@ fn the_boot_task_creates_each_file_with_its_acl_before_any_byte_is_written() {
         write.contains("[IO.FileMode]::CreateNew"),
         "a leftover file is never reused with its old ACL"
     );
+    // The descriptor is lib.ps1's, which the bootstrap gives its host key too.
+    let lib = rendered("lib.ps1");
+    let descriptor = section(
+        &lib,
+        "function New-ProtectedFileSecurity",
+        "
+}
+",
+    );
+    assert!(
+        descriptor.contains("SetAccessRuleProtection($true, $false)"),
+        "{descriptor}"
+    );
     for sid in ["'S-1-5-18'", "'S-1-5-32-544'"] {
-        assert!(write.contains(sid), "{sid}");
+        assert!(descriptor.contains(sid), "{sid}");
     }
+    assert!(!task.contains("SetAccessRuleProtection"), "one descriptor, in lib.ps1");
     // No write opens the file without a descriptor, and no icacls runs after the bytes are on the disk.
     assert!(!task.contains("icacls") && !write.contains("[IO.File]::Open("));
 }
@@ -1004,7 +1069,8 @@ try {",
 fn the_boot_task_waits_for_a_connect_to_the_agent_socket_not_for_a_process() {
     let task = rendered("boot-task.ps1");
     assert!(task.contains("UnixDomainSocketEndPoint") && task.contains(".Connect("));
-    assert!(task.contains(r"AppData\Local\ssh-broker\agent.sock"));
+    // An administrator's agent runs at High and binds in the elevated folder; the plain one holds only `request.sock`.
+    assert!(task.contains(r"AppData\Local\ssh-broker-elevated\agent.sock"));
     assert!(task.contains("ProfileList\\$Sid"), "the profile is found by SID");
     assert!(!task.contains("Get-Process") && !task.contains("Wait-Process") && !task.contains("Get-ScheduledTask"));
     // A condition re-checked until it holds: no count, no time bound.

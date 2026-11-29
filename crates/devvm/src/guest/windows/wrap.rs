@@ -3,8 +3,8 @@
 //! sshd hands the string to ssh-broker (`"<broker>" -c "<script>"`), which starts `pwsh.exe -c <script>` in the user's
 //! session. The script, in this order:
 //!
-//! 1. checks its session and ends with 126 in session 0, where a broker without its agent runs it at High; the rest is
-//!    one child scope with its own `$ErrorActionPreference`;
+//! 1. checks its session and ends with 126 in session 0, where a broker without its agent runs it, at Medium; the rest
+//!    is one child scope with its own `$ErrorActionPreference`;
 //! 2. sets the working directory, if the command has one, and finds argv[0] as a **file**: the file itself for a name
 //!    with a path, a file of `PATH` otherwise, as it is or with an extension of `PATHEXT`, never a cmdlet or an alias
 //!    and never read as a wildcard; a name that is not found is 127, and one that PowerShell knows as a cmdlet,
@@ -53,7 +53,7 @@ pub(crate) const LINE_LIMIT: usize = 32_766;
 pub(super) const NOT_IN_SESSION: &str = "the command did not reach the user's session";
 
 /// The first statement of every script and the helper's caller: in session 0 (the agent died, or its session logged
-/// off) the shell is a plain sshd one, at High, and nothing is run. The message is [`NOT_IN_SESSION`], which the
+/// off) the shell is the broker's own, at Medium, and nothing is run. The message is [`NOT_IN_SESSION`], which the
 /// readiness probe matches.
 pub(super) fn session_check() -> String {
     format!(
