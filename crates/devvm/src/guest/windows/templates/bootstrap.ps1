@@ -28,6 +28,14 @@ function Protect-File([string]$Path) {
     Assert-Exit "icacls on $Path"
 }
 
+# The descriptor the boot task gives the seeded host key, owned by Administrators. ssh-keygen leaves `user` the key's
+# owner, with a grant of its own, and `sshd -T` refused that key as too open.
+function Protect-HostKey([string]$Path) {
+    $security = New-ProtectedFileSecurity
+    $security.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+    [IO.File]::SetAccessControl($Path, $security)
+}
+
 $failed = $false
 try {
     Send-Line "DEVVM-PROGRESS=first logon: $(whoami.exe) session $([Diagnostics.Process]::GetCurrentProcess().SessionId)"
@@ -110,12 +118,12 @@ try {
     if (Test-Path -LiteralPath $brokerDir) { Remove-Item -LiteralPath $brokerDir -Recurse -Force }
     & "$sshd\ssh-keygen.exe" -A
     Assert-Exit 'ssh-keygen -A'
-    Protect-File "$ssh\ssh_host_ed25519_key"
+    Protect-HostKey "$ssh\ssh_host_ed25519_key"
     # Windows PowerShell 5.1 under `Stop` ends the script at the first line of a redirected stderr.
     $ErrorActionPreference = 'Continue'
     $said = @(& "$work\ssh-broker.exe" install 2>&1)
     $ErrorActionPreference = 'Stop'
-    Assert-Exit 'ssh-broker install'
+    if ($LASTEXITCODE -ne 0) { throw "ssh-broker install ended with status $LASTEXITCODE`: $(@($said | ForEach-Object { "$_" }) -join ' | ')" }
     # `install` exits 0 after a step it could not finish, and says so on stderr. sshd is stopped here by design.
     $warnings = @($said | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | ForEach-Object { "$_" } |
         Where-Object { $_ -ne 'sshd is not running; it reads the change when it starts' })

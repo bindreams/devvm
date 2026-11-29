@@ -53,6 +53,22 @@ function Find-VolumeRoot([string]$Label) {
     }
 }
 
+# A file descriptor that inherits nothing, as sshd demands of its files: SYSTEM and Administrators get full control, and
+# the SIDs in $ReadSids may read. It names no owner.
+function New-ProtectedFileSecurity([string[]]$ReadSids = @()) {
+    $rights = [Security.AccessControl.FileSystemRights]
+    $allow = [Security.AccessControl.AccessControlType]::Allow
+    $security = [Security.AccessControl.FileSecurity]::new()
+    $security.SetAccessRuleProtection($true, $false)
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+        $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($sid), $rights::FullControl, $allow))
+    }
+    foreach ($sid in $ReadSids) {
+        $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($sid), $rights::Read, $allow))
+    }
+    $security
+}
+
 # Fails the script when the last native command did not end with status 0.
 function Assert-Exit([string]$What) {
     if ($LASTEXITCODE -ne 0) { throw "$What ended with status $LASTEXITCODE" }

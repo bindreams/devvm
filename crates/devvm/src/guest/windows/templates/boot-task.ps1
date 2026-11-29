@@ -24,15 +24,7 @@ $seed = [ordered]@{
 function Write-Whole([string]$Target, [byte[]]$Bytes, [string[]]$ReadSids = @()) {
     $temp = "$Target.devvm-tmp"
     $rights = [Security.AccessControl.FileSystemRights]
-    $allow = [Security.AccessControl.AccessControlType]::Allow
-    $security = [Security.AccessControl.FileSecurity]::new()
-    $security.SetAccessRuleProtection($true, $false)
-    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
-        $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($sid), $rights::FullControl, $allow))
-    }
-    foreach ($sid in $ReadSids) {
-        $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($sid), $rights::Read, $allow))
-    }
+    $security = New-ProtectedFileSecurity $ReadSids
     # A temp file left by a boot that was cut short has its own ACL: it is removed, never reused.
     [IO.File]::Delete($temp)
     $stream = [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($temp), [IO.FileMode]::CreateNew, $rights::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $security)

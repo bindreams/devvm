@@ -826,8 +826,22 @@ fn the_bootstrap_gives_install_a_host_key_and_the_base_keeps_none() {
     let bootstrap = rendered("bootstrap.ps1");
     let install = "ssh-broker.exe\" install";
     let removal = "Get-ChildItem -LiteralPath $ssh -Filter 'ssh_host_*' -Force | Remove-Item -Force";
+    let protect = "Protect-HostKey \"$ssh\\ssh_host_ed25519_key\"";
     assert_before(&bootstrap, "Protect-File \"$ssh\\sshd_config\"", "ssh-keygen.exe\" -A");
-    assert_before(&bootstrap, "ssh-keygen.exe\" -A", install);
+    assert_before(&bootstrap, "ssh-keygen.exe\" -A", protect);
+    assert_before(&bootstrap, protect, install);
+    // The boot task's descriptor (lib.ps1), owned by Administrators: ssh-keygen leaves `user` the owner.
+    let function = section(&bootstrap, "function Protect-HostKey", "\n}\n");
+    assert_before(
+        function,
+        "$security = New-ProtectedFileSecurity",
+        "$security.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))",
+    );
+    assert_before(function, "SetOwner(", "[IO.File]::SetAccessControl($Path, $security)");
+    assert!(
+        !bootstrap.contains("Protect-File \"$ssh\\ssh_host_ed25519_key\""),
+        "{bootstrap}"
+    );
     assert_before(&bootstrap, install, removal);
     assert_eq!(bootstrap.matches(removal).count(), 1, "{bootstrap}");
     assert_before(&bootstrap, removal, "Send-Line 'DEVVM-BASE-DONE'");
@@ -846,6 +860,12 @@ fn the_bootstrap_fails_on_any_install_warning_but_the_stopped_sshd() {
         "{run}"
     );
     assert!(run.contains("throw \"ssh-broker install warned: $("), "{run}");
+    // A failed install throws with what it said, which names the step that failed.
+    assert!(
+        run.contains("if ($LASTEXITCODE -ne 0) { throw \"ssh-broker install ended with status $LASTEXITCODE`: $(@($said | ForEach-Object { \"$_\" }) -join ' | ')\" }"),
+        "{run}"
+    );
+    assert!(!run.contains("Assert-Exit 'ssh-broker install'"), "{run}");
     // Windows PowerShell 5.1 under `Stop` ends the script at a redirected stderr line before it can be read.
     let before = section(
         &bootstrap,
@@ -854,11 +874,7 @@ fn the_bootstrap_fails_on_any_install_warning_but_the_stopped_sshd() {
     );
     assert!(before.contains("$ErrorActionPreference = 'Continue'"), "{before}");
     assert!(run.contains("$ErrorActionPreference = 'Stop'"), "{run}");
-    assert_before(
-        run,
-        "$ErrorActionPreference = 'Stop'",
-        "Assert-Exit 'ssh-broker install'",
-    );
+    assert_before(run, "$ErrorActionPreference = 'Stop'", "if ($LASTEXITCODE -ne 0)");
 }
 
 #[skuld::test]
@@ -1028,7 +1044,7 @@ fn the_boot_task_creates_each_file_with_its_acl_before_any_byte_is_written() {
     assert!(write.contains("[IO.FileSystemAclExtensions]::Create("), "{write}");
     assert_before(
         write,
-        "SetAccessRuleProtection($true, $false)",
+        "$security = New-ProtectedFileSecurity $ReadSids",
         "[IO.FileSystemAclExtensions]::Create(",
     );
     assert_before(write, "[IO.FileSystemAclExtensions]::Create(", "$stream.Write(");
@@ -1041,9 +1057,23 @@ fn the_boot_task_creates_each_file_with_its_acl_before_any_byte_is_written() {
         write.contains("[IO.FileMode]::CreateNew"),
         "a leftover file is never reused with its old ACL"
     );
+    // The descriptor is lib.ps1's, which the bootstrap gives its host key too.
+    let lib = rendered("lib.ps1");
+    let descriptor = section(
+        &lib,
+        "function New-ProtectedFileSecurity",
+        "
+}
+",
+    );
+    assert!(
+        descriptor.contains("SetAccessRuleProtection($true, $false)"),
+        "{descriptor}"
+    );
     for sid in ["'S-1-5-18'", "'S-1-5-32-544'"] {
-        assert!(write.contains(sid), "{sid}");
+        assert!(descriptor.contains(sid), "{sid}");
     }
+    assert!(!task.contains("SetAccessRuleProtection"), "one descriptor, in lib.ps1");
     // No write opens the file without a descriptor, and no icacls runs after the bytes are on the disk.
     assert!(!task.contains("icacls") && !write.contains("[IO.File]::Open("));
 }

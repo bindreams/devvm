@@ -42,11 +42,11 @@ fn windows_elevated_run_is_high_integrity_without_uac_auto_approve(
 
 // The agent ===========================================================================================================
 
-/// Ends the agent of ssh-broker in the user's session: the process `ssh-broker.exe agent`, and not the `ssh-broker.exe
-/// -c ...` that sshd runs for each command.
 /// Disables ssh-broker's agent task (`ssh-broker-agent`, which `install` registers), leaving the running agent alone.
 const DISABLE_AGENT_TASK: &str = "Disable-ScheduledTask -TaskName ssh-broker-agent | Out-Null";
 
+/// Ends the agent of ssh-broker in the user's session: the process `ssh-broker.exe agent`, and not the `ssh-broker.exe
+/// -c ...` that sshd runs for each command.
 const STOP_AGENT: &str = r#"Get-CimInstance Win32_Process -Filter "Name = 'ssh-broker.exe'" | Where-Object { $_.CommandLine -match 'ssh-broker\.exe"?\s+agent(\s|$)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"#;
 
 #[skuld::test]

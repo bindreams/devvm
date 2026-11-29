@@ -6,7 +6,8 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 AuthorizedKeysFile .ssh/authorized_keys
 Subsystem sftp sftp-server.exe
-# `--elevated` logs in with SSH_BROKER_ELEVATION=always. Above the first `Match`, so it holds for every account.
+# ssh-broker accepts SSH_BROKER_ELEVATION; its install and doctor check this line. Above the first `Match`, so it holds
+# for every account.
 AcceptEnv SSH_BROKER_ELEVATION
 
 # `user` is an administrator: sshd reads an administrator's keys from here, not from the profile. The group name is
