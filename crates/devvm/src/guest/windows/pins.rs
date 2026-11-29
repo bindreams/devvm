@@ -1,7 +1,7 @@
 //! The downloads of a Windows base, each pinned by content: the base is a pure function of its pins and templates.
 //!
-//! The virtio-win ISO is fetched by the host. The three zips are downloaded by the first-logon script in the guest,
-//! which checks each sha256 before it extracts anything.
+//! The virtio-win ISO is fetched by the host. The first-logon script in the guest downloads the rest, and checks each
+//! sha256 before it extracts or runs anything.
 
 use crate::Sha256;
 use crate::store::fetch::Artifact;
@@ -54,9 +54,9 @@ pub(super) const POWERSHELL: Pin = Pin {
 };
 
 pub(super) const SSH_BROKER: Pin = Pin {
-    what: "ssh-broker 0.1.0",
-    url: "https://github.com/bindreams/ssh-broker/releases/download/v0.1.0/ssh-broker-0.1.0-x86_64-pc-windows-msvc.zip",
-    sha256: "b23a5556eca2cea6bfbd7dbd48dd98aebf557d5867e7b6e00961ada7fb24bf3b",
+    what: "ssh-broker 0.2.0",
+    url: "https://github.com/bindreams/ssh-broker/releases/download/v0.2.0/ssh-broker-x86_64-pc-windows-msvc.exe",
+    sha256: "985bc5dcb48ca3dc0009f2cb5f190eb6da140b0ee8b8b9b9fd757118bb452dfa",
 };
 
 /// Every pin, in the order the definition hash reads them.

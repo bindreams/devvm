@@ -1,11 +1,16 @@
-//! Which session and integrity level a command runs in: the user's session 1 at Medium, never session 0, High only when
-//! asked for or when the guest's policy approves it.
+//! Which session and integrity level a command runs in: a wrapped command (`devvm run`, `devvm ssh <name> -- <command>`)
+//! in the user's session 1 at Medium, never in session 0, High only when asked for or when the guest's policy approves
+//! it. Once the agent is gone, one without the wrapper (plain ssh, interactive `devvm ssh <name>`, `devvm cp`) runs in
+//! session 0 at Medium.
 
 use std::path::Path;
 use std::process::Stdio;
 
 use super::bounds::BOOT_BOUND;
-use super::{FACTS, PACE, SharedWindowsGuest, WindowsBase, facts, printed, pwsh, ran, user_facts, windows_options};
+use super::{
+    FACTS, MEDIUM, PACE, SharedWindowsGuest, WindowsBase, facts, printed, printed_as, pwsh, ran, user_facts,
+    windows_options,
+};
 use super::{shared_windows_guest, windows_base, windows_iso, windows_recipe};
 use crate::guest::GuestOs;
 use crate::guest::windows::WindowsGuest;
@@ -40,6 +45,9 @@ fn windows_elevated_run_is_high_integrity_without_uac_auto_approve(
 
 // The agent ===========================================================================================================
 
+/// Disables ssh-broker's agent task (`ssh-broker-agent`, which `install` registers), leaving the running agent alone.
+const DISABLE_AGENT_TASK: &str = "Disable-ScheduledTask -TaskName ssh-broker-agent | Out-Null";
+
 /// Ends the agent of ssh-broker in the user's session: the process `ssh-broker.exe agent`, and not the `ssh-broker.exe
 /// -c ...` that sshd runs for each command.
 const STOP_AGENT: &str = r#"Get-CimInstance Win32_Process -Filter "Name = 'ssh-broker.exe'" | Where-Object { $_.CommandLine -match 'ssh-broker\.exe"?\s+agent(\s|$)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"#;
@@ -52,10 +60,19 @@ fn windows_a_command_after_the_agent_is_stopped_fails_in_the_preamble_instead_of
     let up = Up::new(&base.image, "w-agent-stopped", &windows_options()).unwrap();
     assert_eq!(facts(&*up, RunAs::User), user_facts());
 
+    step("disabling the agent's logon task");
+    // A precaution: the task is registered with RestartOnFailure (ssh-broker's schtasks.rs), and whether that brings a
+    // killed agent back is unmeasured. The instance is discarded, so the task stays disabled.
+    printed_as(&*up, RunAs::Elevated, DISABLE_AGENT_TASK);
+
     step("stopping the agent");
-    // The agent that serves this command ends with it: the connection is lost, or the command ends with a status that
-    // is not its own. Either is the end of the agent.
-    let _ = ran(&*up, "the command that stops the agent", &pwsh(RunAs::User, STOP_AGENT));
+    // The agent runs at High, so only an elevated command can end it. The agent that serves this command ends with it:
+    // the connection is lost, or the command ends with a status that is not its own. Either is the end of the agent.
+    let _ = ran(
+        &*up,
+        "the command that stops the agent",
+        &pwsh(RunAs::Elevated, STOP_AGENT),
+    );
 
     step("running a command after the agent stopped");
     // The first command after the agent stopped is asserted as it comes, with no retry: a lost connection fails the test.
@@ -69,6 +86,17 @@ fn windows_a_command_after_the_agent_is_stopped_fails_in_the_preamble_instead_of
             .contains("devvm: the command did not reach the user's session"),
         "{}",
         seen.stderr_lossy()
+    );
+
+    step("running a plain ssh command after the agent stopped");
+    // A command without devvm's preamble runs in session 0, where ssh-broker steps the administrator's token down.
+    let output = ssh_remote(&base.engine.ssh_configs().config(), up.name(), FACTS);
+    assert_eq!(
+        answer(&output).as_deref(),
+        Some(format!("session=0 integrity={MEDIUM}").as_str()),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 

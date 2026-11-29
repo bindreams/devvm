@@ -58,15 +58,22 @@ fn restart_in_place(engine: &Arc<Engine>, instance: &Instance) {
     let old = boot_id(instance);
     let restart = Command::new(["shutdown", "/r", "/f", "/t", "0"]);
     match ran(instance, "shutdown /r", &restart) {
-        // The agent goes down under the command and ssh-broker says so with 255: the guest is going down.
-        Ok(output) if output.status == ExitStatus::Code(255) && output.stderr_lossy().contains(AGENT_ENDED) => {}
         Ok(output) => {
-            assert_eq!(
-                output.status,
-                ExitStatus::Code(0),
-                "shutdown /r: {}",
-                output.stderr_lossy()
-            );
+            // The restart can break the shim's agent connection, which it reports as a silent 254 or 255, or as a 255
+            // saying the agent ended.
+            let agent_broke = match output.status {
+                ExitStatus::Code(254) => output.stderr.is_empty(),
+                ExitStatus::Code(255) => output.stderr.is_empty() || output.stderr_lossy().contains(AGENT_ENDED),
+                _ => false,
+            };
+            if !agent_broke {
+                assert_eq!(
+                    output.status,
+                    ExitStatus::Code(0),
+                    "shutdown /r: {}",
+                    output.stderr_lossy()
+                );
+            }
             // The status stands when the guest goes down after it: the loss says so, and any other loss is a failure.
             if let Some(loss) = output.loss {
                 assert_eq!(loss.kind(), ErrorKind::ConnectionLost, "shutdown /r: {loss}");

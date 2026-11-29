@@ -20,19 +20,12 @@ $seed = [ordered]@{
 
 # A file's bytes on the disk, whole or not at all: a temp file next to it, created with its ACL (nothing inherited, so no
 # one else can open it and no byte is written before the ACL holds), flushed to the disk, then renamed over the target,
-# and the directory flushed. SYSTEM and Administrators get full control; the SIDs in $ReadSids may read.
+# and the directory flushed. SYSTEM and Administrators get full control (New-ProtectedFileSecurity); the SIDs in
+# $ReadSids may read.
 function Write-Whole([string]$Target, [byte[]]$Bytes, [string[]]$ReadSids = @()) {
     $temp = "$Target.devvm-tmp"
     $rights = [Security.AccessControl.FileSystemRights]
-    $allow = [Security.AccessControl.AccessControlType]::Allow
-    $security = [Security.AccessControl.FileSecurity]::new()
-    $security.SetAccessRuleProtection($true, $false)
-    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
-        $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($sid), $rights::FullControl, $allow))
-    }
-    foreach ($sid in $ReadSids) {
-        $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($sid), $rights::Read, $allow))
-    }
+    $security = New-ProtectedFileSecurity $ReadSids
     # A temp file left by a boot that was cut short has its own ACL: it is removed, never reused.
     [IO.File]::Delete($temp)
     $stream = [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($temp), [IO.FileMode]::CreateNew, $rights::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $security)
@@ -109,13 +102,14 @@ function Remove-StaleRequests([string]$Root) {
 }
 
 # Whether the agent of `user` accepts a connection on its socket, which is in the user's profile (found by SID: the
-# profile list names it). A connect that succeeds is the condition under which the shim does not fail open.
+# profile list names it). `user` is an administrator, so the agent runs at High and binds in the elevated folder. A
+# connect that succeeds is the condition under which the shim does not fail open.
 function Test-AgentSocket([string]$Sid) {
     $profile = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$Sid" -ErrorAction SilentlyContinue).ProfileImagePath
     if (-not $profile) { return $false }
     $socket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::Unix, [Net.Sockets.SocketType]::Stream, [Net.Sockets.ProtocolType]::Unspecified)
     try {
-        $socket.Connect([Net.Sockets.UnixDomainSocketEndPoint]::new((Join-Path $profile 'AppData\Local\ssh-broker\agent.sock')))
+        $socket.Connect([Net.Sockets.UnixDomainSocketEndPoint]::new((Join-Path $profile 'AppData\Local\ssh-broker-elevated\agent.sock')))
         return $true
     } catch [Net.Sockets.SocketException] {
         return $false
