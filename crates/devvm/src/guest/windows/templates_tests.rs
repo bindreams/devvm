@@ -861,11 +861,13 @@ fn the_bootstrap_fails_on_any_install_warning_but_the_stopped_sshd() {
     );
     assert!(run.contains("throw \"ssh-broker install warned: $("), "{run}");
     // A failed install throws with what it said, which names the step that failed.
+    assert!(run.contains("Assert-Exit 'ssh-broker install' $said"), "{run}");
+    let lib = rendered("lib.ps1");
+    let assert_exit = section(&lib, "function Assert-Exit", "\n}\n");
     assert!(
-        run.contains("if ($LASTEXITCODE -ne 0) { throw \"ssh-broker install ended with status $LASTEXITCODE`: $(@($said | ForEach-Object { \"$_\" }) -join ' | ')\" }"),
-        "{run}"
+        assert_exit.contains("$message += \": $(@($Said | ForEach-Object { \"$_\" }) -join ' | ')\""),
+        "{assert_exit}"
     );
-    assert!(!run.contains("Assert-Exit 'ssh-broker install'"), "{run}");
     // Windows PowerShell 5.1 under `Stop` ends the script at a redirected stderr line before it can be read.
     let before = section(
         &bootstrap,
@@ -874,7 +876,7 @@ fn the_bootstrap_fails_on_any_install_warning_but_the_stopped_sshd() {
     );
     assert!(before.contains("$ErrorActionPreference = 'Continue'"), "{before}");
     assert!(run.contains("$ErrorActionPreference = 'Stop'"), "{run}");
-    assert_before(run, "$ErrorActionPreference = 'Stop'", "if ($LASTEXITCODE -ne 0)");
+    assert_before(run, "$ErrorActionPreference = 'Stop'", "Assert-Exit 'ssh-broker install'");
 }
 
 #[skuld::test]
