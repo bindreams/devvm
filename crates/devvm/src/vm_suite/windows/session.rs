@@ -6,7 +6,8 @@ use std::process::Stdio;
 
 use super::bounds::BOOT_BOUND;
 use super::{
-    FACTS, PACE, SharedWindowsGuest, WindowsBase, facts, printed, printed_as, pwsh, ran, user_facts, windows_options,
+    FACTS, MEDIUM, PACE, SharedWindowsGuest, WindowsBase, facts, printed, printed_as, pwsh, ran, user_facts,
+    windows_options,
 };
 use super::{shared_windows_guest, windows_base, windows_iso, windows_recipe};
 use crate::guest::GuestOs;
@@ -58,8 +59,8 @@ fn windows_a_command_after_the_agent_is_stopped_fails_in_the_preamble_instead_of
     assert_eq!(facts(&*up, RunAs::User), user_facts());
 
     step("disabling the agent's logon task");
-    // The task restarts a failed agent a minute later; disabled, it starts none, so the next command finds no agent
-    // however long it takes to arrive. The instance is removed after the test.
+    // Otherwise the task restarts the agent a minute later, possibly before the next command. The instance is discarded,
+    // so the task stays disabled.
     printed_as(&*up, RunAs::Elevated, DISABLE_AGENT_TASK);
 
     step("stopping the agent");
@@ -83,6 +84,17 @@ fn windows_a_command_after_the_agent_is_stopped_fails_in_the_preamble_instead_of
             .contains("devvm: the command did not reach the user's session"),
         "{}",
         seen.stderr_lossy()
+    );
+
+    step("running a plain ssh command after the agent stopped");
+    // A command without devvm's preamble runs in session 0, where ssh-broker steps the administrator's token down.
+    let output = ssh_remote(&base.engine.ssh_configs().config(), up.name(), FACTS);
+    assert_eq!(
+        answer(&output).as_deref(),
+        Some(format!("session=0 integrity={MEDIUM}").as_str()),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 

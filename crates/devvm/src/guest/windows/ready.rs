@@ -1,7 +1,7 @@
 //! Telling that a Windows guest's user session is up: a command that runs there, at Medium integrity.
 //!
 //! sshd answers before the agent of ssh-broker exists (the boot task starts it after the agent, but the user's session
-//! is what a command needs), and after `shutdown /r` the old boot answers from session 0 at High until it goes down.
+//! is what a command needs), and after `shutdown /r` the old boot answers from session 0 until it goes down.
 //! The probe is an ordinary wrapped command, so a plain session answers it with 126 (the wrapper's own session check)
 //! and nothing runs; one that reaches the user's session reports the session and the integrity level it runs at.
 

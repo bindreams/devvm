@@ -253,9 +253,12 @@ the guest booting a Linux guest, on an AMD host. An Intel host is untested
 
 Limits:
 
-- After the guest's agent stops, `devvm ssh` and `devvm cp` run in session 0 at High until the instance is restarted;
-  `devvm run` exits 126 "the command did not reach the user's session". A program that returns 126 looks the same;
-  the message on stderr tells them apart.
+- After the guest's agent stops, `devvm ssh` and `devvm cp` run in session 0 at Medium integrity; `devvm run` exits 126
+  "the command did not reach the user's session". A program that returns 126 looks the same; the message on stderr
+  tells them apart. The agent's task restarts a failed agent a minute later, up to three times; otherwise a restart of
+  the instance brings it back.
+- A command whose connection to the guest's agent breaks, or meets a protocol error, exits 254. One whose agent closes
+  without an exit status exits 255. A program that returns either looks the same.
 - Piping large input through system `ssh` (interactive `devvm ssh <name>`, or your own `ssh` with devvm's generated
   config), or into a .NET program such as Windows PowerShell 5.1, can hang that session; `devvm stop` and `devvm start`
   recover it. `devvm run` and `devvm ssh <name> -- <command>` send no stdin.
