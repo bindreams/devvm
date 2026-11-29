@@ -1,5 +1,6 @@
-//! Which session and integrity level a command runs in: the user's session 1 at Medium, never session 0, High only when
-//! asked for or when the guest's policy approves it.
+//! Which session and integrity level a command runs in: a devvm command in the user's session 1 at Medium, never in
+//! session 0, High only when asked for or when the guest's policy approves it. Once the agent is gone, a plain ssh
+//! command, which has no wrapper, runs in session 0 at Medium.
 
 use std::path::Path;
 use std::process::Stdio;

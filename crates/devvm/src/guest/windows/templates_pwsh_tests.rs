@@ -264,7 +264,8 @@ fn an_install_that_warns_of_anything_else_fails_naming_the_warning(#[fixture(pws
 #[skuld::test]
 fn a_failed_install_fails_with_its_status_and_what_it_said(#[fixture(pwsh_wrap)] _group: &Group) {
     assert_eq!(
-        install_broker(&["copying"], &["access is denied"], 3),
+        // One stream: PowerShell reads stdout and stderr on separate pipes, so their order under `2>&1` is not fixed.
+        install_broker(&["copying", "access is denied"], &[], 3),
         "threw:ssh-broker install ended with status 3: copying | access is denied"
     );
 }

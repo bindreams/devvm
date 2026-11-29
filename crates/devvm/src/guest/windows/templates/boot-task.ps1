@@ -20,7 +20,8 @@ $seed = [ordered]@{
 
 # A file's bytes on the disk, whole or not at all: a temp file next to it, created with its ACL (nothing inherited, so no
 # one else can open it and no byte is written before the ACL holds), flushed to the disk, then renamed over the target,
-# and the directory flushed. The SIDs in $ReadSids may also read.
+# and the directory flushed. SYSTEM and Administrators get full control (New-ProtectedFileSecurity); the SIDs in
+# $ReadSids may read.
 function Write-Whole([string]$Target, [byte[]]$Bytes, [string[]]$ReadSids = @()) {
     $temp = "$Target.devvm-tmp"
     $rights = [Security.AccessControl.FileSystemRights]
