@@ -253,8 +253,8 @@ the guest booting a Linux guest, on an AMD host. An Intel host is untested
 
 Limits:
 
-- After the guest's agent stops, `devvm ssh` and `devvm cp` run in session 0 at Medium integrity; `devvm run` exits 126
-  "the command did not reach the user's session". A program that returns 126 looks the same; the message on stderr
+- After the guest's agent stops, interactive `devvm ssh <name>` and `devvm cp` run in session 0 at Medium integrity;
+  `devvm run` and `devvm ssh <name> -- <command>` exit 126 "the command did not reach the user's session". A program that returns 126 looks the same; the message on stderr
   tells them apart. A restart of the instance brings the agent back.
 - A command whose connection to the guest's agent breaks, or meets a protocol error, exits 254. One whose agent closes
   without an exit status exits 255. A program that returns either looks the same.

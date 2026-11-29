@@ -1,6 +1,7 @@
-//! Which session and integrity level a command runs in: a wrapped command (`devvm run`) in the user's session 1 at
-//! Medium, never in session 0, High only when asked for or when the guest's policy approves it. Once the agent is gone,
-//! a command without the wrapper (plain ssh, `devvm ssh`, `devvm cp`) runs in session 0 at Medium.
+//! Which session and integrity level a command runs in: a wrapped command (`devvm run`, `devvm ssh <name> -- <command>`)
+//! in the user's session 1 at Medium, never in session 0, High only when asked for or when the guest's policy approves
+//! it. Once the agent is gone, one without the wrapper (plain ssh, interactive `devvm ssh <name>`, `devvm cp`) runs in
+//! session 0 at Medium.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -60,8 +61,8 @@ fn windows_a_command_after_the_agent_is_stopped_fails_in_the_preamble_instead_of
     assert_eq!(facts(&*up, RunAs::User), user_facts());
 
     step("disabling the agent's logon task");
-    // The task is registered to restart a failed agent a minute later (ssh-broker's schtasks.rs), possibly before the next
-    // command. The instance is discarded, so the task stays disabled.
+    // A precaution: the task is registered with RestartOnFailure (ssh-broker's schtasks.rs), and whether that brings a
+    // killed agent back is unmeasured. The instance is discarded, so the task stays disabled.
     printed_as(&*up, RunAs::Elevated, DISABLE_AGENT_TASK);
 
     step("stopping the agent");
