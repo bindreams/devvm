@@ -1,7 +1,7 @@
 //! The downloads of a Windows base, each pinned by content: the base is a pure function of its pins and templates.
 //!
-//! The virtio-win ISO is fetched by the host. The other three are downloaded by the first-logon script in the guest,
-//! which checks each sha256 before it extracts or runs anything.
+//! The virtio-win ISO is fetched by the host. The first-logon script in the guest downloads the rest, and checks each
+//! sha256 before it extracts or runs anything.
 
 use crate::Sha256;
 use crate::store::fetch::Artifact;
