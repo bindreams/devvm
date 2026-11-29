@@ -10,7 +10,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use devvm::{ExitStatus, host_exit_width};
+use devvm::{Dirs, ExitStatus, host_exit_width};
 use serde_json::Value;
 
 use cases::{Case, Ended, ExecTarget, Observed, Os};
@@ -108,12 +108,7 @@ impl Cli {
 /// long for a control socket path. It is [`roots::socket_dir`] for this host's limit ([`SOCKET_PATH_MAX`], computed as
 /// `Host::socket_path_max` computes it), as the lib asks for it, so both pick the same directory.
 fn run_dir() -> Result<PathBuf, String> {
-    let dir = roots::socket_dir(SOCKET_PATH_MAX).ok_or_else(|| {
-        format!(
-            "the temporary directory {} is too long for a control socket",
-            std::env::temp_dir().display()
-        )
-    })?;
+    let dir = roots::socket_dir(SOCKET_PATH_MAX)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
     Ok(dir)
 }
@@ -566,8 +561,22 @@ fn doctor_reports_accelerator_qemu_version_hash_and_free_space_each_with_pass_or
 
 #[skuld::test]
 fn vm_fixture_roots_have_a_space_and_non_ascii_and_all_four_xdg_variables(#[fixture(cli_env)] env: &CliEnv) {
-    let user = roots::base_dir().unwrap().join(UNICODE_DIR);
+    let top = &env.cli.home.root;
+    let users_cache = Dirs::from_env().unwrap().cache;
     let (_, lines) = doctor_lines(env);
+    assert!(
+        top.parent().and_then(std::path::Path::parent) == Some(roots::base_dir().unwrap().as_path())
+            && top.file_name().unwrap() == UNICODE_DIR,
+        "{} is not {UNICODE_DIR} in a new directory in the base",
+        top.display()
+    );
+    let run = env.cli.root_of("XDG_RUNTIME_DIR");
+    assert!(
+        !users_cache.starts_with(&run),
+        "XDG_RUNTIME_DIR {} holds {}",
+        run.display(),
+        users_cache.display()
+    );
 
     let roots = [
         ("XDG_DATA_HOME", "data"),
@@ -576,14 +585,24 @@ fn vm_fixture_roots_have_a_space_and_non_ascii_and_all_four_xdg_variables(#[fixt
     ];
     for (var, what) in roots {
         let dir = env.cli.root_of(var);
-        assert!(
-            dir.starts_with(&user),
-            "{var} {} is not below {}",
-            dir.display(),
-            user.display()
-        );
-        let text = dir.to_string_lossy();
-        assert!(text.contains(' ') && !text.is_ascii(), "{var} {text}");
+        if var == "XDG_CACHE_HOME" {
+            assert!(
+                dir.starts_with(users_cache.parent().unwrap())
+                    && !dir.starts_with(&users_cache)
+                    && dir.ends_with(std::path::Path::new(UNICODE_DIR).join("devvm-test-cache")),
+                "{var} {} is not beside {}",
+                dir.display(),
+                users_cache.display()
+            );
+        } else {
+            assert!(
+                dir.starts_with(top),
+                "{var} {} is not below {}",
+                dir.display(),
+                top.display()
+            );
+        }
+        assert!(roots::has_space_and_non_ascii(&dir), "{var} {}", dir.display());
         // `devvm` is the directory devvm itself uses in each root.
         let line = line_of(&lines, &format!("free space ({what})"));
         assert!(
@@ -593,9 +612,9 @@ fn vm_fixture_roots_have_a_space_and_non_ascii_and_all_four_xdg_variables(#[fixt
     }
     let config = env.cli.root_of("XDG_CONFIG_HOME");
     assert!(
-        config.starts_with(&user),
+        config.starts_with(top),
         "XDG_CONFIG_HOME {} is not below {}",
         config.display(),
-        user.display()
+        top.display()
     );
 }

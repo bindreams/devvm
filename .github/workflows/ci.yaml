@@ -27,7 +27,8 @@ env:
   # The Windows guest's tests build a base from an ISO and boot it; only the vm-windows job runs them. The vm job
   # selects `vm`, a label they carry, so it needs this off.
   DEVVM_TEST_WINDOWS_GUEST: "0"
-  # 1 puts the VM tests' directories in C:\Users, which only the Windows runner can make; 0 uses the temp dir.
+  # 1 puts the VM tests' per-process directories in C:\Users, which only the Windows runner can make; 0 uses the temp
+  # dir. Their shared cache (QEMU, the guest images) is in ~/.cache either way.
   DEVVM_TEST_UNICODE_BASE: "0"
 
 jobs:
@@ -205,7 +206,9 @@ jobs:
   # A Windows guest built from Microsoft's Windows 11 Enterprise evaluation ISO, which it follows from the download link
   # (no pinned build: Microsoft retires them, and layers are keyed by the ISO's content), under the hypervisor platform of
   # a hosted runner. The tests that need it carry the `windows_guest` label. The runner's C: has about 21 GB free after
-  # the ISO, so the ISO, the temporary directory and with it every root the tests make are on D:.
+  # the ISO, so the ISO, the temporary directory and with it the per-process roots the tests make are on D:. The shared
+  # cache (QEMU, the virtio-win ISO, the Ubuntu image: under 2 GB) and the control socket directories are in ~/.cache on
+  # C:.
   vm-windows:
     name: Windows guest tests (windows-latest, WHPX)
     needs: windows-changes
@@ -228,7 +231,8 @@ jobs:
         with:
           key: vm-windows
 
-      # The tests' roots are below the temporary directory (DEVVM_TEST_UNICODE_BASE stays 0), so TMP and TEMP move to D:.
+      # The tests' per-process roots are below the temporary directory (DEVVM_TEST_UNICODE_BASE stays 0), so TMP and TEMP
+      # move to D:.
       - name: Move the temporary directory to the D drive
         shell: pwsh
         run: |

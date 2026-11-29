@@ -1,9 +1,10 @@
 //! Where the VM tests keep their files, and the engine over them.
 //!
-//! Every root is below a directory named [`UNICODE_DIR`] (a space, non-ASCII characters, a surrogate pair), so each path
-//! devvm builds in these tests carries them. The directory is in `C:\Users` where the `unicode_base` group is on (the
-//! literal location of a user's directories; a hosted runner is elevated and can make it), and in the temporary
-//! directory where it is off.
+//! Every root is below a directory named [`UNICODE_DIR`] (a space, non-ASCII characters, a surrogate
+//! pair), so each path devvm builds in these tests carries them. For the config, data and state roots it is in a new
+//! directory in `C:\Users` where the `unicode_base` group is on (the literal location of a user's directories; a hosted
+//! runner is elevated and can make it), and in the temporary directory where it is off. The cache root is the one every
+//! test process shares (`roots::shared_cache`).
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -350,26 +351,42 @@ impl Drop for Up {
 
 // No VM ===============================================================================================================
 
-/// What a user's directories are: the four XDG variables name directories below the user's, and `devvm`'s own are in
-/// them. With `unicode_base` on the base is the literal `C:\Users`, and this checks the roots are there, not in the
-/// temporary directory.
+/// Where the four XDG variables put devvm's directories: config, data and state below `UNICODE_DIR` in a new
+/// directory in the base, the cache beside the user's own devvm cache and not in it. With `unicode_base` on the
+/// base is the literal `C:\Users`, and this checks the config, data and state roots are there, not in the temporary
+/// directory.
 #[skuld::test(labels = [])]
-fn dirs_resolve_all_four_xdg_variables_under_the_users_unicode_root(#[fixture(unicode_base)] _group: &Group) {
+fn dirs_put_config_data_and_state_in_a_unicode_directory_in_users_and_the_cache_beside_the_users_own(
+    #[fixture(unicode_base)] _group: &Group,
+) {
     let roots = Roots::new(None).unwrap();
-    let user = Path::new(USERS).join(UNICODE_DIR);
+    let top = &roots.xdg.top;
+    let users_cache = Dirs::from_env().unwrap().cache;
 
+    assert!(
+        top.parent().and_then(Path::parent) == Some(Path::new(USERS)) && top.file_name().unwrap() == UNICODE_DIR,
+        "{} is not {UNICODE_DIR} in a new directory in {USERS}",
+        top.display()
+    );
+
+    let cache_root = roots.dirs.cache.parent().unwrap();
+    assert!(
+        cache_root.starts_with(users_cache.parent().unwrap())
+            && !cache_root.starts_with(&users_cache)
+            && cache_root.ends_with(Path::new(UNICODE_DIR).join("devvm-test-cache")),
+        "{} is not beside {}",
+        cache_root.display(),
+        users_cache.display()
+    );
+    for dir in [&roots.dirs.config, &roots.dirs.data, &roots.dirs.state] {
+        assert!(dir.starts_with(top), "{} is not below {}", dir.display(), top.display());
+    }
     for dir in [
         &roots.dirs.config,
         &roots.dirs.data,
         &roots.dirs.cache,
         &roots.dirs.state,
     ] {
-        assert!(
-            dir.starts_with(&user),
-            "{} is not below {}",
-            dir.display(),
-            user.display()
-        );
         assert_eq!(dir.file_name().unwrap(), "devvm", "{}", dir.display());
         std::fs::read_dir(dir.parent().unwrap()).unwrap_or_else(|e| panic!("{} was not made: {e}", dir.display()));
     }
