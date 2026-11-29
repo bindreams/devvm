@@ -1,9 +1,12 @@
-# Stops the QEMU machines that a test step of this job left running. They run from the sidecar in the tests' cache below
-# D:\devvm-tmp, which nothing else on the runner uses; the path, not the name, picks them.
+# Stops the QEMU machines that a test step of this job left running. They run from the sidecar in the tests' shared
+# cache, a `devvm-test-cache` directory that only the tests make; the path, not the name, picks them. For a hosted
+# runner, where no other job shares the machine.
 $ErrorActionPreference = 'Stop'
-$cache = 'D:\devvm-tmp\'
+function Test-InCache([string]$Path) {
+    $Path -and $Path.Contains('\devvm-test-cache\', [StringComparison]::OrdinalIgnoreCase)
+}
 Get-CimInstance Win32_Process -Filter "Name LIKE 'qemu-system-%'" |
-    Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($cache, [StringComparison]::OrdinalIgnoreCase) } |
+    Where-Object { Test-InCache $_.ExecutablePath } |
     ForEach-Object {
         # The listing holds no handle, so its id may be another process's by now. Reading Handle first opens one that the
         # object keeps, and Windows does not reuse an id while a handle to it is open: the path read by id after it, the
@@ -18,7 +21,7 @@ Get-CimInstance Win32_Process -Filter "Name LIKE 'qemu-system-%'" |
             if (Get-Process -Id $process.Id -ErrorAction Ignore) { throw }
             return
         }
-        if (-not $process.Path -or -not $process.Path.StartsWith($cache, [StringComparison]::OrdinalIgnoreCase)) {
+        if (-not (Test-InCache $process.Path)) {
             return
         }
         "stopping $($process.Id): $($process.Path)"

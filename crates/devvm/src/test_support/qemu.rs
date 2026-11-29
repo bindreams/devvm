@@ -74,32 +74,28 @@ pub fn qemu_sidecar(#[fixture(vm_group)] _group: &Group) -> Result<Arc<QemuInsta
         })
 }
 
-/// A QMP socket path in a short, non-ASCII directory under the temp directory, reserved as a launch reserves one; the
-/// files beside it are deleted on drop.
+/// A QMP socket path in [`socket_run`], reserved as a launch reserves one; the files beside it are deleted on drop.
 ///
-/// The directory is the shared [`socket_dir`]: a socket path is limited (`Host::socket_path_max`), which the per-test
-/// directories of `unicode_home` exceed. Socket names are random, so tests do not collide, and the shared directory is
-/// never removed, so no test can find it gone. Nobody holds the claim file: a test that wants a live machine holds it.
+/// The directory is below the shared [`socket_dir`]: a socket path is limited (`Host::socket_path_max`), which the
+/// per-test directories of `unicode_home` exceed. Socket names are random, so tests do not collide. No test removes the
+/// directory, and it is beside the user's cache, which nothing sweeps by age, so no test finds it gone. Nobody holds
+/// the claim file: a test that wants a live machine holds it.
 pub struct Sock {
     pub endpoint: QmpEndpoint,
     pub claim: FileClaim,
 }
 
-/// The directory control sockets go in during tests, if any fits a socket path (`Host::socket_path_max`); see
-/// [`roots::socket_dir`].
-fn socket_dir_that_fits() -> Option<PathBuf> {
+/// The directory control sockets go in during tests, for this host's socket path limit (`Host::socket_path_max`), or
+/// why none fits; see [`roots::socket_dir`].
+fn socket_dir_that_fits() -> Result<PathBuf, String> {
     roots::socket_dir(host::current().socket_path_max())
 }
 
-/// The shared directory control sockets go in during tests, created if need be (see [`socket_dir_that_fits`]).
+/// The shared directory control sockets go in during tests, created if need be (see [`socket_dir_that_fits`]); panics
+/// with why none fits.
 pub fn socket_dir() -> PathBuf {
-    let dir = socket_dir_that_fits().unwrap_or_else(|| {
-        panic!(
-            "the temporary directory {} is too long for a control socket",
-            std::env::temp_dir().display()
-        )
-    });
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = socket_dir_that_fits().unwrap_or_else(|e| panic!("{e}"));
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("cannot make {}: {e}", dir.display()));
     dir
 }
 
@@ -155,7 +151,8 @@ fn scratch_owner(run: &Path) -> PathBuf {
 }
 
 /// A [`ScratchRun`] below `parent` under a name drawn from `draw`. A name is taken by creating its `.own` file, which
-/// only one test can do, and a name whose directory is already there (a killed run's leftover) is drawn again.
+/// only one test can do, and a name whose directory is already there is drawn again. A killed run's directory and
+/// `.own` file stay, as nothing sweeps `parent`; drawing again is all a name they hold costs.
 fn scratch_run_in(parent: &Path, draw: &mut dyn FnMut() -> [u8; SCRATCH_DRAW_BYTES]) -> ScratchRun {
     loop {
         let run = parent.join(scratch_name(draw()));
@@ -187,24 +184,10 @@ pub fn scratch_run() -> ScratchRun {
     run
 }
 
-/// `Err` when the socket directory lacks a space or a non-ASCII character, or none fits at all (the tests would check
-/// nothing).
+/// `Err`, saying why, when no socket directory fits; each one [`socket_dir`] picks has a space and a non-ASCII
+/// character.
 pub fn unicode_socket_dir_fits() -> Result<(), String> {
-    let temp = std::env::temp_dir();
-    match socket_dir_that_fits() {
-        Some(dir) if roots::has_space_and_non_ascii(&dir) => Ok(()),
-        found => Err(format!(
-            "{} the temporary directory {} is {} bytes and a socket path is limited to {}",
-            if found.is_some() {
-                "no non-ASCII directory fits a socket path:"
-            } else {
-                "no directory fits a socket path:"
-            },
-            temp.display(),
-            temp.as_os_str().len(),
-            host::current().socket_path_max(),
-        )),
-    }
+    socket_dir_that_fits().map(|_| ())
 }
 
 /// Asserts that a control socket path has a space and a non-ASCII character, as [`socket_dir`] provides where
