@@ -270,6 +270,14 @@ fn a_failed_install_fails_with_its_status_and_what_it_said(#[fixture(pwsh_wrap)]
     );
 }
 
+#[skuld::test]
+fn a_failed_install_that_says_why_on_stderr_fails_with_that_line(#[fixture(pwsh_wrap)] _group: &Group) {
+    assert_eq!(
+        install_broker(&[], &["access is denied"], 3),
+        "threw:ssh-broker install ended with status 3: access is denied"
+    );
+}
+
 // The boot task's decisions ===========================================================================================
 
 /// What the boot task's rename decision starts from: the computer's name, the seed's `meta.json` (absent: no disk file),
