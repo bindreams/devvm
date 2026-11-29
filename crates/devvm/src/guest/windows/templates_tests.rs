@@ -876,7 +876,11 @@ fn the_bootstrap_fails_on_any_install_warning_but_the_stopped_sshd() {
     );
     assert!(before.contains("$ErrorActionPreference = 'Continue'"), "{before}");
     assert!(run.contains("$ErrorActionPreference = 'Stop'"), "{run}");
-    assert_before(run, "$ErrorActionPreference = 'Stop'", "Assert-Exit 'ssh-broker install'");
+    assert_before(
+        run,
+        "$ErrorActionPreference = 'Stop'",
+        "Assert-Exit 'ssh-broker install'",
+    );
 }
 
 #[skuld::test]
