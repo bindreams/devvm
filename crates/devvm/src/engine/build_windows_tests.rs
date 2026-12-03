@@ -764,5 +764,9 @@ fn a_set_step_builds_as_an_elevated_step_and_changes_the_key(#[fixture(unicode_h
         .filter(|command| command.contains("SSH_BROKER_ELEVATION"))
         .collect();
     assert_eq!(sets.len(), 1, "{commands:?}");
+    // The whole value and its scope, as the fake server saw the command.
+    for part in ["auto-approve", "Machine"] {
+        assert!(sets[0].contains(part), "{part}: {}", sets[0]);
+    }
     no_instance_or_build_is_left(&fx);
 }

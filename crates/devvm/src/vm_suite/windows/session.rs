@@ -8,7 +8,8 @@ use std::process::Stdio;
 
 use super::bounds::{BOOT_BOUND, STATE_BOUND};
 use super::{
-    FACTS, MEDIUM, PACE, SharedWindowsGuest, WindowsBase, facts, printed_as, pwsh, ran, user_facts, windows_options,
+    FACTS, HIGH, MEDIUM, PACE, SharedWindowsGuest, WindowsBase, facts, printed_as, pwsh, ran, user_facts,
+    windows_options,
 };
 use super::{shared_windows_guest, windows_base, windows_iso, windows_recipe};
 use crate::guest::GuestOs;
@@ -259,6 +260,10 @@ impl Answer {
 }
 
 /// Makes every check before the test fails, and prints each answer, so that one run shows them all.
+///
+/// These end the test early: a command that devvm or `ssh` cannot start, and an instance that fails to build, start,
+/// stop, restart or be removed. A command that gives no answer in time ends the whole test process. A later step that
+/// fails to build does not end the test: it counts as a failed check.
 #[derive(Default)]
 struct Checks {
     failed: Vec<String>,
@@ -388,7 +393,12 @@ fn windows_uac_auto_approve_lets_ssh_broker_elevate_run_a_command_at_high_withou
     checks.check("a runas child", &runas, 0, &format!("exit=7\n{}", user_facts()));
 
     step("building a later step that elevates");
-    let later = windows_recipe(&base.roots.dirs.state, iso, &[set, "run: ssh-broker elevate whoami"]);
+    // Frees this instance's memory: the build boots a guest of its own.
+    up.remove().unwrap();
+    let elevate = format!(
+        "run: $groups = ssh-broker elevate whoami /groups; $groups; if (-not ($groups -match '{HIGH}')) {{ exit 1 }}"
+    );
+    let later = windows_recipe(&base.roots.dirs.state, iso, &[set, &elevate]);
     if let Err(error) = base.engine.build(&later, &BuildOptions::default()) {
         eprintln!("a later step that elevates: FAILED: {error}");
         checks.failed.push(format!("a later step that elevates: {error}"));

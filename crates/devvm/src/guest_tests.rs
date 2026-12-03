@@ -68,5 +68,7 @@ fn the_fake_windows_guests_setting_is_the_real_ones_script_carried_by_a_shell_th
         .unwrap();
     assert_eq!(command.run_as, RunAs::Elevated);
     assert_eq!(command.argv[..2], ["sh", "-c"]);
-    assert!(command.argv[2].contains("SSH_BROKER_ELEVATION"), "{:?}", command.argv);
+    for part in ["'SSH_BROKER_ELEVATION'", "'auto-approve'", "'Machine'"] {
+        assert!(command.argv[2].contains(part), "{part}: {:?}", command.argv);
+    }
 }
