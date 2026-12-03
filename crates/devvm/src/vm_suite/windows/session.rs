@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::Stdio;
 
 use super::bounds::{BOOT_BOUND, STATE_BOUND};
+use super::machine::Terminal;
 use super::{
     FACTS, HIGH, MEDIUM, PACE, SharedWindowsGuest, WindowsBase, facts, printed_as, pwsh, ran, user_facts,
     windows_options,
@@ -15,6 +16,7 @@ use super::{shared_windows_guest, windows_base, windows_iso, windows_recipe};
 use crate::guest::GuestOs;
 use crate::guest::windows::WindowsGuest;
 use crate::host;
+use crate::progress::strip_ansi;
 use crate::vm_suite::fixture::Up;
 use crate::vm_suite::waits::{ANSWER_BOUND, awaiting, step};
 use crate::{BuildOptions, Command, ExitStatus, Guest, RunAs};
@@ -213,12 +215,37 @@ fn elevate_facts(run_as: RunAs) -> Command {
     }
 }
 
-/// [`elevate_facts`] as the text of a plain `ssh` command, which the guest's PowerShell runs.
-fn elevate_facts_text() -> String {
+/// [`elevate_facts`] as a line of the guest's PowerShell.
+fn elevate_facts_line() -> String {
     format!(
-        "ssh-broker elevate pwsh -NoProfile -NonInteractive -Command '{}'; exit $LASTEXITCODE",
+        "ssh-broker elevate pwsh -NoProfile -NonInteractive -Command '{}'",
         facts_script().replace('\'', "''")
     )
+}
+
+/// [`elevate_facts`] as the text of a plain `ssh` command.
+fn elevate_facts_text() -> String {
+    format!("{}; exit $LASTEXITCODE", elevate_facts_line())
+}
+
+/// A word of the question that ssh-broker puts on the terminal before it elevates ("a program in this session asks to
+/// run as administrator:"), which nothing else in these sessions prints.
+const QUESTION: &str = "administrator:";
+
+/// What `ssh -tt` to `name` printed when [`elevate_facts_line`] was typed in it, up to the end of that command, or up to
+/// the question that nobody answers. The command's status is printed as `status=<n>-ended`, which the echo of the typed
+/// line does not hold.
+fn elevate_facts_in_terminal(config: &Path, name: &str) -> String {
+    let mut terminal = Terminal::open(config, name);
+    let line = format!("{}; 'sta' + \"tus=$LASTEXITCODE-\" + 'ended'\r", elevate_facts_line());
+    terminal.send(line.as_bytes());
+    let seen = terminal
+        .await_output(&["-ended", QUESTION], "ssh-broker elevate was typed")
+        .to_owned();
+    if !seen.contains(QUESTION) {
+        terminal.end();
+    }
+    seen
 }
 
 /// How a command ended and what it printed, trimmed and with `\n` line ends.
@@ -259,18 +286,18 @@ impl Answer {
     }
 }
 
-/// Makes every check of a running instance before the test fails, and prints each answer, so that one run shows them
-/// all.
+/// Collects failed checks and prints every answer, so that one run of the test shows all of them.
 ///
-/// These end the test early: a command that devvm or `ssh` cannot start, and an instance that fails to build, start,
-/// stop or restart. A command that gives no answer in time ends the whole test process.
+/// These end the test early: a command that devvm or `ssh` cannot start, a terminal session that ends or stays silent
+/// before the typed command has ended, and an instance that fails to build, start, stop or restart. A command that gives
+/// no answer in time ends the whole test process.
 #[derive(Default)]
 struct Checks {
     failed: Vec<String>,
 }
 
 impl Checks {
-    /// Checks that `answer` has this status and this standard output.
+    /// A failure is recorded, not raised as a panic.
     fn check(&mut self, what: &str, answer: &Answer, status: i32, stdout: &str) {
         let passed = answer.status == Some(status) && answer.stdout == stdout;
         eprintln!("{what}: {}: {answer:?}", if passed { "ok" } else { "FAILED" });
@@ -284,6 +311,23 @@ impl Checks {
     /// Checks that the command of [`elevate_facts`] ran at High and that its status came back.
     fn high(&mut self, what: &str, answer: &Answer) {
         self.check(what, answer, 7, &super::elevated_facts());
+    }
+
+    /// Checks that a terminal shows that [`elevate_facts_line`] ran at High with status 7 and that nothing was asked.
+    /// A terminal moves the cursor and wraps lines: the text is compared without its control sequences and white space.
+    fn high_in_terminal(&mut self, what: &str, seen: &str) {
+        let plain = |text: &str| -> String { strip_ansi(text).split_whitespace().collect() };
+        let shown = plain(seen);
+        let passed = shown.contains(&plain(&super::elevated_facts()))
+            && shown.contains("status=7-ended")
+            && !shown.contains(QUESTION);
+        eprintln!("{what}: {}: {seen:?}", if passed { "ok" } else { "FAILED" });
+        if !passed {
+            self.failed.push(format!(
+                "{what}: expected {:?}, status 7 and no question, saw {seen:?}",
+                super::elevated_facts()
+            ));
+        }
     }
 
     fn end(self) {
@@ -346,6 +390,9 @@ fn windows_without_uac_auto_approve_elevate_is_refused_unless_the_login_allows_i
     let allowed = Answer::of_ssh(base, guest.vm.name(), &elevate_facts_text(), Some("auto-approve"));
     checks.high("elevate from a plain ssh command that sends auto-approve", &allowed);
 
+    let always = Answer::of_ssh(base, guest.vm.name(), &elevate_facts_text(), Some("always"));
+    checks.high("elevate from a plain ssh command that sends always", &always);
+
     checks.end();
 }
 
@@ -370,6 +417,9 @@ fn windows_uac_auto_approve_lets_ssh_broker_elevate_run_a_command_at_high_withou
 
     let ssh = Answer::of_ssh(base, up.name(), &elevate_facts_text(), None);
     checks.high("elevate from a plain ssh command", &ssh);
+
+    let terminal = elevate_facts_in_terminal(&base.engine.ssh_configs().config(), up.name());
+    checks.high_in_terminal("elevate from a terminal", &terminal);
 
     let elevated = Answer::of_run(&*up, "ssh-broker elevate, elevated", &elevate_facts(RunAs::Elevated));
     checks.high("elevate from an elevated command", &elevated);

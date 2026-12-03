@@ -7,9 +7,12 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use super::{ROOT, caller_script, literal};
+use crate::guest::GuestOs;
+use crate::guest::windows::WindowsGuest;
 use crate::guest::windows::wrap::wrap;
 use crate::guest::windows::wrap::wrap_pwsh_tests::{run, shown, stderr};
 use crate::guest::windows::wrap::wrap_tests::hint;
+use crate::recipe::{Setting, UacMode};
 use crate::test_groups::{Group, pwsh_wrap};
 use crate::test_support::fixtures::unicode_home;
 use crate::{Command, RunAs};
@@ -58,12 +61,11 @@ fn caller(root: &Path, run_body: &str, state: &str) -> Output {
 }
 
 fn caller_with_refresh(root: &Path, run_body: &str, refresh: &str, state: &str) -> Output {
-    caller_in_session("$null", root, run_body, refresh, state)
+    caller_in_session("$null", &standin(root, run_body, refresh, state))
 }
 
-/// The caller in a shell whose `SSH_BROKER_SESSION` is `session` (a PowerShell expression; `$null` is not set).
-fn caller_in_session(session: &str, root: &Path, run_body: &str, refresh: &str, state: &str) -> Output {
-    let script = standin(root, run_body, refresh, state);
+/// `script` in a shell whose `SSH_BROKER_SESSION` is `session` (a PowerShell expression; `$null` is not set).
+fn caller_in_session(session: &str, script: &str) -> Output {
     run(&format!("$env:SSH_BROKER_SESSION = {session}\n{script}"), "none", None)
 }
 
@@ -84,6 +86,13 @@ if (-not [IO.Directory]::Exists($r)) { throw \"no request $id\" }
 [IO.File]::WriteAllText(\"$r\\stderr\", 'err')
 [IO.File]::WriteAllText(\"$r\\exit\", '7')
 [IO.File]::WriteAllText(\"$r\\done\", '')";
+
+/// A runner that starts the script of the request `$id` as the real one does (`pwsh -File`) and hands back what it wrote.
+const RUN_SCRIPT: &str = "$r = Join-Path $root $id
+[IO.File]::WriteAllText(\"$r/claim\", '')
+& pwsh -NoProfile -NonInteractive -File \"$r/script.ps1\" > \"$r/stdout\" 2> \"$r/stderr\"
+[IO.File]::WriteAllText(\"$r/exit\", [string]$LASTEXITCODE)
+[IO.File]::WriteAllText(\"$r/done\", '')";
 
 /// The instance the start returned is ready: it ended.
 const ENDED: &str = "3";
@@ -122,26 +131,50 @@ fn the_callers_broker_session_is_set_for_the_command_whatever_is_in_it(
     #[fixture(unicode_home)] home: &Path,
     #[fixture(pwsh_wrap)] _group: &Group,
 ) {
-    for (n, (session, written)) in [
-        (
-            "0123456789abcdef",
-            "$env:SSH_BROKER_SESSION = '0123456789abcdef'\ninner",
-        ),
-        (
-            "it's \u{2019}; exit 3",
-            "$env:SSH_BROKER_SESSION = 'it''s \u{2019}\u{2019}; exit 3'\ninner",
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let inner = "$bytes = [Text.Encoding]::UTF8.GetBytes($env:SSH_BROKER_SESSION)
+[Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)
+exit 9";
+    for (n, session) in ["0123456789abcdef", "it's \u{2019}; exit 3"].into_iter().enumerate() {
         let root = home.join(format!("eb-{n}"));
-        let output = caller_in_session(&literal(session), &root, SERVE, "", ENDED);
+        let script = standin_for(&caller_script(inner), &root, RUN_SCRIPT, "", ENDED);
+        let output = caller_in_session(&literal(session), &script);
 
-        assert_eq!(output.status.code(), Some(7), "{}", shown(&output));
-        let [request] = requests(&root).try_into().expect("one request");
-        assert_eq!(std::fs::read_to_string(request.join("script.ps1")).unwrap(), written);
+        assert_eq!(output.status.code(), Some(9), "{}", shown(&output));
+        assert_eq!(output.stdout, session.as_bytes(), "{}", shown(&output));
     }
+}
+
+#[skuld::test]
+fn without_a_broker_session_the_script_is_exactly_the_inner_script(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(pwsh_wrap)] _group: &Group,
+) {
+    let root = home.join("eb");
+    let output = caller(&root, SERVE, ENDED);
+
+    assert_eq!(output.status.code(), Some(7), "{}", shown(&output));
+    let [request] = requests(&root).try_into().expect("one request");
+    assert_eq!(std::fs::read_to_string(request.join("script.ps1")).unwrap(), "inner");
+}
+
+#[skuld::test]
+fn the_uac_settings_command_fails_when_its_call_throws(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(pwsh_wrap)] _group: &Group,
+) {
+    let mut command = WindowsGuest
+        .setting_command(&Setting::Uac(UacMode::AutoApprove))
+        .unwrap();
+    // .NET refuses a name with `=` before it writes anything.
+    let argument = command.argv.last_mut().unwrap();
+    assert!(argument.contains("SSH_BROKER_ELEVATION"), "{argument}");
+    *argument = argument.replace("SSH_BROKER_ELEVATION", "A=B");
+    let root = home.join("eb");
+    let script = standin_for(&wrap(&command).unwrap(), &root, RUN_SCRIPT, "", ENDED);
+    let output = run(&script, "none", None);
+
+    assert_eq!(output.status.code(), Some(1), "{}", shown(&output));
+    assert!(stderr(&output).contains("SetEnvironmentVariable"), "{}", shown(&output));
 }
 
 #[skuld::test]
@@ -469,22 +502,15 @@ fn a_request_that_is_gone_ends_the_wait_with_126_instead_of_waiting_for_ever(
     );
 }
 
-/// The runner plays the real one for the elevated form of a command: it starts the request's script as the runner does
-/// (`pwsh -File`) and hands back what it wrote.
 #[skuld::test]
 fn an_elevated_powershell_command_gets_the_hint_through_the_request(
     #[fixture(unicode_home)] home: &Path,
     #[fixture(pwsh_wrap)] _group: &Group,
 ) {
     let root = home.join("eb");
-    let runner = "$r = Join-Path $root $id
-[IO.File]::WriteAllText(\"$r/claim\", '')
-& pwsh -NoProfile -NonInteractive -File \"$r/script.ps1\" > \"$r/stdout\" 2> \"$r/stderr\"
-[IO.File]::WriteAllText(\"$r/exit\", [string]$LASTEXITCODE)
-[IO.File]::WriteAllText(\"$r/done\", '')";
     let mut command = Command::new(["Get-ChildItem"]);
     command.run_as = RunAs::Elevated;
-    let script = standin_for(&wrap(&command).unwrap(), &root, runner, "", ENDED);
+    let script = standin_for(&wrap(&command).unwrap(), &root, RUN_SCRIPT, "", ENDED);
     let output = run(&script, "none", None);
     assert_eq!(output.status.code(), Some(127), "{}", shown(&output));
     assert!(stderr(&output).contains(&hint("Get-ChildItem")), "{}", shown(&output));

@@ -757,14 +757,12 @@ fn a_set_step_builds_as_an_elevated_step_and_changes_the_key(#[fixture(unicode_h
     // The layers up to the step are reused, and the step is a layer of its own.
     assert_eq!(after[..before.len()], before[..]);
     assert_eq!(after.len(), before.len() + 1);
-    // The step ran the guest's command for the setting once.
     let commands = fx.server.commands();
     let sets: Vec<&String> = commands
         .iter()
         .filter(|command| command.contains("SSH_BROKER_ELEVATION"))
         .collect();
     assert_eq!(sets.len(), 1, "{commands:?}");
-    // The value and the scope are in the command the fake server saw.
     for part in ["auto-approve", "Machine"] {
         assert!(sets[0].contains(part), "{part}: {}", sets[0]);
     }

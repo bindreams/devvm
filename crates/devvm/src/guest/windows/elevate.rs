@@ -11,13 +11,12 @@
 //! and nobody has to be at the keyboard.
 //!
 //! **A request** is a directory `<ROOT>\<id>` made complete under the name `<id>.tmp` and renamed, so a request is
-//! published last. It holds [`SCRIPT`] (the script a Medium wrapper would run for the same command, after a line that
-//! sets the caller's `SSH_BROKER_SESSION` when it has one; the runner starts it with `pwsh -NoProfile -NonInteractive
-//! -File`, its standard input at end of file) and [`CALLER`] (`<pid> <start time in UTC ticks>` of the process waiting).
-//! A `<id>.tmp` directory is not a request.
+//! published last. It holds [`SCRIPT`] (the script a Medium wrapper would run for the same command, which the runner
+//! starts with `pwsh -NoProfile -NonInteractive -File`, its standard input at end of file) and [`CALLER`] (`<pid> <start
+//! time in UTC ticks>` of the process waiting). A `<id>.tmp` directory is not a request.
 //!
-//! **The caller's `SSH_BROKER_SESSION` goes along**, when it has one: [`SCRIPT`] starts by setting it. The task's own
-//! environment has none, and `ssh-broker elevate` runs only in a shell that has one. The script can start with that
+//! **The caller's `SSH_BROKER_SESSION` goes along**, when it has one: [`SCRIPT`] starts by setting it, because the task's
+//! own environment has none and `ssh-broker elevate` runs only in a shell that has one. The script can start with that
 //! statement because it never starts with the user's text, which may need to come first (`param`, `using`).
 //!
 //! **A start serves one request.** The caller starts the task with the request's id (`Run($id)`, the task's `$(Arg0)`),

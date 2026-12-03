@@ -4,7 +4,7 @@
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ChildStdin, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
@@ -298,85 +298,115 @@ impl Drop for Client {
     }
 }
 
-/// An interactive session through the system `ssh -tt`: a typed command runs and prints, and Ctrl-C ends a running one.
-/// Each step is typed after the prompt before it, since a console drops keys typed during a cancel. The input closes only
-/// after the last prompt (README limits), and the status is not asserted.
-///
-/// `devvm ssh <name>` itself passes no `-tt`; this is the system client's, with the generated configuration.
+/// An interactive session through the system `ssh -tt`. `devvm ssh <name>` itself passes no `-tt`; this is the system
+/// client's, with the generated configuration.
+pub(super) struct Terminal {
+    ssh: Client,
+    input: ChildStdin,
+    output: mpsc::Receiver<Vec<u8>>,
+    seen: String,
+}
+
+impl Terminal {
+    pub(super) fn open(config: &Path, name: &str) -> Terminal {
+        let mut command = std::process::Command::new("ssh");
+        command
+            .arg("-tt")
+            .arg("-F")
+            .arg(config)
+            .args(["-o", "BatchMode=yes"])
+            .arg(name)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        host::current().quiet(&mut command);
+        let mut ssh = Client(command.spawn().unwrap_or_else(|e| panic!("cannot run ssh: {e}")));
+        let input = ssh.0.stdin.take().expect("a piped stdin");
+        let output = output_of(ssh.0.stdout.take().expect("a piped stdout"));
+        Terminal {
+            ssh,
+            input,
+            output,
+            seen: String::new(),
+        }
+    }
+
+    pub(super) fn send(&mut self, keys: &[u8]) {
+        self.input.write_all(keys).unwrap();
+    }
+
+    /// Waits for one of `needles` in what the terminal printed, which `after` makes happen, and returns all it printed. A
+    /// needle is text that only a command that ran or a prompt that was printed produces, never the terminal's echo of
+    /// what was typed. A terminal that has not printed one within [`TERMINAL_BOUND`] of the call fails the test, however
+    /// much else it printed.
+    pub(super) fn await_output(&mut self, needles: &[&str], after: &str) -> &str {
+        step(&format!("awaiting {needles:?} in the terminal, after {after}"));
+        let deadline = Instant::now() + TERMINAL_BOUND;
+        while !needles.iter().any(|needle| self.seen.contains(needle)) {
+            let seen = &self.seen;
+            // A terminal that keeps printing never times out a receive, so the deadline is checked before each one.
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                panic!("ssh did not print {needles:?} within {TERMINAL_BOUND:?}, after {after}; it printed {seen:?}");
+            }
+            match self.output.recv_timeout(left) {
+                Ok(chunk) => self.seen.push_str(&String::from_utf8_lossy(&chunk)),
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!(
+                        "ssh did not print {needles:?} within {TERMINAL_BOUND:?}, after {after}; it printed {seen:?}"
+                    )
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("ssh ended before it printed {needles:?}, after {after}; it printed {seen:?}")
+                }
+            }
+        }
+        &self.seen
+    }
+
+    /// Leaves the session and waits for `ssh` to end. The status is not asserted.
+    pub(super) fn end(self) {
+        let Terminal { mut ssh, mut input, .. } = self;
+        input.write_all(b"exit\r").unwrap();
+        drop(input);
+        let _watch = awaiting("the interactive ssh ending", TERMINAL_BOUND);
+        ssh.0.wait().unwrap();
+    }
+}
+
+/// A typed command runs and prints, and Ctrl-C ends a running one. Each step is typed after the prompt before it, since a
+/// console drops keys typed during a cancel. The input closes only after the last prompt (README limits).
 #[skuld::test]
 fn windows_interactive_ssh_runs_a_command_and_returns_its_output(
     #[fixture(shared_windows_guest)] guest: &SharedWindowsGuest,
 ) {
     let config = guest.vm.instance().ssh_config().unwrap();
-    let mut command = std::process::Command::new("ssh");
-    command
-        .arg("-tt")
-        .arg("-F")
-        .arg(&config)
-        .args(["-o", "BatchMode=yes"])
-        .arg(guest.vm.name())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    host::current().quiet(&mut command);
-    let mut ssh = Client(command.spawn().unwrap_or_else(|e| panic!("cannot run ssh: {e}")));
-    let mut input = ssh.0.stdin.take().expect("a piped stdin");
-    let output = output_of(ssh.0.stdout.take().expect("a piped stdout"));
-    let mut seen = String::new();
-    // Waits for `needle` in what the terminal printed, which `after` makes happen. A needle is text that only a command
-    // that ran or a prompt that was printed produces, never the terminal's echo of what was typed: the commands print
-    // their marker joined, and the prompt definition is typed as `"p$(...)-ready> "`, which has no `p1-ready`. A
-    // terminal that has not printed it within [`TERMINAL_BOUND`] of the call fails the test, however much else it printed.
-    let mut await_output = |needle: &str, after: &str| {
-        step(&format!("awaiting {needle:?} in the terminal, after {after}"));
-        let deadline = Instant::now() + TERMINAL_BOUND;
-        while !seen.contains(needle) {
-            // A terminal that keeps printing never times out a receive, so the deadline is checked before each one.
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                panic!("ssh did not print {needle:?} within {TERMINAL_BOUND:?}, after {after}; it printed {seen:?}");
-            }
-            match output.recv_timeout(left) {
-                Ok(chunk) => seen.push_str(&String::from_utf8_lossy(&chunk)),
-                Err(RecvTimeoutError::Timeout) => {
-                    panic!("ssh did not print {needle:?} within {TERMINAL_BOUND:?}, after {after}; it printed {seen:?}")
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    panic!("ssh ended before it printed {needle:?}, after {after}; it printed {seen:?}")
-                }
-            }
-        }
-    };
+    let mut terminal = Terminal::open(&config, guest.vm.name());
+    // The commands print their marker joined, and the prompt definition is typed as `"p$(...)-ready> "`, which has no
+    // `p1-ready`: the echo holds no needle.
     // The prompt the session prints for the `n`th time after its first command. The session's own first prompt is
     // printed before the function exists, so the numbering starts with the prompt that follows the first command.
     // The needle stops before the `> `, which the line editor repaints in its own colour as a line is typed.
     let prompt = |n: usize| format!("p{n}-ready");
 
-    input
-        .write_all(
-            b"$global:devvmPrompt = 0; function prompt { $global:devvmPrompt++; \"p$($global:devvmPrompt)-ready> \" }; \
-              Write-Output ('devvm-' + 'marker')\r",
-        )
-        .unwrap();
-    await_output("devvm-marker", "the typed command ran");
-    await_output(&prompt(1), "the first command ended");
+    terminal.send(
+        b"$global:devvmPrompt = 0; function prompt { $global:devvmPrompt++; \"p$($global:devvmPrompt)-ready> \" }; \
+          Write-Output ('devvm-' + 'marker')\r",
+    );
+    terminal.await_output(&["devvm-marker"], "the typed command ran");
+    terminal.await_output(&[&prompt(1)], "the first command ended");
 
     // The loop has no bound: only the Ctrl-C ends it, and a Ctrl-C that does not fails the wait for the next prompt.
-    input
-        .write_all(b"'run-' + 'ning'; while ($true) { Start-Sleep -Milliseconds 100 }\r")
-        .unwrap();
-    await_output("run-ning", "the loop started");
+    terminal.send(b"'run-' + 'ning'; while ($true) { Start-Sleep -Milliseconds 100 }\r");
+    terminal.await_output(&["run-ning"], "the loop started");
     // Ctrl-C ends the loop, and the prompt that follows is the second. Keys typed before it are dropped.
-    input.write_all(&[0x03]).unwrap();
-    await_output(&prompt(2), "Ctrl-C ended the loop");
-    input.write_all(b"'af-' + 'ter'\r").unwrap();
-    await_output("af-ter", "the command after Ctrl-C ran");
-    await_output(&prompt(3), "the command after Ctrl-C ended");
+    terminal.send(&[0x03]);
+    terminal.await_output(&[&prompt(2)], "Ctrl-C ended the loop");
+    terminal.send(b"'af-' + 'ter'\r");
+    terminal.await_output(&["af-ter"], "the command after Ctrl-C ran");
+    terminal.await_output(&[&prompt(3)], "the command after Ctrl-C ended");
 
-    input.write_all(b"exit\r").unwrap();
-    drop(input);
-    let _watch = awaiting("the interactive ssh ending", TERMINAL_BOUND);
-    ssh.0.wait().unwrap();
+    terminal.end();
 }
 
 // The desktop =========================================================================================================

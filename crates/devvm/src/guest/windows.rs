@@ -138,8 +138,8 @@ impl GuestOs for WindowsGuest {
 
     fn setting_command(&self, setting: &Setting) -> Result<Command> {
         match setting {
-            // sshd hands the machine's variables to ssh-broker. A running sshd does not see the change, but the next
-            // step and every instance start with a boot. Without `Stop`, a call that fails still ends with status 0.
+            // sshd passes the machine's variables to ssh-broker but reads them only at its start; the next step and
+            // every instance boot first. `Stop` makes a failed call fail the step.
             Setting::Uac(UacMode::AutoApprove) => Ok(Command {
                 argv: self.shell_argv(
                     Some(Shell::Pwsh),

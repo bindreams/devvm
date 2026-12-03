@@ -269,12 +269,13 @@ the guest booting a Linux guest, on an AMD host. An Intel host is untested
 - **`set: { uac: auto-approve }`** makes `ssh-broker elevate <command>` run the command at High integrity without asking.
   It works in a session that ssh-broker hosts: `devvm run`, `devvm ssh`, plain `ssh`, and the later steps of the recipe.
   - Without the setting, `ssh-broker elevate` with no terminal exits 126 and runs nothing, unless your `ssh` sends
-    `SSH_BROKER_ELEVATION=auto-approve`.
+    `SSH_BROKER_ELEVATION=auto-approve` or `always`.
   - With the setting, a value of `SSH_BROKER_ELEVATION` that your `ssh` sends wins: `always` makes the whole session High.
   - With the setting, ssh-broker refuses a login whose unelevated session it cannot make: it runs nothing and exits 255.
   - An elevated command (`elevated: true`, `--elevated`) is at High already. `ssh-broker elevate` works in it, with or
     without the setting.
-  - The setting does not raise a program that asks Windows itself to elevate (`runas`): it runs at Medium integrity.
+  - In an unelevated ssh-broker session, the setting does not raise a program that asks Windows itself to elevate
+    (`runas`): it runs at Medium integrity.
 - A command is refused when the command line that carries its script is over 32,766 UTF-16 units (the script is quoted
   as one argument, which makes the line at least about 46 units longer than the script, and more for each quote in an
   argument), and the error names both lengths. Each argument is in the script twice, next to its fixed text, so the
