@@ -196,3 +196,11 @@ fn a_withdrawn_request_is_removed_under_its_published_name() {
     // The only move is the publication: no rename takes a withdrawn request out of the requests' names.
     assert_eq!(text.matches("Directory]::Move(").count(), 1, "{text}");
 }
+
+#[skuld::test]
+fn the_callers_broker_session_goes_into_the_command_only_when_the_caller_has_one() {
+    let text = script();
+    let read = at(&text, "if ($env:SSH_BROKER_SESSION) {");
+    let written = at(&text, "script.ps1\", $session + 'inner', $utf8)");
+    assert!(read < written, "{text}");
+}

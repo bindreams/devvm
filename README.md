@@ -267,17 +267,18 @@ the guest booting a Linux guest, on an AMD host. An Intel host is untested
   the guest has no separation between the user and the administrator, as a Linux guest has none with its passwordless
   `sudo`.
 - **`set: { uac: auto-approve }`** makes `ssh-broker elevate <command>` run the command at High integrity without asking.
-  Any command in the guest can use it: in later steps of the recipe and in every instance of the image, through
-  `devvm run`, `devvm ssh` or plain `ssh`. A value of `SSH_BROKER_ELEVATION` sent by your `ssh` is ignored.
-  - Without the setting, `ssh-broker elevate` asks on the terminal. With no terminal it exits 126 and runs nothing.
-  - A program that asks Windows itself to elevate (`runas`) does not get High, with or without the setting.
-  - A command that is already elevated (`elevated: true`, `--elevated`) cannot use `ssh-broker elevate`, which exits 126
-    there. It is at High already.
+  It works in a session that ssh-broker hosts: `devvm run`, `devvm ssh`, plain `ssh`, and the later steps of the recipe.
+  - Without the setting, `ssh-broker elevate` with no terminal exits 126 and runs nothing, unless your `ssh` sends
+    `SSH_BROKER_ELEVATION=auto-approve`.
+  - With the setting, a value of `SSH_BROKER_ELEVATION` that your `ssh` sends wins: `always` makes the whole session High.
+  - An elevated command (`elevated: true`, `--elevated`) is at High already. `ssh-broker elevate` works in it, with or
+    without the setting.
+  - The setting does not raise a program that asks Windows itself to elevate (`runas`): it runs at Medium integrity.
 - A command is refused when the command line that carries its script is over 32,766 UTF-16 units (the script is quoted
   as one argument, which makes the line at least about 46 units longer than the script, and more for each quote in an
   argument), and the error names both lengths. Each argument is in the script twice, next to its fixed text, so the
-  arguments get about 14,940 characters; the text of `cmd /c` is there a third time (about 9,920), and less fits when
-  the command is elevated (about 11,440, and 7,580 for `cmd`). These are the figures at the time of writing;
+  arguments get about 14,930 characters; the text of `cmd /c` is there a third time (about 9,900), and less fits when
+  the command is elevated (about 10,360, and 6,850 for `cmd`). These are the figures at the time of writing;
   `longest_fit` in `crates/devvm/src/guest/windows/wrap_tests.rs` measures them.
 
 Limits:

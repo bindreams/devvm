@@ -6,19 +6,17 @@
 use std::path::Path;
 use std::process::Stdio;
 
-use super::bounds::BOOT_BOUND;
+use super::bounds::{BOOT_BOUND, STATE_BOUND};
 use super::{
-    FACTS, HIGH, MEDIUM, PACE, SharedWindowsGuest, WindowsBase, facts, printed_as, pwsh, ran, user_facts,
-    windows_options,
+    FACTS, MEDIUM, PACE, SharedWindowsGuest, WindowsBase, facts, printed_as, pwsh, ran, user_facts, windows_options,
 };
 use super::{shared_windows_guest, windows_base, windows_iso, windows_recipe};
 use crate::guest::GuestOs;
 use crate::guest::windows::WindowsGuest;
 use crate::host;
-use crate::recipe::{Setting, UacMode};
 use crate::vm_suite::fixture::Up;
 use crate::vm_suite::waits::{ANSWER_BOUND, awaiting, step};
-use crate::{BuildOptions, Command, ExitStatus, RunAs};
+use crate::{BuildOptions, Command, ExitStatus, Guest, RunAs};
 
 #[skuld::test]
 fn windows_run_is_medium_integrity_in_session_1(#[fixture(shared_windows_guest)] guest: &SharedWindowsGuest) {
@@ -192,34 +190,158 @@ fn windows_no_command_is_answered_from_session_0_while_booting(#[fixture(windows
 
 // ssh-broker elevate ==================================================================================================
 
-/// `ssh-broker elevate` of a PowerShell that prints where it runs and ends with status 7.
-fn elevate_facts() -> Command {
-    let script = format!("{FACTS}; exit 7");
-    Command::new([
-        "ssh-broker",
-        "elevate",
-        "pwsh",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        &script,
-    ])
+/// Prints where it runs and ends with status 7.
+fn facts_script() -> String {
+    format!("{FACTS}; exit 7")
+}
+
+/// `ssh-broker elevate` of a PowerShell that runs [`facts_script`].
+fn elevate_facts(run_as: RunAs) -> Command {
+    let script = facts_script();
+    Command {
+        run_as,
+        ..Command::new([
+            "ssh-broker",
+            "elevate",
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ])
+    }
+}
+
+/// [`elevate_facts`] as the text of a plain `ssh` command, which the guest's PowerShell runs.
+fn elevate_facts_text() -> String {
+    format!(
+        "ssh-broker elevate pwsh -NoProfile -NonInteractive -Command '{}'; exit $LASTEXITCODE",
+        facts_script().replace('\'', "''")
+    )
+}
+
+/// How a command ended and what it printed, trimmed and with `\n` line ends.
+#[derive(Debug)]
+struct Answer {
+    status: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Answer {
+    fn new(status: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Answer {
+        let text = |bytes| String::from_utf8_lossy(bytes).replace("\r\n", "\n").trim().to_owned();
+        Answer {
+            status,
+            stdout: text(stdout),
+            stderr: text(stderr),
+        }
+    }
+
+    /// What devvm's own run of `command` got.
+    fn of_run(guest: &dyn Guest, what: &str, command: &Command) -> Answer {
+        let output = ran(guest, what, command).unwrap_or_else(|e| panic!("cannot run {what}: {e}"));
+        let status = match output.status {
+            ExitStatus::Code(code) => Some(code),
+            ExitStatus::Signal { .. } => None,
+        };
+        Answer::new(status, &output.stdout, &output.stderr)
+    }
+
+    /// What a plain `ssh` to `name` got for `remote`, sending `SSH_BROKER_ELEVATION=<elevation>` if there is one.
+    fn of_ssh(base: &WindowsBase, name: &str, remote: &str, elevation: Option<&str>) -> Answer {
+        let sent = elevation.map(|value| format!("SetEnv=SSH_BROKER_ELEVATION={value}"));
+        let options: Vec<&str> = sent.iter().flat_map(|sent| ["-o", sent.as_str()]).collect();
+        let config = base.engine.ssh_configs().config();
+        let output = ssh_output(name, ssh_command_with(&config, name, remote, &options));
+        Answer::new(output.status.code(), &output.stdout, &output.stderr)
+    }
+}
+
+/// Makes every check before the test fails, and prints each answer, so that one run shows them all.
+#[derive(Default)]
+struct Checks {
+    failed: Vec<String>,
+}
+
+impl Checks {
+    /// Checks that `answer` has this status and this standard output.
+    fn check(&mut self, what: &str, answer: &Answer, status: i32, stdout: &str) {
+        let passed = answer.status == Some(status) && answer.stdout == stdout;
+        eprintln!("{what}: {}: {answer:?}", if passed { "ok" } else { "FAILED" });
+        if !passed {
+            self.failed.push(format!(
+                "{what}: expected status {status} and {stdout:?}, saw {answer:?}"
+            ));
+        }
+    }
+
+    /// Checks that the command of [`elevate_facts`] ran at High and that its status came back.
+    fn high(&mut self, what: &str, answer: &Answer) {
+        self.check(what, answer, 7, &super::elevated_facts());
+    }
+
+    fn end(self) {
+        assert!(self.failed.is_empty(), "{}", self.failed.join("\n"));
+    }
+}
+
+/// Starts a child with `runas` and prints how it ended and where it ran. Windows may show a question that nobody here
+/// answers, so the wait ends after [`STATE_BOUND`] with a failure that says which programs are still running.
+fn runas_script() -> String {
+    let bound = STATE_BOUND.as_millis();
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$out = 'C:\ProgramData\devvm\runas-facts.txt'
+Remove-Item -LiteralPath $out -ErrorAction Ignore
+function Encode([string]$text) {{ [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($text)) }}
+$child = Encode @'
+& {{ {FACTS} }} | Set-Content -LiteralPath 'C:\ProgramData\devvm\runas-facts.txt'; exit 7
+'@
+$starter = Encode @"
+`$child = Start-Process -FilePath pwsh -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', '$child'
+exit `$child.ExitCode
+"@
+$psi = [Diagnostics.ProcessStartInfo]::new('pwsh')
+foreach ($word in '-NoProfile', '-NonInteractive', '-EncodedCommand', $starter) {{ $psi.ArgumentList.Add($word) }}
+$process = [Diagnostics.Process]::Start($psi)
+if (-not $process.WaitForExit({bound})) {{
+    "the runas child did not end within {bound} ms; still running: $((Get-Process -Name consent, pwsh -ErrorAction Ignore).ProcessName -join ' ')"
+    $process.Kill($true)
+    exit 1
+}}
+"exit=$($process.ExitCode)"
+if (Test-Path -LiteralPath $out) {{ Get-Content -LiteralPath $out }}"#
+    )
 }
 
 #[skuld::test]
-fn windows_elevate_is_refused_in_a_base_without_uac_auto_approve(
+fn windows_without_uac_auto_approve_elevate_is_refused_unless_the_login_allows_it_or_the_command_is_high_already(
+    #[fixture(windows_base)] base: &WindowsBase,
     #[fixture(shared_windows_guest)] guest: &SharedWindowsGuest,
 ) {
-    let seen = ran(&guest.vm, "ssh-broker elevate", &elevate_facts()).unwrap();
+    let mut checks = Checks::default();
 
-    assert_eq!(seen.status, ExitStatus::Code(126), "{}", seen.stderr_lossy());
-    assert_eq!(seen.stdout_lossy(), "", "the command ran");
-    assert!(
-        seen.stderr_lossy()
-            .contains("this login asks before elevating, and this session has no terminal to ask on"),
-        "{}",
-        seen.stderr_lossy()
+    let refused = Answer::of_run(&guest.vm, "ssh-broker elevate", &elevate_facts(RunAs::User));
+    checks.check("elevate from a devvm command", &refused, 126, "");
+    let reason = "this login asks before elevating, and this session has no terminal to ask on";
+    if !refused.stderr.contains(reason) {
+        checks
+            .failed
+            .push(format!("the refusal does not say {reason:?}: {refused:?}"));
+    }
+
+    let elevated = Answer::of_run(
+        &guest.vm,
+        "ssh-broker elevate, elevated",
+        &elevate_facts(RunAs::Elevated),
     );
+    checks.high("elevate from an elevated command", &elevated);
+
+    let allowed = Answer::of_ssh(base, guest.vm.name(), &elevate_facts_text(), Some("auto-approve"));
+    checks.high("elevate from a plain ssh command that sends auto-approve", &allowed);
+
+    checks.end();
 }
 
 #[skuld::test]
@@ -227,73 +349,50 @@ fn windows_uac_auto_approve_lets_ssh_broker_elevate_run_a_command_at_high_withou
     #[fixture(windows_base)] base: &WindowsBase,
     #[fixture(windows_iso)] iso: &Path,
 ) {
-    step("building the base with the setting and a step that elevates");
-    let recipe = windows_recipe(
-        &base.roots.dirs.state,
-        iso,
-        &["set: { uac: auto-approve }", "run: ssh-broker elevate whoami"],
-    );
+    let mut checks = Checks::default();
+    let set = "set: { uac: auto-approve }";
+    step("building the base with the setting");
+    let recipe = windows_recipe(&base.roots.dirs.state, iso, &[set]);
     let image = base.engine.build(&recipe, &BuildOptions::default()).unwrap();
     step("booting an instance of it");
     let up = Up::new(&image, "w-uac", &windows_options()).unwrap();
 
-    step("elevating from a devvm command");
-    assert_eq!(
-        facts(&*up, RunAs::User),
-        user_facts(),
-        "a command itself stays at Medium"
-    );
-    let elevated = || {
-        let seen = ran(&*up, "ssh-broker elevate", &elevate_facts()).unwrap();
-        assert_eq!(seen.status, ExitStatus::Code(7), "{}", seen.stderr_lossy());
-        assert_eq!(seen.stdout_lossy().trim(), super::elevated_facts());
-        assert_eq!(seen.stderr_lossy(), "");
-    };
-    elevated();
+    let plain = Answer::of_run(&*up, "a command itself", &pwsh(RunAs::User, FACTS));
+    checks.check("a command itself", &plain, 0, &user_facts());
 
-    step("elevating from a plain ssh command that asks for `never`");
-    // The guest's value wins over the client's.
-    let output = ssh_output(
-        up.name(),
-        ssh_command_with(
-            &base.engine.ssh_configs().config(),
-            up.name(),
-            "ssh-broker elevate whoami /groups",
-            &["-o", "SetEnv=SSH_BROKER_ELEVATION=never"],
-        ),
-    );
-    let (stdout, stderr) = (
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-    assert!(output.status.success() && stdout.contains(HIGH), "{stdout} {stderr}");
+    let run = Answer::of_run(&*up, "ssh-broker elevate", &elevate_facts(RunAs::User));
+    checks.high("elevate from a devvm command", &run);
 
-    step("setting it again after another edit of sshd's configuration");
-    // The setting's command fails unless the guest's sshd reads the pin from the file.
-    printed_as(
-        &*up,
-        RunAs::Elevated,
-        r"$config = 'C:\ProgramData\ssh\sshd_config'
-$lines = (Get-Content -LiteralPath $config) -replace '^SetEnv .*', 'SetEnv DEVVM_A=b SSH_BROKER_ELEVATION=never'
-Set-Content -LiteralPath $config -Value $lines",
+    let ssh = Answer::of_ssh(base, up.name(), &elevate_facts_text(), None);
+    checks.high("elevate from a plain ssh command", &ssh);
+
+    let elevated = Answer::of_run(&*up, "ssh-broker elevate, elevated", &elevate_facts(RunAs::Elevated));
+    checks.high("elevate from an elevated command", &elevated);
+
+    let always = Answer::of_ssh(base, up.name(), FACTS, Some("always"));
+    checks.check(
+        "a plain ssh command that sends always",
+        &always,
+        0,
+        &super::elevated_facts(),
     );
-    let again = WindowsGuest
-        .setting_command(&Setting::Uac(UacMode::AutoApprove))
-        .unwrap();
-    let seen = ran(&*up, "the setting, again", &again).unwrap();
-    assert_eq!(seen.status, ExitStatus::Code(0), "{}", seen.stderr_lossy());
-    let effective = printed_as(
-        &*up,
-        RunAs::Elevated,
-        r"(& 'C:\Program Files\OpenSSH\sshd.exe' -T) -like 'setenv *'",
-    );
-    let effective: Vec<&str> = effective.lines().map(str::trim).collect();
-    assert_eq!(
-        effective,
-        ["setenv SSH_BROKER_ELEVATION=auto-approve", "setenv DEVVM_A=b"]
-    );
-    step("elevating after a restart");
+
+    step("restarting the instance");
     up.stop().unwrap();
     up.start().unwrap();
-    elevated();
+    let restarted = Answer::of_run(&*up, "ssh-broker elevate", &elevate_facts(RunAs::User));
+    checks.high("elevate after a restart", &restarted);
+
+    // After the checks of a running guest: a question that Windows shows may stay on its screen.
+    let runas = Answer::of_run(&*up, "a runas child", &pwsh(RunAs::User, &runas_script()));
+    checks.check("a runas child", &runas, 0, &format!("exit=7\n{}", user_facts()));
+
+    step("building a later step that elevates");
+    let later = windows_recipe(&base.roots.dirs.state, iso, &[set, "run: ssh-broker elevate whoami"]);
+    if let Err(error) = base.engine.build(&later, &BuildOptions::default()) {
+        eprintln!("a later step that elevates: FAILED: {error}");
+        checks.failed.push(format!("a later step that elevates: {error}"));
+    }
+
+    checks.end();
 }

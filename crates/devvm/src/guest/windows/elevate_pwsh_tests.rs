@@ -58,7 +58,13 @@ fn caller(root: &Path, run_body: &str, state: &str) -> Output {
 }
 
 fn caller_with_refresh(root: &Path, run_body: &str, refresh: &str, state: &str) -> Output {
-    run(&standin(root, run_body, refresh, state), "none", None)
+    caller_in_session("$null", root, run_body, refresh, state)
+}
+
+/// The caller in a shell whose `SSH_BROKER_SESSION` is `session` (a PowerShell expression; `$null` is not set).
+fn caller_in_session(session: &str, root: &Path, run_body: &str, refresh: &str, state: &str) -> Output {
+    let script = standin(root, run_body, refresh, state);
+    run(&format!("$env:SSH_BROKER_SESSION = {session}\n{script}"), "none", None)
 }
 
 /// The names in `root`: the requests, and the unpublished ones that end in `.tmp`.
@@ -109,6 +115,33 @@ fn a_served_request_gives_its_output_and_its_status_and_is_told_it_was_read(
     );
     // The caller's last act for a request a runner served: telling it everything was read.
     assert!(request.join("read").is_file());
+}
+
+#[skuld::test]
+fn the_callers_broker_session_is_set_for_the_command_whatever_is_in_it(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(pwsh_wrap)] _group: &Group,
+) {
+    for (n, (session, written)) in [
+        (
+            "0123456789abcdef",
+            "$env:SSH_BROKER_SESSION = '0123456789abcdef'\ninner",
+        ),
+        (
+            "it's \u{2019}; exit 3",
+            "$env:SSH_BROKER_SESSION = 'it''s \u{2019}\u{2019}; exit 3'\ninner",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let root = home.join(format!("eb-{n}"));
+        let output = caller_in_session(&literal(session), &root, SERVE, "", ENDED);
+
+        assert_eq!(output.status.code(), Some(7), "{}", shown(&output));
+        let [request] = requests(&root).try_into().expect("one request");
+        assert_eq!(std::fs::read_to_string(request.join("script.ps1")).unwrap(), written);
+    }
 }
 
 #[skuld::test]

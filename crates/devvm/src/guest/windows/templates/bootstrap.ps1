@@ -7,8 +7,8 @@ $ProgressPreference = 'SilentlyContinue'
 
 $devvm = @@DEVVM_DIR@@
 $scripts = 'C:\Program Files\devvm'
-$sshd = Split-Path -Parent @@SSHD_EXE@@
-$ssh = Split-Path -Parent @@SSHD_CONFIG@@
+$sshd = 'C:\Program Files\OpenSSH'
+$ssh = 'C:\ProgramData\ssh'
 $pwsh = @@PWSH_EXE@@
 $pwshDir = Split-Path -Parent $pwsh
 $brokerExe = @@BROKER_EXE@@

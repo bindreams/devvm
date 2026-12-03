@@ -15,7 +15,6 @@ use crate::{Command, Error, ErrorKind, Result, RunAs};
 pub(crate) mod builder;
 mod cmdquote;
 pub(crate) mod elevate;
-mod elevation_pin;
 mod expiry;
 mod extract;
 mod paths;
@@ -139,7 +138,17 @@ impl GuestOs for WindowsGuest {
 
     fn setting_command(&self, setting: &Setting) -> Result<Command> {
         match setting {
-            Setting::Uac(UacMode::AutoApprove) => elevation_pin::command(),
+            // sshd hands the machine's variables to ssh-broker. A running sshd does not see the change, but the next
+            // step and every instance start with a boot. Without `Stop`, a call that fails still ends with status 0.
+            Setting::Uac(UacMode::AutoApprove) => Ok(Command {
+                argv: self.shell_argv(
+                    Some(Shell::Pwsh),
+                    "$ErrorActionPreference = 'Stop'; \
+                     [Environment]::SetEnvironmentVariable('SSH_BROKER_ELEVATION', 'auto-approve', 'Machine')",
+                )?,
+                run_as: RunAs::Elevated,
+                cwd: None,
+            }),
         }
     }
 

@@ -10,7 +10,6 @@ use crate::ErrorKind;
 use crate::guest::GuestOs;
 use crate::guest::windows::WindowsGuest;
 use crate::guest::windows::elevate::{self, caller_script};
-use crate::guest::windows::elevation_pin::{SSHD_CONFIG, SSHD_EXE};
 use crate::guest::windows::pins::{ALL, Pin, SSH_BROKER, VIRTIO_WIN};
 use crate::guest::windows::wrap::{BROKER_EXE, PWSH_EXE, literal};
 use crate::media::SeedFile;
@@ -875,18 +874,14 @@ fn the_broker_config_is_yaml_whose_shell_is_the_pwsh_constant_even_when_the_path
 }
 
 #[skuld::test]
-fn the_templates_share_the_path_constants_of_the_commands() {
+fn the_templates_and_wrap_share_the_pwsh_and_broker_path_constants() {
     let bootstrap = rendered("bootstrap.ps1");
     assert!(bootstrap.contains(&format!("$brokerExe = {}", literal(BROKER_EXE))));
-    assert!(bootstrap.contains(&format!("$sshd = Split-Path -Parent {}", literal(SSHD_EXE))));
-    assert!(rendered("boot-task.ps1").contains(&format!("$ssh = Split-Path -Parent {}", literal(SSHD_CONFIG))));
     assert!(rendered("broker-config.yaml").contains(&format!("start: ['{PWSH_EXE}']")));
     assert!(rendered("eb-runner.ps1").contains(&format!("$pwsh = {}", literal(PWSH_EXE))));
     for (name, text) in TEMPLATES {
         assert!(
-            !text.contains("PowerShell\\7")
-                && !text.contains("ProgramData\\ssh")
-                && !text.contains("Program Files\\OpenSSH"),
+            !text.contains("PowerShell\\7") && !text.contains("ProgramData\\ssh-broker"),
             "{name} copies a path"
         );
     }

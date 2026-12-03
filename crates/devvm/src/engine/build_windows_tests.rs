@@ -750,7 +750,7 @@ fn a_set_step_builds_as_an_elevated_step_and_changes_the_key(#[fixture(unicode_h
         !fx.server
             .commands()
             .iter()
-            .any(|command| command.contains("SSH_BROKER_ELEVATION=auto-approve"))
+            .any(|command| command.contains("SSH_BROKER_ELEVATION"))
     );
     let after = layer_keys(&fx.engine.build(&with_set, &BuildOptions::default()).unwrap());
 
@@ -759,10 +759,10 @@ fn a_set_step_builds_as_an_elevated_step_and_changes_the_key(#[fixture(unicode_h
     assert_eq!(after.len(), before.len() + 1);
     // The step ran the guest's command for the setting once.
     let commands = fx.server.commands();
-    let pins: Vec<&String> = commands
+    let sets: Vec<&String> = commands
         .iter()
-        .filter(|command| command.contains("SSH_BROKER_ELEVATION=auto-approve"))
+        .filter(|command| command.contains("SSH_BROKER_ELEVATION"))
         .collect();
-    assert_eq!(pins.len(), 1, "{commands:?}");
+    assert_eq!(sets.len(), 1, "{commands:?}");
     no_instance_or_build_is_left(&fx);
 }
