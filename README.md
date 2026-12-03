@@ -271,7 +271,7 @@ the guest booting a Linux guest, on an AMD host. An Intel host is untested
   - Without the setting, `ssh-broker elevate` with no terminal exits 126 and runs nothing, unless your `ssh` sends
     `SSH_BROKER_ELEVATION=auto-approve`.
   - With the setting, a value of `SSH_BROKER_ELEVATION` that your `ssh` sends wins: `always` makes the whole session High.
-  - With the setting, ssh-broker refuses a login whose unelevated session it cannot make, and runs nothing.
+  - With the setting, ssh-broker refuses a login whose unelevated session it cannot make: it runs nothing and exits 255.
   - An elevated command (`elevated: true`, `--elevated`) is at High already. `ssh-broker elevate` works in it, with or
     without the setting.
   - The setting does not raise a program that asks Windows itself to elevate (`runas`): it runs at Medium integrity.

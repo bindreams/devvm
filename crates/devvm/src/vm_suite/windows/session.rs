@@ -259,11 +259,11 @@ impl Answer {
     }
 }
 
-/// Makes every check before the test fails, and prints each answer, so that one run shows them all.
+/// Makes every check of a running instance before the test fails, and prints each answer, so that one run shows them
+/// all.
 ///
 /// These end the test early: a command that devvm or `ssh` cannot start, and an instance that fails to build, start,
-/// stop, restart or be removed. A command that gives no answer in time ends the whole test process. A later step that
-/// fails to build does not end the test: it counts as a failed check.
+/// stop or restart. A command that gives no answer in time ends the whole test process.
 #[derive(Default)]
 struct Checks {
     failed: Vec<String>,
@@ -392,17 +392,16 @@ fn windows_uac_auto_approve_lets_ssh_broker_elevate_run_a_command_at_high_withou
     let runas = Answer::of_run(&*up, "a runas child", &pwsh(RunAs::User, &runas_script()));
     checks.check("a runas child", &runas, 0, &format!("exit=7\n{}", user_facts()));
 
+    // While the instance exists: a failure prints its serial log tail.
+    checks.end();
+
     step("building a later step that elevates");
     // Frees this instance's memory: the build boots a guest of its own.
     up.remove().unwrap();
     let elevate = format!(
-        "run: $groups = ssh-broker elevate whoami /groups; $groups; if (-not ($groups -match '{HIGH}')) {{ exit 1 }}"
+        "run: $groups = ssh-broker elevate whoami /groups; $status = $LASTEXITCODE; $groups; \
+         if ($status -ne 0) {{ exit $status }}; if (-not ($groups -match '{HIGH}')) {{ exit 1 }}"
     );
     let later = windows_recipe(&base.roots.dirs.state, iso, &[set, &elevate]);
-    if let Err(error) = base.engine.build(&later, &BuildOptions::default()) {
-        eprintln!("a later step that elevates: FAILED: {error}");
-        checks.failed.push(format!("a later step that elevates: {error}"));
-    }
-
-    checks.end();
+    base.engine.build(&later, &BuildOptions::default()).unwrap();
 }
