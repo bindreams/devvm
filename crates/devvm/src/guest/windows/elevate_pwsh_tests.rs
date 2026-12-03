@@ -87,9 +87,11 @@ if (-not [IO.Directory]::Exists($r)) { throw \"no request $id\" }
 [IO.File]::WriteAllText(\"$r\\exit\", '7')
 [IO.File]::WriteAllText(\"$r\\done\", '')";
 
-/// A runner that starts the script of the request `$id` as the real one does (`pwsh -File`) and hands back what it wrote.
+/// A runner that starts the script of the request `$id` as the real one does (`pwsh -File`, with no broker session in its
+/// environment) and hands back what it wrote.
 const RUN_SCRIPT: &str = "$r = Join-Path $root $id
 [IO.File]::WriteAllText(\"$r/claim\", '')
+$env:SSH_BROKER_SESSION = $null
 & pwsh -NoProfile -NonInteractive -File \"$r/script.ps1\" > \"$r/stdout\" 2> \"$r/stderr\"
 [IO.File]::WriteAllText(\"$r/exit\", [string]$LASTEXITCODE)
 [IO.File]::WriteAllText(\"$r/done\", '')";
@@ -114,7 +116,7 @@ fn a_served_request_gives_its_output_and_its_status_and_is_told_it_was_read(
         id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
         "the request is named by a guid: {id}"
     );
-    // What the runner reads: the command, and the caller that ends it.
+    // What the runner reads: the command (this caller has no broker session to set), and the caller that ends it.
     assert_eq!(std::fs::read_to_string(request.join("script.ps1")).unwrap(), "inner");
     let caller_file = std::fs::read_to_string(request.join("caller")).unwrap();
     let words: Vec<&str> = caller_file.split(' ').collect();
@@ -142,19 +144,6 @@ exit 9";
         assert_eq!(output.status.code(), Some(9), "{}", shown(&output));
         assert_eq!(output.stdout, session.as_bytes(), "{}", shown(&output));
     }
-}
-
-#[skuld::test]
-fn without_a_broker_session_the_script_is_exactly_the_inner_script(
-    #[fixture(unicode_home)] home: &Path,
-    #[fixture(pwsh_wrap)] _group: &Group,
-) {
-    let root = home.join("eb");
-    let output = caller(&root, SERVE, ENDED);
-
-    assert_eq!(output.status.code(), Some(7), "{}", shown(&output));
-    let [request] = requests(&root).try_into().expect("one request");
-    assert_eq!(std::fs::read_to_string(request.join("script.ps1")).unwrap(), "inner");
 }
 
 #[skuld::test]

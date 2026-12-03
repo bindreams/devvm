@@ -233,14 +233,17 @@ fn elevate_facts_text() -> String {
 const QUESTION: &str = "administrator:";
 
 /// What `ssh -tt` to `name` printed when [`elevate_facts_line`] was typed in it, up to the end of that command, or up to
-/// the question that nobody answers. The command's status is printed as `status=<n>-ended`, which the echo of the typed
-/// line does not hold.
+/// the question that nobody answers. The command's status is printed as `status=<n>-ended`, and the prompt after it as
+/// `prompted`; the echo of the typed line holds neither.
 fn elevate_facts_in_terminal(config: &Path, name: &str) -> String {
     let mut terminal = Terminal::open(config, name);
-    let line = format!("{}; 'sta' + \"tus=$LASTEXITCODE-\" + 'ended'\r", elevate_facts_line());
+    let line = format!(
+        "function prompt {{ 'promp' + 'ted> ' }}; {}; 'sta' + \"tus=$LASTEXITCODE-\" + 'ended'\r",
+        elevate_facts_line()
+    );
     terminal.send(line.as_bytes());
     let seen = terminal
-        .await_output(&["-ended", QUESTION], "ssh-broker elevate was typed")
+        .await_output(&["prompted", QUESTION], "ssh-broker elevate was typed")
         .to_owned();
     if !seen.contains(QUESTION) {
         terminal.end();
@@ -288,16 +291,16 @@ impl Answer {
 
 /// Collects failed checks and prints every answer, so that one run of the test shows all of them.
 ///
-/// These end the test early: a command that devvm or `ssh` cannot start, a terminal session that ends or stays silent
-/// before the typed command has ended, and an instance that fails to build, start, stop or restart. A command that gives
-/// no answer in time ends the whole test process.
+/// These end the test early: a command that devvm or `ssh` cannot start, a terminal session that ends, or
+/// does not finish the typed command in time, and an instance that fails to build, start, stop or restart. Any other
+/// command that gives no answer in time ends the whole test process.
 #[derive(Default)]
 struct Checks {
     failed: Vec<String>,
 }
 
 impl Checks {
-    /// A failure is recorded, not raised as a panic.
+    /// Checks the status and the standard output of `answer`. A failure is recorded, not raised as a panic.
     fn check(&mut self, what: &str, answer: &Answer, status: i32, stdout: &str) {
         let passed = answer.status == Some(status) && answer.stdout == stdout;
         eprintln!("{what}: {}: {answer:?}", if passed { "ok" } else { "FAILED" });

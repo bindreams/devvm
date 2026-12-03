@@ -364,7 +364,8 @@ impl Terminal {
         &self.seen
     }
 
-    /// Leaves the session and waits for `ssh` to end. The status is not asserted.
+    /// Leaves the session and waits for `ssh` to end. Call it after the last prompt: the input closes here (README
+    /// limits). The status is not asserted.
     pub(super) fn end(self) {
         let Terminal { mut ssh, mut input, .. } = self;
         input.write_all(b"exit\r").unwrap();
