@@ -266,7 +266,13 @@ the guest booting a Linux guest, on an AMD host. An Intel host is untested
   seconds (5 to 7 seconds for the first in a boot). Any process of the user at Medium integrity can start that task, so
   the guest has no separation between the user and the administrator, as a Linux guest has none with its passwordless
   `sudo`.
-- **`set: { uac: auto-approve }`** makes an administrator's elevation prompt-free in the guest, with no reboot.
+- **`set: { uac: auto-approve }`** makes `ssh-broker elevate <command>` run the command at High integrity without asking.
+  Any command in the guest can use it: in later steps of the recipe and in every instance of the image, through
+  `devvm run`, `devvm ssh` or plain `ssh`. A value of `SSH_BROKER_ELEVATION` sent by your `ssh` is ignored.
+  - Without the setting, `ssh-broker elevate` asks on the terminal. With no terminal it exits 126 and runs nothing.
+  - A program that asks Windows itself to elevate (`runas`) does not get High, with or without the setting.
+  - A command that is already elevated (`elevated: true`, `--elevated`) cannot use `ssh-broker elevate`, which exits 126
+    there. It is at High already.
 - A command is refused when the command line that carries its script is over 32,766 UTF-16 units (the script is quoted
   as one argument, which makes the line at least about 46 units longer than the script, and more for each quote in an
   argument), and the error names both lengths. Each argument is in the script twice, next to its fixed text, so the

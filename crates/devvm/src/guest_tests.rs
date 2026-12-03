@@ -69,7 +69,7 @@ fn the_fake_windows_guests_setting_is_the_real_ones_script_carried_by_a_shell_th
     assert_eq!(command.run_as, RunAs::Elevated);
     assert_eq!(command.argv[..2], ["sh", "-c"]);
     assert!(
-        command.argv[2].contains("ConsentPromptBehaviorAdmin"),
+        command.argv[2].contains("SSH_BROKER_ELEVATION=auto-approve"),
         "{:?}",
         command.argv
     );

@@ -9,6 +9,7 @@
 use super::elevate::{
     CALLER, CLAIM, DONE, EXIT, PAUSE_MILLISECONDS, READ, ROOT, SCRIPT, STDERR, STDOUT, TASK, remove_request,
 };
+use super::elevation_pin::{SSHD_CONFIG, SSHD_EXE};
 use super::pins::{ALL, OPENSSH, POWERSHELL, Pin, SSH_BROKER};
 use super::wrap::{BROKER_EXE, PWSH_EXE, literal};
 use super::{BOOT_ID_FILE, UTF8_OUTPUT, WindowsGuest};
@@ -249,6 +250,8 @@ pub(super) fn values(inputs: &AnswerInputs) -> Vec<(&'static str, String)> {
         ("NATIVE_DLL", NATIVE_DLL.to_owned()),
         ("PWSH_EXE", PWSH_EXE.to_owned()),
         ("BROKER_EXE", BROKER_EXE.to_owned()),
+        ("SSHD_EXE", SSHD_EXE.to_owned()),
+        ("SSHD_CONFIG", SSHD_CONFIG.to_owned()),
         ("BOOT_ID_FILE", BOOT_ID_FILE.to_owned()),
         ("UTF8_OUTPUT", UTF8_OUTPUT.to_owned()),
         ("EB_ROOT", ROOT.to_owned()),

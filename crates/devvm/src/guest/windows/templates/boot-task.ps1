@@ -10,7 +10,7 @@ $root = @@EB_ROOT@@
 $bootIdFile = @@BOOT_ID_FILE@@
 # The name the last boot restarted for: a boot that still has another name finds that the rename did not take.
 $renamedFile = Join-Path @@DEVVM_DIR@@ 'renamed-to'
-$ssh = 'C:\ProgramData\ssh'
+$ssh = Split-Path -Parent @@SSHD_CONFIG@@
 # The seed's files and where each goes; an administrator's keys are read from administrators_authorized_keys.
 $seed = [ordered]@{
     'ssh_host_ed25519_key'     = 'ssh_host_ed25519_key'

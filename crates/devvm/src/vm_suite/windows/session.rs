@@ -1,20 +1,21 @@
 //! Which session and integrity level a command runs in: a wrapped command (`devvm run`, `devvm ssh <name> -- <command>`)
-//! in the user's session 1 at Medium, never in session 0, High only when asked for or when the guest's policy approves
-//! it. Once the agent is gone, one without the wrapper (plain ssh, interactive `devvm ssh <name>`, `devvm cp`) runs in
-//! session 0 at Medium.
+//! in the user's session 1 at Medium, never in session 0, High only when asked for (`--elevated`, `ssh-broker
+//! elevate`). Once the agent is gone, one without the wrapper (plain ssh, interactive `devvm ssh <name>`, `devvm cp`)
+//! runs in session 0 at Medium.
 
 use std::path::Path;
 use std::process::Stdio;
 
 use super::bounds::BOOT_BOUND;
 use super::{
-    FACTS, MEDIUM, PACE, SharedWindowsGuest, WindowsBase, facts, printed, printed_as, pwsh, ran, user_facts,
+    FACTS, HIGH, MEDIUM, PACE, SharedWindowsGuest, WindowsBase, facts, printed_as, pwsh, ran, user_facts,
     windows_options,
 };
 use super::{shared_windows_guest, windows_base, windows_iso, windows_recipe};
 use crate::guest::GuestOs;
 use crate::guest::windows::WindowsGuest;
 use crate::host;
+use crate::recipe::{Setting, UacMode};
 use crate::vm_suite::fixture::Up;
 use crate::vm_suite::waits::{ANSWER_BOUND, awaiting, step};
 use crate::{BuildOptions, Command, ExitStatus, RunAs};
@@ -25,22 +26,8 @@ fn windows_run_is_medium_integrity_in_session_1(#[fixture(shared_windows_guest)]
 }
 
 #[skuld::test]
-fn windows_elevated_run_is_high_integrity_without_uac_auto_approve(
-    #[fixture(shared_windows_guest)] guest: &SharedWindowsGuest,
-) {
-    // The policy that makes an administrator's elevation silent is not set in this base: High is what `--elevated`
-    // asked for, through the helper task.
-    let policy = printed(
-        &guest.vm,
-        r"(Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').ConsentPromptBehaviorAdmin",
-    );
-    assert_ne!(policy, "0", "this base auto-approves elevation");
-
-    assert_eq!(
-        facts(&guest.vm, RunAs::Elevated),
-        super::elevated_facts(),
-        "an elevated command runs at High in session 1"
-    );
+fn windows_elevated_run_is_high_integrity_in_session_1(#[fixture(shared_windows_guest)] guest: &SharedWindowsGuest) {
+    assert_eq!(facts(&guest.vm, RunAs::Elevated), super::elevated_facts());
 }
 
 // The agent ===========================================================================================================
@@ -203,39 +190,110 @@ fn windows_no_command_is_answered_from_session_0_while_booting(#[fixture(windows
     }
 }
 
-// UAC =================================================================================================================
+// ssh-broker elevate ==================================================================================================
 
-/// A child that is started with `runas`: it records where it runs and ends with status 7. `Start-Process -Verb RunAs`
-/// waits on a consent prompt that nobody answers unless the guest's policy approves it.
-fn runas_script() -> String {
-    format!(
-        r#"$out = 'C:\ProgramData\devvm\runas-facts.txt'
-Remove-Item -LiteralPath $out -ErrorAction Ignore
-$child = @'
-& {{ {FACTS} }} | Set-Content -LiteralPath 'C:\ProgramData\devvm\runas-facts.txt'; exit 7
-'@
-$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($child))
-$process = Start-Process -FilePath pwsh -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded
-"exit=$($process.ExitCode)"
-Get-Content -LiteralPath $out"#
-    )
+/// `ssh-broker elevate` of a PowerShell that prints where it runs and ends with status 7.
+fn elevate_facts() -> Command {
+    let script = format!("{FACTS}; exit 7");
+    Command::new([
+        "ssh-broker",
+        "elevate",
+        "pwsh",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &script,
+    ])
 }
 
 #[skuld::test]
-fn windows_uac_auto_approve_lets_a_runas_child_reach_high_integrity_without_a_prompt(
+fn windows_elevate_is_refused_in_a_base_without_uac_auto_approve(
+    #[fixture(shared_windows_guest)] guest: &SharedWindowsGuest,
+) {
+    let seen = ran(&guest.vm, "ssh-broker elevate", &elevate_facts()).unwrap();
+
+    assert_eq!(seen.status, ExitStatus::Code(126), "{}", seen.stderr_lossy());
+    assert_eq!(seen.stdout_lossy(), "", "the command ran");
+    assert!(
+        seen.stderr_lossy()
+            .contains("this login asks before elevating, and this session has no terminal to ask on"),
+        "{}",
+        seen.stderr_lossy()
+    );
+}
+
+#[skuld::test]
+fn windows_uac_auto_approve_lets_ssh_broker_elevate_run_a_command_at_high_without_a_question(
     #[fixture(windows_base)] base: &WindowsBase,
     #[fixture(windows_iso)] iso: &Path,
 ) {
-    step("building the base with the policy set");
-    // One step boots a guest of the base and sets the policy, elevated.
-    let recipe = windows_recipe(&base.roots.dirs.state, iso, &["set: { uac: auto-approve }"]);
+    step("building the base with the setting and a step that elevates");
+    let recipe = windows_recipe(
+        &base.roots.dirs.state,
+        iso,
+        &["set: { uac: auto-approve }", "run: ssh-broker elevate whoami"],
+    );
     let image = base.engine.build(&recipe, &BuildOptions::default()).unwrap();
     step("booting an instance of it");
     let up = Up::new(&image, "w-uac", &windows_options()).unwrap();
 
-    step("running the runas child");
-    let printed = printed(&*up, &runas_script());
+    step("elevating from a devvm command");
+    assert_eq!(
+        facts(&*up, RunAs::User),
+        user_facts(),
+        "a command itself stays at Medium"
+    );
+    let elevated = || {
+        let seen = ran(&*up, "ssh-broker elevate", &elevate_facts()).unwrap();
+        assert_eq!(seen.status, ExitStatus::Code(7), "{}", seen.stderr_lossy());
+        assert_eq!(seen.stdout_lossy().trim(), super::elevated_facts());
+        assert_eq!(seen.stderr_lossy(), "");
+    };
+    elevated();
 
-    let lines: Vec<&str> = printed.lines().map(str::trim).collect();
-    assert_eq!(lines, ["exit=7", super::elevated_facts().as_str()], "{printed}");
+    step("elevating from a plain ssh command that asks for `never`");
+    // The guest's value wins over the client's.
+    let output = ssh_output(
+        up.name(),
+        ssh_command_with(
+            &base.engine.ssh_configs().config(),
+            up.name(),
+            "ssh-broker elevate whoami /groups",
+            &["-o", "SetEnv=SSH_BROKER_ELEVATION=never"],
+        ),
+    );
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(output.status.success() && stdout.contains(HIGH), "{stdout} {stderr}");
+
+    step("setting it again after another edit of sshd's configuration");
+    // The setting's command fails unless the guest's sshd reads the pin from the file.
+    printed_as(
+        &*up,
+        RunAs::Elevated,
+        r"$config = 'C:\ProgramData\ssh\sshd_config'
+$lines = (Get-Content -LiteralPath $config) -replace '^SetEnv .*', 'SetEnv DEVVM_A=b SSH_BROKER_ELEVATION=never'
+Set-Content -LiteralPath $config -Value $lines",
+    );
+    let again = WindowsGuest
+        .setting_command(&Setting::Uac(UacMode::AutoApprove))
+        .unwrap();
+    let seen = ran(&*up, "the setting, again", &again).unwrap();
+    assert_eq!(seen.status, ExitStatus::Code(0), "{}", seen.stderr_lossy());
+    let effective = printed_as(
+        &*up,
+        RunAs::Elevated,
+        r"(& 'C:\Program Files\OpenSSH\sshd.exe' -T) -like 'setenv *'",
+    );
+    let effective: Vec<&str> = effective.lines().map(str::trim).collect();
+    assert_eq!(
+        effective,
+        ["setenv SSH_BROKER_ELEVATION=auto-approve", "setenv DEVVM_A=b"]
+    );
+    step("elevating after a restart");
+    up.stop().unwrap();
+    up.start().unwrap();
+    elevated();
 }
