@@ -52,9 +52,9 @@ pub(crate) const LINE_LIMIT: usize = 32_766;
 /// What a command prints in session 0, with status 126.
 pub(super) const NOT_IN_SESSION: &str = "the command did not reach the user's session";
 
-/// The first statement of every script and the helper's caller: in session 0 (the agent died, or its session logged
-/// off) the shell is the broker's own, at Medium, and nothing is run. The message is [`NOT_IN_SESSION`], which the
-/// readiness probe matches.
+/// Comes before anything of the user's in every script and in the helper's caller: in session 0 (the agent died, or
+/// its session logged off) the shell is the broker's own, at Medium, and nothing is run. The message is
+/// [`NOT_IN_SESSION`], which the readiness probe matches.
 pub(super) fn session_check() -> String {
     format!(
         "if ([Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {{ {} }}
