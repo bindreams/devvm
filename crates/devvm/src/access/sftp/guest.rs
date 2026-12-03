@@ -4,9 +4,10 @@
 use std::path::{Path, PathBuf};
 
 use super::Sftp;
-use super::copy::{CopySide, Receives, slash_on_non_dir};
+use super::copy::{ChangeDirModeOutcome, CopySide, MakeDirOutcome, Receives, slash_on_non_dir};
 use super::local::HostSide;
-use super::plan::{self, Item, Kind, Present};
+use super::plan::{self, Item, Kind, Mode, ModeChange, Present};
+use super::remote::Reading;
 use crate::guest::GuestOs;
 use crate::{Error, ErrorKind, Result};
 
@@ -20,14 +21,28 @@ pub(super) struct GuestSide<'a> {
 }
 
 impl GuestSide<'_> {
-    /// Streams the guest file `from` into the new host file `temp`, which becomes `to`.
-    pub(super) fn download(&self, from: &str, temp: &Path, to: &str, moved: &mut dyn FnMut(u64)) -> Result<()> {
+    /// Streams the guest file `from` into `file`, the new host file `temp`, which becomes `to`.
+    pub(super) fn download(
+        &self,
+        from: &str,
+        file: std::fs::File,
+        temp: &Path,
+        to: &str,
+        moved: &mut dyn FnMut(u64),
+    ) -> Result<()> {
         let (from, temp) = (from.to_owned(), temp.to_owned());
         self.sftp.call_counting(
             &format!("copying the guest file {} to {}", self.sftp.remote.shown(&from), to),
             moved,
-            move |remote, bytes| remote.download(from, temp, bytes),
+            move |remote, bytes| remote.download(from, file, temp, bytes),
         )
+    }
+
+    fn reading(&self) -> Reading {
+        Reading {
+            link_kinds: self.link_kinds,
+            permission_bits: self.guest.keeps_permission_bits(),
+        }
     }
 }
 
@@ -46,8 +61,9 @@ impl CopySide for GuestSide<'_> {
         plan::join(base, name)
     }
 
+    /// `None` for a root or `.`, which is its own parent.
     fn parent(&self, path: &String) -> Option<String> {
-        Some(plan::parent_of(path))
+        Some(plan::parent_of(path)).filter(|parent| parent != path)
     }
 
     fn file_name(&self, path: &String) -> Result<String> {
@@ -72,8 +88,8 @@ impl CopySide for GuestSide<'_> {
             self.sftp
                 .call(&format!("inspecting the guest path {}", self.show(path)), {
                     let path = path.clone();
-                    let link_kinds = self.link_kinds;
-                    move |remote| remote.inspect(path, follow, link_kinds)
+                    let reading = self.reading();
+                    move |remote| remote.inspect(path, follow, reading)
                 })
         };
         if let Some(kind) = inspect(path)? {
@@ -94,8 +110,8 @@ impl CopySide for GuestSide<'_> {
         self.sftp
             .call(&format!("listing the guest directory {}", self.show(dir)), {
                 let dir = dir.clone();
-                let link_kinds = self.link_kinds;
-                move |remote| remote.walk(dir, link_kinds)
+                let reading = self.reading();
+                move |remote| remote.walk(dir, reading)
             })
     }
 
@@ -107,12 +123,27 @@ impl CopySide for GuestSide<'_> {
             })
     }
 
-    fn create_dir(&self, dir: &String) -> Result<bool> {
+    /// A guest that keeps no permission bits is sent none, and makes the directory as it makes one by default.
+    fn make_dir(&self, dir: &String, mode: Option<Mode>) -> Result<MakeDirOutcome> {
+        let mode = mode.filter(|_| self.guest.keeps_permission_bits()).map(Mode::bits);
         self.sftp
             .call(&format!("creating the guest directory {}", self.show(dir)), {
                 let dir = dir.clone();
-                move |remote| remote.create_dir(dir)
+                move |remote| remote.mkdir(dir, mode)
             })
+    }
+
+    fn change_dir_mode(&self, dir: &String, change: ModeChange) -> Result<ChangeDirModeOutcome> {
+        if !self.guest.keeps_permission_bits() {
+            return Ok(ChangeDirModeOutcome::NoBits);
+        }
+        self.sftp.call(
+            &format!("setting the mode of the guest directory {}", self.show(dir)),
+            {
+                let dir = dir.clone();
+                move |remote| remote.change_dir_mode(dir, change)
+            },
+        )
     }
 
     fn remove_link(&self, path: &String) -> Result<()> {
@@ -155,17 +186,24 @@ impl Receives<HostSide<'_>> for GuestSide<'_> {
         &self,
         source: &HostSide<'_>,
         from: &PathBuf,
-        executable: bool,
+        mode: Mode,
         mtime: Option<u32>,
         to: &String,
         moved: &mut dyn FnMut(u64),
     ) -> Result<()> {
+        // A guest that keeps no permission bits is sent 0644, or 0755 for an executable file.
+        let mode = if self.guest.keeps_permission_bits() {
+            mode
+        } else {
+            Mode::fixed_file(mode.is_executable())
+        }
+        .bits();
         self.sftp.call_counting(
             &format!("copying {} to the guest path {}", source.show(from), self.show(to)),
             moved,
             {
                 let (from, to) = (from.clone(), to.clone());
-                move |remote, bytes| remote.put_file(from, to, executable, mtime, bytes)
+                move |remote, bytes| remote.put_file(from, to, mode, mtime, bytes)
             },
         )
     }

@@ -7,12 +7,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use os_str_bytes::OsStrBytesExt;
 
-use super::copy::{CopySide, Receives};
+use super::copy::{ChangeDirModeOutcome, CopySide, MakeDirOutcome, Receives, not_writable};
 use super::guest::GuestSide;
-use super::plan::{Beyond, Item, Kind, Present};
+use super::plan::{Beyond, Item, Kind, Mode, ModeChange, Present};
 use super::typed::Typed;
 use super::{local_error, partial_name};
-use crate::host::{Host, remove_if_present, remove_symlink};
+use crate::host::{ChangeDirModeError, Host, nearest_existing, remove_if_present, remove_symlink};
 use crate::{Error, ErrorKind, Result};
 
 #[cfg(test)]
@@ -109,6 +109,7 @@ fn remove_temporary(temp: &Path) -> std::io::Result<()> {
 /// The tree entry that `metadata` describes at `path`, or `None` for a directory's contents to be walked.
 fn kind_of(path: &Path, metadata: &std::fs::Metadata, side: &HostSide) -> Result<Kind> {
     let file_type = metadata.file_type();
+    let mode = side.host.unix_mode(metadata).map(Mode::of);
     if file_type.is_symlink() {
         let target = side
             .host
@@ -117,15 +118,13 @@ fn kind_of(path: &Path, metadata: &std::fs::Metadata, side: &HostSide) -> Result
         Ok(Kind::Link { target, to_dir: false })
     } else if file_type.is_dir() {
         Ok(Kind::Dir {
+            mode: mode.unwrap_or(Mode::FIXED_DIR),
             mtime: sftp_seconds(metadata.modified()),
         })
     } else if file_type.is_file() {
-        let executable = side
-            .host
-            .is_executable(path)
-            .map_err(|e| local_error("cannot read the mode of", side.name(path), e))?;
         Ok(Kind::File {
-            executable,
+            // A Windows host shows no execute bit.
+            mode: mode.unwrap_or(Mode::fixed_file(false)),
             mtime: sftp_seconds(metadata.modified()),
             size: metadata.len(),
         })
@@ -183,23 +182,14 @@ fn replace(side: &HostSide, temp: &Path, target: &Path) -> Result<()> {
     })
 }
 
-/// Makes the downloaded `temp` the file `target`, with the modification time and execute bit of the guest file. Both
-/// are set on `temp`, before it replaces anything: a failure leaves `target` as it was.
-fn finish_file(temp: &Path, target: &Path, executable: bool, mtime: Option<u32>, side: &HostSide) -> Result<()> {
-    let prepare = || -> Result<()> {
-        if let Some(seconds) = mtime {
-            side.host
-                .set_mtime(temp, seconds)
-                .map_err(|e| local_error("cannot set the time of", side.name(temp), e))?;
-        }
-        if executable {
-            side.host
-                .set_executable(temp)
-                .map_err(|e| local_error("cannot make executable", side.name(temp), e))?;
-        }
-        Ok(())
-    };
-    prepare().map_err(|e| without_temporary(e, temp, side))?;
+/// Makes the downloaded `temp` the file `target`, with the guest file's modification time. The time is set before the
+/// rename, so a failure leaves `target` as it was.
+fn finish_file(temp: &Path, target: &Path, mtime: Option<u32>, side: &HostSide) -> Result<()> {
+    if let Some(seconds) = mtime {
+        side.host
+            .set_mtime(temp, seconds)
+            .map_err(|e| without_temporary(local_error("cannot set the time of", side.name(temp), e), temp, side))?;
+    }
     replace(side, temp, target)
 }
 
@@ -220,6 +210,26 @@ impl<'a> HostSide<'a> {
     /// `path` in the words of a message.
     fn name(&self, path: &Path) -> String {
         self.typed.name(path.display().to_string())
+    }
+
+    /// The failure `e` to make `path`, which `what` says: a refusal says that the nearest directory above `path` that
+    /// exists is not writable to the user. Where that directory cannot be looked up, `e` is said as it is.
+    fn create_error(&self, what: &str, path: &Path, e: std::io::Error) -> Error {
+        if e.kind() != std::io::ErrorKind::PermissionDenied {
+            return local_error(what, self.name(path), e);
+        }
+        let dir = match nearest_existing(path) {
+            Ok(dir) => dir.to_owned(),
+            // A relative path with nothing of it there is in the working directory.
+            Err(look) if look.kind() == std::io::ErrorKind::NotFound => PathBuf::from("."),
+            Err(look) => {
+                return local_error(what, self.name(path), e)
+                    .with_step_naming(&local_error("cannot look up", self.name(path), look), |look| {
+                        look.to_owned()
+                    });
+            }
+        };
+        not_writable("host", &self.name(&dir), &e.to_string()).with_source(e)
     }
 
     /// The error for a directory `path` that cannot be made because the nearest part of it that exists is not a
@@ -354,32 +364,51 @@ impl CopySide for HostSide<'_> {
         }
     }
 
-    fn create_dir(&self, path: &PathBuf) -> Result<bool> {
+    fn make_dir(&self, path: &PathBuf, mode: Option<Mode>) -> Result<MakeDirOutcome> {
         // Looked at first: creating an existing Windows drive or share root fails with access denied, not with
         // already exists.
         if path.is_dir() {
-            return Ok(false);
+            return Ok(MakeDirOutcome::Existed);
         }
-        let made = |result: std::io::Result<()>| match result {
-            Ok(()) => Ok(true),
-            // Whatever is there must be a directory (a link to one counts), or the copy cannot go on. Another
-            // process may have made it since the look above.
-            Err(_) if path.is_dir() => Ok(false),
-            Err(e) => Err(self
-                .file_in_the_way(path)
-                .unwrap_or_else(|| local_error("cannot create the directory", self.name(path), e))),
+        let made = match mode {
+            Some(mode) => self.host.create_dir_with_mode(path, mode.bits()),
+            None => std::fs::create_dir(path),
         };
-        match std::fs::create_dir(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(parent) = self.parent(path) {
-                    std::fs::create_dir_all(&parent).map_err(|e| {
-                        self.file_in_the_way(&parent)
-                            .unwrap_or_else(|| local_error("cannot create the directory", self.name(&parent), e))
-                    })?;
+        match made {
+            Ok(()) => Ok(MakeDirOutcome::Made),
+            // Whatever is there must be a directory (a link to one counts), or the copy cannot go on. Another process
+            // may have made it since the look above.
+            Err(_) if path.is_dir() => Ok(MakeDirOutcome::Existed),
+            Err(e) => {
+                let missing = e.kind() == std::io::ErrorKind::NotFound;
+                let error = self
+                    .file_in_the_way(path)
+                    .unwrap_or_else(|| self.create_error("cannot create the directory", path, e));
+                if missing {
+                    Ok(MakeDirOutcome::Refused(error))
+                } else {
+                    Err(error)
                 }
-                made(std::fs::create_dir(path))
             }
-            other => made(other),
+        }
+    }
+
+    /// A directory that needs a change and that its owner cannot read cannot be opened to change it.
+    fn change_dir_mode(&self, path: &PathBuf, change: ModeChange) -> Result<ChangeDirModeOutcome> {
+        match self.host.change_dir_mode(path, &|had| change.apply(had)) {
+            Ok(Some(had)) => Ok(ChangeDirModeOutcome::Done { had }),
+            Ok(None) => Ok(ChangeDirModeOutcome::NoBits),
+            Err(ChangeDirModeError::Open(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(Error::io(
+                ErrorKind::Io,
+                format!(
+                    "cannot set the mode of the directory {}: its owner cannot read it",
+                    self.name(path)
+                ),
+                e,
+            )),
+            Err(ChangeDirModeError::Open(e) | ChangeDirModeError::Change(e)) => {
+                Err(local_error("cannot set the mode of the directory", self.name(path), e))
+            }
         }
     }
 
@@ -432,14 +461,19 @@ impl Receives<GuestSide<'_>> for HostSide<'_> {
         &self,
         source: &GuestSide<'_>,
         from: &String,
-        executable: bool,
+        mode: Mode,
         mtime: Option<u32>,
         to: &PathBuf,
         moved: &mut dyn FnMut(u64),
     ) -> Result<()> {
         let temp = temp_beside(to);
-        match source.download(from, &temp, &self.name(to), moved) {
-            Ok(()) => finish_file(&temp, to, executable, mtime, self),
+        // Not removed when it fails: a name that is there already is someone else's.
+        let file = self
+            .host
+            .create_new_with_mode(&temp, mode.bits())
+            .map_err(|e| self.create_error("cannot create", &temp, e))?;
+        match source.download(from, file, &temp, &self.name(to), moved) {
+            Ok(()) => finish_file(&temp, to, mtime, self),
             Err(e) => Err(without_temporary(e, &temp, self)),
         }
     }

@@ -10,15 +10,88 @@ use crate::{Error, ErrorKind, Result};
 #[path = "plan_tests.rs"]
 mod plan_tests;
 
+/// The permission bits a copy carries: read, write and execute for the owner, the group and others. Setuid, setgid
+/// and sticky are not carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Mode(u32);
+
+impl Mode {
+    /// What a directory of a side without permission bits (Windows) carries.
+    pub const FIXED_DIR: Mode = Mode(0o755);
+
+    /// The permission bits of the Unix mode `mode`, whatever file type and special bits it has.
+    pub fn of(mode: u32) -> Mode {
+        Mode(mode & 0o777)
+    }
+
+    /// What a file of a side without permission bits (Windows) carries: 0755 when it is `executable`, else 0644.
+    pub fn fixed_file(executable: bool) -> Mode {
+        Mode(if executable { 0o755 } else { 0o644 })
+    }
+
+    pub fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Whether any execute bit is set.
+    pub fn is_executable(self) -> bool {
+        self.0 & 0o111 != 0
+    }
+
+    /// With the owner's bits added: what a directory is made with, before the umask, so the copy can fill it.
+    pub fn while_filled(self) -> Mode {
+        Mode(self.0 | 0o700)
+    }
+}
+
+/// The mode a directory the copy made, which has the mode `had`, is given while the copy fills it. Filling needs the
+/// owner's write and search bits: where the umask took either, the owner's bits are added. The rest, special bits
+/// included, stay.
+pub(super) fn while_filling(had: u32) -> u32 {
+    let had = had & 0o7777;
+    if had & 0o300 == 0o300 { had } else { had | 0o700 }
+}
+
+/// The final mode of a made directory that had `had` after creation: `had` less the owner bits `source` lacks.
+/// `None` when that is already [`while_filling`]`(had)`.
+pub(super) fn after_filling(source: Mode, had: u32) -> Option<u32> {
+    let after = had & 0o7777 & !(0o700 & !source.0);
+    (after != while_filling(had)).then_some(after)
+}
+
+/// How a directory's mode is to be changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModeChange {
+    /// To [`while_filling`] of what it has.
+    ForFilling,
+    /// For a missing parent the copy made: what it has, with the owner's write and search bits, as `mkdir -p` gives
+    /// them. The rest, special bits included, stay.
+    ForParent,
+    /// To this mode.
+    To(u32),
+}
+
+impl ModeChange {
+    /// The mode a directory that has `had` gets.
+    pub fn apply(self, had: u32) -> u32 {
+        match self {
+            ModeChange::ForFilling => while_filling(had),
+            ModeChange::ForParent => had & 0o7777 | 0o300,
+            ModeChange::To(mode) => mode,
+        }
+    }
+}
+
 /// What one entry of a copied tree is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Dir {
+        mode: Mode,
         /// Seconds since 1970, when the source has one SFTP can carry.
         mtime: Option<u32>,
     },
     File {
-        executable: bool,
+        mode: Mode,
         /// Seconds since 1970, when the source has one SFTP can carry.
         mtime: Option<u32>,
         size: u64,
@@ -55,11 +128,11 @@ pub(super) struct Item {
 
 // What lands where ====================================================================================================
 
-/// The source of a copy.
+/// The source of a copy; a directory carries `D`, which [`place`] hands back with [`Place::Root`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Source {
+pub(super) enum Source<D> {
     /// A directory, or a link to one that was given with a trailing `/`.
-    Dir,
+    Dir(D),
     /// A file, or a link copied as a link.
     Entry,
 }
@@ -83,10 +156,10 @@ pub(super) enum Beyond {
 
 /// Where the source lands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Place {
-    /// The destination becomes the directory and the contents merge into it. A symlink to a directory at the
-    /// destination is followed, not replaced.
-    Root,
+pub(super) enum Place<D> {
+    /// The destination becomes the directory, which carries `D`, and the contents merge into it. A symlink to a
+    /// directory at the destination is followed, not replaced.
+    Root(D),
     /// The entry is the destination path.
     At,
     /// The entry goes inside the destination directory, as `<destination>/<name>`.
@@ -105,10 +178,10 @@ pub(super) enum Conflict {
 /// Where a copy of `source` lands when the destination is `dest`, written with a trailing `/` when `slash`. The result
 /// never depends on anything but these three, so a rerun lands where the first run did. A destination that is a
 /// symlink counts as what it leads to: a directory is followed, anything else is a file.
-pub(super) fn place(source: Source, slash: bool, dest: Present) -> std::result::Result<Place, Conflict> {
+pub(super) fn place<D>(source: Source<D>, slash: bool, dest: Present) -> std::result::Result<Place<D>, Conflict> {
     match (source, dest) {
-        (Source::Dir, Present::Nothing | Present::Dir | Present::Link(Beyond::Dir)) => Ok(Place::Root),
-        (Source::Dir, Present::File | Present::Link(Beyond::NotDir)) => Err(Conflict::DirOntoNonDir),
+        (Source::Dir(dir), Present::Nothing | Present::Dir | Present::Link(Beyond::Dir)) => Ok(Place::Root(dir)),
+        (Source::Dir(_), Present::File | Present::Link(Beyond::NotDir)) => Err(Conflict::DirOntoNonDir),
         (Source::Entry, Present::Dir | Present::Link(Beyond::Dir)) => Ok(Place::Inside),
         (Source::Entry, Present::Nothing) if slash => Ok(Place::Inside),
         (Source::Entry, Present::File | Present::Link(Beyond::NotDir)) if slash => Err(Conflict::SlashOnNonDir),
@@ -140,7 +213,7 @@ pub(super) fn time_notes(
     entries(top, items)
         .filter(|(rel, kind)| match kind {
             Kind::File { mtime, .. } => mtime.is_none(),
-            Kind::Dir { mtime } => mtime.is_none() && created.contains(*rel),
+            Kind::Dir { mtime, .. } => mtime.is_none() && created.contains(*rel),
             Kind::Link { .. } => false,
         })
         .map(|(rel, _)| {

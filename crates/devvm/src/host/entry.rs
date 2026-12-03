@@ -39,9 +39,11 @@ pub(crate) fn is_a_link(path: &Path) -> io::Error {
 
 /// The failure `e` of an open of `path` that refuses a link, said as [`is_a_link`] when the name is a link now: systems
 /// answer that open with different errors (`ELOOP`, `EMLINK`, `EFTYPE`, ...), so the look at the name says it. A failure
-/// that says the name is absent ([`is_absent`]), or one with no link at the name, is `e` as it was.
+/// that says the name is absent ([`is_absent`]), or one with no link at the name, is `e` as it was; `NotADirectory`
+/// still gets the look: Linux answers it for an `O_DIRECTORY` open of a link.
 pub(crate) fn refused_as_link(path: &Path, e: io::Error) -> io::Error {
-    if !is_absent(&e) && matches!(symlink_metadata_if_present(path), Ok(Some(meta)) if meta.is_symlink()) {
+    let looked_behind = e.kind() == io::ErrorKind::NotADirectory || !is_absent(&e);
+    if looked_behind && matches!(symlink_metadata_if_present(path), Ok(Some(meta)) if meta.is_symlink()) {
         return is_a_link(path);
     }
     e

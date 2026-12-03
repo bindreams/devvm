@@ -136,8 +136,8 @@ fn a_link_is_looked_at_not_followed(#[fixture(unicode_home)] home: &Path, #[fixt
     assert!(meta.file_type().is_symlink());
 }
 
-/// Whatever error a system gives an open that refuses a link (`ELOOP`, `EMLINK`, `EFTYPE`, or another), a link at the
-/// name is "is a link".
+/// Whatever error a system gives an open that refuses a link (`ELOOP`, `EMLINK`, `EFTYPE`, or another, and Linux's
+/// `ENOTDIR` for one that asks for a directory), a link at the name is "is a link".
 #[skuld::test]
 fn a_failed_open_of_a_link_is_a_link_whatever_the_error(
     #[fixture(unicode_home)] home: &Path,
@@ -146,10 +146,12 @@ fn a_failed_open_of_a_link_is_a_link_whatever_the_error(
     std::fs::write(home.join("target"), b"x").unwrap();
     symlink(&home.join("target"), &home.join("link"));
 
-    for raw in [40, 31, 79, 13] {
-        let error = refused_as_link(&home.join("link"), std::io::Error::from_raw_os_error(raw));
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{raw}: {error}");
-        assert!(error.to_string().ends_with("is a link"), "{raw}: {error}");
+    let errors = [40, 31, 79, 13].map(std::io::Error::from_raw_os_error);
+    for e in errors.into_iter().chain([std::io::ErrorKind::NotADirectory.into()]) {
+        let said = e.to_string();
+        let error = refused_as_link(&home.join("link"), e);
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{said}: {error}");
+        assert!(error.to_string().ends_with("is a link"), "{said}: {error}");
     }
 }
 

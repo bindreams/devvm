@@ -10,7 +10,7 @@ use rustix::io::Errno;
 
 use super::entry;
 use super::unsupported::{FileModes, claim_then_rename};
-use super::{Entry, FileId, MakePrivateError, MakePrivateOutcome, refused_as_link};
+use super::{ChangeDirModeError, Entry, FileId, MakePrivateError, MakePrivateOutcome, refused_as_link};
 
 #[cfg(test)]
 #[path = "unix_tests.rs"]
@@ -88,16 +88,43 @@ impl FileModes for UnixHost {
         Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
     }
 
-    fn is_executable(&self, path: &Path) -> std::io::Result<bool> {
-        Ok(std::fs::metadata(path)?.permissions().mode() & 0o111 != 0)
+    fn unix_mode(&self, metadata: &Metadata) -> Option<u32> {
+        Some(metadata.permissions().mode())
     }
 
-    /// Adds an execute bit for each of owner, group and others that can read the file.
-    fn set_executable(&self, path: &Path) -> std::io::Result<()> {
-        let mut permissions = std::fs::metadata(path)?.permissions();
-        let mode = permissions.mode();
-        permissions.set_mode(mode | ((mode & 0o444) >> 2));
-        std::fs::set_permissions(path, permissions)
+    fn create_new_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<File> {
+        OpenOptions::new().write(true).create_new(true).mode(mode).open(path)
+    }
+
+    fn create_dir_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<()> {
+        DirBuilder::new().mode(mode).create(path)
+    }
+
+    /// The by-name look skips the open, and so the need for the read bit, when nothing would change. Otherwise the mode is
+    /// read again and set on the opened descriptor, so a link put at `path` in between is not followed.
+    fn change_dir_mode(
+        &self,
+        path: &Path,
+        mode: &dyn Fn(u32) -> u32,
+    ) -> std::result::Result<Option<u32>, ChangeDirModeError> {
+        if let Ok(seen) = std::fs::symlink_metadata(path)
+            && seen.is_dir()
+            && mode(seen.mode()) == seen.mode() & 0o7777
+        {
+            return Ok(Some(seen.mode()));
+        }
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| ChangeDirModeError::Open(refused_as_link(path, e)))?;
+        let had = dir.metadata().map_err(ChangeDirModeError::Change)?.permissions().mode();
+        let wanted = mode(had);
+        if wanted != had & 0o7777 {
+            dir.set_permissions(std::fs::Permissions::from_mode(wanted))
+                .map_err(ChangeDirModeError::Change)?;
+        }
+        Ok(Some(had))
     }
 
     fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {

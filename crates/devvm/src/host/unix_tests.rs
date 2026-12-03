@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rustix::io::Errno;
 
 use super::{UnixHost, lacks_a_rename_that_refuses_to_replace, lacks_hard_links, publish_with, set_modified};
-use crate::host::{Entry, Host, MakePrivateError, MakePrivateOutcome};
+use crate::host::{ChangeDirModeError, Entry, Host, MakePrivateError, MakePrivateOutcome};
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::root::refuse_root;
 
@@ -297,6 +297,84 @@ fn a_file_its_owner_cannot_read_is_a_check_error(#[fixture(unicode_home)] home: 
     };
     assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied, "{source}");
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o220);
+}
+
+// Directory modes -----------------------------------------------------------------------------------------------------
+
+fn mode_of(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// The error of the open that `changed` failed in.
+fn open_refusal(changed: Result<Option<u32>, ChangeDirModeError>) -> std::io::Error {
+    match changed {
+        Err(ChangeDirModeError::Open(error)) => error,
+        other => panic!("not a refused open: {other:?}"),
+    }
+}
+
+#[skuld::test]
+fn a_directory_mode_is_changed_from_the_one_it_had_which_is_returned(#[fixture(unicode_home)] home: &Path) {
+    let dir = home.join("d");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let had = UnixHost.change_dir_mode(&dir, &|had| had & 0o7777 | 0o700).unwrap();
+
+    assert_eq!(had.map(|mode| mode & 0o7777), Some(0o500));
+    assert_eq!(mode_of(&dir), 0o700);
+}
+
+/// A symlink at the name is not followed, so a link put where a directory was changes nothing; a file is not a
+/// directory.
+#[skuld::test]
+fn a_directory_mode_is_never_changed_through_a_symlink_nor_on_a_file(#[fixture(unicode_home)] home: &Path) {
+    let target = home.join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let link = home.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let file = home.join("file");
+    std::fs::write(&file, b"x").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let error = open_refusal(UnixHost.change_dir_mode(&link, &|_| 0o700));
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+    assert!(error.to_string().ends_with("is a link"), "{error}");
+    let error = open_refusal(UnixHost.change_dir_mode(&file, &|_| 0o700));
+    assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory, "{error}");
+
+    assert_eq!(mode_of(&target), 0o755);
+    assert_eq!(mode_of(&file), 0o644);
+}
+
+/// The open that changes a directory's mode needs its owner's read bit: one it cannot read is an `Open` refusal.
+#[skuld::test]
+fn a_directory_its_owner_cannot_read_is_refused_and_keeps_its_mode(#[fixture(unicode_home)] home: &Path) {
+    refuse_root("directory modes do not bind root");
+    let dir = home.join("d");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+
+    let error = open_refusal(UnixHost.change_dir_mode(&dir, &|_| 0o700));
+
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert_eq!(mode_of(&dir), 0o300);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// A directory that has the mode it would be given is not opened, so one its owner cannot read is no failure.
+#[skuld::test]
+fn a_directory_whose_mode_needs_no_change_is_not_opened(#[fixture(unicode_home)] home: &Path) {
+    refuse_root("directory modes do not bind root");
+    let dir = home.join("d");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+
+    let had = UnixHost.change_dir_mode(&dir, &|had| had & 0o7777);
+
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(had.unwrap().map(|mode| mode & 0o7777), Some(0o300));
 }
 
 // The runtime directory -----------------------------------------------------------------------------------------------

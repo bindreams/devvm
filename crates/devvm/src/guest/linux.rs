@@ -190,6 +190,10 @@ impl GuestOs for LinuxGuest {
         })
     }
 
+    fn keeps_permission_bits(&self) -> bool {
+        true
+    }
+
     fn copy_scratch_dir(&self) -> &'static str {
         "/tmp"
     }

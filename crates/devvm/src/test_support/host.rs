@@ -1,6 +1,6 @@
 //! Hosts for the tests: one whose accelerator always works, and one that has none.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -11,8 +11,8 @@ use cosca::identity::ProcessId;
 
 use crate::exit::ExitWidth;
 use crate::host::{
-    self, Accel, Entry, FileId, Hold, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome, ProcessWatch,
-    SystemDirs, Unavailable, names,
+    self, Accel, ChangeDirModeError, Entry, FileId, Hold, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome,
+    ProcessWatch, SystemDirs, Unavailable, names,
 };
 use crate::{Arch, Result};
 
@@ -73,12 +73,24 @@ impl Host for TestHost {
         host::current().make_private(path)
     }
 
-    fn is_executable(&self, path: &Path) -> std::io::Result<bool> {
-        host::current().is_executable(path)
+    fn unix_mode(&self, metadata: &std::fs::Metadata) -> Option<u32> {
+        host::current().unix_mode(metadata)
     }
 
-    fn set_executable(&self, path: &Path) -> std::io::Result<()> {
-        host::current().set_executable(path)
+    fn create_new_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<File> {
+        host::current().create_new_with_mode(path, mode)
+    }
+
+    fn create_dir_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<()> {
+        host::current().create_dir_with_mode(path, mode)
+    }
+
+    fn change_dir_mode(
+        &self,
+        path: &Path,
+        mode: &dyn Fn(u32) -> u32,
+    ) -> std::result::Result<Option<u32>, ChangeDirModeError> {
+        host::current().change_dir_mode(path, mode)
     }
 
     fn set_mtime(&self, path: &Path, seconds: u32) -> std::io::Result<()> {
@@ -231,12 +243,24 @@ impl Host for NoAccelHost {
         TestHost.make_private(path)
     }
 
-    fn is_executable(&self, path: &Path) -> std::io::Result<bool> {
-        TestHost.is_executable(path)
+    fn unix_mode(&self, metadata: &std::fs::Metadata) -> Option<u32> {
+        TestHost.unix_mode(metadata)
     }
 
-    fn set_executable(&self, path: &Path) -> std::io::Result<()> {
-        TestHost.set_executable(path)
+    fn create_new_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<File> {
+        TestHost.create_new_with_mode(path, mode)
+    }
+
+    fn create_dir_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<()> {
+        TestHost.create_dir_with_mode(path, mode)
+    }
+
+    fn change_dir_mode(
+        &self,
+        path: &Path,
+        mode: &dyn Fn(u32) -> u32,
+    ) -> std::result::Result<Option<u32>, ChangeDirModeError> {
+        TestHost.change_dir_mode(path, mode)
     }
 
     fn set_mtime(&self, path: &Path, seconds: u32) -> std::io::Result<()> {
@@ -328,9 +352,8 @@ impl Host for NoAccelHost {
     }
 }
 
-/// [`TestHost`] that records the file-permission calls and can be told to fail a private write, to report files as
-/// executable or to apply a Windows host's file-name rules, so code that goes through [`Host`] can be tested on every
-/// OS.
+/// [`TestHost`] that records the file-permission calls and can be told to fail a private write or to apply a Windows
+/// host's file-name rules, so code that goes through [`Host`] can be tested on every OS.
 #[derive(Default)]
 pub struct RecordingHost {
     windows_names: bool,
@@ -342,10 +365,10 @@ pub struct RecordingHost {
     symlinks_made: Mutex<Vec<bool>>,
     private_writes: Mutex<Vec<PathBuf>>,
     fail_private_write_at: Mutex<Option<usize>>,
-    executable: Mutex<HashSet<PathBuf>>,
-    set_executable_calls: Mutex<Vec<PathBuf>>,
-    fail_set_executable: AtomicBool,
     fail_make_private: AtomicBool,
+    /// What the next `change_dir_mode` answers.
+    change_dir_mode_answer: Mutex<Option<std::result::Result<Option<u32>, ChangeDirModeError>>>,
+    fail_set_mtime: AtomicBool,
     /// `create_runtime_dir` removes the directory it has just made, as a user or a cleaner may between two calls.
     remove_runtime_dirs: AtomicBool,
     /// Every `file_id` fails: a test that needs the identity of a held file to come from the hold, not from its name.
@@ -423,14 +446,19 @@ impl RecordingHost {
         *self.fail_sync_dir_of.lock().unwrap() = Some(dir.to_owned());
     }
 
-    /// Makes every `set_executable` fail.
-    pub fn fail_set_executable(&self) {
-        self.fail_set_executable.store(true, Ordering::SeqCst);
-    }
-
     /// Makes every `make_private` fail.
     pub fn fail_make_private(&self) {
         self.fail_make_private.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes the next `change_dir_mode` answer `answer`, without changing anything.
+    pub fn answer_change_dir_mode(&self, answer: std::result::Result<Option<u32>, ChangeDirModeError>) {
+        *self.change_dir_mode_answer.lock().unwrap() = Some(answer);
+    }
+
+    /// Makes every `set_mtime` fail.
+    pub fn fail_set_mtime(&self) {
+        self.fail_set_mtime.store(true, Ordering::SeqCst);
     }
 
     /// Makes `create_runtime_dir` remove the directory right after making it.
@@ -461,11 +489,6 @@ impl RecordingHost {
             .insert(dir.to_owned(), answer.map_err(str::to_owned));
     }
 
-    /// Makes `is_executable` say yes for `path`.
-    pub fn mark_executable(&self, path: &Path) {
-        self.executable.lock().unwrap().insert(path.to_owned());
-    }
-
     /// The paths given to `write_private`, in call order, failed calls included.
     pub fn private_writes(&self) -> Vec<PathBuf> {
         self.private_writes.lock().unwrap().clone()
@@ -474,10 +497,6 @@ impl RecordingHost {
     /// The `sync_dir` and `publish_dir` calls, in call order.
     pub fn directory_calls(&self) -> Vec<DirectoryCall> {
         self.directory_calls.lock().unwrap().clone()
-    }
-
-    pub fn set_executable_calls(&self) -> Vec<PathBuf> {
-        self.set_executable_calls.lock().unwrap().clone()
     }
 }
 
@@ -547,22 +566,33 @@ impl Host for RecordingHost {
         TestHost.make_private(path)
     }
 
-    fn is_executable(&self, path: &Path) -> std::io::Result<bool> {
-        if self.executable.lock().unwrap().contains(path) {
-            return Ok(true);
-        }
-        TestHost.is_executable(path)
+    fn unix_mode(&self, metadata: &std::fs::Metadata) -> Option<u32> {
+        TestHost.unix_mode(metadata)
     }
 
-    fn set_executable(&self, path: &Path) -> std::io::Result<()> {
-        self.set_executable_calls.lock().unwrap().push(path.to_owned());
-        if self.fail_set_executable.load(Ordering::SeqCst) {
-            return Err(std::io::Error::other("the test made this set_executable fail"));
+    fn create_new_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<File> {
+        TestHost.create_new_with_mode(path, mode)
+    }
+
+    fn create_dir_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<()> {
+        TestHost.create_dir_with_mode(path, mode)
+    }
+
+    fn change_dir_mode(
+        &self,
+        path: &Path,
+        mode: &dyn Fn(u32) -> u32,
+    ) -> std::result::Result<Option<u32>, ChangeDirModeError> {
+        if let Some(answer) = self.change_dir_mode_answer.lock().unwrap().take() {
+            return answer;
         }
-        TestHost.set_executable(path)
+        TestHost.change_dir_mode(path, mode)
     }
 
     fn set_mtime(&self, path: &Path, seconds: u32) -> std::io::Result<()> {
+        if self.fail_set_mtime.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("the test made this set_mtime fail"));
+        }
         TestHost.set_mtime(path, seconds)
     }
 
@@ -756,12 +786,24 @@ impl Host for NoGuestReset {
         host::current().make_private(path)
     }
 
-    fn is_executable(&self, path: &Path) -> std::io::Result<bool> {
-        host::current().is_executable(path)
+    fn unix_mode(&self, metadata: &std::fs::Metadata) -> Option<u32> {
+        host::current().unix_mode(metadata)
     }
 
-    fn set_executable(&self, path: &Path) -> std::io::Result<()> {
-        host::current().set_executable(path)
+    fn create_new_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<File> {
+        host::current().create_new_with_mode(path, mode)
+    }
+
+    fn create_dir_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<()> {
+        host::current().create_dir_with_mode(path, mode)
+    }
+
+    fn change_dir_mode(
+        &self,
+        path: &Path,
+        mode: &dyn Fn(u32) -> u32,
+    ) -> std::result::Result<Option<u32>, ChangeDirModeError> {
+        host::current().change_dir_mode(path, mode)
     }
 
     fn set_mtime(&self, path: &Path, seconds: u32) -> std::io::Result<()> {

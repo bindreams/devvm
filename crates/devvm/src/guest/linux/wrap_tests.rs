@@ -5,6 +5,7 @@ use std::process::Stdio;
 use super::{script, wrap};
 use crate::host::Host;
 use crate::test_groups::{Group, symlinks};
+use crate::test_support::file_mode;
 use crate::test_support::host::TestHost;
 use crate::test_support::symlink::symlink;
 use crate::{Command, ErrorKind, RunAs};
@@ -212,7 +213,7 @@ fn run_in_bash(script: &str, path_first: Option<&Path>) -> std::process::Output 
 fn write_script(dir: &Path, name: &str, body: &str) {
     let path = dir.join(name);
     std::fs::write(&path, format!("#!/bin/bash\n{body}\n")).unwrap();
-    TestHost.set_executable(&path).unwrap();
+    file_mode::set_mode(&path, 0o755);
 }
 
 #[skuld::test]

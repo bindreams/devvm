@@ -11,21 +11,23 @@ use russh_sftp::client::{Config, RawSftpSession, SftpSession};
 use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, Packet, StatusCode};
 use tokio::io::AsyncWriteExt;
 
-use super::plan::{Beyond, Item, Kind, Present, base_name, check_listing, join, parent_of};
+use super::copy::{ChangeDirModeOutcome, MakeDirOutcome, not_writable};
+use super::plan::{Beyond, Item, Kind, Mode, ModeChange, Present, base_name, check_listing, join, parent_of};
 use super::typed::Typed;
-use super::{Failed, Moved, NO_REQUEST_LIMIT_SECS, POSIX_RENAME, local_error, partial_name, pump};
+use super::{Failed, LSETSTAT, Moved, NO_REQUEST_LIMIT_SECS, POSIX_RENAME, local_error, partial_name, pump};
 use crate::access::session::watched::Watched;
 use crate::access::session::{Inner, Transport, Watch, not_started};
 use crate::guest::GuestOs;
 use crate::{Error, ErrorKind, Result};
 
-/// What asking the guest for one directory came to.
-enum Mkdir {
-    Made,
-    /// A directory was there already.
-    Existed,
-    /// The guest said no, and nothing is there.
-    Refused(Error),
+/// How a guest source is read.
+#[derive(Clone, Copy)]
+pub(super) struct Reading {
+    /// Whether each symlink is asked what it leads to; without it that is not looked at, and every link is a file link.
+    pub link_kinds: bool,
+    /// Whether the guest keeps permission bits ([`crate::guest::GuestOs::keeps_permission_bits`]). Where it keeps none,
+    /// what it shows says only whether a file is executable.
+    pub permission_bits: bool,
 }
 
 /// What the guest side of a transfer holds. Cheap to clone; every remote step gets one.
@@ -33,9 +35,11 @@ enum Mkdir {
 pub(super) struct Remote {
     pub(super) inner: Arc<Inner>,
     pub(super) session: Arc<SftpSession>,
-    /// A second SFTP channel, used only for the `posix-rename@openssh.com` extension, which the high-level session
-    /// does not send.
+    /// A second SFTP channel, for what the high-level session does not send: the `posix-rename@openssh.com` and
+    /// `lsetstat@openssh.com` extensions and a `mkdir` with attributes.
     raw: Arc<RawSftpSession>,
+    /// Whether the server offers `lsetstat@openssh.com`.
+    lsetstat: bool,
     /// Where the streams of the two SFTP channels record their end. The SFTP library answers no request that is
     /// registered after it handled the end of its stream, so a step waits on this as well as on its reply.
     pub(super) channel_end: Arc<Transport>,
@@ -80,11 +84,12 @@ impl Remote {
             .await
             .map_err(|e| Remote::start_error(&inner, e))?;
         let raw = RawSftpSession::new_with_config(stream(inner.clone()).await?, config);
-        raw.init().await.map_err(|e| Remote::start_error(&inner, e))?;
+        let version = raw.init().await.map_err(|e| Remote::start_error(&inner, e))?;
         Ok(Remote {
             inner,
             session: Arc::new(session),
             raw: Arc::new(raw),
+            lsetstat: version.extensions.contains_key(LSETSTAT),
             channel_end,
             guest: None,
             typed: Arc::new(Typed::none()),
@@ -122,6 +127,22 @@ impl Remote {
 
     fn error(&self, awaiting: &str, e: SftpError) -> Error {
         sftp_error(&self.inner, awaiting, e)
+    }
+
+    /// `e`, the guest's answer to a request that makes `path`, as an error of `awaiting`. A refusal says that the
+    /// directory that holds `path` is not writable to the user, with the server's words, or the name of its status
+    /// where it sent none.
+    pub(super) fn create_error(&self, path: &str, awaiting: &str, e: SftpError) -> Error {
+        match e {
+            SftpError::Status(status) if status.status_code == StatusCode::PermissionDenied => {
+                let said = match status.error_message.as_str() {
+                    "" => status.status_code.to_string(),
+                    said => said.to_owned(),
+                };
+                not_writable("guest", &self.shown(&parent_of(path)), &said).with_source(SftpError::Status(status))
+            }
+            other => self.error(awaiting, other),
+        }
     }
 
     /// An `io::Error` out of a guest file read, write or close.
@@ -300,15 +321,20 @@ impl Remote {
     }
 
     /// The tree entry at `path`, given its attributes (not followed through a symlink).
-    /// `link_kinds` asks what a symlink leads to; without it that is not looked at, and every link is a file link.
-    pub(super) async fn kind_of(&self, path: &str, attrs: &FileAttributes, link_kinds: bool) -> Result<Kind> {
+    pub(super) async fn kind_of(&self, path: &str, attrs: &FileAttributes, reading: Reading) -> Result<Kind> {
         // OpenSSH sends a time before 1970 as the 32-bit two's complement of its seconds, which reads as a date after
         // 2038. The two cannot be told apart, so a time past 2038 is not trusted.
         let mtime = attrs.mtime.filter(|seconds| i32::try_from(*seconds).is_ok());
+        let mode = attrs.permissions.filter(|_| reading.permission_bits).map(Mode::of);
         match attrs.file_type() {
-            FileType::Dir => Ok(Kind::Dir { mtime }),
+            FileType::Dir => Ok(Kind::Dir {
+                mode: mode.unwrap_or(Mode::FIXED_DIR),
+                mtime,
+            }),
             FileType::File => Ok(Kind::File {
-                executable: attrs.permissions.is_some_and(|mode| mode & 0o111 != 0),
+                mode: mode.unwrap_or_else(|| {
+                    Mode::fixed_file(attrs.permissions.is_some_and(|shown| Mode::of(shown).is_executable()))
+                }),
                 mtime,
                 size: attrs.len(),
             }),
@@ -329,7 +355,7 @@ impl Remote {
                         ),
                     ));
                 }
-                let to_dir = link_kinds && self.source_leads_to_dir(path).await?;
+                let to_dir = reading.link_kinds && self.source_leads_to_dir(path).await?;
                 Ok(Kind::Link { target, to_dir })
             }
             FileType::Other => Err(Error::new(
@@ -344,20 +370,20 @@ impl Remote {
 
     /// The source `path`: a symlink is a link unless `follow` (the user wrote a trailing `/`). `None` when it does not
     /// exist.
-    pub(super) async fn inspect(self, path: String, follow: bool, link_kinds: bool) -> Result<Option<Kind>> {
+    pub(super) async fn inspect(self, path: String, follow: bool, reading: Reading) -> Result<Option<Kind>> {
         let attrs = if follow {
             self.stat(&path).await?
         } else {
             self.lstat(&path).await?
         };
         match attrs {
-            Some(attrs) => self.kind_of(&path, &attrs, link_kinds).await.map(Some),
+            Some(attrs) => self.kind_of(&path, &attrs, reading).await.map(Some),
             None => Ok(None),
         }
     }
 
     /// The guest tree below `dir`, parents before children, symlinks as links.
-    pub(super) async fn walk(self, dir: String, link_kinds: bool) -> Result<Vec<Item>> {
+    pub(super) async fn walk(self, dir: String, reading: Reading) -> Result<Vec<Item>> {
         let mut items = Vec::new();
         let mut pending = vec![(dir, Vec::<String>::new())];
         while let Some((path, rel)) = pending.pop() {
@@ -388,7 +414,7 @@ impl Remote {
                         )
                     })?
                 };
-                let kind = self.kind_of(&child, &attrs, link_kinds).await?;
+                let kind = self.kind_of(&child, &attrs, reading).await?;
                 let mut child_rel = rel.clone();
                 child_rel.push(name);
                 if kind.is_dir() {
@@ -406,14 +432,19 @@ impl Remote {
 // Writing =============================================================================================================
 
 impl Remote {
-    /// Makes the one directory `path`, whose parent must exist, by asking for it: a server says only "failure" for a
-    /// directory that is there, so a failed request is followed by a look.
-    async fn mkdir(&self, path: &str) -> Result<Mkdir> {
-        let Err(refused) = self.session.create_dir(path).await else {
-            return Ok(Mkdir::Made);
+    /// Makes the one directory `path`, whose parent must exist, with `mode` if given (less the server's umask). It asks
+    /// first and looks only after a failure: a server says just "failure" for a directory that is there.
+    pub(super) async fn mkdir(self, path: String, mode: Option<u32>) -> Result<MakeDirOutcome> {
+        let path = path.as_str();
+        let attrs = FileAttributes {
+            permissions: mode,
+            ..FileAttributes::empty()
+        };
+        let Err(refused) = self.raw.mkdir(path, attrs).await else {
+            return Ok(MakeDirOutcome::Made);
         };
         match self.stat(path).await? {
-            Some(attrs) if attrs.file_type().is_dir() => Ok(Mkdir::Existed),
+            Some(attrs) if attrs.file_type().is_dir() => Ok(MakeDirOutcome::Existed),
             Some(_) => Err(Error::new(
                 ErrorKind::Io,
                 format!(
@@ -421,49 +452,64 @@ impl Remote {
                     path = self.shown(path)
                 ),
             )),
-            None => Ok(Mkdir::Refused(self.error(
+            None => Ok(MakeDirOutcome::Refused(self.create_error(
+                path,
                 &format!("cannot create the guest directory {path}", path = self.shown(path)),
                 refused,
             ))),
         }
     }
 
-    /// Makes the directory `path`, and its missing parents first. Returns whether it made `path`. Nothing is looked at
-    /// before a directory is asked for, so one made by someone else in between is found, not fought.
-    pub(super) async fn create_dir(self, path: String) -> Result<bool> {
-        // The directories the guest refused, `path` first, and what it said about `path`.
-        let mut missing: Vec<String> = Vec::new();
-        let mut first_refusal = None;
-        let mut here = path;
-        let made_here = loop {
-            match self.mkdir(&here).await? {
-                Mkdir::Made => break true,
-                Mkdir::Existed => break false,
-                Mkdir::Refused(error) => {
-                    let parent = parent_of(&here);
-                    if parent == here {
-                        // A root or `.` that is missing: there is no parent left to try.
-                        return Err(first_refusal.unwrap_or(error));
-                    }
-                    first_refusal.get_or_insert(error);
-                    missing.push(here);
-                    here = parent;
-                }
-            }
+    /// Changes the mode of the directory `path` as `change` says, from the one the guest shows it with. The change is
+    /// asked with `lsetstat@openssh.com`, which follows no symlink: plain `setstat` would change what a link put at
+    /// `path` since the look leads to. The look and the change are two requests by path (OpenSSH changes no mode
+    /// through a directory handle), so an entry put at `path` between them gets the mode. A guest that offers no such
+    /// request keeps the mode.
+    pub(super) async fn change_dir_mode(self, path: String, change: ModeChange) -> Result<ChangeDirModeOutcome> {
+        let shown = format!("the guest directory {path}", path = self.shown(&path));
+        let awaiting = format!("cannot set the mode of {shown}");
+        let Some(attrs) = self.lstat(&path).await? else {
+            return Err(Error::new(ErrorKind::NotFound, format!("{awaiting}: it is gone")));
         };
-        if missing.is_empty() {
-            return Ok(made_here);
+        // SFTP carries the file type in the permissions, so without them neither type nor mode is known.
+        let Some(had) = attrs.permissions else {
+            return Ok(ChangeDirModeOutcome::NotShown);
+        };
+        if attrs.file_type() != FileType::Dir {
+            return Err(Error::new(ErrorKind::Io, format!("{awaiting}: it is not a directory")));
         }
-        // The last one made is `path`.
-        let mut leaf_made = false;
-        for dir in missing.iter().rev() {
-            leaf_made = match self.mkdir(dir).await? {
-                Mkdir::Made => true,
-                Mkdir::Existed => false,
-                Mkdir::Refused(error) => return Err(error),
-            };
+        let wanted = change.apply(had);
+        if wanted == had & 0o7777 {
+            return Ok(ChangeDirModeOutcome::Done { had });
         }
-        Ok(leaf_made)
+        if !self.lsetstat {
+            let cause = Error::new(
+                ErrorKind::Io,
+                format!("{awaiting}: the guest's SFTP server offers no {LSETSTAT}"),
+            );
+            return Ok(ChangeDirModeOutcome::Kept(cause));
+        }
+        self.lsetstat(&path, wanted)
+            .await
+            .map_err(|e| self.error(&awaiting, e))?;
+        Ok(ChangeDirModeOutcome::Done { had })
+    }
+
+    /// Sets the mode of `path` itself to `mode`, a symlink not followed.
+    pub(super) async fn lsetstat(&self, path: &str, mode: u32) -> std::result::Result<(), SftpError> {
+        let attrs = FileAttributes {
+            permissions: Some(mode),
+            ..FileAttributes::empty()
+        };
+        let mut data = Vec::new();
+        data.extend_from_slice(&(path.len() as u32).to_be_bytes());
+        data.extend_from_slice(path.as_bytes());
+        data.extend_from_slice(&russh_sftp::ser::to_bytes(&attrs)?);
+        match self.raw.extended(LSETSTAT, data).await? {
+            Packet::Status(status) if status.status_code == StatusCode::Ok => Ok(()),
+            Packet::Status(status) => Err(SftpError::Status(status)),
+            _ => Err(SftpError::UnexpectedPacket),
+        }
     }
 
     /// Removes the symlink `path`.
@@ -521,30 +567,25 @@ impl Remote {
         }
     }
 
-    /// Streams `local` to the guest file `target`.
+    /// Streams `local` to the guest file `target`, created with the permission bits `mode` (the server's umask
+    /// applies to them).
     pub(super) async fn put_file(
         self,
         local: PathBuf,
         target: String,
-        executable: bool,
+        mode: u32,
         mtime: Option<u32>,
         moved: Moved,
     ) -> Result<()> {
-        self.replace_with(&target, |temp| self.upload_to(&local, temp, executable, mtime, &moved))
+        self.replace_with(&target, |temp| self.upload_to(&local, temp, mode, mtime, &moved))
             .await
     }
 
-    async fn upload_to(
-        &self,
-        local: &Path,
-        temp: String,
-        executable: bool,
-        mtime: Option<u32>,
-        moved: &Moved,
-    ) -> Result<()> {
+    async fn upload_to(&self, local: &Path, temp: String, mode: u32, mtime: Option<u32>, moved: &Moved) -> Result<()> {
         let awaiting = format!("cannot write the guest file {temp}", temp = self.shown(&temp));
+        // No later setstat: that would bypass the server's umask.
         let attributes = FileAttributes {
-            permissions: Some(if executable { 0o755 } else { 0o644 }),
+            permissions: Some(mode),
             ..FileAttributes::default()
         };
         let mut file = self
@@ -555,7 +596,7 @@ impl Remote {
                 attributes,
             )
             .await
-            .map_err(|e| self.error(&awaiting, e))?;
+            .map_err(|e| self.create_error(&temp, &awaiting, e))?;
         let source = tokio::fs::File::open(local)
             .await
             .map_err(|e| local_error("cannot read", local.display(), e))?;
@@ -671,20 +712,21 @@ impl Remote {
 // Reading =============================================================================================================
 
 impl Remote {
-    /// Streams the guest file `remote` into the new host file `temp`.
-    pub(super) async fn download(self, remote: String, temp: PathBuf, moved: Moved) -> Result<()> {
+    /// Streams the guest file `remote` into `local`, the new host file `temp`.
+    pub(super) async fn download(
+        self,
+        remote: String,
+        local: std::fs::File,
+        temp: PathBuf,
+        moved: Moved,
+    ) -> Result<()> {
         let awaiting = format!("cannot read the guest file {remote}", remote = self.shown(&remote));
         let file = self
             .session
             .open(remote.as_str())
             .await
             .map_err(|e| self.error(&awaiting, e))?;
-        let mut local = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .await
-            .map_err(|e| local_error("cannot create", temp.display(), e))?;
+        let mut local = tokio::fs::File::from_std(local);
         pump(file, &mut local, &moved).await.map_err(|failed| match failed {
             Failed::Read(e) => self.guest_io(&awaiting, e),
             Failed::Write(e) => local_error("cannot write", temp.display(), e),

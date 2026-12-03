@@ -14,10 +14,16 @@
 //! - A message names the source and the destination as the user typed them (`~`, a trailing `/`, `..` and a doubled
 //!   `/` included), and a path below one as the typed text and the rest; the normalised forms are only operated on
 //!   ([`typed::Typed`]).
-//! - Contents, the execute bit and the modification time of files are kept (through [`Host`] where the host decides).
+//! - Contents and the modification time of files are kept (through [`Host`] where the host decides).
+//! - A created file or directory gets a Unix source's rwx bits less the destination's umask; a Windows side has fixed
+//!   bits or inherited ACLs ([`plan::Mode`]). A directory that was there keeps its mode; one the copy makes is
+//!   owner-writable until filled, and a missing parent keeps the owner's write and search bits, as `mkdir -p` gives
+//!   them ([`copy`]). A guest without `lsetstat@openssh.com` keeps the owner bits a directory was filled with, and
+//!   fails the copy where the umask took the owner's write or search bit.
 //! - Every file and link is written to `.devvm-partial-<random>` beside its target and renamed over it (on the guest
 //!   side with `posix-rename@openssh.com`), so a failure leaves no partial file at the final path, a read-only target
-//!   is replaced, and a symlink at the destination is replaced, never written through.
+//!   is replaced, and a symlink at the name of a copied file is replaced, never written through ([`copy`] has the
+//!   contract on entries that change during the copy).
 //! - Directories the copy creates keep their modification time too, set after their contents are written; one that was
 //!   already there keeps its own, since setting a time needs ownership. A time SFTP cannot carry for a file or a
 //!   directory the copy creates (before 1970, after 2106, or none shown; from a guest, after 2038 as well) is named in
@@ -61,6 +67,7 @@ use crate::{Error, ErrorKind, Result};
 pub(crate) mod sftp_tests;
 
 const POSIX_RENAME: &str = "posix-rename@openssh.com";
+const LSETSTAT: &str = "lsetstat@openssh.com";
 /// How much of a file is read or written in one go; the SFTP library splits it into packets and keeps several in
 /// flight.
 const CHUNK: usize = 256 * 1024;
@@ -130,7 +137,8 @@ fn guest_typed(guest: &dyn GuestOs, operated: &str, typed: &str) -> Typed {
 }
 
 impl Sftp {
-    /// Opens the SFTP subsystem twice on `inner`'s connection (the second channel carries only the rename extension).
+    /// Opens the SFTP subsystem twice on `inner`'s connection; the second channel carries what the high-level session
+    /// does not send ([`Remote`]'s `raw`).
     pub(super) fn open(inner: Arc<Inner>) -> Result<Sftp> {
         let remote = runtime::run("opening the SFTP subsystem", async move {
             inner

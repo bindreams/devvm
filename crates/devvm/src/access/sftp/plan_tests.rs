@@ -1,6 +1,6 @@
 use super::{
-    Beyond, Conflict, Item, Kind, Place, Present, Rules, Source, base_name, check_destination, check_listing,
-    check_names, normalize_user, parent_of, place, time_notes,
+    Beyond, Conflict, Item, Kind, Mode, ModeChange, Place, Present, Rules, Source, after_filling, base_name,
+    check_destination, check_listing, check_names, normalize_user, parent_of, place, time_notes, while_filling,
 };
 use std::collections::HashSet;
 
@@ -15,20 +15,21 @@ fn where_a_source_lands_depends_only_on_the_source_the_slash_and_the_destination
     use Place::{At, Inside, Root};
     use Present::{Dir, File, Link, Nothing};
     // (source, slash, destination, result)
-    let table: &[(Source, bool, Present, Result<Place, Conflict>)] = &[
+    type Row = (Source<()>, bool, Present, Result<Place<()>, Conflict>);
+    let table: &[Row] = &[
         // A directory becomes the destination, whatever is there, and never nests.
-        (Source::Dir, false, Nothing, Ok(Root)),
-        (Source::Dir, true, Nothing, Ok(Root)),
-        (Source::Dir, false, Dir, Ok(Root)),
-        (Source::Dir, true, Dir, Ok(Root)),
-        (Source::Dir, false, File, Err(Conflict::DirOntoNonDir)),
-        (Source::Dir, true, File, Err(Conflict::DirOntoNonDir)),
+        (Source::Dir(()), false, Nothing, Ok(Root(()))),
+        (Source::Dir(()), true, Nothing, Ok(Root(()))),
+        (Source::Dir(()), false, Dir, Ok(Root(()))),
+        (Source::Dir(()), true, Dir, Ok(Root(()))),
+        (Source::Dir(()), false, File, Err(Conflict::DirOntoNonDir)),
+        (Source::Dir(()), true, File, Err(Conflict::DirOntoNonDir)),
         // A destination that is a link counts as what it leads to: a directory is followed, with or without a slash,
         // and anything else is a file.
-        (Source::Dir, false, Link(ToDir), Ok(Root)),
-        (Source::Dir, true, Link(ToDir), Ok(Root)),
-        (Source::Dir, false, Link(NotDir), Err(Conflict::DirOntoNonDir)),
-        (Source::Dir, true, Link(NotDir), Err(Conflict::DirOntoNonDir)),
+        (Source::Dir(()), false, Link(ToDir), Ok(Root(()))),
+        (Source::Dir(()), true, Link(ToDir), Ok(Root(()))),
+        (Source::Dir(()), false, Link(NotDir), Err(Conflict::DirOntoNonDir)),
+        (Source::Dir(()), true, Link(NotDir), Err(Conflict::DirOntoNonDir)),
         // An entry goes inside a directory, and is the destination otherwise.
         (Source::Entry, false, Dir, Ok(Inside)),
         (Source::Entry, true, Dir, Ok(Inside)),
@@ -51,7 +52,10 @@ fn items(paths: &[&str]) -> Vec<Item> {
         .iter()
         .map(|path| Item {
             rel: path.split('/').map(str::to_owned).collect(),
-            kind: Kind::Dir { mtime: None },
+            kind: Kind::Dir {
+                mode: Mode::FIXED_DIR,
+                mtime: None,
+            },
         })
         .collect()
 }
@@ -179,7 +183,7 @@ fn a_clash_is_looked_for_only_below_what_the_copy_does_not_create() {
     let file = |path: &str| Item {
         rel: path.split('/').map(str::to_owned).collect(),
         kind: Kind::File {
-            executable: false,
+            mode: Mode::fixed_file(false),
             mtime: None,
             size: 0,
         },
@@ -349,16 +353,22 @@ fn a_time_that_is_not_kept_is_named_only_for_what_the_copy_sets() {
     let file = |path: &str, mtime| Item {
         rel: path.split('/').map(str::to_owned).collect(),
         kind: Kind::File {
-            executable: false,
+            mode: Mode::fixed_file(false),
             mtime,
             size: 0,
         },
     };
     let dir = |path: &str, mtime| Item {
         rel: path.split('/').map(str::to_owned).collect(),
-        kind: Kind::Dir { mtime },
+        kind: Kind::Dir {
+            mode: Mode::FIXED_DIR,
+            mtime,
+        },
     };
-    let top = Kind::Dir { mtime: None };
+    let top = Kind::Dir {
+        mode: Mode::FIXED_DIR,
+        mtime: None,
+    };
     let tree = [
         dir("made", None),
         dir("kept", None),
@@ -389,4 +399,73 @@ fn a_time_that_is_not_kept_is_named_only_for_what_the_copy_sets() {
     // The root is the empty path.
     let said = notes(&[&[]]);
     assert!(said.contains("of /src/ is not kept"), "{said}");
+}
+
+#[skuld::test]
+fn a_mode_carries_the_rwx_bits_and_nothing_else() {
+    // (Unix mode as a side shows it, the bits carried)
+    for (shown, carried) in [
+        (0o100600, 0o600),
+        (0o040700, 0o700),
+        (0o104755, 0o755),
+        (0o042775, 0o775),
+        (0o041777, 0o777),
+    ] {
+        assert_eq!(Mode::of(shown).bits(), carried, "{shown:o}");
+    }
+}
+
+/// A directory the copy made is filled with its owner's bits added where it lacks write or search, and ends with what the
+/// umask left of its source's bits.
+#[skuld::test]
+fn a_made_directory_ends_with_its_source_bits_less_the_umask() {
+    // (the source's bits; the mode the directory was made with; the mode while it is filled; the mode after, when it
+    // differs)
+    for (source, had, filling, after) in [
+        // Made with the source's bits and the owner's added, less the umask.
+        (0o755, 0o755, 0o755, None),
+        (0o700, 0o700, 0o700, None),
+        (0o555, 0o755, 0o755, Some(0o555)),
+        (0o555, 0o700, 0o700, Some(0o500)),
+        (0o500, 0o700, 0o700, Some(0o500)),
+        (0o000, 0o700, 0o700, Some(0o000)),
+        (0o355, 0o711, 0o711, Some(0o311)),
+        // A umask that takes the owner's write or search bit: the owner's bits are added while it is filled.
+        (0o755, 0o555, 0o755, Some(0o555)),
+        (0o700, 0o500, 0o700, Some(0o500)),
+        (0o755, 0o455, 0o755, Some(0o455)),
+        (0o755, 0o155, 0o755, Some(0o155)),
+        // Filling needs no read bit: a umask that takes only that leaves the directory as it was made.
+        (0o755, 0o355, 0o355, None),
+        (0o700, 0o300, 0o300, None),
+        (0o500, 0o300, 0o300, Some(0o100)),
+        // A setgid bit the directory got from its parent stays.
+        (0o755, 0o2755, 0o2755, None),
+        (0o500, 0o2700, 0o2700, Some(0o2500)),
+        // The file type is not a mode bit.
+        (0o755, 0o040755, 0o755, None),
+    ] {
+        assert_eq!(while_filling(had), filling, "{source:o} had {had:o}");
+        assert_eq!(after_filling(Mode::of(source), had), after, "{source:o} had {had:o}");
+    }
+}
+
+/// A missing parent keeps the mode it was made with, with the owner's write and search bits where the umask took them,
+/// as `mkdir -p` gives them: not the owner's read bit.
+#[skuld::test]
+fn a_made_parent_gets_the_owner_write_and_search_bits_the_umask_took() {
+    // (the mode the parent was made with; the mode it keeps)
+    for (had, kept) in [
+        (0o755, 0o755),
+        (0o700, 0o700),
+        (0o555, 0o755),
+        (0o455, 0o755),
+        (0o155, 0o355),
+        (0o055, 0o355),
+        (0o355, 0o355),
+        (0o2555, 0o2755),
+        (0o040555, 0o755),
+    ] {
+        assert_eq!(ModeChange::ForParent.apply(had), kept, "had {had:o}");
+    }
 }

@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 
 use super::super::typed::Typed;
 use super::{HostSide, finish_file, joined, lexically_normal, replace, without_trailing_separator};
-use crate::access::sftp::copy::CopySide;
+use crate::access::sftp::copy::{CopySide, create_dir};
+use crate::access::sftp::plan::ModeChange;
+use crate::host::ChangeDirModeError;
 use crate::test_groups::{Group, symlinks};
 use crate::test_support::fixtures::{non_unicode_name, unicode_home};
 use crate::test_support::host::{RecordingHost, TestHost};
@@ -218,11 +220,11 @@ fn dotdot_stops_at_the_root() {
 fn create_dir_says_whether_it_made_the_directory(#[fixture(unicode_home)] home: &Path) {
     let side = HostSide::new(&TestHost, Typed::none());
     let deep = home.join("a").join("b").join("c");
-    assert!(side.create_dir(&deep).unwrap(), "made, with its parents");
+    assert!(create_dir(&side, &deep, None).unwrap(), "made, with its parents");
     assert!(deep.is_dir());
-    assert!(!side.create_dir(&deep).unwrap(), "it was already there");
+    assert!(!create_dir(&side, &deep, None).unwrap(), "it was already there");
     assert!(
-        !side.create_dir(&deep.parent().unwrap().to_path_buf()).unwrap(),
+        !create_dir(&side, &deep.parent().unwrap().to_path_buf(), None).unwrap(),
         "so was its parent"
     );
 }
@@ -233,7 +235,7 @@ fn create_dir_on_an_existing_root_finds_it_there(#[fixture(unicode_home)] home: 
     let side = HostSide::new(&TestHost, Typed::none());
     let root = home.ancestors().last().unwrap().to_path_buf();
     assert!(root.parent().is_none(), "{} is a root", root.display());
-    assert!(!side.create_dir(&root).unwrap(), "{}", root.display());
+    assert!(!create_dir(&side, &root, None).unwrap(), "{}", root.display());
 }
 
 #[skuld::test]
@@ -247,7 +249,7 @@ fn create_dir_does_not_follow_a_link_that_is_in_the_way(
     let link = home.join("link");
     symlink(&real, &link);
     assert!(
-        !side.create_dir(&link).unwrap(),
+        !create_dir(&side, &link, None).unwrap(),
         "something is there, so the copy made nothing"
     );
     assert!(
@@ -261,23 +263,8 @@ fn create_dir_refuses_a_file_in_the_way(#[fixture(unicode_home)] home: &Path) {
     let side = HostSide::new(&TestHost, Typed::none());
     let file = home.join("file");
     std::fs::write(&file, "x").unwrap();
-    assert!(side.create_dir(&file).is_err());
-    assert!(side.create_dir(&file.join("below")).is_err());
-}
-
-#[skuld::test]
-fn the_execute_bit_is_set_on_the_temporary_before_it_is_moved_into_place(#[fixture(unicode_home)] home: &Path) {
-    let host = RecordingHost::new();
-    let (temp, target) = (home.join("partial"), home.join("tool"));
-    std::fs::write(&temp, "new").unwrap();
-    std::fs::write(&target, "old").unwrap();
-    finish_file(&temp, &target, true, None, &HostSide::new(&host, Typed::none())).unwrap();
-    assert_eq!(
-        host.set_executable_calls(),
-        [temp],
-        "never on the file that already replaced the old one"
-    );
-    assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+    assert!(create_dir(&side, &file, None).is_err());
+    assert!(create_dir(&side, &file.join("below"), None).is_err());
 }
 
 /// A umask without the owner write bit, or an ACL that lets the user create but not write, leaves the downloaded file
@@ -292,7 +279,6 @@ fn the_time_is_set_on_a_temporary_that_cannot_be_opened_for_write(#[fixture(unic
     finish_file(
         &temp,
         &target,
-        false,
         Some(1_000_000_000),
         &HostSide::new(&TestHost, Typed::none()),
     )
@@ -306,14 +292,20 @@ fn the_time_is_set_on_a_temporary_that_cannot_be_opened_for_write(#[fixture(unic
 }
 
 #[skuld::test]
-fn a_file_that_cannot_be_made_executable_never_replaces_the_target(#[fixture(unicode_home)] home: &Path) {
+fn a_file_whose_time_cannot_be_set_never_replaces_the_target(#[fixture(unicode_home)] home: &Path) {
     let host = RecordingHost::new();
-    host.fail_set_executable();
+    host.fail_set_mtime();
     let (temp, target) = (home.join("partial"), home.join("tool"));
     std::fs::write(&temp, "new").unwrap();
     std::fs::write(&target, "old").unwrap();
-    let error = finish_file(&temp, &target, true, None, &HostSide::new(&host, Typed::none())).unwrap_err();
-    assert!(error.message().contains("cannot make executable"), "{error}");
+    let error = finish_file(
+        &temp,
+        &target,
+        Some(1_000_000_000),
+        &HostSide::new(&host, Typed::none()),
+    )
+    .unwrap_err();
+    assert!(error.message().contains("cannot set the time of"), "{error}");
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
     assert!(!temp.exists(), "the temporary file is removed");
 }
@@ -368,4 +360,53 @@ fn a_source_name_that_is_not_unicode_is_said_to_be_so_and_a_path_without_a_name_
 
     let error = side.file_name(&PathBuf::from("..")).unwrap_err();
     assert!(error.message().contains("no usable file name"), "{error}");
+}
+
+/// A refusal to make something below a path that cannot be looked at (here a link loop) keeps its own error: which
+/// directory is not writable is not known.
+#[skuld::test]
+fn a_refusal_below_a_path_that_cannot_be_looked_at_keeps_its_own_error(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let side = HostSide::new(&TestHost, Typed::none());
+    let looped = home.join("loop");
+    symlink(&looped, &looped);
+    let path = looped.join("x");
+    let refusal = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let error = side.create_error("cannot create", &path, refusal);
+    let said = format!("cannot create {}: ", path.display());
+    assert!(error.message().starts_with(&said), "{error}");
+    assert!(!error.message().contains("not writable"), "{error}");
+}
+
+/// Only a directory the host cannot open is one its owner cannot read; a mode it cannot set (`EPERM` on a file system
+/// that keeps none) is said with the host's own error.
+#[skuld::test]
+fn a_directory_mode_the_host_cannot_set_is_said_with_its_error(#[fixture(unicode_home)] home: &Path) {
+    let dir = home.join("d");
+    std::fs::create_dir(&dir).unwrap();
+    let refusal = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the test refused it");
+    for (failure, said) in [
+        (
+            ChangeDirModeError::Open(refusal()),
+            format!(
+                "cannot set the mode of the directory {}: its owner cannot read it: the test refused it",
+                dir.display()
+            ),
+        ),
+        (
+            ChangeDirModeError::Change(refusal()),
+            format!(
+                "cannot set the mode of the directory {}: the test refused it",
+                dir.display()
+            ),
+        ),
+    ] {
+        let host = RecordingHost::new();
+        host.answer_change_dir_mode(Err(failure));
+        let side = HostSide::new(&host, Typed::none());
+        let error = side.change_dir_mode(&dir, ModeChange::To(0o500)).unwrap_err();
+        assert_eq!(error.message(), said);
+    }
 }
