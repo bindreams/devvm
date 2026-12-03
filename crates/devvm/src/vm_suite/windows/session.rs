@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Stdio;
 
 use super::bounds::{BOOT_BOUND, STATE_BOUND};
-use super::machine::Terminal;
+use super::machine::{NUMBERED_PROMPT, Terminal, numbered_prompt};
 use super::{
     FACTS, HIGH, MEDIUM, PACE, SharedWindowsGuest, WindowsBase, facts, printed_as, pwsh, ran, user_facts,
     windows_options,
@@ -232,18 +232,18 @@ fn elevate_facts_text() -> String {
 /// run as administrator:"), which nothing else in these sessions prints.
 const QUESTION: &str = "administrator:";
 
-/// What `ssh -tt` to `name` printed when [`elevate_facts_line`] was typed in it, up to the end of that command, or up to
-/// the question that nobody answers. The command's status is printed as `status=<n>-ended`, and the prompt after it as
-/// `prompted`; the echo of the typed line holds neither.
+/// What `ssh -tt` to `name` printed when [`elevate_facts_line`] was typed in it, up to the prompt after that command, or
+/// up to the question that nobody answers. The command's status is printed as `status=<n>-ended`, which the echo of the
+/// typed line does not hold.
 fn elevate_facts_in_terminal(config: &Path, name: &str) -> String {
     let mut terminal = Terminal::open(config, name);
     let line = format!(
-        "function prompt {{ 'promp' + 'ted> ' }}; {}; 'sta' + \"tus=$LASTEXITCODE-\" + 'ended'\r",
+        "{NUMBERED_PROMPT}; {}; 'sta' + \"tus=$LASTEXITCODE-\" + 'ended'\r",
         elevate_facts_line()
     );
     terminal.send(line.as_bytes());
     let seen = terminal
-        .await_output(&["prompted", QUESTION], "ssh-broker elevate was typed")
+        .await_output(&[&numbered_prompt(1), QUESTION], "ssh-broker elevate was typed")
         .to_owned();
     if !seen.contains(QUESTION) {
         terminal.end();
@@ -291,9 +291,10 @@ impl Answer {
 
 /// Collects failed checks and prints every answer, so that one run of the test shows all of them.
 ///
-/// These end the test early: a command that devvm or `ssh` cannot start, a terminal session that ends, or
-/// does not finish the typed command in time, and an instance that fails to build, start, stop or restart. Any other
-/// command that gives no answer in time ends the whole test process.
+/// These end the test early: a command that devvm or `ssh` cannot start, a terminal session that ends
+/// before the prompt after the typed command or does not print it in time, and an instance that fails to build, start,
+/// stop or restart. Any other command that gives no answer in time, and a terminal session that does not end after
+/// `exit`, end the whole test process.
 #[derive(Default)]
 struct Checks {
     failed: Vec<String>,

@@ -298,6 +298,18 @@ impl Drop for Client {
     }
 }
 
+/// Typed before a session's first command, numbers the prompts that follow. It has no `p1-ready`, so its echo holds none
+/// of the needles of [`numbered_prompt`].
+pub(super) const NUMBERED_PROMPT: &str =
+    "$global:devvmPrompt = 0; function prompt { $global:devvmPrompt++; \"p$($global:devvmPrompt)-ready> \" }";
+
+/// What the `n`th prompt after [`NUMBERED_PROMPT`] prints. The session's own first prompt is printed before the function
+/// exists, so the numbering starts with the prompt that follows the first command. The needle stops before the `> `,
+/// which the line editor repaints in its own colour as a line is typed.
+pub(super) fn numbered_prompt(n: usize) -> String {
+    format!("p{n}-ready")
+}
+
 /// An interactive session through the system `ssh -tt`. `devvm ssh <name>` itself passes no `-tt`; this is the system
 /// client's, with the generated configuration.
 pub(super) struct Terminal {
@@ -383,29 +395,20 @@ fn windows_interactive_ssh_runs_a_command_and_returns_its_output(
 ) {
     let config = guest.vm.instance().ssh_config().unwrap();
     let mut terminal = Terminal::open(&config, guest.vm.name());
-    // The commands print their marker joined, and the prompt definition is typed as `"p$(...)-ready> "`, which has no
-    // `p1-ready`: the echo holds no needle.
-    // The prompt the session prints for the `n`th time after its first command. The session's own first prompt is
-    // printed before the function exists, so the numbering starts with the prompt that follows the first command.
-    // The needle stops before the `> `, which the line editor repaints in its own colour as a line is typed.
-    let prompt = |n: usize| format!("p{n}-ready");
-
-    terminal.send(
-        b"$global:devvmPrompt = 0; function prompt { $global:devvmPrompt++; \"p$($global:devvmPrompt)-ready> \" }; \
-          Write-Output ('devvm-' + 'marker')\r",
-    );
+    // The commands print their marker joined: the echo holds no needle.
+    terminal.send(format!("{NUMBERED_PROMPT}; Write-Output ('devvm-' + 'marker')\r").as_bytes());
     terminal.await_output(&["devvm-marker"], "the typed command ran");
-    terminal.await_output(&[&prompt(1)], "the first command ended");
+    terminal.await_output(&[&numbered_prompt(1)], "the first command ended");
 
     // The loop has no bound: only the Ctrl-C ends it, and a Ctrl-C that does not fails the wait for the next prompt.
     terminal.send(b"'run-' + 'ning'; while ($true) { Start-Sleep -Milliseconds 100 }\r");
     terminal.await_output(&["run-ning"], "the loop started");
     // Ctrl-C ends the loop, and the prompt that follows is the second. Keys typed before it are dropped.
     terminal.send(&[0x03]);
-    terminal.await_output(&[&prompt(2)], "Ctrl-C ended the loop");
+    terminal.await_output(&[&numbered_prompt(2)], "Ctrl-C ended the loop");
     terminal.send(b"'af-' + 'ter'\r");
     terminal.await_output(&["af-ter"], "the command after Ctrl-C ran");
-    terminal.await_output(&[&prompt(3)], "the command after Ctrl-C ended");
+    terminal.await_output(&[&numbered_prompt(3)], "the command after Ctrl-C ended");
 
     terminal.end();
 }
