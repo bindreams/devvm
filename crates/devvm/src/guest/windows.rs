@@ -36,9 +36,6 @@ const UTF8_OUTPUT: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new(
 /// The boot task's fresh random id of this boot, written before sshd starts.
 const BOOT_ID_FILE: &str = r"C:\ProgramData\devvm\boot-id";
 
-/// UAC's policy key; `ConsentPromptBehaviorAdmin = 0` elevates an administrator without a prompt, and applies at once.
-const UAC_POLICY: &str = r"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
-
 /// A Windows guest reached as `user` over SSH.
 pub(crate) struct WindowsGuest;
 
@@ -88,7 +85,7 @@ impl GuestOs for WindowsGuest {
 
     /// Bumped when command semantics change.
     fn semantics_version(&self) -> u32 {
-        1
+        2
     }
 
     fn device_profile(&self) -> DeviceProfile {
@@ -141,12 +138,13 @@ impl GuestOs for WindowsGuest {
 
     fn setting_command(&self, setting: &Setting) -> Result<Command> {
         match setting {
+            // sshd passes the machine's variables to ssh-broker but reads them only at its start; the next step and
+            // every instance boot first. `Stop` makes a failed call fail the step.
             Setting::Uac(UacMode::AutoApprove) => Ok(Command {
                 argv: self.shell_argv(
                     Some(Shell::Pwsh),
-                    &format!(
-                        "Set-ItemProperty -Path '{UAC_POLICY}' -Name ConsentPromptBehaviorAdmin -Value 0 -Type DWord"
-                    ),
+                    "$ErrorActionPreference = 'Stop'; \
+                     [Environment]::SetEnvironmentVariable('SSH_BROKER_ELEVATION', 'auto-approve', 'Machine')",
                 )?,
                 run_as: RunAs::Elevated,
                 cwd: None,

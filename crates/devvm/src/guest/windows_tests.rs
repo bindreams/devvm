@@ -2,7 +2,7 @@ use crate::ErrorKind;
 use crate::backend::{DeviceProfile, DiskBus, NetModel, Video};
 use crate::guest::GuestOs;
 use crate::guest::windows::WindowsGuest;
-use crate::recipe::{Setting, Shell, UacMode};
+use crate::recipe::Shell;
 use crate::{Command, RunAs};
 
 #[skuld::test]
@@ -63,24 +63,6 @@ fn shell_argv_for_sh_and_bash_is_a_recipe_error_naming_the_guest() {
 }
 
 #[skuld::test]
-fn uac_auto_approve_is_an_elevated_registry_write() {
-    let command = WindowsGuest
-        .setting_command(&Setting::Uac(UacMode::AutoApprove))
-        .unwrap();
-    assert_eq!(command.run_as, RunAs::Elevated);
-    assert_eq!(command.cwd, None);
-    let script = command.argv.last().unwrap();
-    assert!(
-        script.contains(r"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System")
-            && script.contains("ConsentPromptBehaviorAdmin")
-            && script.contains("-Value 0")
-            && script.contains("DWord"),
-        "{script}"
-    );
-    assert!(WindowsGuest.wrap(&command).is_ok());
-}
-
-#[skuld::test]
 fn the_devices_are_virtio_with_a_vga_display_and_a_guest_that_reboots_inside_its_process() {
     assert_eq!(
         WindowsGuest.device_profile(),
@@ -91,7 +73,7 @@ fn the_devices_are_virtio_with_a_vga_display_and_a_guest_that_reboots_inside_its
             no_reboot: false,
         }
     );
-    assert_eq!(WindowsGuest.semantics_version(), 1);
+    assert_eq!(WindowsGuest.semantics_version(), 2);
 }
 
 #[skuld::test]

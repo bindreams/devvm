@@ -750,20 +750,21 @@ fn a_set_step_builds_as_an_elevated_step_and_changes_the_key(#[fixture(unicode_h
         !fx.server
             .commands()
             .iter()
-            .any(|command| command.contains("ConsentPromptBehaviorAdmin"))
+            .any(|command| command.contains("SSH_BROKER_ELEVATION"))
     );
     let after = layer_keys(&fx.engine.build(&with_set, &BuildOptions::default()).unwrap());
 
     // The layers up to the step are reused, and the step is a layer of its own.
     assert_eq!(after[..before.len()], before[..]);
     assert_eq!(after.len(), before.len() + 1);
-    // The step ran the guest's registry write, as the elevated command the guest says it is.
     let commands = fx.server.commands();
-    let writes: Vec<&String> = commands
+    let sets: Vec<&String> = commands
         .iter()
-        .filter(|command| command.contains("ConsentPromptBehaviorAdmin"))
+        .filter(|command| command.contains("SSH_BROKER_ELEVATION"))
         .collect();
-    assert_eq!(writes.len(), 1, "{commands:?}");
-    assert!(writes[0].contains("-Value 0"), "{}", writes[0]);
+    assert_eq!(sets.len(), 1, "{commands:?}");
+    for part in ["auto-approve", "Machine"] {
+        assert!(sets[0].contains(part), "{part}: {}", sets[0]);
+    }
     no_instance_or_build_is_left(&fx);
 }

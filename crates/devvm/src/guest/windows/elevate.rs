@@ -6,14 +6,18 @@
 //!
 //! **The task** is `user`'s, registered with the principal's logon type `InteractiveToken` and the highest run level
 //! (not S4U, "whether the user is logged on or not"): the runner runs in the user's interactive session at High. Every
-//! script it runs, an elevated one included, begins with [`session_check`] and ends with 126 in session 0, so a runner
-//! that does not run in that session answers every command with 126. Tasks run in parallel, and nobody has to be at
-//! the keyboard.
+//! script it runs, an elevated one included, makes the [`session_check`] before anything of the user's and ends with 126
+//! in session 0, so a runner that does not run in that session answers every command with 126. Tasks run in parallel,
+//! and nobody has to be at the keyboard.
 //!
 //! **A request** is a directory `<ROOT>\<id>` made complete under the name `<id>.tmp` and renamed, so a request is
 //! published last. It holds [`SCRIPT`] (the script a Medium wrapper would run for the same command, which the runner
 //! starts with `pwsh -NoProfile -NonInteractive -File`, its standard input at end of file) and [`CALLER`] (`<pid> <start
 //! time in UTC ticks>` of the process waiting). A `<id>.tmp` directory is not a request.
+//!
+//! **The caller's `SSH_BROKER_SESSION` goes along**, when it has one: [`SCRIPT`] starts by setting it, because the task's
+//! own environment has none and `ssh-broker elevate` runs only in a shell that has one. The script can start with that
+//! statement because it never starts with the user's text, which may need to come first (`param`, `using`).
 //!
 //! **A start serves one request.** The caller starts the task with the request's id (`Run($id)`, the task's `$(Arg0)`),
 //! and the runner serves that request only:
@@ -233,7 +237,9 @@ $abandoned = $false
 $published = $false
 try {
     [void][IO.Directory]::CreateDirectory($building)
-    [IO.File]::WriteAllText("$building\{SCRIPT}", {INNER}, $utf8)
+    $session = ''
+    if ($env:SSH_BROKER_SESSION) { $session = '$env:SSH_BROKER_SESSION = ''' + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($env:SSH_BROKER_SESSION) + "'`n" }
+    [IO.File]::WriteAllText("$building\{SCRIPT}", $session + {INNER}, $utf8)
     [IO.File]::WriteAllText("$building\{CALLER}", "$($self.Id) $($self.StartTime.ToUniversalTime().Ticks)", $utf8)
     [IO.Directory]::Move($building, $dir)
     $published = $true
