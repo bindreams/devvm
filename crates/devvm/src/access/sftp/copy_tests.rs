@@ -1,11 +1,17 @@
-use super::{byte_total, total};
-use crate::access::sftp::plan::{Item, Kind};
+use std::path::Path;
+
+use super::{Filled, byte_total, finish, total};
+use crate::access::sftp::local::HostSide;
+use crate::access::sftp::plan::{Item, Kind, Mode};
+use crate::access::sftp::typed::Typed;
+use crate::test_support::fixtures::{MemoryProgress, unicode_home};
+use crate::test_support::host::RecordingHost;
 
 fn file(size: u64) -> Item {
     Item {
         rel: vec!["f".to_owned()],
         kind: Kind::File {
-            executable: false,
+            mode: Mode::fixed_file(false),
             mtime: None,
             size,
         },
@@ -13,7 +19,10 @@ fn file(size: u64) -> Item {
 }
 
 fn dir() -> Kind {
-    Kind::Dir { mtime: None }
+    Kind::Dir {
+        mode: Mode::FIXED_DIR,
+        mtime: None,
+    }
 }
 
 #[skuld::test]
@@ -67,4 +76,19 @@ fn dir_item() -> Item {
         rel: vec!["d".to_owned()],
         kind: dir(),
     }
+}
+
+/// A side that keeps no permission bits has no mode to set: finishing a directory there says nothing.
+#[skuld::test]
+fn finishing_a_directory_on_a_side_without_permission_bits_says_nothing(#[fixture(unicode_home)] home: &Path) {
+    let host = RecordingHost::new();
+    host.answer_change_dir_mode(Ok(None));
+    let progress = MemoryProgress::default();
+    let dirs = vec![Filled {
+        path: home.join("d"),
+        mtime: None,
+        mode: Some(0o555),
+    }];
+    finish(&HostSide::new(&host, Typed::none()), dirs, true, Vec::new(), &progress).unwrap();
+    assert!(progress.warnings().is_empty(), "{:?}", progress.warnings());
 }

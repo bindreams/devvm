@@ -67,6 +67,9 @@ pub(crate) trait GuestOs: Send + Sync {
     /// Why `name`, a file name taken from the host, cannot be one file name in a guest directory (a Windows guest
     /// refuses `a?b` and device names); `None` when it can.
     fn file_name_problem(&self, name: &str) -> Option<String>;
+    /// Whether the guest's files keep Unix permission bits for a copy to carry. A Windows guest's access is its ACLs:
+    /// the bits its SFTP server shows are made up, and those it is sent are not kept as they are.
+    fn keeps_permission_bits(&self) -> bool;
     /// The command of a `copy` step that makes `destination`, extracts the tar at `archive` into it (over files that are
     /// there) and removes `archive` whatever the extraction did, ending with the extraction's status. Both are guest
     /// paths as the user types them, absolute; the command quotes them. It runs as the user.

@@ -265,6 +265,13 @@ impl GuestOs for FakeGuestOs {
         LinuxGuest.copy_scratch_dir()
     }
 
+    fn keeps_permission_bits(&self) -> bool {
+        match self.kind {
+            GuestKind::Windows => WindowsGuest.keeps_permission_bits(),
+            GuestKind::Linux | GuestKind::Macos => LinuxGuest.keeps_permission_bits(),
+        }
+    }
+
     fn file_name_problem(&self, name: &str) -> Option<String> {
         match self.kind {
             GuestKind::Windows => names::windows_problem(name),

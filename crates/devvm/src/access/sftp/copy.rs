@@ -1,8 +1,12 @@
 //! The copy algorithm, written once for both directions. A [`CopySide`] is one end of a copy, the host or the guest;
 //! [`copy`] reads the source side, checks everything against the destination side, and only then writes. Every rule of
 //! the copy is in [`plan`] or here; a side supplies how its own file system is read and written, and its wording.
+//!
+//! Contract: both sides work by name, and nothing guards a copy against another account that changes entries in or above
+//! the source or the destination meanwhile. Such an account can have the copy read, replace or change the mode and time
+//! of anything the user could.
 
-use super::plan::{self, Beyond, Conflict, Item, Kind, Place, Present, Rules, Source};
+use super::plan::{self, Beyond, Conflict, Item, Kind, Mode, ModeChange, Place, Present, Rules, Source};
 use crate::progress::{Progress, Total, human_bytes};
 use crate::{Error, ErrorKind, Result};
 
@@ -49,9 +53,15 @@ pub(super) trait CopySide {
     /// it leads (and fails when that cannot be told); without it, every link is `Link(Beyond::NotDir)`, for a link that
     /// the copy replaces whatever is behind it.
     fn present(&self, path: &Self::Path, follow: bool) -> Result<Present>;
-    /// Makes the directory `path`, and its missing parents first. Returns whether it made `path`: `false` when a
-    /// directory was there already, however it came to be (a link to one counts). Something else there is an error.
-    fn create_dir(&self, path: &Self::Path) -> Result<bool>;
+    /// Makes the one directory `path`, whose parent must exist, with the permission bits `mode` less the side's umask
+    /// where the side keeps them; without a `mode`, with what the side gives a directory by default. A directory there
+    /// already, however it came to be (a link to one counts), is [`MakeDirOutcome::Existed`]; something else there is
+    /// an error.
+    fn make_dir(&self, path: &Self::Path, mode: Option<Mode>) -> Result<MakeDirOutcome>;
+    /// Changes the mode of the directory `path`, which the copy made, as `change` says, following no symlink: a link
+    /// there, or anything else that is not a directory, is an error. What is at `path` by now may be another entry: the
+    /// contract of the module.
+    fn change_dir_mode(&self, path: &Self::Path, change: ModeChange) -> Result<ChangeDirModeOutcome>;
     /// Removes the symlink `path` (not what it leads to).
     fn remove_link(&self, path: &Self::Path) -> Result<()>;
     /// Makes `path` a symlink holding `text` in place of whatever is there. `what` names the source entry.
@@ -68,16 +78,40 @@ pub(super) trait CopySide {
     }
 }
 
+/// What [`CopySide::make_dir`] did.
+#[derive(Debug)]
+pub(super) enum MakeDirOutcome {
+    Made,
+    Existed,
+    /// Nothing is there and the side did not make it, which a missing parent may be the cause of: the error says why,
+    /// for when it is not.
+    Refused(Error),
+}
+
+/// What [`CopySide::change_dir_mode`] did.
+#[derive(Debug)]
+pub(super) enum ChangeDirModeOutcome {
+    /// The side keeps no permission bits: nothing was changed.
+    NoBits,
+    /// The side keeps permission bits but shows the directory with none: nothing was changed.
+    NotShown,
+    /// The directory had the mode `had`, and has what the change made of it.
+    Done { had: u32 },
+    /// The side cannot change a mode without following a symlink, which the error says: nothing was changed.
+    Kept(Error),
+}
+
 /// A [`CopySide`] that can take files from the side `S`. The two directions move bytes differently, and each reports
 /// its own steps.
 pub(super) trait Receives<S: CopySide>: CopySide {
-    /// Writes the file `from` of `source` to `to` through a temporary file, with the given execute bit and time. Tells
-    /// `moved` how many bytes each chunk written was.
+    /// Writes the file `from` of `source` to `to` through a temporary file, which is created with the permission bits
+    /// `mode` less this side's umask (where the side keeps them) and given the time `mtime`. Tells `moved` how many
+    /// bytes each chunk written was.
     fn put_file(
         &self,
         source: &S,
         from: &S::Path,
-        executable: bool,
+        mode: Mode,
         mtime: Option<u32>,
         to: &Self::Path,
         moved: &mut dyn FnMut(u64),
@@ -106,6 +140,85 @@ pub(super) fn slash_on_non_dir(side: &str, source: &str) -> Error {
         ErrorKind::Io,
         format!("cannot copy the {side} source {source}: it ends in `/` but is not a directory"),
     )
+}
+
+/// The error for a file or directory that the side `side` refused to make in its directory `dir`, which this copy did
+/// not make: the copy never changes the mode of such a directory. `said` is the side's own words for the refusal.
+pub(super) fn not_writable(side: &str, dir: &str, said: &str) -> Error {
+    Error::new(
+        ErrorKind::Io,
+        format!("the {side} directory {dir} is not writable to you: {said}"),
+    )
+}
+
+/// The line for the directories `unshown` the copy made whose modes it did not set, as the side shows them with no
+/// permission bits; `None` when there are none. It names the first and counts the rest.
+fn unshown_line<D: CopySide>(dst: &D, unshown: &[D::Path]) -> Option<String> {
+    let (first, rest) = unshown.split_first()?;
+    let (side, first) = (D::NAME, dst.show(first));
+    Some(match rest.len() {
+        0 => format!("the {side} directory {first} shows no permission bits: its mode was not set"),
+        more => {
+            format!("the {side} directory {first} and {more} more show no permission bits: their modes were not set")
+        }
+    })
+}
+
+/// The step of the error for a directory the copy made that the side cannot give owner bits back to.
+const OWNER_BITS_TAKEN: &str = "the umask took the owner's write or search bit";
+
+/// Makes the directory `path` and its missing parents, one at a time, and returns whether it made `path`. `path` gets
+/// `mode`, as [`CopySide::make_dir`] gives it; without one, it is made as a parent is. A parent gets what the side
+/// gives a directory by default, with the owner's write and search bits where the umask took them
+/// ([`ModeChange::ForParent`]), as `mkdir -p` does, so the copy can go on inside it.
+///
+/// A directory that someone else makes in between is found, not fought: the guest is asked for a directory before it is
+/// looked at; the host looks first, and again when it could not make one.
+pub(super) fn create_dir<D: CopySide>(dst: &D, path: &D::Path, mode: Option<Mode>) -> Result<bool> {
+    // The directories the side refused, `path` first, and what it said about `path`.
+    let mut missing = Vec::new();
+    let mut first_refusal = None;
+    let mut here = path.clone();
+    let mut made = loop {
+        let wanted = if missing.is_empty() { mode } else { None };
+        match dst.make_dir(&here, wanted)? {
+            MakeDirOutcome::Made => break true,
+            MakeDirOutcome::Existed => break false,
+            MakeDirOutcome::Refused(error) => {
+                let Some(parent) = dst.parent(&here) else {
+                    // A root or `.` that is missing: there is no parent left to try.
+                    return Err(first_refusal.unwrap_or(error));
+                };
+                first_refusal.get_or_insert(error);
+                missing.push(here);
+                here = parent;
+            }
+        }
+    };
+    if made && (!missing.is_empty() || mode.is_none()) {
+        lend_parent(dst, &here)?;
+    }
+    // The last one made is `path`.
+    while let Some(dir) = missing.pop() {
+        let wanted = if missing.is_empty() { mode } else { None };
+        made = match dst.make_dir(&dir, wanted)? {
+            MakeDirOutcome::Made => true,
+            MakeDirOutcome::Existed => false,
+            MakeDirOutcome::Refused(error) => return Err(error),
+        };
+        if made && wanted.is_none() {
+            lend_parent(dst, &dir)?;
+        }
+    }
+    Ok(made)
+}
+
+/// Gives the parent `dir`, which the copy made, the owner's write and search bits where the umask took them.
+fn lend_parent<D: CopySide>(dst: &D, dir: &D::Path) -> Result<()> {
+    match dst.change_dir_mode(dir, ModeChange::ForParent)? {
+        ChangeDirModeOutcome::Done { .. } | ChangeDirModeOutcome::NoBits | ChangeDirModeOutcome::NotShown => Ok(()),
+        ChangeDirModeOutcome::Kept(cause) => Err(cause.with_step(OWNER_BITS_TAKEN)),
+    }
 }
 
 /// The bytes a copy of `top` and `items` moves: the sum of the file sizes, `u64::MAX` where the sum is past it.
@@ -143,12 +256,13 @@ fn total(top: &Kind, items: &[Item]) -> String {
     )
 }
 
-/// Makes `path` a directory for the tree entry `what`: a missing one is made with its parents, a symlink is replaced by
-/// a directory (or followed, when `follow`), a file is an error. Returns whether it made the directory.
+/// Makes `path` a directory for the tree entry `what`: a missing one is made with its parents ([`create_dir`]), a symlink
+/// is replaced by a directory (or followed, when `follow`), a file is an error. A directory it makes gets `mode` with
+/// the owner's bits added, so the copy can fill it. Returns whether it made `path`.
 ///
 /// The directory is made by one call that fails if it exists, and a call that found it there is looked at again, so
 /// a directory or a link that appears between the look and the call is neither counted as made nor written through.
-fn put_dir<D: CopySide>(dst: &D, path: &D::Path, follow: bool, what: &str) -> Result<bool> {
+fn put_dir<D: CopySide>(dst: &D, path: &D::Path, follow: bool, what: &str, mode: Mode) -> Result<bool> {
     loop {
         match dst.present(path, follow)? {
             Present::Dir => return Ok(false),
@@ -159,13 +273,99 @@ fn put_dir<D: CopySide>(dst: &D, path: &D::Path, follow: bool, what: &str) -> Re
                 return Err(conflict_error(Conflict::DirOntoNonDir, what, D::NAME, &dst.show(path)));
             }
         }
-        if dst.create_dir(path)? {
+        if create_dir(dst, path, Some(mode.while_filled()))? {
             return Ok(true);
         }
     }
 }
 
-/// Makes `to` the tree entry `kind` copied from `from`. Returns whether it made a directory.
+/// A directory the copy made, and what it gets once it is filled.
+struct Filled<P> {
+    path: P,
+    mtime: Option<u32>,
+    /// The mode, where it is not the one the directory has while it is filled.
+    mode: Option<u32>,
+}
+
+/// Makes `path` the directory for the tree entry `what` ([`put_dir`]) from a source with `mode` and `mtime`. A
+/// directory that was there, or that a followed symlink leads to, is filled as it is, its mode never changed. One the
+/// copy makes gets the owner bits filling needs where the umask took them ([`plan::while_filling`]), and is returned
+/// with what it gets once filled: `mtime`, and `mode` as the umask left it. A side that cannot give those owner bits
+/// back fails the copy; a directory it shows with no bits is added to `unshown`.
+fn enter_dir<D: CopySide>(
+    dst: &D,
+    path: &D::Path,
+    follow: bool,
+    what: &str,
+    (mode, mtime): (Mode, Option<u32>),
+    unshown: &mut Vec<D::Path>,
+) -> Result<Option<Filled<D::Path>>> {
+    if !put_dir(dst, path, follow, what, mode)? {
+        return Ok(None);
+    }
+    let after = match dst.change_dir_mode(path, ModeChange::ForFilling)? {
+        ChangeDirModeOutcome::NoBits => None,
+        ChangeDirModeOutcome::NotShown => {
+            unshown.push(path.clone());
+            None
+        }
+        ChangeDirModeOutcome::Done { had } => plan::after_filling(mode, had),
+        // Filling changes only a mode that lacks the owner's write or search bit.
+        ChangeDirModeOutcome::Kept(cause) => return Err(cause.with_step(OWNER_BITS_TAKEN)),
+    };
+    Ok(Some(Filled {
+        path: path.clone(),
+        mtime,
+        mode: after,
+    }))
+}
+
+/// Gives the directories `dirs` that the copy made what they get once filled, deepest first: a directory is listed
+/// before its children, which it may no longer let the copy reach. A time is set only when the copy is `complete`.
+/// Every directory is finished; the first failure is the error, and each later one a line to `progress`. A directory
+/// whose mode the side kept, as it cannot change one without following a symlink, is a line too. Those it shows with no
+/// bits, here or while they were filled (`unshown`), are one line together, and a debug line each when they are several.
+fn finish<D: CopySide>(
+    dst: &D,
+    dirs: Vec<Filled<D::Path>>,
+    complete: bool,
+    mut unshown: Vec<D::Path>,
+    progress: &dyn Progress,
+) -> Result<()> {
+    let mut first = Ok(());
+    let mut failed = |result: Result<()>| {
+        if let Err(error) = result {
+            match first {
+                Ok(()) => first = Err(error),
+                Err(_) => progress.warn(error.message()),
+            }
+        }
+    };
+    for dir in dirs.into_iter().rev() {
+        if complete && let Some(seconds) = dir.mtime {
+            failed(dst.set_dir_time(&dir.path, seconds));
+        }
+        if let Some(mode) = dir.mode {
+            let moded = dst.change_dir_mode(&dir.path, ModeChange::To(mode));
+            failed(moded.map(|outcome| match outcome {
+                ChangeDirModeOutcome::Done { .. } | ChangeDirModeOutcome::NoBits => {}
+                ChangeDirModeOutcome::NotShown => unshown.push(dir.path),
+                ChangeDirModeOutcome::Kept(cause) => progress.warn(cause.message()),
+            }));
+        }
+    }
+    if let Some(line) = unshown_line(dst, &unshown) {
+        progress.warn(&line);
+        if unshown.len() > 1 {
+            for path in &unshown {
+                progress.debug(&format!("mode not set: the {} directory {}", D::NAME, dst.show(path)));
+            }
+        }
+    }
+    first
+}
+
+/// Makes `to` the tree entry `kind` copied from `from`. Returns a directory the copy made ([`enter_dir`]).
 fn put_item<S, D>(
     src: &S,
     dst: &D,
@@ -173,16 +373,17 @@ fn put_item<S, D>(
     from: &S::Path,
     to: &D::Path,
     moved: &mut dyn FnMut(u64),
-) -> Result<bool>
+    unshown: &mut Vec<D::Path>,
+) -> Result<Option<Filled<D::Path>>>
 where
     S: CopySide,
     D: Receives<S>,
 {
     let what = format!("the {} {} {}", S::NAME, kind.noun(), src.show(from));
     match kind {
-        Kind::Dir { .. } => put_dir(dst, to, false, &what),
-        Kind::Link { target, to_dir } => dst.put_link(target, *to_dir, to, &what).map(|()| false),
-        Kind::File { executable, mtime, .. } => dst.put_file(src, from, *executable, *mtime, to, moved).map(|()| false),
+        Kind::Dir { mode, mtime } => enter_dir(dst, to, false, &what, (*mode, *mtime), unshown),
+        Kind::Link { target, to_dir } => dst.put_link(target, *to_dir, to, &what).map(|()| None),
+        Kind::File { mode, mtime, .. } => dst.put_file(src, from, *mode, *mtime, to, moved).map(|()| None),
     }
 }
 
@@ -225,12 +426,15 @@ where
     )?;
     let present = dst.present(dest, true)?;
     let what = format!("the {} {} {}", S::NAME, top.noun(), src.show(from));
-    let source = if top.is_dir() { Source::Dir } else { Source::Entry };
+    let source = match &top {
+        Kind::Dir { mode, mtime } => Source::Dir((*mode, *mtime)),
+        Kind::File { .. } | Kind::Link { .. } => Source::Entry,
+    };
     let placed = plan::place(source, slash, present)
         .map_err(|conflict| conflict_error(conflict, &what, D::NAME, &dst.show(dest)))?;
     // Where a file or link goes, and the one entry that stands for it in the checks.
     let single = match placed {
-        Place::Root => None,
+        Place::Root(_) => None,
         Place::At => Some((dest.clone(), Vec::new())),
         Place::Inside => {
             let name = src.file_name(from)?;
@@ -285,31 +489,45 @@ where
         progress.warn(&note);
     }
     match placed {
-        Place::Root => {
-            // The directories the copy made and the times they get once their contents are written. A directory that
-            // was already there keeps its time: setting one needs ownership the user may not have.
-            let mut made: Vec<(D::Path, u32)> = Vec::new();
-            let root_made = put_dir(dst, dest, true, &what)?;
-            if let (true, Kind::Dir { mtime: Some(seconds) }) = (root_made, &top) {
-                made.push((dest.clone(), *seconds));
-            }
-            for item in &items {
-                let to = dest_path(&item.rel);
-                let item_made = put_item(src, dst, &item.kind, &src.join_all(from, &item.rel), &to, &mut moved)?;
-                if let (true, Kind::Dir { mtime: Some(seconds) }) = (item_made, &item.kind) {
-                    made.push((to, *seconds));
+        Place::Root(source) => {
+            let mut dirs = Vec::new();
+            let mut unshown = Vec::new();
+            let mut fill = || {
+                dirs.extend(enter_dir(dst, dest, true, &what, source, &mut unshown)?);
+                for item in &items {
+                    let to = dest_path(&item.rel);
+                    dirs.extend(put_item(
+                        src,
+                        dst,
+                        &item.kind,
+                        &src.join_all(from, &item.rel),
+                        &to,
+                        &mut moved,
+                        &mut unshown,
+                    )?);
                 }
-            }
-            // Deepest first: a directory is listed before its children.
-            for (path, seconds) in made.into_iter().rev() {
-                dst.set_dir_time(&path, seconds)?;
+                Ok(())
+            };
+            let filled: Result<()> = fill();
+            match filled {
+                Ok(()) => finish(dst, dirs, true, unshown, progress)?,
+                // The directories made so far still get their modes.
+                Err(error) => {
+                    return Err(match finish(dst, dirs, false, unshown, progress) {
+                        Ok(()) => error,
+                        Err(also) => error.with_step_naming(&also, |inner| {
+                            format!("finishing the directories it filled failed as well ({inner})")
+                        }),
+                    });
+                }
             }
         }
         Place::At | Place::Inside => {
             if let Some(dir) = dst.parent(target) {
-                dst.create_dir(&dir)?;
+                create_dir(dst, &dir, None)?;
             }
-            put_item(src, dst, &top, from, target, &mut moved)?;
+            // A file or a link: no directory for `unshown`.
+            put_item(src, dst, &top, from, target, &mut moved, &mut Vec::new())?;
         }
     }
     if let Some(task) = task {

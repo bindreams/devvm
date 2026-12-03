@@ -11,8 +11,8 @@ use cosca::identity::ProcessId;
 
 use super::names::{posix_problem, unix_run_dir};
 use super::{
-    Accel, Entry, FileId, Hold, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome, ProcessWatch, SystemDirs,
-    Unavailable, after_failed_write, create_new_with, look_failed, nearest_existing_dir,
+    Accel, ChangeDirModeError, Entry, FileId, Hold, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome,
+    ProcessWatch, SystemDirs, Unavailable, after_failed_write, create_new_with, look_failed, nearest_existing_dir,
 };
 use crate::exit::ExitWidth;
 use crate::{Arch, Result};
@@ -51,9 +51,17 @@ pub(super) trait FileModes: Send + Sync {
     /// The identity of the object `metadata` describes, if this host has one.
     fn identity(&self, metadata: &Metadata) -> Option<FileId>;
 
-    fn is_executable(&self, path: &Path) -> std::io::Result<bool>;
+    fn unix_mode(&self, metadata: &Metadata) -> Option<u32>;
 
-    fn set_executable(&self, path: &Path) -> std::io::Result<()>;
+    fn create_new_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<File>;
+
+    fn create_dir_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<()>;
+
+    fn change_dir_mode(
+        &self,
+        path: &Path,
+        mode: &dyn Fn(u32) -> u32,
+    ) -> std::result::Result<Option<u32>, ChangeDirModeError>;
 
     fn read_link(&self, path: &Path) -> std::io::Result<String>;
 
@@ -162,12 +170,24 @@ impl<M: FileModes> Host for M {
         FileModes::make_private(self, path)
     }
 
-    fn is_executable(&self, path: &Path) -> std::io::Result<bool> {
-        FileModes::is_executable(self, path)
+    fn unix_mode(&self, metadata: &Metadata) -> Option<u32> {
+        FileModes::unix_mode(self, metadata)
     }
 
-    fn set_executable(&self, path: &Path) -> std::io::Result<()> {
-        FileModes::set_executable(self, path)
+    fn create_new_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<File> {
+        FileModes::create_new_with_mode(self, path, mode)
+    }
+
+    fn create_dir_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<()> {
+        FileModes::create_dir_with_mode(self, path, mode)
+    }
+
+    fn change_dir_mode(
+        &self,
+        path: &Path,
+        mode: &dyn Fn(u32) -> u32,
+    ) -> std::result::Result<Option<u32>, ChangeDirModeError> {
+        FileModes::change_dir_mode(self, path, mode)
     }
 
     fn set_mtime(&self, path: &Path, seconds: u32) -> std::io::Result<()> {

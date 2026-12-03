@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
+    Attrs, Data, File, FileAttr, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
 };
 use russh_sftp::server::{Handler, StatusReply};
 use sha2::{Digest, Sha256};
@@ -16,6 +16,7 @@ use tokio::sync::Notify;
 use super::State;
 
 const POSIX_RENAME: &str = "posix-rename@openssh.com";
+const LSETSTAT: &str = "lsetstat@openssh.com";
 
 /// The pattern byte at `offset`.
 pub fn pattern_byte(offset: u64) -> u8 {
@@ -252,6 +253,9 @@ impl SftpFs {
         if slash && attrs.permissions.is_none_or(|mode| mode & 0o170000 != 0o040000) {
             return Err(StatusCode::NoSuchFile.into());
         }
+        if self.state.options.no_permissions || self.state.unshown_modes.lock().unwrap().contains(&path) {
+            attrs.permissions = None;
+        }
         Ok(attrs)
     }
 
@@ -321,6 +325,39 @@ impl SftpFs {
         self.move_records(&old, &new);
         Ok(())
     }
+
+    /// The mode a file or directory asked for with `permissions` is made with: less [`super::SshdOptions::sftp_umask`].
+    fn created_mode(&self, permissions: u32) -> u32 {
+        permissions & 0o7777 & !self.state.options.sftp_umask.unwrap_or(0)
+    }
+
+    /// `lsetstat@openssh.com`: the mode of the path itself, a symlink not followed. A link's mode cannot be changed, as
+    /// on Linux, where OpenSSH answers a failure.
+    fn lsetstat(&self, id: u32, data: &[u8]) -> Result<Packet, StatusReply> {
+        let malformed = || failure("malformed lsetstat request");
+        let (len, rest) = data.split_first_chunk::<4>().ok_or_else(malformed)?;
+        let len = u32::from_be_bytes(*len) as usize;
+        let path = String::from_utf8(rest.get(..len).ok_or_else(malformed)?.to_vec()).map_err(|_| malformed())?;
+        // The attributes: flags, then the permissions, which are all the client sends.
+        let attrs = rest.get(len..).ok_or_else(malformed)?;
+        let (flags, attrs) = attrs.split_first_chunk::<4>().ok_or_else(malformed)?;
+        if u32::from_be_bytes(*flags) != FileAttr::PERMISSIONS.bits() {
+            return Err(failure("the test server takes an lsetstat of the permissions only"));
+        }
+        let permissions = u32::from_be_bytes(*attrs.first_chunk::<4>().ok_or_else(malformed)?);
+        let path = self.resolve(&path, false)?;
+        if self.state.links.lock().unwrap().contains_key(&path) {
+            return Err(failure("Operation not supported"));
+        }
+        if self.state.refused_lsetstats.lock().unwrap().contains(&path) {
+            return Err(StatusCode::PermissionDenied.into());
+        }
+        if self.state.options.hide_modes_once_set {
+            self.state.unshown_modes.lock().unwrap().insert(path.clone());
+        }
+        self.state.modes.lock().unwrap().insert(path, permissions & 0o7777);
+        Ok(Packet::Status(ok(id)))
+    }
 }
 
 /// Two SFTP strings (`u32` length, bytes), as `posix-rename@openssh.com` carries them.
@@ -344,7 +381,11 @@ impl Handler for SftpFs {
     }
 
     async fn init(&mut self, _version: u32, _extensions: HashMap<String, String>) -> Result<Version, StatusReply> {
-        Ok(Version::new())
+        let mut version = Version::new();
+        if !self.state.options.no_lsetstat {
+            version.extensions.insert(LSETSTAT.to_owned(), "1".to_owned());
+        }
+        Ok(version)
     }
 
     async fn open(
@@ -365,6 +406,9 @@ impl Handler for SftpFs {
             return Err(StatusCode::PermissionDenied.into());
         }
         let generated = self.state.generated.lock().unwrap().get(&path).copied();
+        // As OpenSSH's server, the mode asked for is given only to a file the open creates.
+        let creates =
+            pflags.contains(OpenFlags::CREATE) && self.attributes(&path, false).is_err() && !self.real(&path).exists();
         let open = if let (Some(size), false) = (generated, writing) {
             Open::Source { size }
         } else if writing && self.is_discarding(&path) {
@@ -383,8 +427,15 @@ impl Handler for SftpFs {
                 path: path.clone(),
             }
         };
-        if writing && let Some(permissions) = attrs.permissions {
-            self.state.modes.lock().unwrap().insert(path, permissions & 0o7777);
+        if writing
+            && creates
+            && let Some(permissions) = attrs.permissions
+        {
+            self.state
+                .modes
+                .lock()
+                .unwrap()
+                .insert(path, self.created_mode(permissions));
         }
         Ok(Handle {
             id,
@@ -594,8 +645,13 @@ impl Handler for SftpFs {
         Ok(ok(id))
     }
 
-    async fn mkdir(&mut self, id: u32, path: String, _attrs: FileAttributes) -> Result<Status, StatusReply> {
+    async fn mkdir(&mut self, id: u32, path: String, attrs: FileAttributes) -> Result<Status, StatusReply> {
         let path = self.resolve(&path, false)?;
+        self.state
+            .made_dirs
+            .lock()
+            .unwrap()
+            .push((path.clone(), attrs.permissions));
         if self.state.options.hollow {
             return Err(StatusCode::NoSuchFile.into());
         }
@@ -606,6 +662,9 @@ impl Handler for SftpFs {
             return Err(failure("File exists"));
         }
         std::fs::create_dir(self.real(&path)).map_err(from_io)?;
+        // OpenSSH's server makes a directory asked for with no mode with 0777.
+        let mode = self.created_mode(attrs.permissions.unwrap_or(0o777));
+        self.state.modes.lock().unwrap().insert(path, mode);
         Ok(ok(id))
     }
 
@@ -665,6 +724,9 @@ impl Handler for SftpFs {
     }
 
     async fn extended(&mut self, id: u32, request: String, data: Vec<u8>) -> Result<Packet, StatusReply> {
+        if request == LSETSTAT && !self.state.options.no_lsetstat {
+            return self.lsetstat(id, &data);
+        }
         if request != POSIX_RENAME || self.state.options.no_posix_rename {
             return Err(StatusCode::OpUnsupported.into());
         }

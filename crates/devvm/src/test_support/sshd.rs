@@ -89,8 +89,18 @@ pub struct SshdOptions {
     /// Serve SFTP with OpenSSH's own `sftp-server` ([`OPENSSH_SFTP_SERVER`]), started in [`SshdOptions::root`], instead
     /// of the scripted one: the options and methods that script the SFTP part do not apply.
     pub openssh_sftp: bool,
+    /// The umask OpenSSH's `sftp-server` runs with (its `-u`); `None` leaves it this process's. The scripted server
+    /// takes it from the modes it records for what it makes; with `None`, it takes nothing.
+    pub sftp_umask: Option<u32>,
     /// Show no modification time of any file, as a server that does not keep them.
     pub no_times: bool,
+    /// Show no permission bits, and so no file type, of any path.
+    pub no_permissions: bool,
+    /// Offer no `lsetstat@openssh.com`, as a server that is not OpenSSH.
+    pub no_lsetstat: bool,
+    /// Show a path whose mode `lsetstat@openssh.com` set with no permission bits after, as a server that stops showing
+    /// them.
+    pub hide_modes_once_set: bool,
     /// Answer a directory listing this many entries at a time; `None` answers it in one reply.
     pub readdir_batch: Option<usize>,
     /// Refuse `remove`, `rename` and `posix-rename@openssh.com` of a file while a handle on it is open, as a Windows
@@ -175,6 +185,11 @@ pub(crate) struct State {
     pub(crate) transferred: AtomicU64,
     /// Every `open` request: the path and the flags it came with.
     pub(crate) opened: Mutex<Vec<(String, russh_sftp::protocol::OpenFlags)>>,
+    /// Every `mkdir` request: the path and the permission bits it asked for.
+    pub(crate) made_dirs: Mutex<Vec<(String, Option<u32>)>>,
+    pub(crate) refused_lsetstats: Mutex<HashSet<String>>,
+    /// The paths shown with no permission bits.
+    pub(crate) unshown_modes: Mutex<HashSet<String>>,
     pub(crate) kill: Notify,
     /// How many more channel opens the server refuses.
     refuse_channels: AtomicUsize,
@@ -250,6 +265,9 @@ impl TestSshd {
             sinks: Mutex::default(),
             transferred: AtomicU64::new(0),
             opened: Mutex::default(),
+            made_dirs: Mutex::default(),
+            refused_lsetstats: Mutex::default(),
+            unshown_modes: Mutex::default(),
             kill: Notify::new(),
             refuse_channels: AtomicUsize::new(0),
             reset: Notify::new(),
@@ -471,6 +489,25 @@ impl TestSshd {
     /// The path and the flags of every SFTP `open` the server has received, in order.
     pub fn opened(&self) -> Vec<(String, russh_sftp::protocol::OpenFlags)> {
         self.state.opened.lock().unwrap().clone()
+    }
+
+    /// The path and the permission bits of every SFTP `mkdir` the server has received, in order.
+    pub fn mkdirs(&self) -> Vec<(String, Option<u32>)> {
+        self.state.made_dirs.lock().unwrap().clone()
+    }
+
+    /// An `lsetstat@openssh.com` of `path` is refused with permission denied.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "only a test that needs Unix source modes uses it")
+    )]
+    pub fn refuse_lsetstat(&self, path: &str) {
+        self.state.refused_lsetstats.lock().unwrap().insert(path.to_owned());
+    }
+
+    /// `path` is shown with no permission bits, and so no file type, once it exists.
+    pub fn hide_mode_of(&self, path: &str) {
+        self.state.unshown_modes.lock().unwrap().insert(path.to_owned());
     }
 
     /// `path` is neither a regular file, a directory nor a symlink (a FIFO, say).
@@ -754,7 +791,11 @@ fn wait_until(notify: &Notify, ready: impl Fn() -> bool) {
 /// Serves SFTP on `channel` with OpenSSH's `sftp-server`, started in the served directory. The server ends when the
 /// client closes the channel, and the channel closes when the server ends.
 async fn serve_with_openssh(state: Arc<State>, channel: impl AsyncRead + AsyncWrite + Unpin) {
-    let mut child = tokio::process::Command::new(OPENSSH_SFTP_SERVER)
+    let mut command = tokio::process::Command::new(OPENSSH_SFTP_SERVER);
+    if let Some(umask) = state.options.sftp_umask {
+        command.arg("-u").arg(format!("{umask:03o}"));
+    }
+    let mut child = command
         .current_dir(&state.root)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

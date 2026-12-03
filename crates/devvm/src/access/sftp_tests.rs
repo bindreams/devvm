@@ -2,9 +2,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use russh_sftp::protocol::StatusCode;
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::protocol::{Status, StatusCode};
 
 use crate::access::SshSession;
+use crate::access::sftp::copy::{self, ChangeDirModeOutcome};
+use crate::access::sftp::guest::GuestSide;
+use crate::access::sftp::plan::ModeChange;
 use crate::access::sftp::{CHUNK, Failed, Sftp, pump};
 use crate::guest::GuestOs;
 use crate::guest::Guests;
@@ -20,6 +24,13 @@ use crate::test_support::{file_mode, unix_files};
 use crate::{ErrorKind, GuestKind, Result};
 
 skuld::default_labels!(SFTP);
+
+#[cfg(unix)]
+#[path = "sftp_tests/unix.rs"]
+mod unix;
+#[cfg(windows)]
+#[path = "sftp_tests/windows.rs"]
+mod windows;
 
 // The server ==========================================================================================================
 
@@ -457,6 +468,17 @@ fn a_root_is_a_directory_too(#[fixture(unicode_home)] home: &Path) {
     let dest = env.local.join("root");
     env.copy_out("/", &dest).unwrap();
     assert_eq!(tree(&dest), ["proj/", "proj/a.txt", "proj/sub/", "proj/sub/b.txt"]);
+}
+
+/// A missing parent keeps the owner's write and search bits the guest's umask took, as `mkdir -p` gives them, so the
+/// copy can go on inside it.
+#[skuld::test]
+fn missing_guest_parents_get_the_owner_write_and_search_bits_the_umask_took(#[fixture(unicode_home)] home: &Path) {
+    let env = Env::with(home, |options| options.sftp_umask = Some(0o222));
+    let file = env.host_file("f.txt", b"x");
+    env.copy_in(&file, "/a/b/c.txt").unwrap();
+    assert_eq!(["/a", "/a/b"].map(|dir| env.guest_mode(dir)), [Some(0o755); 2]);
+    assert_eq!(std::fs::read(env.at("/a/b/c.txt")).unwrap(), b"x");
 }
 
 #[skuld::test]
@@ -1340,52 +1362,108 @@ fn the_modification_time_is_kept_in_both_directions(#[fixture(unicode_home)] hom
     assert_eq!(mtime(&env.local.join("one.txt")), MTIME + 5);
 }
 
-/// The host's execute bit was set `count` times, each on a temporary file in `dir`: the target is only ever replaced
-/// by a file that has the bit already.
-fn assert_executable_set_on_partials(env: &Env, dir: &Path, count: usize) {
-    let calls = env.host.set_executable_calls();
-    assert_eq!(calls.len(), count, "{calls:?}");
-    for call in calls {
-        assert_eq!(call.parent(), Some(dir), "{call:?}");
-        assert!(
-            call.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(".devvm-partial-"),
-            "{call:?}"
+/// A Windows guest keeps no permission bits: a file goes to it with 0644, whatever bits it has on a Unix host, and a
+/// directory with what the guest makes by default.
+#[skuld::test]
+fn a_file_and_a_directory_go_to_a_windows_guest_with_the_fixed_bits(#[fixture(unicode_home)] home: &Path) {
+    let mut env = Env::with(home, |options| options.sftp_umask = Some(0o022));
+    env.guest = env.os(GuestKind::Windows);
+    let secret = env.host_file("private/secret", b"s");
+    file_mode::set_mode(&secret, 0o600);
+    file_mode::set_mode(&env.local.join("private"), 0o700);
+    env.copy_in(&env.local.join("private"), "/private").unwrap();
+    assert_eq!(env.guest_mode("/private/secret"), Some(0o644));
+    assert_eq!(env.guest_mode("/private"), Some(0o755));
+}
+
+/// A directory is asked for with permission bits only from a guest that keeps them; a Windows guest is asked for none.
+#[skuld::test(requires = [scripted_server])]
+fn a_directory_is_asked_for_with_bits_only_from_a_guest_that_keeps_them(#[fixture(unicode_home)] home: &Path) {
+    let mut env = Env::new(home);
+    env.host_file("d/a.txt", b"a");
+    env.copy_in(&env.local.join("d"), "/linux").unwrap();
+    env.guest = env.os(GuestKind::Windows);
+    env.copy_in(&env.local.join("d"), "/windows").unwrap();
+    let asked = env.rig.sshd.mkdirs();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[0].0, "/linux", "{asked:?}");
+    assert!(asked[0].1.is_some(), "{asked:?}");
+    assert_eq!(asked[1], ("/windows".to_owned(), None));
+}
+
+/// The lines that say a directory shows no permission bits.
+fn unshown_warnings(env: &Env) -> Vec<String> {
+    env.progress
+        .warnings()
+        .into_iter()
+        .filter(|line| line.contains("no permission bits"))
+        .collect()
+}
+
+/// A guest that keeps permission bits but shows directories the copy made with none: their modes are not changed, and
+/// one line names the first and counts the rest, also when the copy fails after.
+#[skuld::test(requires = [scripted_server])]
+fn made_directories_the_guest_shows_with_no_bits_are_said_in_one_line(#[fixture(unicode_home)] home: &Path) {
+    for fails in [false, true] {
+        let home = home.join(format!("fails-{fails}"));
+        std::fs::create_dir(&home).unwrap();
+        let env = Env::new(&home);
+        env.host_file("d/sub/a.txt", b"a");
+        env.host_file("d/sub/deep/b.txt", b"b");
+        for dir in ["/x", "/x/sub", "/x/sub/deep"] {
+            env.rig.sshd.hide_mode_of(dir);
+        }
+        if fails {
+            env.rig.sshd.fail_data_in("/x/sub/deep");
+        }
+        let copied = env.copy_in(&env.local.join("d"), "/x");
+        assert_eq!(copied.is_err(), fails, "{copied:?}");
+        assert_eq!(
+            unshown_warnings(&env),
+            ["the guest directory /x and 2 more show no permission bits: their modes were not set"],
+            "fails: {fails}"
         );
+        let messages = env.progress.messages();
+        for dir in ["/x", "/x/sub", "/x/sub/deep"] {
+            let line = format!("mode not set: the guest directory {dir}");
+            assert!(messages.contains(&line), "{line}: {messages:?}");
+        }
+        assert_eq!(std::fs::read(env.at("/x/sub/a.txt")).unwrap(), b"a");
     }
 }
 
-#[skuld::test]
-fn the_executable_bit_is_kept_inside_a_tree_in_both_directions(#[fixture(unicode_home)] home: &Path) {
+#[skuld::test(requires = [scripted_server])]
+fn one_made_directory_the_guest_shows_with_no_bits_is_named(#[fixture(unicode_home)] home: &Path) {
     let env = Env::new(home);
-    env.host_file("pack/run.sh", b"#!/bin/sh\n");
-    env.host_file("pack/plain.txt", b"p");
-    env.host.mark_executable(&env.local.join("pack").join("run.sh"));
-    env.copy_in(&env.local.join("pack"), "/pack").unwrap();
-    assert_eq!(env.guest_mode("/pack/run.sh"), Some(0o755));
-    assert_eq!(env.guest_mode("/pack/plain.txt"), Some(0o644));
-
-    env.copy_out("/pack", &env.local.join("back")).unwrap();
-    assert_executable_set_on_partials(&env, &env.local.join("back"), 1);
+    env.host_file("d/sub/a.txt", b"a");
+    env.rig.sshd.hide_mode_of("/x/sub");
+    env.copy_in(&env.local.join("d"), "/x").unwrap();
+    assert_eq!(
+        unshown_warnings(&env),
+        ["the guest directory /x/sub shows no permission bits: its mode was not set"]
+    );
+    let messages = env.progress.messages();
+    assert!(!messages.iter().any(|m| m.starts_with("mode not set:")), "{messages:?}");
 }
 
-#[skuld::test]
-fn cp_modes_follow_the_host_executable_bit_in_and_the_guest_bit_out(#[fixture(unicode_home)] home: &Path) {
-    let env = Env::new(home);
-    let plain = env.host_file("plain", b"p");
-    let script = env.host_file("script", b"#!/bin/sh\n");
-    env.host.mark_executable(&script);
-    env.copy_in(&plain, "/plain").unwrap();
-    env.copy_in(&script, "/script").unwrap();
-    assert_eq!(env.guest_mode("/plain"), Some(0o644));
-    assert_eq!(env.guest_mode("/script"), Some(0o755));
-
-    env.copy_out("/plain", &env.local.join("plain-back")).unwrap();
-    assert!(env.host.set_executable_calls().is_empty());
-    env.copy_out("/script", &env.local.join("script-back")).unwrap();
-    assert_executable_set_on_partials(&env, &env.local, 1);
+/// Directories the guest showed with bits while they were filled, and with none when their modes are to be set: the
+/// modes are not set, and one line says so.
+#[skuld::test(requires = [scripted_server])]
+fn made_directories_the_guest_stops_showing_bits_for_are_said_in_one_line_when_they_are_finished(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    // The umask takes the owner's write bit: filling sets the mode once, and the final mode is another.
+    let env = Env::with(home, |options| {
+        options.sftp_umask = Some(0o222);
+        options.hide_modes_once_set = true;
+    });
+    env.host_file("d/sub/a.txt", b"a");
+    env.copy_in(&env.local.join("d"), "/d").unwrap();
+    // The deepest directory is finished first.
+    assert_eq!(
+        unshown_warnings(&env),
+        ["the guest directory /d/sub and 1 more show no permission bits: their modes were not set"]
+    );
 }
 
 // Names and bytes =====================================================================================================
@@ -2478,17 +2556,54 @@ fn a_dropped_connection_mid_copy_leaves_no_partial_file_at_the_final_path(#[fixt
     );
 }
 
+/// The copy never changes the mode of a directory that was there: a file or a directory it cannot make in one fails it,
+/// naming the directory.
 #[skuld::test]
-fn copy_in_into_a_read_only_guest_directory_reports_the_guest_error(#[fixture(unicode_home)] home: &Path) {
+fn a_copy_into_a_guest_directory_not_writable_to_you_fails_naming_it(#[fixture(unicode_home)] home: &Path) {
     let env = Env::new(home);
     std::fs::create_dir(env.root().join("ro")).unwrap();
     env.make_guest_dir_read_only("/ro");
     let src = env.host_file("src.txt", b"new");
-    let error = env.copy_in(&src, "/ro/x.txt").unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
-    assert!(error.message().contains("Permission denied"), "{error}");
-    assert!(error.message().contains("/ro"), "{error}");
+    env.host_file("d/a.txt", b"a");
+    for (from, to) in [(src, "/ro/x.txt"), (env.local.join("d"), "/ro/d")] {
+        let error = env.copy_in(&from, to).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Io, "{to}: {error}");
+        let said = format!("the guest directory ro (a part of {to}) is not writable to you: ");
+        assert!(error.message().starts_with(&said), "{to}: {error}");
+        // What the server said is shown.
+        assert!(error.message().contains("Permission denied"), "{to}: {error}");
+    }
     assert!(tree(&env.root().join("ro")).is_empty());
+}
+
+/// A refusal shows what the server said about it, or the name of its status where the server said nothing.
+#[skuld::test]
+fn a_refusal_shows_what_the_server_said_or_else_the_name_of_its_status(#[fixture(unicode_home)] home: &Path) {
+    let env = Env::new(home);
+    let refused = |said: &str| {
+        let status = Status {
+            id: 0,
+            status_code: StatusCode::PermissionDenied,
+            error_message: said.to_owned(),
+            language_tag: String::new(),
+        };
+        let path = env.g("/ro/x");
+        env.sftp
+            .call("making an error", move |remote| async move {
+                Ok(remote.create_error(&path, "cannot create", SftpError::Status(status)))
+            })
+            .unwrap()
+            .message()
+            .to_owned()
+    };
+    let dir = env.g("/ro");
+    for (said, shown) in [
+        ("no, says the server", "no, says the server"),
+        ("", "Permission denied"),
+    ] {
+        let want = format!("the guest directory {dir} is not writable to you: {shown}");
+        assert_eq!(refused(said), want);
+    }
 }
 
 // Which side is named =================================================================================================
@@ -2727,11 +2842,14 @@ fn a_guest_that_refuses_posix_rename_fails_the_copy_and_leaves_no_temporary(#[fi
 
 // Guest requests ======================================================================================================
 
-/// Asks the guest side to make the directory `path`.
+/// Has the copy make the guest directory `path` with its missing parents, as it makes a destination's.
 fn guest_create_dir(env: &Env, path: &str) -> Result<bool> {
-    let path = env.g(path);
-    env.sftp
-        .call("creating a directory", move |remote| remote.create_dir(path))
+    let side = GuestSide {
+        sftp: &env.sftp,
+        guest: &*env.guest,
+        link_kinds: false,
+    };
+    copy::create_dir(&side, &env.g(path), None)
 }
 
 #[skuld::test]
@@ -2756,6 +2874,96 @@ fn the_guest_refuses_a_file_in_the_way_of_a_directory_naming_it(#[fixture(unicod
         assert_eq!(error.kind(), ErrorKind::Io, "{error}");
         assert!(error.message().contains("/a/file"), "{error}");
     }
+}
+
+/// A directory the guest shows with no permission bits has none to change: it is left as it is, and the copy goes on.
+#[skuld::test(requires = [scripted_server])]
+fn a_directory_the_guest_shows_with_no_bits_is_left_as_it_is(#[fixture(unicode_home)] home: &Path) {
+    let env = Env::with(home, |options| options.no_permissions = true);
+    std::fs::create_dir(env.at("/d")).unwrap();
+    let outcome = guest_change_dir_mode(&env, "/d", ModeChange::To(0o500)).unwrap();
+    assert!(matches!(outcome, ChangeDirModeOutcome::NotShown), "{outcome:?}");
+    assert_eq!(env.guest_mode("/d"), None);
+}
+
+/// Asks the guest side to change the mode of the directory `path`.
+fn guest_change_dir_mode(env: &Env, path: &str, change: ModeChange) -> Result<ChangeDirModeOutcome> {
+    let path = env.g(path);
+    env.sftp.call("changing the mode of a directory", move |remote| {
+        remote.change_dir_mode(path, change)
+    })
+}
+
+/// OpenSSH's server changes a directory's mode without following a symlink: a link where the directory was (put there
+/// between the look and the change) is refused, and the directory it leads to keeps its mode. A link or a file seen
+/// by the look is refused before any change is asked.
+#[skuld::test]
+fn the_guest_changes_a_directory_mode_but_never_through_a_symlink(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(openssh_sftp)] _openssh: &Group,
+    #[fixture(symlinks)] _symlinks: &Group,
+) {
+    let env = Env::with_server(home, true, |_| {});
+    std::fs::create_dir(env.at("/real")).unwrap();
+    env.set_guest_mode("/real", 0o755);
+    env.guest_link("/link", "/real");
+    env.guest_file("file", b"x");
+    env.set_guest_mode("/file", 0o644);
+
+    let outcome = guest_change_dir_mode(&env, "/real", ModeChange::To(0o700)).unwrap();
+    assert!(
+        matches!(outcome, ChangeDirModeOutcome::Done { had } if had & 0o7777 == 0o755),
+        "{outcome:?}"
+    );
+    assert_eq!(env.guest_mode("/real"), Some(0o700));
+
+    let link = env.g("/link");
+    let through_link = env.sftp.call("changing the mode of a link", move |remote| async move {
+        remote
+            .lsetstat(&link, 0o777)
+            .await
+            .map_err(|e| crate::Error::new(ErrorKind::Io, e.to_string()))
+    });
+    assert!(through_link.is_err(), "the server changed the mode of a link");
+    for path in ["/link", "/file"] {
+        let error = guest_change_dir_mode(&env, path, ModeChange::To(0o777)).unwrap_err();
+        assert!(error.message().contains("not a directory"), "{path}: {error}");
+    }
+    assert_eq!(env.guest_mode("/real"), Some(0o700));
+    assert_eq!(env.guest_mode("/file"), Some(0o644));
+}
+
+/// A guest whose server cannot change a mode without following a symlink keeps the directory's bits, and says why.
+#[skuld::test(requires = [scripted_server])]
+fn a_guest_without_lsetstat_keeps_a_directory_mode_naming_what_it_lacks(#[fixture(unicode_home)] home: &Path) {
+    let env = Env::with(home, |options| options.no_lsetstat = true);
+    std::fs::create_dir(env.at("/d")).unwrap();
+    env.set_guest_mode("/d", 0o755);
+    let outcome = guest_change_dir_mode(&env, "/d", ModeChange::To(0o500)).unwrap();
+    let ChangeDirModeOutcome::Kept(cause) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(cause.message().contains("lsetstat@openssh.com"), "{cause}");
+    assert_eq!(env.guest_mode("/d"), Some(0o755));
+}
+
+/// A guest that cannot give back the owner bits its umask took from a directory the copy made fails the copy there,
+/// naming the directory, before anything is written in it.
+#[skuld::test(requires = [scripted_server])]
+fn a_guest_without_lsetstat_whose_umask_takes_owner_bits_fails_the_copy_naming_the_directory(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let env = Env::with(home, |options| {
+        options.no_lsetstat = true;
+        options.sftp_umask = Some(0o222);
+    });
+    env.host_file("t/a.txt", b"a");
+    let error = env.copy_in(&env.local.join("t"), "/t").unwrap_err();
+    assert!(error.message().contains("the guest directory /t:"), "{error}");
+    assert!(error.message().contains("lsetstat@openssh.com"), "{error}");
+    assert!(error.message().contains("umask"), "{error}");
+    assert_eq!(env.guest_mode("/t"), Some(0o555));
+    assert!(tree(&env.at("/t")).is_empty());
 }
 
 #[skuld::test(requires = [scripted_server])]

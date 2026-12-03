@@ -39,7 +39,7 @@ pub(crate) mod watch;
 pub(crate) mod windows;
 
 pub(crate) use entry::{
-    Entry, failed, is_a_link, is_absent, look_failed, nearest_existing_dir, refused_as_link,
+    Entry, failed, is_a_link, is_absent, look_failed, nearest_existing, nearest_existing_dir, refused_as_link,
     symlink_metadata_if_present,
 };
 pub(crate) use file_id::{Comparison, FileId};
@@ -87,6 +87,16 @@ impl std::error::Error for MakePrivateError {
         let (MakePrivateError::Check(source) | MakePrivateError::Change(source)) = self;
         Some(source)
     }
+}
+
+/// How [`Host::change_dir_mode`] failed. Nothing was changed.
+#[derive(Debug)]
+pub(crate) enum ChangeDirModeError {
+    /// The directory could not be opened to change it: a link, not a directory, gone, or (`PermissionDenied`) one its
+    /// owner cannot read.
+    Open(std::io::Error),
+    /// The directory was opened and its mode could not be set.
+    Change(std::io::Error),
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -217,11 +227,28 @@ pub(crate) trait Host: Send + Sync {
     /// too).
     fn make_private(&self, path: &Path) -> std::result::Result<MakePrivateOutcome, MakePrivateError>;
 
-    /// Whether any execute bit of `path` is set; always `false` on Windows.
-    fn is_executable(&self, path: &Path) -> std::io::Result<bool>;
+    /// The Unix mode of what `metadata` describes; `None` on Windows, whose files have no permission bits.
+    fn unix_mode(&self, metadata: &std::fs::Metadata) -> Option<u32>;
 
-    /// Adds execute where read is set; does nothing on Windows.
-    fn set_executable(&self, path: &Path) -> std::io::Result<()>;
+    /// Creates the file `path`, open for writing, with the permission bits `mode` less the process umask, which the
+    /// kernel applies. A file that is there already is `AlreadyExists`. On Windows `mode` is ignored and the file gets
+    /// the ACL its directory hands down.
+    fn create_new_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<File>;
+
+    /// Makes the directory `path`, whose parent exists, with the permission bits `mode` less the process umask. On
+    /// Windows `mode` is ignored and the directory gets the ACL its parent hands down.
+    fn create_dir_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<()>;
+
+    /// Sets the mode of the directory `path` to what `mode` makes of the one it has, which no umask touches, and returns
+    /// the mode it had. A directory that has that mode already is only looked at; any other is opened once, following
+    /// no symlink, and the change is made on what was opened. `Open` errors: a symlink is `InvalidInput` ("is a link"),
+    /// any other non-directory `NotADirectory`, a directory its owner cannot read `PermissionDenied`. Windows keeps no
+    /// mode: `None`, and nothing is opened.
+    fn change_dir_mode(
+        &self,
+        path: &Path,
+        mode: &dyn Fn(u32) -> u32,
+    ) -> std::result::Result<Option<u32>, ChangeDirModeError>;
 
     /// Sets the modification time of the file or directory `path` to `seconds` since 1970 ([`set_modified`] takes any
     /// date). It needs no write access to the contents, so a file that is read-only to its owner takes it.

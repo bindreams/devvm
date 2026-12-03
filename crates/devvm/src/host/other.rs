@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use super::unsupported::{FileModes, claim_then_rename};
-use super::{Entry, FileId, MakePrivateError, MakePrivateOutcome, is_a_link};
+use super::{ChangeDirModeError, Entry, FileId, MakePrivateError, MakePrivateOutcome, is_a_link};
 
 pub(crate) struct OtherHost;
 
@@ -70,12 +70,24 @@ impl FileModes for OtherHost {
         ))
     }
 
-    fn is_executable(&self, _path: &Path) -> std::io::Result<bool> {
-        Ok(false)
+    fn unix_mode(&self, _metadata: &Metadata) -> Option<u32> {
+        None
     }
 
-    fn set_executable(&self, _path: &Path) -> std::io::Result<()> {
-        Ok(())
+    fn create_new_with_mode(&self, path: &Path, _mode: u32) -> std::io::Result<File> {
+        OpenOptions::new().write(true).create_new(true).open(path)
+    }
+
+    fn create_dir_with_mode(&self, path: &Path, _mode: u32) -> std::io::Result<()> {
+        std::fs::create_dir(path)
+    }
+
+    fn change_dir_mode(
+        &self,
+        _path: &Path,
+        _mode: &dyn Fn(u32) -> u32,
+    ) -> std::result::Result<Option<u32>, ChangeDirModeError> {
+        Ok(None)
     }
 
     fn sync_dir(&self, _dir: &Path) -> std::io::Result<()> {

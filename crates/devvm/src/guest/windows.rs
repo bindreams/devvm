@@ -162,6 +162,10 @@ impl GuestOs for WindowsGuest {
         extract::extract_command(destination, archive)
     }
 
+    fn keeps_permission_bits(&self) -> bool {
+        false
+    }
+
     fn copy_scratch_dir(&self) -> &'static str {
         extract::SCRATCH_DIR
     }

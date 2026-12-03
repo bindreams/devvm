@@ -76,6 +76,29 @@ devvm rm dev
   `devvm ssh dev -- bash -c 'cd ~/proj && ls'`. `devvm run` takes its command the same way.
 - `cp` takes `INSTANCE:PATH` on one side and a local path on the other. A relative guest path starts in the user's
   home. `devvm cp --help` lists the names it cannot carry.
+- Between a Linux or macOS host and guest, a file or directory that `cp` creates gets the source's permission bits
+  (read, write and execute for owner, group and others) less the destination's umask, as `scp` and `rsync` do. A
+  private file (0600) or directory (0700) stays private. Setuid, setgid and sticky bits are not copied.
+- On Linux, inside a setgid directory whose group you are not in, a created directory loses the setgid bit if `cp` has
+  to change its mode (the umask removes your write or execute bit, or the source lacks a bit of yours that the umask
+  left); what is later created in it gets your group. To keep the bit, create the directory first and run `cp` again.
+- From a Windows host to a Linux or macOS guest, a file gets 0644 and a directory 0755, less the umask. From a Windows
+  guest, a directory gets 0755 and a file 0644, or 0755 when the guest shows it as executable.
+- On a Windows host or guest, what `cp` creates gets the ACL that its folder passes down, as Explorer, zip and tar do.
+- A copied file replaces the file at its destination and takes the source's bits. A directory that is already there
+  keeps its own, and `cp` fails if it is not writable to you: make it writable, or remove it, and rerun. A second copy
+  of a tree with read-only directories fails the same way after the first, and can fail the same way if both run at
+  once.
+- A directory that `cp` creates is writable to you while it is filled, and gets the source's bits after. The missing
+  parents of a destination get the default mode, with your write and execute bits added where the umask removed them,
+  as `mkdir -p` does. A guest whose SFTP server lacks `lsetstat@openssh.com` leaves a directory with the bits it was
+  filled with and warns, naming it (under umask 022, a 0555 directory lands as 0755). Such a guest fails the copy when
+  its umask removes your write or execute bit from a directory `cp` creates.
+- `cp` finds files and directories by name while it copies. An account that can create or rename entries in or above the
+  source or the destination meanwhile can have `cp` read, replace or change the mode and time of anything you could.
+  Copy only between places where no other account can do that.
+- On a Linux or macOS host whose umask removes the owner's read bit, a copy to the host fails where it creates a
+  directory and the umask also removes the write or execute bit, or the source directory lacks one of them.
 - `ls` lists the instances created from the current directory; `ls --all` lists every one.
 - `stop` keeps the disk; `start` boots it again. The guest's `/tmp` is empty after a restart: keep files under `~`.
 - A command that waits for another process on the same instance says

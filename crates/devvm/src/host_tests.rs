@@ -398,29 +398,14 @@ fn set_modified_sets_dates_before_1970_and_dates_with_a_fraction(#[fixture(unico
     }
 }
 
+/// A copy writes into a temporary it created: one whose name is taken is someone else's, and is left as it is.
 #[skuld::test]
-fn executable_bit_round_trips_on_unix_and_is_inert_on_windows(#[fixture(unicode_home)] home: &Path) {
-    let tool = home.join("tool");
-    std::fs::write(&tool, b"#!/bin/sh").unwrap();
-    file_mode::set_mode(&tool, 0o644);
-    assert!(!current().is_executable(&tool).unwrap());
-
-    current().set_executable(&tool).unwrap();
-    assert_eq!(current().is_executable(&tool).unwrap(), cfg!(unix));
-    assert_eq!(file_mode::mode(&tool), cfg!(unix).then_some(0o755));
-
-    // Execute is added where read is set, and nowhere else.
-    let owner_only = home.join("owner only");
-    std::fs::write(&owner_only, b"x").unwrap();
-    file_mode::set_mode(&owner_only, 0o600);
-    current().set_executable(&owner_only).unwrap();
-    assert_eq!(file_mode::mode(&owner_only), cfg!(unix).then_some(0o700));
-
-    let write_only = home.join("write only");
-    std::fs::write(&write_only, b"x").unwrap();
-    file_mode::set_mode(&write_only, 0o200);
-    current().set_executable(&write_only).unwrap();
-    assert_eq!(file_mode::mode(&write_only), cfg!(unix).then_some(0o200));
+fn create_new_with_mode_refuses_a_file_that_is_there(#[fixture(unicode_home)] home: &Path) {
+    let path = home.join("taken");
+    std::fs::write(&path, b"theirs").unwrap();
+    let error = current().create_new_with_mode(&path, 0o644).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists, "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
 }
 
 #[skuld::test]

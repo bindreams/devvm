@@ -21,8 +21,8 @@ use super::Hold;
 use super::entry;
 use super::names::{windows_colon_path, windows_problem, windows_run_dir};
 use super::{
-    Accel, Entry, FileId, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome, ProcessWatch, SystemDirs,
-    Unavailable, fill_new,
+    Accel, ChangeDirModeError, Entry, FileId, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome, ProcessWatch,
+    SystemDirs, Unavailable, fill_new,
 };
 use crate::exit::ExitWidth;
 use crate::{Arch, Error, ErrorKind, Result};
@@ -190,12 +190,24 @@ impl Host for WindowsHost {
         private_file::restrict(path)
     }
 
-    fn is_executable(&self, _path: &Path) -> std::io::Result<bool> {
-        Ok(false)
+    fn unix_mode(&self, _metadata: &std::fs::Metadata) -> Option<u32> {
+        None
     }
 
-    fn set_executable(&self, _path: &Path) -> std::io::Result<()> {
-        Ok(())
+    fn create_new_with_mode(&self, path: &Path, _mode: u32) -> std::io::Result<File> {
+        OpenOptions::new().write(true).create_new(true).open(path)
+    }
+
+    fn create_dir_with_mode(&self, path: &Path, _mode: u32) -> std::io::Result<()> {
+        std::fs::create_dir(path)
+    }
+
+    fn change_dir_mode(
+        &self,
+        _path: &Path,
+        _mode: &dyn Fn(u32) -> u32,
+    ) -> std::result::Result<Option<u32>, ChangeDirModeError> {
+        Ok(None)
     }
 
     fn set_mtime(&self, path: &Path, seconds: u32) -> std::io::Result<()> {
