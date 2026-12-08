@@ -51,3 +51,8 @@ pub const PWSH_WRAP: skuld::Label;
 /// Selects the test that reads this Mac's Hypervisor.framework support.
 #[skuld::label]
 pub const HVF: skuld::Label;
+
+/// Selects the tests that boot macOS VMs under Virtualization.framework, and is what they are serial with: one at a
+/// time, as macOS allows two running macOS VMs.
+#[skuld::label]
+pub const VZ: skuld::Label;

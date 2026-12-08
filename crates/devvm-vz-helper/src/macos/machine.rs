@@ -1,0 +1,282 @@
+//! The VM and the requests that drive it. Everything here runs on the main queue.
+
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::rc::Rc;
+
+use block2::RcBlock;
+use devvm_vz_helper::args::Args;
+use devvm_vz_helper::leases::LEASES;
+use devvm_vz_helper::mac::MacAddress;
+use devvm_vz_helper::protocol::{Event, Provision, Request, VmState};
+use devvm_vz_helper::relay::{Relay, SSH_PORT};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_foundation::{NSError, NSString};
+use objc2_virtualization::{
+    VZDiskImageStorageDeviceAttachment, VZMacGuestProvisioningOptions, VZMacOSVirtualMachineStartOptions,
+    VZUSBMassStorageDevice, VZUSBMassStorageDeviceConfiguration, VZVirtualMachine, VZVirtualMachineDelegate,
+};
+
+use super::bundle::{Bundle, file_url};
+use super::configuration::{Hardware, configuration};
+use super::control::{Events, finish};
+use super::failure::Failure;
+use super::install;
+
+pub(super) struct Machine {
+    pub(super) args: Args,
+    pub(super) bundle: Bundle,
+    pub(super) events: Events,
+    pub(super) state: Cell<VmState>,
+    vm: RefCell<Option<Retained<VZVirtualMachine>>>,
+    /// The guest's MAC, for the relay. An install has none: it runs no relay.
+    mac: Cell<Option<MacAddress>>,
+    relay: RefCell<Option<Relay>>,
+    /// A `kill` is in flight: its completion ends the process.
+    killing: Cell<bool>,
+    delegate: Retained<Delegate>,
+    /// What an install keeps alive until it ends.
+    pub(super) install: RefCell<Option<install::Running>>,
+}
+
+impl Machine {
+    /// A machine in the state `created`. One that runs a bundle has its VM made now, so a bundle or configuration that
+    /// cannot run fails before the control socket answers; an install makes its VM once the restore image is read.
+    pub(super) fn new(args: Args, events: Events, mtm: MainThreadMarker) -> Result<Rc<Machine>, Failure> {
+        let machine = Machine {
+            bundle: Bundle::new(args.bundle.clone()),
+            delegate: Delegate::new(events.clone(), mtm),
+            args,
+            events,
+            state: Cell::new(VmState::Created),
+            vm: RefCell::new(None),
+            mac: Cell::new(None),
+            relay: RefCell::new(None),
+            killing: Cell::new(false),
+            install: RefCell::new(None),
+        };
+        if machine.args.install.is_none() {
+            let model = machine.bundle.hardware()?;
+            let id = machine.bundle.machine_id()?;
+            let aux = machine.bundle.auxiliary_storage()?;
+            let hardware = Hardware {
+                model: &model,
+                machine: &id,
+                aux: &aux,
+            };
+            let config = configuration(&machine.args, &machine.bundle, &hardware)?;
+            // SAFETY: on the main thread, with a validated configuration; the VM then operates on the main queue.
+            let vm = unsafe { VZVirtualMachine::initWithConfiguration(VZVirtualMachine::alloc(), &config) };
+            // SAFETY: the delegate lives as long as the machine, which holds it. An install sets none: its
+            // installer's completion is what ends it.
+            unsafe { vm.setDelegate(Some(ProtocolObject::from_ref(&*machine.delegate))) };
+            machine.adopt(vm);
+            machine.mac.set(Some(id.mac));
+        }
+        Ok(Rc::new(machine))
+    }
+
+    pub(super) fn adopt(&self, vm: Retained<VZVirtualMachine>) {
+        *self.vm.borrow_mut() = Some(vm);
+    }
+
+    fn vm(&self) -> Retained<VZVirtualMachine> {
+        self.vm.borrow().clone().expect("a machine past `created` has its VM")
+    }
+
+    pub(super) fn refuse(&self, message: &str) {
+        self.events.send(&Event::Error {
+            vz_code: None,
+            message: message.to_owned(),
+        });
+    }
+
+    pub(super) fn handle(this: &Rc<Machine>, request: Request, mtm: MainThreadMarker) {
+        match request {
+            Request::Start { provision } => match this.args.install.clone() {
+                Some(ipsw) => install::start(this, ipsw, provision, mtm),
+                None => this.start(provision),
+            },
+            Request::Stop => this.stop(),
+            Request::Kill => this.kill(),
+            Request::State => this.events.send(&Event::State {
+                state: this.state.get(),
+                relay: this.relay.borrow().as_ref().map(Relay::port),
+            }),
+            Request::AttachUsb { disk } => this.attach_usb(&disk),
+        }
+    }
+
+    fn start(self: &Rc<Self>, provision: Option<Provision>) {
+        if self.state.get() != VmState::Created {
+            return self.refuse("the VM has already been started");
+        }
+        let options = match start_options(provision) {
+            Ok(options) => options,
+            Err(failure) => return self.events.send(&failure.event()),
+        };
+        self.state.set(VmState::Starting);
+        let this = self.clone();
+        // SAFETY: the framework passes nil or a valid error.
+        let done = RcBlock::new(move |error: *mut NSError| this.started(unsafe { error.as_ref() }));
+        // SAFETY: on the VM's queue, from `created`.
+        unsafe { self.vm().startWithOptions_completionHandler(&options, &done) };
+    }
+
+    fn started(&self, error: Option<&NSError>) {
+        if let Some(error) = error {
+            finish(&self.events, &Failure::ns(error).event(), 1);
+        }
+        if self.args.relay {
+            let mac = self.mac.get().expect("a VM that runs a bundle has its MAC");
+            match Relay::start(Path::new(LEASES), mac, SSH_PORT) {
+                Ok(relay) => {
+                    self.events.send(&Event::Relay { port: relay.port() });
+                    *self.relay.borrow_mut() = Some(relay);
+                }
+                Err(e) => {
+                    let failure = Failure::Helper(format!("cannot start the SSH relay: {e}"));
+                    finish(&self.events, &failure.event(), 1);
+                }
+            }
+        }
+        self.state.set(VmState::Running);
+        self.events.send(&Event::Running);
+    }
+
+    /// Asks the guest to shut down; the delegate ends the process when it has.
+    fn stop(&self) {
+        if self.state.get() != VmState::Running {
+            return self.refuse("the VM is not running");
+        }
+        // SAFETY: on the VM's queue.
+        match unsafe { self.vm().requestStopWithError() } {
+            Ok(()) => self.state.set(VmState::Stopping),
+            Err(error) => self.events.send(&Failure::ns(&error).event()),
+        }
+    }
+
+    /// Ends the VM at once, and the process with it.
+    fn kill(&self) {
+        match self.state.get() {
+            VmState::Created | VmState::Installing => finish(&self.events, &Event::Stopped, 0),
+            VmState::Starting | VmState::Running | VmState::Stopping => {
+                if self.killing.replace(true) {
+                    return;
+                }
+                let events = self.events.clone();
+                // SAFETY: the framework passes nil or a valid error.
+                let done = RcBlock::new(move |error: *mut NSError| match unsafe { error.as_ref() } {
+                    Some(error) => finish(&events, &Failure::ns(error).event(), 1),
+                    None => finish(&events, &Event::Stopped, 0),
+                });
+                // SAFETY: on the VM's queue.
+                unsafe { self.vm().stopWithCompletionHandler(&done) };
+            }
+        }
+    }
+
+    /// Plugs the raw image `disk` into the VM as a USB mass storage device.
+    fn attach_usb(&self, disk: &Path) {
+        if self.state.get() != VmState::Running {
+            return self.refuse("the VM is not running");
+        }
+        let device = match usb_device(disk) {
+            Ok(device) => device,
+            Err(failure) => return self.events.send(&failure.event()),
+        };
+        // SAFETY: on the VM's queue.
+        let controller = unsafe { self.vm().usbControllers() }
+            .firstObject()
+            .expect("the configuration has a USB controller");
+        let events = self.events.clone();
+        // SAFETY: the framework passes nil or a valid error.
+        let done = RcBlock::new(move |error: *mut NSError| match unsafe { error.as_ref() } {
+            Some(error) => events.send(&Failure::ns(error).event()),
+            None => events.send(&Event::UsbAttached),
+        });
+        // SAFETY: on the VM's queue, with a new device.
+        unsafe { controller.attachDevice_completionHandler(ProtocolObject::from_ref(&*device), &done) };
+    }
+}
+
+fn start_options(provision: Option<Provision>) -> Result<Retained<VZMacOSVirtualMachineStartOptions>, Failure> {
+    // SAFETY: new objects, set before use; the provisioning class is looked up before it is used.
+    unsafe {
+        let options = VZMacOSVirtualMachineStartOptions::new();
+        if let Some(provision) = provision {
+            if AnyClass::get(c"VZMacGuestProvisioningOptions").is_none() {
+                return Err(Failure::Helper(
+                    "guest provisioning needs macOS 27 or later on the host".to_owned(),
+                ));
+            }
+            let guest = VZMacGuestProvisioningOptions::init(VZMacGuestProvisioningOptions::alloc());
+            let user = NSString::from_str(&provision.user);
+            guest.setFullName(&user);
+            guest.setUsername(&user);
+            guest.setPassword(&NSString::from_str(provision.password.expose()));
+            guest.setLogsInAutomatically(true);
+            guest.setEnablesRemoteLogin(true);
+            options
+                .setGuestProvisioningOptions_error(Some(&guest))
+                .map_err(|e| Failure::ns(&e))?;
+        }
+        Ok(options)
+    }
+}
+
+fn usb_device(disk: &Path) -> Result<Retained<VZUSBMassStorageDevice>, Failure> {
+    // SAFETY: new objects over a file URL; the framework reports a file it cannot open as an error.
+    let url = file_url(disk)?;
+    unsafe {
+        let attachment = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_error(
+            VZDiskImageStorageDeviceAttachment::alloc(),
+            &url,
+            false,
+        )
+        .map_err(|e| Failure::ns(&e))?;
+        let configuration = VZUSBMassStorageDeviceConfiguration::initWithAttachment(
+            VZUSBMassStorageDeviceConfiguration::alloc(),
+            &attachment,
+        );
+        Ok(VZUSBMassStorageDevice::initWithConfiguration(
+            VZUSBMassStorageDevice::alloc(),
+            &configuration,
+        ))
+    }
+}
+
+define_class!(
+    /// Ends the process when the VM ends on its own: the guest shut down, or the VM failed.
+    // SAFETY: NSObject has no subclassing requirements, and `Delegate` does not implement `Drop`.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "DevvmVzHelperDelegate"]
+    struct Delegate {
+        events: Events,
+    }
+
+    unsafe impl NSObjectProtocol for Delegate {}
+
+    unsafe impl VZVirtualMachineDelegate for Delegate {
+        #[unsafe(method(guestDidStopVirtualMachine:))]
+        fn guest_did_stop(&self, _vm: &VZVirtualMachine) {
+            finish(self.events(), &Event::Stopped, 0);
+        }
+
+        #[unsafe(method(virtualMachine:didStopWithError:))]
+        fn did_stop_with_error(&self, _vm: &VZVirtualMachine, error: &NSError) {
+            finish(self.events(), &Failure::ns(error).event(), 1);
+        }
+    }
+);
+
+impl Delegate {
+    fn new(events: Events, mtm: MainThreadMarker) -> Retained<Delegate> {
+        let this = Delegate::alloc(mtm).set_ivars(objc2::Ivars::<Delegate> { events });
+        // SAFETY: NSObject's designated initializer.
+        unsafe { msg_send![super(this), init] }
+    }
+}

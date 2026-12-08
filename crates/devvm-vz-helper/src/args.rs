@@ -1,0 +1,67 @@
+//! The helper's command line. One process runs one VM, whose bundle is a directory devvm owns.
+
+use std::path::PathBuf;
+use std::str::FromStr;
+
+#[cfg(test)]
+#[path = "args_tests.rs"]
+mod args_tests;
+
+#[derive(Debug, clap::Parser)]
+#[command(name = "devvm-vz-helper", about = "Runs one macOS VM for devvm", version)]
+pub struct Args {
+    /// The Unix socket to listen on for devvm's requests.
+    #[arg(long)]
+    pub control: PathBuf,
+    /// The VM's directory: `disk.img`, `aux.img`, `hw.json` and `machine-id.bin`.
+    #[arg(long)]
+    pub bundle: PathBuf,
+    /// The VM's CPU count
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub cpus: u32,
+    /// Memory in MiB.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub memory: u64,
+    /// The file the VM's serial port writes to.
+    #[arg(long)]
+    pub serial_log: PathBuf,
+    /// An extra virtio disk attached at boot, after the bundle's; `<path>,ro` attaches it read-only.
+    #[arg(long = "disk")]
+    pub disks: Vec<Disk>,
+    /// Installs macOS from this restore image into the bundle instead of running it.
+    #[arg(long)]
+    pub install: Option<PathBuf>,
+    /// Relays a loopback port to the guest's SSH port.
+    #[arg(long)]
+    pub relay: bool,
+}
+
+impl Args {
+    pub fn memory_bytes(&self) -> u64 {
+        self.memory << 20
+    }
+}
+
+/// An extra disk: a raw image attached as a virtio block device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disk {
+    pub path: PathBuf,
+    pub read_only: bool,
+}
+
+impl FromStr for Disk {
+    type Err = std::convert::Infallible;
+
+    fn from_str(text: &str) -> Result<Disk, Self::Err> {
+        Ok(match text.strip_suffix(",ro") {
+            Some(path) => Disk {
+                path: PathBuf::from(path),
+                read_only: true,
+            },
+            None => Disk {
+                path: PathBuf::from(text),
+                read_only: false,
+            },
+        })
+    }
+}
