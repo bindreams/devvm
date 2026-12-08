@@ -51,12 +51,6 @@ pub(crate) struct NameFolding {
 }
 
 impl NameFolding {
-    /// Tells apart every two names that are not the same bytes.
-    pub(crate) const NONE: NameFolding = NameFolding {
-        case: false,
-        normalization: false,
-    };
-
     /// Ignores every difference any directory ignores.
     pub(crate) const ALL: NameFolding = NameFolding {
         case: true,

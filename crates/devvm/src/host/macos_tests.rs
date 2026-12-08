@@ -1,8 +1,7 @@
 use std::path::Path;
 
-use super::{clone_error, hvf, ignores_case, major_minor};
+use super::{clone_error, hvf, major_minor};
 use crate::Arch;
-use crate::host::names::NameFolding;
 use crate::host::{Accel, current};
 use crate::test_groups::Group;
 use crate::test_support::fixtures::unicode_home;
@@ -50,42 +49,6 @@ fn a_detached_command_leads_a_session_of_its_own_contained_by_the_fd_marker() {
 
     drop(child.stdin());
     child.wait().unwrap();
-}
-
-/// Whether the directory `dir` finds the file it was given as `made` by the name `asked`.
-fn finds(dir: &Path, made: &str, asked: &str) -> bool {
-    std::fs::write(dir.join(made), b"").unwrap();
-    let found = dir.join(asked).exists();
-    std::fs::remove_file(dir.join(made)).unwrap();
-    found
-}
-
-/// What the home volume does with a file's other case and its decomposed name, measured, is what the host says,
-/// for the home directory and for a directory not made yet below it.
-#[skuld::test]
-fn the_name_folding_of_a_macs_home_volume_is_what_the_volume_does(#[fixture(unicode_home)] home: &Path) {
-    let measured = NameFolding {
-        case: finds(home, "x", "X"),
-        normalization: finds(home, "caf\u{e9}", "cafe\u{301}"),
-    };
-    assert_eq!(current().name_folding(home).unwrap(), measured);
-    assert_eq!(
-        current().name_folding(&home.join("not").join("made")).unwrap(),
-        measured
-    );
-}
-
-/// `pathconf(_PC_CASE_SENSITIVE)` is 1 where case is told apart and 0 where it is not; a volume that does not say
-/// (-1, `errno` unset or `EINVAL`) is taken to ignore case, and any other failure is the error.
-#[skuld::test]
-fn a_volume_ignores_case_unless_it_says_it_tells_case_apart() {
-    let errno = std::io::Error::from_raw_os_error;
-    assert!(!ignores_case(1, errno(0)).unwrap());
-    assert!(ignores_case(0, errno(0)).unwrap());
-    assert!(ignores_case(-1, errno(0)).unwrap());
-    assert!(ignores_case(-1, errno(libc::EINVAL)).unwrap());
-    let error = ignores_case(-1, errno(libc::EACCES)).unwrap_err();
-    assert_eq!(error.raw_os_error(), Some(libc::EACCES));
 }
 
 #[skuld::test]

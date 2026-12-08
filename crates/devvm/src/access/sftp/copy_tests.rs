@@ -1,11 +1,14 @@
 use std::path::Path;
 
-use super::{Filled, byte_total, finish, total};
+use super::{Filled, byte_total, finish, name_folding, total, with_removal};
 use crate::access::sftp::local::HostSide;
 use crate::access::sftp::plan::{Item, Kind, Mode};
+use crate::access::sftp::sftp_tests::tree;
 use crate::access::sftp::typed::Typed;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
-use crate::test_support::host::RecordingHost;
+use crate::test_support::host::{RecordingHost, TestHost};
+use crate::test_support::name_folding::measured_folding;
+use crate::{Error, ErrorKind};
 
 fn file(size: u64) -> Item {
     Item {
@@ -91,4 +94,42 @@ fn finishing_a_directory_on_a_side_without_permission_bits_says_nothing(#[fixtur
     }];
     finish(&HostSide::new(&host, Typed::none()), dirs, true, Vec::new(), &progress).unwrap();
     assert!(progress.warnings().is_empty(), "{:?}", progress.warnings());
+}
+
+/// The probe answers what the host's file system does in a directory, for that directory and for one not made yet below
+/// it, and leaves nothing behind.
+#[skuld::test]
+fn a_host_directory_answers_which_names_it_takes_for_one_as_its_file_system_finds_them(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let side = HostSide::new(&TestHost, Typed::none());
+    let measured = measured_folding(home);
+
+    assert_eq!(name_folding(&side, &home.to_owned()).unwrap(), measured);
+    assert_eq!(name_folding(&side, &home.join("not").join("made")).unwrap(), measured);
+    assert!(tree(home).is_empty(), "the probes are gone: {:?}", tree(home));
+}
+
+/// A step done in a test directory fails with its own error; a failed removal of the directory after it is the error
+/// where the step succeeded, and is named after the step's where both failed.
+#[skuld::test]
+fn a_failed_removal_of_a_test_directory_is_reported_with_any_failure_before_it() {
+    let step = || Error::new(ErrorKind::Io, "cannot inspect x");
+    let removal = || Error::new(ErrorKind::Io, "cannot remove y");
+
+    assert_eq!(with_removal(Ok(7), Ok(())).unwrap(), 7);
+    assert_eq!(
+        with_removal(Err::<u8, _>(step()), Ok(())).unwrap_err().message(),
+        "cannot inspect x"
+    );
+    assert_eq!(
+        with_removal(Ok(7), Err(removal())).unwrap_err().message(),
+        "cannot remove y"
+    );
+    assert_eq!(
+        with_removal(Err::<u8, _>(step()), Err(removal()))
+            .unwrap_err()
+            .message(),
+        "cannot inspect x; removing the test directory failed as well (io: cannot remove y)"
+    );
 }

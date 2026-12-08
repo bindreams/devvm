@@ -9,7 +9,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use cosca::identity::ProcessId;
 
-use super::names::{NameFolding, posix_problem, unix_run_dir};
+use super::names::{posix_problem, unix_run_dir};
 use super::{
     Accel, ChangeDirModeError, Entry, FileId, Hold, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome,
     ProcessWatch, SystemDirs, Unavailable, after_failed_write, create_new_with, look_failed, nearest_existing_dir,
@@ -28,9 +28,6 @@ pub(super) trait UnixOs: Send + Sync {
 
     /// [`Host::detach`].
     fn detach(&self, cmd: &mut cosca::Command) -> Option<cosca::Containment>;
-
-    /// [`Host::name_folding`] of `existing`, a directory that is there.
-    fn existing_name_folding(&self, existing: &Path) -> std::io::Result<NameFolding>;
 
     /// [`Host::clone_file`].
     fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()>;
@@ -260,10 +257,6 @@ impl<M: UnixOs> Host for M {
 
     fn free_space(&self, dir: &Path) -> std::io::Result<u64> {
         self.free_bytes(nearest_existing_dir(dir)?)
-    }
-
-    fn name_folding(&self, dir: &Path) -> std::io::Result<NameFolding> {
-        self.existing_name_folding(nearest_existing_dir(dir)?)
     }
 
     fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {

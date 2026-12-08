@@ -458,9 +458,9 @@ impl TestSshd {
         self.state.read_only_dirs.lock().unwrap().insert(dir.to_owned());
     }
 
-    /// Looking up an entry of the directory `dir` finds the entry whose name `folding` takes for the one asked, and
-    /// only that, whatever the host's file system does: a lookup by another case or another normalization finds it
-    /// where `folding` ignores that.
+    /// An entry of the directory `dir` that is looked at, opened, listed or removed by a name is the one whose name
+    /// `folding` takes for that name, and only that, whatever the host's file system does; one made by a name that no
+    /// entry has is made by that name.
     pub fn fold_names_in(&self, dir: &str, folding: NameFolding) {
         self.state.foldings.lock().unwrap().insert(dir.to_owned(), folding);
     }

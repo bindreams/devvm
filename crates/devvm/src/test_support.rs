@@ -13,6 +13,7 @@ pub mod host;
 pub mod http;
 pub mod manual_exit;
 pub mod name_change;
+pub mod name_folding;
 pub mod other_account;
 #[cfg(windows)]
 pub mod private_files;

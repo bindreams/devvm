@@ -332,15 +332,6 @@ const NFD: &str = "cafe\u{301}";
 const UPPER_NFC: &str = "CAF\u{c9}";
 const UPPER_NFD: &str = "CAFE\u{301}";
 
-const CASE: NameFolding = NameFolding {
-    case: true,
-    normalization: false,
-};
-const NORMALIZATION: NameFolding = NameFolding {
-    case: false,
-    normalization: true,
-};
-
 fn one_name(folding: NameFolding, a: &str, b: &str) -> bool {
     folding.key(a) == folding.key(b)
 }
@@ -358,10 +349,10 @@ fn a_directory_that_ignores_case_takes_names_differing_in_case_for_one() {
         ("ǅ", "Ǆ"),
         (NFC, UPPER_NFC),
     ] {
-        for folding in [CASE, NameFolding::ALL] {
+        for folding in [NameFolding::CASE, NameFolding::ALL] {
             assert!(one_name(folding, a, b), "{folding:?}: {a} and {b}");
         }
-        for folding in [NORMALIZATION, NameFolding::NONE] {
+        for folding in [NameFolding::NORMALIZATION, NameFolding::NONE] {
             assert!(!one_name(folding, a, b), "{folding:?}: {a} and {b}");
         }
     }
@@ -369,10 +360,10 @@ fn a_directory_that_ignores_case_takes_names_differing_in_case_for_one() {
 
 #[skuld::test]
 fn a_directory_that_ignores_normalization_takes_composed_and_decomposed_names_for_one() {
-    for folding in [NORMALIZATION, NameFolding::ALL] {
+    for folding in [NameFolding::NORMALIZATION, NameFolding::ALL] {
         assert!(one_name(folding, NFC, NFD), "{folding:?}");
     }
-    for folding in [CASE, NameFolding::NONE] {
+    for folding in [NameFolding::CASE, NameFolding::NONE] {
         assert!(!one_name(folding, NFC, NFD), "{folding:?}");
     }
 }
@@ -382,7 +373,7 @@ fn a_directory_that_ignores_normalization_takes_composed_and_decomposed_names_fo
 fn a_directory_that_ignores_both_takes_another_case_in_another_form_for_one_name() {
     assert!(one_name(NameFolding::ALL, NFC, UPPER_NFD));
     assert!(one_name(NameFolding::ALL, NFD, UPPER_NFC));
-    for folding in [CASE, NORMALIZATION, NameFolding::NONE] {
+    for folding in [NameFolding::CASE, NameFolding::NORMALIZATION, NameFolding::NONE] {
         assert!(!one_name(folding, NFC, UPPER_NFD), "{folding:?}");
     }
 }
@@ -396,7 +387,7 @@ fn names_no_directory_takes_for_one_stay_apart() {
 
 #[skuld::test]
 fn a_folding_names_what_it_ignores() {
-    assert_eq!(CASE.ignored(), "case");
-    assert_eq!(NORMALIZATION.ignored(), "Unicode normalization");
+    assert_eq!(NameFolding::CASE.ignored(), "case");
+    assert_eq!(NameFolding::NORMALIZATION.ignored(), "Unicode normalization");
     assert_eq!(NameFolding::ALL.ignored(), "case and Unicode normalization");
 }

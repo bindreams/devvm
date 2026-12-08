@@ -491,15 +491,6 @@ fn one_name_of(paths: &[&str], folding: NameFolding) -> Option<Vec<String>> {
         .map(|entries| entries.iter().map(|entry| entry.join("/")).collect())
 }
 
-const CASE: NameFolding = NameFolding {
-    case: true,
-    normalization: false,
-};
-const NORMALIZATION: NameFolding = NameFolding {
-    case: false,
-    normalization: true,
-};
-
 #[skuld::test]
 fn names_of_one_directory_that_differ_only_in_case_are_twins() {
     let found = twins_of(&["README", "Readme", "readme.md", "src", "src/a"]);
@@ -544,16 +535,16 @@ fn every_set_of_twins_is_found_in_walk_order_with_all_its_names() {
 fn twins_are_one_name_only_in_a_directory_that_ignores_what_sets_them_apart() {
     let paths = ["CAF\u{c9}", "caf\u{e9}", "cafe\u{301}"];
     assert_eq!(
-        one_name_of(&paths, CASE),
+        one_name_of(&paths, NameFolding::CASE),
         Some(vec!["CAF\u{c9}".to_owned(), "caf\u{e9}".to_owned()])
     );
     assert_eq!(
-        one_name_of(&paths, NORMALIZATION),
+        one_name_of(&paths, NameFolding::NORMALIZATION),
         Some(vec!["caf\u{e9}".to_owned(), "cafe\u{301}".to_owned()])
     );
     assert_eq!(one_name_of(&paths, NameFolding::ALL).unwrap().len(), 3);
     assert_eq!(one_name_of(&paths, NameFolding::NONE), None);
-    assert_eq!(one_name_of(&["README", "Readme"], NORMALIZATION), None);
+    assert_eq!(one_name_of(&["README", "Readme"], NameFolding::NORMALIZATION), None);
 }
 
 #[skuld::test]
@@ -568,7 +559,7 @@ fn the_twins_refusal_names_every_source_path_the_destination_directory_and_what_
         &rules,
         &["/s/README".to_owned(), "/s/Readme".to_owned()],
         r"C:\out",
-        CASE,
+        NameFolding::CASE,
     );
     assert_eq!(two.kind(), ErrorKind::Io);
     assert_eq!(

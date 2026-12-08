@@ -19,7 +19,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::Hold;
 use super::entry;
-use super::names::{NameFolding, windows_colon_path, windows_problem, windows_run_dir};
+use super::names::{windows_colon_path, windows_problem, windows_run_dir};
 use super::{
     Accel, ChangeDirModeError, Entry, FileId, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome, ProcessWatch,
     SystemDirs, Unavailable, fill_new,
@@ -305,10 +305,6 @@ impl Host for WindowsHost {
 
     fn free_space(&self, dir: &Path) -> std::io::Result<u64> {
         volume::free_bytes(super::nearest_existing_dir(dir)?)
-    }
-
-    fn name_folding(&self, dir: &Path) -> std::io::Result<NameFolding> {
-        volume::name_folding(super::nearest_existing_dir(dir)?)
     }
 
     fn clone_file(&self, _from: &Path, _to: &Path) -> std::io::Result<()> {

@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use super::partial_name;
 use super::plan::{self, Beyond, Conflict, Item, Kind, Mode, ModeChange, Place, Present, Rules, Source};
 use crate::host::names::NameFolding;
 use crate::progress::{Progress, Total, human_bytes};
@@ -71,11 +72,13 @@ pub(super) trait CopySide {
     fn put_link(&self, text: &str, to_dir: bool, path: &Self::Path, what: &str) -> Result<()>;
     /// Sets the modification time of the directory `path`, once its contents are written.
     fn set_dir_time(&self, path: &Self::Path, seconds: u32) -> Result<()>;
+    /// Removes the empty directory `path`.
+    fn remove_dir(&self, path: &Self::Path) -> Result<()>;
+    /// `path`, or the nearest directory above it that exists (a link to one counts).
+    fn nearest_dir(&self, path: &Self::Path) -> Result<Self::Path>;
     /// Whether symlinks can be made where a copy to `dest` would: `None` when they can, else what was said. The probe
     /// is a link made and removed in the nearest directory that exists.
     fn probe_links(&self, dest: &Self::Path) -> Result<Option<String>>;
-    /// Which names the directory `dir`, or the nearest one above it that exists, takes for one.
-    fn name_folding(&self, dir: &Self::Path) -> Result<NameFolding>;
 
     /// `rel` below `base`.
     fn join_all(&self, base: &Self::Path, rel: &[String]) -> Self::Path {
@@ -223,6 +226,46 @@ fn lend_parent<D: CopySide>(dst: &D, dir: &D::Path) -> Result<()> {
     match dst.change_dir_mode(dir, ModeChange::ForParent)? {
         ChangeDirModeOutcome::Done { .. } | ChangeDirModeOutcome::NoBits | ChangeDirModeOutcome::NotShown => Ok(()),
         ChangeDirModeOutcome::Kept(cause) => Err(cause.with_step(OWNER_BITS_TAKEN)),
+    }
+}
+
+/// Which names the directory `dir` of `dst`, or the nearest one above it that exists, takes for one: a new directory
+/// takes after the one it is made in. The probe is a directory made there and removed, which needs no more right than
+/// the copy needs to write there. Its name has letters and a composed `é`: the directory ignores case where its name in
+/// upper case finds it, and normalization where its decomposed name does.
+pub(super) fn name_folding<D: CopySide>(dst: &D, dir: &D::Path) -> Result<NameFolding> {
+    let dir = dst.nearest_dir(dir)?;
+    let stem = partial_name();
+    let probe = dst.join(&dir, &format!("{stem}-\u{e9}"));
+    match dst.make_dir(&probe, None)? {
+        MakeDirOutcome::Made => {}
+        MakeDirOutcome::Refused(error) => return Err(error),
+        MakeDirOutcome::Existed => {
+            return Err(Error::new(
+                ErrorKind::Io,
+                format!("the {} test directory {} is there already", D::NAME, dst.show(&probe)),
+            ));
+        }
+    }
+    let finds = |name: String| -> Result<bool> { Ok(dst.present(&dst.join(&dir, &name), false)? == Present::Dir) };
+    let looked = finds(format!("{}-\u{e9}", stem.to_ascii_uppercase())).and_then(|case| {
+        Ok(NameFolding {
+            case,
+            normalization: finds(format!("{stem}-e\u{301}"))?,
+        })
+    });
+    with_removal(looked, dst.remove_dir(&probe))
+}
+
+/// What a step done in a test directory came to, given how the directory's removal after it went: the step's failure
+/// stays the error, with a failed removal named after it.
+fn with_removal<T>(done: Result<T>, removed: Result<()>) -> Result<T> {
+    match (done, removed) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(also)) => Err(error.with_step_naming(&also, |also| {
+            format!("removing the test directory failed as well ({also})")
+        })),
     }
 }
 
@@ -468,14 +511,14 @@ where
         &|rel| (source_path(rel), dst.show(&dest_path(rel))),
     )?;
     if single.is_none() {
-        // A guest answers by a probe, so each directory is asked once.
+        // Each directory is probed once.
         let mut foldings: HashMap<&[String], NameFolding> = HashMap::new();
         for twins in plan::twins(&items) {
             let dir = dest_path(twins.dir);
             let folding = match foldings.get(twins.dir) {
                 Some(folding) => *folding,
                 None => {
-                    let folding = dst.name_folding(&dir)?;
+                    let folding = name_folding(dst, &dir)?;
                     foldings.insert(twins.dir, folding);
                     folding
                 }

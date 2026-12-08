@@ -9,7 +9,6 @@ use super::local::HostSide;
 use super::plan::{self, Item, Kind, Mode, ModeChange, Present};
 use super::remote::Reading;
 use crate::guest::GuestOs;
-use crate::host::names::NameFolding;
 use crate::{Error, ErrorKind, Result};
 
 /// The guest end of a copy.
@@ -82,19 +81,6 @@ impl CopySide for GuestSide<'_> {
 
     fn file_name_problem(&self, name: &str) -> Option<String> {
         self.guest.file_name_problem(name)
-    }
-
-    fn name_folding(&self, dir: &String) -> Result<NameFolding> {
-        self.sftp.call(
-            &format!(
-                "testing which names the guest directory {} takes for one",
-                self.show(dir)
-            ),
-            {
-                let dir = dir.clone();
-                move |remote| remote.name_folding(dir)
-            },
-        )
     }
 
     fn inspect(&self, path: &String, follow: bool) -> Result<Kind> {
@@ -184,6 +170,22 @@ impl CopySide for GuestSide<'_> {
                 move |remote| remote.set_dir_time(path, seconds)
             },
         )
+    }
+
+    fn remove_dir(&self, path: &String) -> Result<()> {
+        self.sftp
+            .call(&format!("removing the guest directory {}", self.show(path)), {
+                let path = path.clone();
+                move |remote| remote.remove_dir(path)
+            })
+    }
+
+    fn nearest_dir(&self, path: &String) -> Result<String> {
+        self.sftp
+            .call(&format!("inspecting the guest path {}", self.show(path)), {
+                let path = path.clone();
+                move |remote| async move { remote.nearest_dir(path).await }
+            })
     }
 
     fn probe_links(&self, dest: &String) -> Result<Option<String>> {

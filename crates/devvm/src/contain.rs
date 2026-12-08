@@ -105,10 +105,11 @@ pub(crate) fn frozen_spawn_error(error: cosca::error::Error) -> Error {
     }
 }
 
-/// Refuses the VM process `pid`, contained by `got`, when the host's detach needs it `required`.
+/// Refuses the VM process `pid`, contained by `got`, when the host's detach needs it `required`. A process that joined
+/// the tree of a cosca process above devvm (`Delegated`) is taken: that process tears it down.
 pub(crate) fn check_containment(required: Option<cosca::Containment>, got: cosca::Containment, pid: u32) -> Result<()> {
     match required {
-        Some(required) if required != got => Err(Error::new(
+        Some(required) if required != got && got != cosca::Containment::Delegated => Err(Error::new(
             ErrorKind::Io,
             format!("cannot start the VM: cosca contained its process {pid} by {got}, not by {required}"),
         )),
@@ -130,11 +131,10 @@ impl VmProcess {
     /// Starts the program at `program` frozen: the process exists and has an identity, and has not run. Record the
     /// identity (`record`), then `resume`. Dropping a frozen `VmProcess` kills the process, so it never runs.
     ///
-    /// The process is always contained (killed when this process dies), is apart from devvm's terminal (the host's
-    /// detach) and
-    /// inherits none of this process's handles or pipes: stdin is null, and stdout and stderr are appended to the file
-    /// `log`, which is created. Both lifetimes start alike; `release` is what lets an `OutlivesOwner` VM outlive its
-    /// owner.
+    /// The process is always contained (killed when this process dies, or by the cosca process above devvm whose tree
+    /// it joins), is apart from devvm's terminal (the host's detach) and inherits none of this process's handles or
+    /// pipes: stdin is null, and stdout and stderr are appended to the file `log`, which is created. Both lifetimes
+    /// start alike; `release` is what lets an `OutlivesOwner` VM outlive its owner.
     ///
     /// `program` is the absolute path of the executable, and argv[0]; `command` gives the rest of the arguments, the
     /// environment and the working directory. Naming the executable is what gives the handle guarantee: cosca's

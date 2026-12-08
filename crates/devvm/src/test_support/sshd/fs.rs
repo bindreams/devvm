@@ -12,7 +12,6 @@ use russh_sftp::protocol::{
 use russh_sftp::server::{Handler, StatusReply};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
-use unicode_normalization::UnicodeNormalization;
 
 use super::State;
 
@@ -164,32 +163,33 @@ impl SftpFs {
             .fold(self.state.root.clone(), |dir, part| dir.join(part))
     }
 
-    /// The real file `path` names: in a directory declared with [`super::TestSshd::fold_names_in`], the entry whose
-    /// name the declared folding takes for `path`'s, and "no such file" where none does.
-    fn real_folded(&self, path: &str) -> Result<PathBuf, StatusReply> {
+    /// The real entry `path` names. In a directory declared with [`super::TestSshd::fold_names_in`], it is the entry
+    /// whose name has the declared folding's key of `path`'s last name, or `None` where none has; elsewhere it is
+    /// [`SftpFs::real`].
+    fn real_entry(&self, path: &str) -> Result<Option<PathBuf>, StatusReply> {
         let dir = parent(path);
         let folding = self.state.foldings.lock().unwrap().get(&dir).copied();
         let Some(folding) = folding.filter(|_| path != "/") else {
-            return Ok(self.real(path));
+            return Ok(Some(self.real(path)));
         };
-        let fold = |name: &str| -> String {
-            let name: String = match folding.normalization {
-                true => name.nfd().collect(),
-                false => name.to_owned(),
-            };
-            match folding.case {
-                true => name.to_lowercase(),
-                false => name,
-            }
-        };
-        let wanted = fold(&path[path.rfind('/').expect("a normalized path starts with /") + 1..]);
+        let wanted = folding.key(&path[path.rfind('/').expect("a normalized path starts with /") + 1..]);
         for entry in std::fs::read_dir(self.real(&dir)).map_err(from_io)? {
             let entry = entry.map_err(from_io)?;
-            if fold(&entry.file_name().to_string_lossy()) == wanted {
-                return Ok(entry.path());
+            if folding.key(&entry.file_name().to_string_lossy()) == wanted {
+                return Ok(Some(entry.path()));
             }
         }
-        Err(StatusCode::NoSuchFile.into())
+        Ok(None)
+    }
+
+    /// [`SftpFs::real_entry`], "no such file" where there is none.
+    fn real_found(&self, path: &str) -> Result<PathBuf, StatusReply> {
+        self.real_entry(path)?.ok_or_else(|| StatusCode::NoSuchFile.into())
+    }
+
+    /// [`SftpFs::real_entry`], or where an entry made by the name `path` goes.
+    fn real_or_new(&self, path: &str) -> Result<PathBuf, StatusReply> {
+        Ok(self.real_entry(path)?.unwrap_or_else(|| self.real(path)))
     }
 
     /// Follows virtual symlinks: the last component if `follow`, and every directory component always. A loop is
@@ -260,7 +260,7 @@ impl SftpFs {
             attrs.size = Some(*len);
             attrs.permissions = Some(0o100000 | mode.unwrap_or(0o644));
         } else {
-            let metadata = std::fs::metadata(self.real_folded(&path)?).map_err(from_io)?;
+            let metadata = std::fs::metadata(self.real_found(&path)?).map_err(from_io)?;
             attrs.size = Some(metadata.len());
             // SFTP v3 carries 32-bit seconds, and OpenSSH sends the low 32 bits: a time before 1970 is its two's
             // complement, a time after 2106 wraps around.
@@ -426,18 +426,18 @@ impl Handler for SftpFs {
     ) -> Result<Handle, StatusReply> {
         let path = self.resolve(&filename, true)?;
         self.state.opened.lock().unwrap().push((path.clone(), pflags));
+        let real = self.real_or_new(&path)?;
         let writing = pflags.contains(OpenFlags::WRITE);
-        if pflags.contains(OpenFlags::CREATE) && self.is_locked(&path) && !self.real(&path).exists() {
+        if pflags.contains(OpenFlags::CREATE) && self.is_locked(&path) && !real.exists() {
             return Err(StatusCode::PermissionDenied.into());
         }
         let mode = self.state.modes.lock().unwrap().get(&path).copied();
-        if writing && mode.is_some_and(|mode| mode & 0o222 == 0) && self.real(&path).exists() {
+        if writing && mode.is_some_and(|mode| mode & 0o222 == 0) && real.exists() {
             return Err(StatusCode::PermissionDenied.into());
         }
         let generated = self.state.generated.lock().unwrap().get(&path).copied();
         // As OpenSSH's server, the mode asked for is given only to a file the open creates.
-        let creates =
-            pflags.contains(OpenFlags::CREATE) && self.attributes(&path, false).is_err() && !self.real(&path).exists();
+        let creates = pflags.contains(OpenFlags::CREATE) && self.attributes(&path, false).is_err() && !real.exists();
         let open = if let (Some(size), false) = (generated, writing) {
             Open::Source { size }
         } else if writing && self.is_discarding(&path) {
@@ -447,9 +447,7 @@ impl Handler for SftpFs {
                 len: 0,
             }
         } else {
-            let file = std::fs::OpenOptions::from(pflags)
-                .open(self.real(&path))
-                .map_err(from_io)?;
+            let file = std::fs::OpenOptions::from(pflags).open(&real).map_err(from_io)?;
             *self.state.open_files.lock().unwrap().entry(path.clone()).or_default() += 1;
             Open::File {
                 file,
@@ -602,7 +600,7 @@ impl Handler for SftpFs {
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, StatusReply> {
         let dir = self.resolve(&path, true)?;
         let mut names = BTreeSet::new();
-        for entry in std::fs::read_dir(self.real(&dir)).map_err(from_io)? {
+        for entry in std::fs::read_dir(self.real_found(&dir)?).map_err(from_io)? {
             names.insert(entry.map_err(from_io)?.file_name().to_string_lossy().into_owned());
         }
         let child = |full: &String| {
@@ -670,7 +668,7 @@ impl Handler for SftpFs {
         {
             return Ok(ok(id));
         }
-        std::fs::remove_file(self.real(&path)).map_err(from_io)?;
+        std::fs::remove_file(self.real_found(&path)?).map_err(from_io)?;
         Ok(ok(id))
     }
 
@@ -690,7 +688,7 @@ impl Handler for SftpFs {
         if self.attributes(&path, false).is_ok() {
             return Err(failure("File exists"));
         }
-        std::fs::create_dir(self.real(&path)).map_err(from_io)?;
+        std::fs::create_dir(self.real_or_new(&path)?).map_err(from_io)?;
         // OpenSSH's server makes a directory asked for with no mode with 0777.
         let mode = self.created_mode(attrs.permissions.unwrap_or(0o777));
         self.state.modes.lock().unwrap().insert(path, mode);
@@ -699,7 +697,7 @@ impl Handler for SftpFs {
 
     async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, StatusReply> {
         let path = self.resolve(&path, false)?;
-        std::fs::remove_dir(self.real(&path)).map_err(from_io)?;
+        std::fs::remove_dir(self.real_found(&path)?).map_err(from_io)?;
         Ok(ok(id))
     }
 

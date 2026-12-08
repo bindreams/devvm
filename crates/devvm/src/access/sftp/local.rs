@@ -12,7 +12,6 @@ use super::guest::GuestSide;
 use super::plan::{Beyond, Item, Kind, Mode, ModeChange, Present};
 use super::typed::Typed;
 use super::{local_error, partial_name};
-use crate::host::names::NameFolding;
 use crate::host::{ChangeDirModeError, Host, nearest_existing, remove_if_present, remove_symlink};
 use crate::{Error, ErrorKind, Result};
 
@@ -417,22 +416,12 @@ impl CopySide for HostSide<'_> {
         remove_symlink(path).map_err(|e| local_error("cannot replace the symlink", self.name(path), e))
     }
 
-    fn name_folding(&self, dir: &PathBuf) -> Result<NameFolding> {
-        self.host.name_folding(dir).map_err(|e| {
-            Error::io(
-                ErrorKind::Io,
-                format!(
-                    "cannot tell which names the host directory {} takes for one",
-                    self.name(dir)
-                ),
-                e,
-            )
-        })
+    fn remove_dir(&self, path: &PathBuf) -> Result<()> {
+        std::fs::remove_dir(path).map_err(|e| local_error("cannot remove the directory", self.name(path), e))
     }
 
-    fn probe_links(&self, dest: &PathBuf) -> Result<Option<String>> {
-        let dir = dest
-            .ancestors()
+    fn nearest_dir(&self, path: &PathBuf) -> Result<PathBuf> {
+        path.ancestors()
             .map(|path| {
                 if path.as_os_str().is_empty() {
                     Path::new(".")
@@ -441,8 +430,13 @@ impl CopySide for HostSide<'_> {
                 }
             })
             .find(|path| path.is_dir())
-            .ok_or_else(|| Error::new(ErrorKind::Io, format!("no directory above {} exists", self.name(dest))))?;
-        let probe = joined(dir, partial_name().as_ref());
+            .map(Path::to_owned)
+            .ok_or_else(|| Error::new(ErrorKind::Io, format!("no directory above {} exists", self.name(path))))
+    }
+
+    fn probe_links(&self, dest: &PathBuf) -> Result<Option<String>> {
+        let dir = self.nearest_dir(dest)?;
+        let probe = joined(&dir, partial_name().as_ref());
         if let Err(e) = self.host.make_symlink(".", &probe, false) {
             return Ok(Some(e.to_string()));
         }
