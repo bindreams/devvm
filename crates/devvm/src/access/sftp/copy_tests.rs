@@ -7,7 +7,7 @@ use crate::access::sftp::sftp_tests::tree;
 use crate::access::sftp::typed::Typed;
 use crate::test_groups::{Group, symlinks};
 #[cfg(windows)]
-use crate::test_support::exfat::exfat_drive;
+use crate::test_support::exfat::exfat_dir;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::{RecordingHost, TestHost};
 use crate::test_support::name_folding::measured_folding;
@@ -117,10 +117,8 @@ fn a_host_directory_answers_which_names_it_takes_for_one_as_its_file_system_find
 /// exFAT has no per-directory case flag, and finds a name by its other case: the probe says what the volume does.
 #[cfg(windows)]
 #[skuld::test]
-fn an_exfat_directory_answers_that_it_ignores_case(
-    #[fixture(exfat_drive)] volume: &crate::test_support::exfat::ExfatVolume,
-) {
-    let dir = volume.root().join("names");
+fn an_exfat_directory_answers_that_it_ignores_case(#[fixture(exfat_dir)] volume: &Path) {
+    let dir = volume.join("names");
     std::fs::create_dir(&dir).unwrap();
     let side = HostSide::new(&TestHost, Typed::none());
     let measured = measured_folding(&dir);
