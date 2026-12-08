@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::backend::MachineRecord;
 use crate::backend::fake::FakeBackend;
-use crate::backend::table::table_tests::{as_qemu, no_backends};
+use crate::backend::table::table_tests::{as_qemu, no_backends, only, split};
+use crate::backend::{Backend, MachineRecord};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::engine_tests::dead_machine;
@@ -13,7 +13,7 @@ use crate::instance::locks::Probe;
 use crate::instance::name::InstanceName;
 use crate::instance::reaper::{Entries, ReapReport};
 use crate::instance::record::{InstanceId, InstanceRecord, MarkerRead, Owner, RecordRead, read_marker};
-use crate::instance::registry::registry_tests::{Fixture, create, fixture, fixture_with, lock_files};
+use crate::instance::registry::registry_tests::{Fixture, create, create_guest, fixture, fixture_with, lock_files};
 use crate::store::layers::layers_tests::names;
 use crate::test_support::claimed::claimed;
 use crate::test_support::fixtures::unicode_home;
@@ -97,6 +97,40 @@ fn the_vm_of_a_dead_owner_is_found_and_killed_through_the_backend(#[fixture(unic
     assert_eq!(report.reaped, ["foo"]);
     assert_eq!(stub.calls(), ["attach", "kill"]);
     assert!(!socket.exists());
+}
+
+#[skuld::test]
+fn the_reap_sweeps_every_backend(#[fixture(unicode_home)] home: &Path) {
+    let backend = |text| Arc::new(FakeBackend::new(&TestHost).with_sweep_warning(text)) as Arc<dyn Backend>;
+    let fx = fixture_with(
+        home,
+        split(backend("the Linux backend swept"), backend("the Windows backend swept")),
+    );
+
+    let report = fx.registry.reap();
+
+    assert_eq!(
+        report.warnings,
+        ["the Linux backend swept", "the Windows backend swept"]
+    );
+}
+
+#[skuld::test]
+fn the_vm_of_a_dead_owner_is_killed_through_the_backend_of_its_guest_kind(#[fixture(unicode_home)] home: &Path) {
+    for kind in [GuestKind::Linux, GuestKind::Windows] {
+        let home = &home.join(kind.as_str());
+        std::fs::create_dir_all(home).unwrap();
+        let stub = StubBackend::new(Attach::Running);
+        let fx = fixture_with(home, only(kind, stub.clone()));
+        let owned = create_guest(&fx, Some("foo"), kind);
+        set_machine(owned.dir(), dead_machine(Vec::new()));
+        drop(owned);
+
+        let report = fx.registry.reap();
+
+        assert_eq!(report.reaped, ["foo"], "{}: {:?}", kind.as_str(), report.warnings);
+        assert_eq!(stub.calls(), ["attach", "kill"], "{}", kind.as_str());
+    }
 }
 
 #[skuld::test]

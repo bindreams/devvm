@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use super::{host_checks, iso_check, iso_checks, tool_check};
 use crate::backend::fake::FakeBackend;
-use crate::backend::table::table_tests::{as_qemu, no_backends};
-use crate::backend::{Check, Detail};
+use crate::backend::table::table_tests::{as_qemu, no_backends, split};
+use crate::backend::{Backend, Check, Detail};
 use crate::copy::heap_tests::sha256_of;
 use crate::engine::Engine;
 use crate::engine::engine_tests::{engine_with, memory};
@@ -40,6 +40,19 @@ fn engine_checking(home: &Path, host: &'static dyn Host, checks: Option<Vec<Chec
     engine_with(Dirs::under(home), host, backends, Arc::new(FakeGuests), memory())
 }
 
+/// An engine whose Linux guests run on a backend whose checks are `linux`, and Windows guests on another whose checks are
+/// `windows`.
+fn engine_with_two_backends(home: &Path, linux: Vec<Check>, windows: Vec<Check>) -> Arc<Engine> {
+    let backend = |checks| Arc::new(FakeBackend::new(&TestHost).with_checks(checks)) as Arc<dyn Backend>;
+    engine_with(
+        Dirs::under(home),
+        &TestHost,
+        split(backend(linux), backend(windows)),
+        Arc::new(FakeGuests),
+        memory(),
+    )
+}
+
 fn missing(result: Result<(), Unavailable>) -> String {
     result.expect_err("something is missing").missing
 }
@@ -69,6 +82,19 @@ fn availability_names_the_missing_piece_for_each_cause(#[fixture(unicode_home)] 
     // Nothing is missing.
     let engine = engine_checking(home, &TestHost, Some(vec![passing("qemu")]));
     engine.availability().expect("everything passes");
+}
+
+#[skuld::test]
+fn availability_names_the_failing_line_of_the_second_backend_when_the_first_passes(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let engine = engine_with_two_backends(
+        home,
+        vec![passing("linux")],
+        vec![failing("windows", "the Windows backend is gone")],
+    );
+
+    assert_eq!(missing(engine.availability()), "the Windows backend is gone");
 }
 
 #[skuld::test]
@@ -296,6 +322,23 @@ fn the_engine_lists_the_host_checks_then_the_tools_then_the_backends(#[fixture(u
             "git",
             "qemu"
         ]
+    );
+}
+
+#[skuld::test]
+fn doctor_lists_the_lines_of_each_backend_in_table_order(#[fixture(unicode_home)] home: &Path) {
+    let engine = engine_with_two_backends(
+        home,
+        vec![passing("linux one"), passing("linux two")],
+        vec![passing("windows")],
+    );
+
+    let names: Vec<_> = engine.checks().into_iter().map(|check| check.name).collect();
+
+    assert_eq!(
+        names[names.len() - 3..],
+        ["linux one", "linux two", "windows"],
+        "{names:?}"
     );
 }
 

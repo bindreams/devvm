@@ -13,8 +13,8 @@ use crate::backend::{Backend, Check, Detail, Endpoint, Machine, MachineRecord, M
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::engine_tests::{
-    EngineFixture, engine_fixture, engine_fixture_from, engine_fixture_with, engine_over, engine_with_bound, image_of,
-    instance_in, leaking_backend, leaking_fixture,
+    EngineFixture, engine_fixture, engine_fixture_for, engine_fixture_from, engine_fixture_with, engine_over,
+    engine_with_bound, guest_instance_in, image_of, instance_in, leaking_backend, leaking_fixture,
 };
 use crate::engine::keys::read_target;
 use crate::engine::{LaunchHooks, LaunchStep};
@@ -29,7 +29,7 @@ use crate::test_support::fixtures::{ChannelProgress, MemoryProgress, unicode_hom
 use crate::test_support::helper;
 use crate::test_support::host::TestHost;
 use crate::vm::vm_tests::{queued, step_name};
-use crate::{Command, ErrorKind, Guest, Instance, InstanceState, ListFilter, StartOptions};
+use crate::{Command, ErrorKind, Guest, GuestKind, Instance, InstanceState, ListFilter, StartOptions};
 
 fn memory_fixture(home: &Path) -> EngineFixture {
     engine_fixture(home, Arc::new(MemoryProgress::default()))
@@ -76,6 +76,22 @@ fn start_launches_once_and_records_the_machine(#[fixture(unicode_home)] home: &P
     let infos = fx.engine.list(ListFilter::All).unwrap();
     assert_eq!(infos[0].state, InstanceState::Running);
     instance.remove().unwrap();
+}
+
+#[skuld::test]
+fn start_launches_through_the_backend_of_the_instances_guest_kind(#[fixture(unicode_home)] home: &Path) {
+    for kind in [GuestKind::Linux, GuestKind::Windows] {
+        let home = &home.join(kind.as_str());
+        std::fs::create_dir_all(home).unwrap();
+        let fx = engine_fixture_for(home, kind);
+        guest_instance_in(&fx, kind, "foo", home);
+        let instance = Instance::open_in(&fx.engine, "foo").unwrap();
+
+        instance.start().unwrap();
+
+        assert_eq!(fx.fake.launches(), 1, "{}", kind.as_str());
+        instance.remove().unwrap();
+    }
 }
 
 #[skuld::test]

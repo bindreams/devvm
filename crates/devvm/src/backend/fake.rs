@@ -68,6 +68,8 @@ pub(crate) struct FakeBackend {
     checks: Vec<Check>,
     /// The detail of each `checks` call, in order.
     details_asked: Mutex<Vec<Detail>>,
+    /// What `sweep` warns.
+    sweep_warning: Option<String>,
     /// Where the machines report their SSH endpoint instead of the fake VM's own port.
     ssh_endpoint: Option<SocketAddr>,
     shutdown_fails: bool,
@@ -141,6 +143,7 @@ impl FakeBackend {
             storage: FakeStorage::default(),
             checks: Vec::new(),
             details_asked: Mutex::new(Vec::new()),
+            sweep_warning: None,
             ssh_endpoint: None,
             shutdown_fails: false,
             launch_fails: false,
@@ -213,6 +216,12 @@ impl FakeBackend {
     /// A backend whose `checks` are `checks`.
     pub(crate) fn with_checks(mut self, checks: Vec<Check>) -> FakeBackend {
         self.checks = checks;
+        self
+    }
+
+    /// A backend whose `sweep` warns `text`.
+    pub(crate) fn with_sweep_warning(mut self, text: &str) -> FakeBackend {
+        self.sweep_warning = Some(text.to_owned());
         self
     }
 
@@ -401,8 +410,13 @@ impl Backend for FakeBackend {
     }
 
     /// The fake's leftovers are deleted with its machine's record (`MachineRecord::remove_leftovers`), and nothing of
-    /// it is shared between setups, so there is nothing to sweep.
-    fn sweep(&self, _warn: &mut dyn FnMut(String)) {}
+    /// it is shared between setups, so there is nothing to sweep: it warns only what [`FakeBackend::with_sweep_warning`]
+    /// states.
+    fn sweep(&self, warn: &mut dyn FnMut(String)) {
+        if let Some(text) = &self.sweep_warning {
+            warn(text.clone());
+        }
+    }
 
     fn checks(&self, detail: Detail) -> Vec<Check> {
         self.details_asked.lock().unwrap().push(detail);

@@ -5,12 +5,12 @@ use std::sync::mpsc::Receiver;
 
 use crate::backend::MachineRecord;
 use crate::backend::fake::FakeBackend;
-use crate::backend::table::table_tests::{as_qemu, no_backends};
+use crate::backend::table::table_tests::{as_qemu, no_backends, only};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::engine_tests::{
-    dead_machine, engine_fixture, engine_over, image_of, instance_in, is_there, record_machine, stub_fixture,
-    write_conf,
+    EngineFixture, dead_machine, engine_fixture, engine_over, guest_instance_in, image_of, instance_in, is_there,
+    record_machine, stub_fixture, stub_fixture_over, write_conf,
 };
 use crate::engine::{Engine, EngineParts, LaunchHooks, LaunchStep};
 use crate::guest::fake::ServedGuests;
@@ -23,8 +23,8 @@ use crate::test_support::fake_vm::{connect_when_up, started_port};
 use crate::test_support::fixtures::{ChannelProgress, MemoryProgress, stderr_progress, unicode_home};
 use crate::test_support::host::{NO_ACCELERATOR, NoAccelHost, TestHost};
 use crate::test_support::sshd::TestSshd;
-use crate::test_support::stub_backend::Attach;
-use crate::{Dirs, ErrorKind, Instance, StartOptions};
+use crate::test_support::stub_backend::{Attach, StubBackend};
+use crate::{Dirs, ErrorKind, GuestKind, Instance, StartOptions};
 
 /// Reads progress messages until `count` of them say `waiting for`: that many commands are provably queued on a lock.
 pub(crate) fn queued(messages: &Receiver<String>, count: usize) {
@@ -413,6 +413,53 @@ fn start_asks_the_backend_whether_the_recorded_machine_runs(#[fixture(unicode_ho
 
     assert_eq!(stub.calls(), ["attach"]);
     assert_eq!(fx.fake.launches(), 0);
+}
+
+/// A `kind` instance `foo` under `home/<kind>` whose recorded machine the engine's one backend, a stub that runs only
+/// `kind` guests, finds running.
+fn found_by_the_backend_of(home: &Path, kind: GuestKind) -> (EngineFixture, Arc<StubBackend>) {
+    let home = &home.join(kind.as_str());
+    std::fs::create_dir_all(home).unwrap();
+    let (fx, stub, _) = stub_fixture_over(home, Attach::Running, |stub| only(kind, stub));
+    let dir = guest_instance_in(&fx, kind, "foo", home);
+    record_machine(&dir, &dead_machine(Vec::new()));
+    (fx, stub)
+}
+
+#[skuld::test]
+fn stop_shuts_the_machine_down_through_the_backend_of_its_guest_kind(#[fixture(unicode_home)] home: &Path) {
+    for kind in [GuestKind::Linux, GuestKind::Windows] {
+        let (fx, stub) = found_by_the_backend_of(home, kind);
+
+        Instance::open_in(&fx.engine, "foo").unwrap().stop().unwrap();
+
+        assert_eq!(stub.calls(), ["attach", "shutdown"], "{}", kind.as_str());
+    }
+}
+
+#[skuld::test]
+fn remove_kills_the_machine_through_the_backend_of_its_guest_kind(#[fixture(unicode_home)] home: &Path) {
+    for kind in [GuestKind::Linux, GuestKind::Windows] {
+        let (fx, stub) = found_by_the_backend_of(home, kind);
+
+        Instance::open_in(&fx.engine, "foo").unwrap().remove().unwrap();
+
+        assert_eq!(stub.calls(), ["attach", "kill"], "{}", kind.as_str());
+    }
+}
+
+#[skuld::test]
+fn start_asks_the_backend_of_the_instances_guest_kind(#[fixture(unicode_home)] home: &Path) {
+    for kind in [GuestKind::Linux, GuestKind::Windows] {
+        let (fx, stub) = found_by_the_backend_of(home, kind);
+
+        Instance::open_in(&fx.engine, "foo")
+            .unwrap()
+            .start()
+            .expect("a machine the backend finds is a running one");
+
+        assert_eq!(stub.calls(), ["attach"], "{}", kind.as_str());
+    }
 }
 
 #[skuld::test]

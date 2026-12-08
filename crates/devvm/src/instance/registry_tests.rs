@@ -95,10 +95,18 @@ pub(crate) fn new_instance_on<'a>(
 }
 
 pub(crate) fn create(fx: &Fixture, name: Option<&str>) -> Owned {
+    create_guest(fx, name, GuestKind::Linux)
+}
+
+/// `create` of a `guest` instance.
+pub(crate) fn create_guest(fx: &Fixture, name: Option<&str>, guest: GuestKind) -> Owned {
     let guard = fx.env.store.begin_record().unwrap();
-    fx.registry
-        .create(new_instance(fx, name, &TestStorage { fail: false }), &guard)
-        .unwrap()
+    let storage = TestStorage { fail: false };
+    let new = NewInstance {
+        guest,
+        ..new_instance(fx, name, &storage)
+    };
+    fx.registry.create(new, &guard).unwrap()
 }
 
 fn instances(fx: &Fixture) -> PathBuf {

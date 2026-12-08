@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::access::keys::InstanceKeys;
-use crate::backend::Backend;
 use crate::backend::fake::{FakeBackend, FakeStorage};
-use crate::backend::table::table_tests::{as_qemu, no_backends};
+use crate::backend::table::table_tests::{as_qemu, no_backends, only};
+use crate::backend::{Backend, Backends};
 use crate::engine::build::{LINE_CHUNK, Lines, Tail, guest_destination, root_of};
 use crate::engine::engine_tests::{engine_with, is_there, memory};
 use crate::engine::{Engine, ListFilter};
@@ -43,6 +43,16 @@ pub(super) fn fixture(home: &Path) -> Fixture {
 }
 
 fn fixture_over(home: &Path, backend: FakeBackend) -> Fixture {
+    fixture_with_table(home, backend, as_qemu)
+}
+
+/// `fixture` whose only backend is the fake one, running only `kind` guests.
+pub(super) fn fixture_for(home: &Path, kind: GuestKind) -> Fixture {
+    fixture_with_table(home, FakeBackend::new(&TestHost), |fake| only(kind, fake))
+}
+
+/// `fixture_over` with the engine's table made from the fake backend by `table`.
+fn fixture_with_table(home: &Path, backend: FakeBackend, table: impl FnOnce(Arc<dyn Backend>) -> Backends) -> Fixture {
     let dirs = Dirs::under(home);
     let server = Arc::new(TestSshd::start(SshdOptions {
         client_public: InstanceKeys::generate().unwrap().client_public,
@@ -57,7 +67,7 @@ fn fixture_over(home: &Path, backend: FakeBackend) -> Fixture {
     let engine = engine_with(
         dirs.clone(),
         &TestHost,
-        as_qemu(fake.clone() as Arc<dyn Backend>),
+        table(fake.clone()),
         guests.clone(),
         progress.clone(),
     );
