@@ -143,6 +143,29 @@ def test_a_table_whose_qemu_version_is_not_its_releases_fails(tmp_path, capsys):
     assert f"FAIL: {WINDOWS}: qemu_version 11.0.0" in capsys.readouterr().out
 
 
+
+def test_a_table_whose_url_serves_other_bytes_fails(tmp_path, capsys):
+    manifest = write_manifest(tmp_path / "m.toml", {WINDOWS: WINDOWS_4})
+    assert assets.check_manifest(manifest, REPO, released(WINDOWS_4), lambda url: io.BytesIO(b"other")) == 1
+    out = capsys.readouterr().out
+    assert f"FAIL: {WINDOWS}: " in out and f"has sha256 {hashlib.sha256(b'other').hexdigest()}" in out, out
+
+
+def test_a_table_whose_url_cannot_be_downloaded_fails(tmp_path, capsys):
+    def unreachable(url):
+        raise OSError("connection refused")
+
+    manifest = write_manifest(tmp_path / "m.toml", {WINDOWS: WINDOWS_4})
+    assert assets.check_manifest(manifest, REPO, released(WINDOWS_4), unreachable) == 1
+    assert f"FAIL: {WINDOWS}: cannot download" in capsys.readouterr().out
+
+
+def test_a_table_without_sha256_fails(tmp_path, capsys):
+    manifest = write_manifest(tmp_path / "m.toml", {WINDOWS: WINDOWS_4})
+    manifest.write_text("".join(line for line in manifest.read_text().splitlines(keepends=True) if "sha256" not in line))
+    assert check_manifest(manifest, released(WINDOWS_4), WINDOWS_4) == 1
+    assert f"FAIL: {WINDOWS}: missing sha256" in capsys.readouterr().out
+
 # check-urls -----------------------------------------------------------------------------------------------------------
 
 MIRROR = "mingw-w64-foo-1_2.0-1.src.tar.zst"
