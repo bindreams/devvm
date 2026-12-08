@@ -5,6 +5,8 @@ use crate::access::sftp::local::HostSide;
 use crate::access::sftp::plan::{Item, Kind, Mode};
 use crate::access::sftp::sftp_tests::tree;
 use crate::access::sftp::typed::Typed;
+#[cfg(windows)]
+use crate::test_support::exfat::exfat_drive;
 use crate::test_groups::{Group, symlinks};
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::{RecordingHost, TestHost};
@@ -110,6 +112,21 @@ fn a_host_directory_answers_which_names_it_takes_for_one_as_its_file_system_find
     assert_eq!(name_folding(&side, &home.to_owned()).unwrap(), measured);
     assert_eq!(name_folding(&side, &home.join("not").join("made")).unwrap(), measured);
     assert!(tree(home).is_empty(), "the probes are gone: {:?}", tree(home));
+}
+
+/// exFAT has no per-directory case flag, and finds a name by its other case: the probe says what the volume does.
+#[cfg(windows)]
+#[skuld::test]
+fn an_exfat_directory_answers_that_it_ignores_case(
+    #[fixture(exfat_drive)] volume: &crate::test_support::exfat::ExfatVolume,
+) {
+    let dir = volume.root().join("names");
+    std::fs::create_dir(&dir).unwrap();
+    let side = HostSide::new(&TestHost, Typed::none());
+    let measured = measured_folding(&dir);
+
+    assert!(measured.case, "exFAT finds a name by its other case");
+    assert_eq!(name_folding(&side, &dir).unwrap(), measured);
 }
 
 /// A probe that fails names the directory it was for.

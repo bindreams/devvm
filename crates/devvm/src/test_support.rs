@@ -3,6 +3,8 @@
 pub mod alloc;
 pub mod callers;
 pub mod claimed;
+#[cfg(windows)]
+pub mod exfat;
 pub mod fake_vm;
 pub mod file_mode;
 #[cfg(windows)]
