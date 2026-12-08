@@ -438,11 +438,14 @@ def test_mirrored_patches_and_resources_with_one_file_name_are_all_kept():
         [{"url": f"https://e.org/{d}/data.tar.gz", "sha256": "2" * 64} for d in ("a", "b")],
     )
     members = [str(part.member) for part in homebrew.parts(formula)]
-    assert members == ["patches/0-fix.patch", "patches/1-fix.patch", "resources/0-data.tar.gz", "resources/1-data.tar.gz"]
+    assert members == [
+        "patches/0-fix.patch", "patches/1-fix.patch", "resources/0-data.tar.gz", "resources/1-data.tar.gz"
+    ]  # fmt: skip
 
 
 def test_a_local_patch_is_fetched_from_the_formula_commit_by_its_path_in_the_tap():
-    (part,) = homebrew.parts(homebrew_formula([{"kind": "inline"}, {"kind": "local", "file": "Patches/foo/a.diff"}], []))
+    patches = [{"kind": "inline"}, {"kind": "local", "file": "Patches/foo/a.diff"}]
+    (part,) = homebrew.parts(homebrew_formula(patches, []))
     assert part.url == f"{homebrew.RAW_CORE}/abc123/Patches/foo/a.diff"
     assert str(part.member) == "patches/1-a.diff"
     assert part.in_core

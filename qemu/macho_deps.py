@@ -176,7 +176,7 @@ def main() -> int:
     bundle.add_argument("--entitlements", type=Path, required=True, help="for the qemu-system-* emulators")
     bundle.set_defaults(func=cmd_bundle)
 
-    check = sub.add_parser("check", help="verify an extracted zip: dependencies, minimum macOS, signatures, entitlement")
+    check = sub.add_parser("check", help="verify an extracted zip: dependencies, lowest macOS, signatures, entitlement")
     check.add_argument("root", type=Path)
     check.add_argument("--min-macos", type=macos_version, required=True, help="e.g. 26 or 26.1 (pin.env)")
     check.set_defaults(func=cmd_check)

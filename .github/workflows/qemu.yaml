@@ -284,10 +284,10 @@ jobs:
           mkdir -p "$out"
           (cd "${RUNNER_TEMP}/zip" && sha256sum --check --strict <<< "$SUMS")
           source qemu/pin.env
-          uv run --script qemu/assets.py notes --tag "$TAG" --repo "$GITHUB_REPOSITORY" --min-macos "$DARWIN_MIN_MACOS" \
-            > "${out}/notes.md"
-          uv run --script qemu/assets.py stanza --zip "${RUNNER_TEMP}/zip/"*.zip --tag "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --targets "$QEMU_MANIFEST_TARGETS" > "${out}/qemu-manifest.toml"
+          uv run --script qemu/assets.py notes --tag "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --min-macos "$DARWIN_MIN_MACOS" > "${out}/notes.md"
+          uv run --script qemu/assets.py stanza --zip "${RUNNER_TEMP}/zip/"*.zip --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" --targets "$QEMU_MANIFEST_TARGETS" > "${out}/qemu-manifest.toml"
           {
             echo "sha256sums<<SHA256SUMS_EOF"
             echo "$SUMS"
@@ -380,8 +380,8 @@ jobs:
           fi
           uv run --script qemu/accept.py "$zip" "${RUNNER_TEMP}/accept"
 
-  # The committed qemu-manifest.toml names a release and its hash; both must be real. It may be absent only while no
-  # qemu release is published.
+  # The committed qemu-manifest.toml names a release and a hash per target; each must be real. It may be absent only
+  # while no qemu release is published.
   manifest:
     name: Manifest matches its release
     runs-on: ubuntu-latest
