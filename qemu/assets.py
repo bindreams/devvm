@@ -19,6 +19,7 @@
 import argparse
 import hashlib
 import http.client
+import json
 import re
 import stat
 import subprocess
@@ -269,29 +270,34 @@ def cmd_check_release(args: argparse.Namespace) -> int:
     return failed
 
 
-def published_qemu_tags(repo: str) -> list[str]:
-    """The tags of the published (not draft) `qemu-*` releases of `repo`."""
-    jq = ".[] | select(.draft | not) | .tag_name"
+def published_qemu_releases(repo: str) -> dict[str, list[str]]:
+    """The published (not draft) `qemu-*` releases of `repo`: each tag with its asset names."""
+    jq = '.[] | select((.draft | not) and (.tag_name | startswith("qemu-"))) | [.tag_name, [.assets[].name]] | tojson'
     argv = ["gh", "api", "-X", "GET", "--paginate", f"repos/{repo}/releases", "--jq", jq]
     done = subprocess.run(argv, capture_output=True, text=True, check=False)
     if done.returncode != 0:
         raise SystemExit(f"FAIL: cannot list the releases of {repo}: {done.stderr.strip()}")
-    return [tag for tag in done.stdout.split() if tag.startswith("qemu-")]
+    return dict(json.loads(line) for line in done.stdout.splitlines() if line)
 
 
 def cmd_check_manifest(args: argparse.Namespace) -> int:
-    if not args.manifest.exists():
-        tags = published_qemu_tags(args.repo)
-        if tags:
-            print(f"FAIL: {args.manifest} does not exist, but {', '.join(tags)} is published; commit the manifest")
+    return check_manifest(args.manifest, published_qemu_releases(args.repo))
+
+
+def check_manifest(manifest: Path, releases: dict[str, list[str]]) -> int:
+    """Fail unless every target with a build zip in one of the published `releases` has a table in `manifest`, and each
+    table's url serves a zip of its qemu_version with its sha256."""
+    if not manifest.exists():
+        if releases:
+            print(f"FAIL: {manifest} does not exist, but {', '.join(releases)} is published; commit the manifest")
             return 1
-        print(f"notice: {args.manifest} does not exist yet and no qemu release is published; nothing to check")
+        print(f"notice: {manifest} does not exist yet and no qemu release is published; nothing to check")
         return 0
-    targets = manifest_targets(args.manifest)
+    targets = manifest_targets(manifest)
     failed = False
     for triple in TRIPLES:
-        if triple not in targets:
-            print(f"FAIL: {triple}: no table in {args.manifest}")
+        if triple not in targets and any(f"{tag}-{triple}.zip" in names for tag, names in releases.items()):
+            print(f"FAIL: {triple}: no table in {manifest}, though a published release has its zip")
             failed = True
     for triple, entry in targets.items():
         missing = [key for key in ("url", "qemu_version", "sha256") if key not in entry]

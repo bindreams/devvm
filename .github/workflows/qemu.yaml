@@ -400,8 +400,8 @@ jobs:
           fi
           uv run --script qemu/accept.py "$zip" "${RUNNER_TEMP}/accept"
 
-  # The committed qemu-manifest.toml names a release and a hash per target; each must be real. It may be absent only
-  # while no qemu release is published.
+  # The committed qemu-manifest.toml names a release and a hash per target; each must be real. Every target with a zip
+  # in a published qemu release has a table; the manifest may be absent only while no qemu release is published.
   manifest:
     name: Manifest matches its release
     runs-on: ubuntu-latest

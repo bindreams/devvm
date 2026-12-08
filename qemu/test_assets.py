@@ -39,18 +39,21 @@ def test_add_file_compresses_at_the_level_of_the_archive(tmp_path):
     assert zipped_size(tmp_path, 9) < zipped_size(tmp_path, 1)
 
 
-def check_manifest(manifest: Path) -> int:
-    return assets.cmd_check_manifest(argparse.Namespace(manifest=manifest, repo="o/r"))
+def released(*zips: tuple[str, str]) -> dict[str, list[str]]:
+    """Published releases holding a build zip per (tag, triple), as `published_qemu_releases` returns them."""
+    releases: dict[str, list[str]] = {}
+    for tag, triple in zips:
+        releases.setdefault(tag, []).extend([f"{tag}-{triple}.zip", f"{tag}-qapi.zip"])
+    return releases
 
 
-def test_a_missing_manifest_passes_while_no_qemu_release_is_published(tmp_path, monkeypatch):
-    monkeypatch.setattr(assets, "published_qemu_tags", lambda repo: [])
-    assert check_manifest(tmp_path / "qemu-manifest.toml") == 0
+def test_a_missing_manifest_passes_while_no_qemu_release_is_published(tmp_path):
+    assert assets.check_manifest(tmp_path / "qemu-manifest.toml", {}) == 0
 
 
-def test_a_missing_manifest_fails_once_a_qemu_release_is_published(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(assets, "published_qemu_tags", lambda repo: ["qemu-11.1.2-1"])
-    assert check_manifest(tmp_path / "qemu-manifest.toml") == 1
+def test_a_missing_manifest_fails_once_a_qemu_release_is_published(tmp_path, capsys):
+    releases = released(("qemu-11.1.2-1", "x86_64-pc-windows-msvc"))
+    assert assets.check_manifest(tmp_path / "qemu-manifest.toml", releases) == 1
     assert "qemu-11.1.2-1" in capsys.readouterr().out
 
 
@@ -82,16 +85,24 @@ def served_manifest(tmp_path: Path, releases: tuple[tuple[str, str], ...]):
             server.shutdown()
 
 
+WINDOWS_4 = ("qemu-11.1.2-4", "x86_64-pc-windows-msvc")
+DARWIN_5 = ("qemu-11.1.2-5", "aarch64-apple-darwin")
+
+
 def test_a_manifest_whose_targets_name_different_releases_passes(tmp_path, capsys):
-    releases = (("qemu-11.1.2-4", "x86_64-pc-windows-msvc"), ("qemu-11.1.2-5", "aarch64-apple-darwin"))
-    with served_manifest(tmp_path, releases) as manifest:
-        assert check_manifest(manifest) == 0, capsys.readouterr().out
+    with served_manifest(tmp_path, (WINDOWS_4, DARWIN_5)) as manifest:
+        assert assets.check_manifest(manifest, released(WINDOWS_4, DARWIN_5)) == 0, capsys.readouterr().out
 
 
-def test_a_manifest_without_a_table_for_a_built_target_fails(tmp_path, capsys):
-    with served_manifest(tmp_path, (("qemu-11.1.2-4", "x86_64-pc-windows-msvc"),)) as manifest:
-        assert check_manifest(manifest) == 1
-        assert "FAIL: aarch64-apple-darwin: no table" in capsys.readouterr().out
+def test_a_manifest_without_the_table_of_a_released_target_fails(tmp_path, capsys):
+    with served_manifest(tmp_path, (DARWIN_5,)) as manifest:
+        assert assets.check_manifest(manifest, released(WINDOWS_4, DARWIN_5)) == 1
+        assert "FAIL: x86_64-pc-windows-msvc: no table" in capsys.readouterr().out
+
+
+def test_a_target_no_published_release_has_a_zip_for_needs_no_table(tmp_path, capsys):
+    with served_manifest(tmp_path, (WINDOWS_4,)) as manifest:
+        assert assets.check_manifest(manifest, released(WINDOWS_4)) == 0, capsys.readouterr().out
 
 
 # check-urls -----------------------------------------------------------------------------------------------------------
