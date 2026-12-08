@@ -42,17 +42,23 @@ impl ExfatVolume {
     fn attach() -> ExfatVolume {
         let script_dir = tempfile::tempdir().unwrap();
         let file = script_dir.path().join("exfat.vhd");
+        // Made before the script runs, so a step failing after `attach vdisk` still detaches the disk; the detach of a
+        // disk never attached fails quietly.
+        let volume = ExfatVolume { script_dir, file };
         diskpart(
-            script_dir.path(),
+            volume.script_dir.path(),
             &[
-                format!("create vdisk file=\"{}\" maximum=256 type=expandable", file.display()),
+                format!(
+                    "create vdisk file=\"{}\" maximum=256 type=expandable",
+                    volume.file.display()
+                ),
                 "attach vdisk".to_owned(),
                 "create partition primary".to_owned(),
                 "format fs=exfat quick label=devvm".to_owned(),
                 format!("assign letter={LETTER}"),
             ],
         );
-        ExfatVolume { script_dir, file }
+        volume
     }
 
     pub fn root(&self) -> PathBuf {
