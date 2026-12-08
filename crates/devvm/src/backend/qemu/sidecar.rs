@@ -396,7 +396,8 @@ fn remove_stale_extractions(qemu: &Path) -> Result<()> {
 }
 
 /// Unpacks `zip` into `dest`, each file with the permission bits its entry records (`0644` when it records none) less the
-/// umask. An entry that would land outside `dest`, and a symbolic link, are refused; a second entry of one name fails.
+/// umask. An entry that would land outside `dest`, a symbolic link, and two entries of one name are refused; an entry
+/// landing on a file already extracted (a name differing only in case, on a case-insensitive volume) fails.
 fn extract(host: &dyn Host, zip: &Path, dest: &Path) -> Result<()> {
     let store = |what: String, source: &dyn std::fmt::Display| {
         Error::new(
@@ -408,6 +409,13 @@ fn extract(host: &dyn Host, zip: &Path, dest: &Path) -> Result<()> {
         std::fs::File::open(zip).map_err(|e| Error::io(ErrorKind::Io, format!("cannot open {}", zip.display()), e))?;
     let mut archive =
         zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| store("not a zip archive".to_owned(), &e))?;
+    // The archive lists one entry per name, so a second of a name would otherwise be dropped unseen.
+    if archive.has_duplicate_names() {
+        return Err(Error::new(
+            ErrorKind::Store,
+            format!("{} holds two entries of one name", zip.display()),
+        ));
+    }
     for index in 0..archive.len() {
         let mut entry = archive
             .by_index(index)
