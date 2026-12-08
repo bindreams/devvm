@@ -8,10 +8,11 @@
 `bundle` copies every non-system dylib the executables in `<stage>/bin` need (transitively) into `<stage>/lib`,
 rewrites every reference to one as relative to the file that loads it and its install name as `@rpath/<name>`, and
 signs everything ad hoc again, the `qemu-system-*` emulators with `--entitlements`. `check` verifies an extracted
-release zip: every dependency of every Mach-O file is a system library or a file of the zip reached through `@loader_path`,
-`@executable_path` or `@rpath`, no install name or rpath names a path outside the zip, every signature verifies, and
-each emulator carries the hypervisor entitlement. System libraries are those under
-/usr/lib and /System, never "a file that happens to exist on the build machine".
+release zip: every dependency of every Mach-O file is a system library or a file of the zip reached through
+`@loader_path`, `@executable_path` or `@rpath`, no install name or rpath names a path outside the zip, no file needs a
+macOS newer than `--min-macos` (LC_BUILD_VERSION minos), every signature verifies, and each emulator carries the
+hypervisor entitlement. System libraries are those under /usr/lib and /System, never "a file that happens to exist on
+the build machine".
 """
 
 import argparse
@@ -85,7 +86,8 @@ def load_commands(path: Path) -> LoadCommands:
             elif command.cmd == mach_o.LC_RPATH:
                 found.rpaths.append(text)
             elif command.cmd == mach_o.LC_BUILD_VERSION:
-                found.minimum_macos = body.minos >> 16, (body.minos >> 8) & 0xFF
+                minos = body.minos >> 16, (body.minos >> 8) & 0xFF
+                found.minimum_macos = max(minos, found.minimum_macos or minos)
     return found
 
 
@@ -101,10 +103,21 @@ def resolve(name: str, file: Path, root: Path) -> list[Path]:
     return []
 
 
-def problems(root: Path) -> list[str]:
+def macos_version(text: str) -> tuple[int, int]:
+    """`26` or `26.1` as (major, minor)."""
+    major, _, minor = text.partition(".")
+    return int(major), int(minor or 0)
+
+
+def problems(root: Path, min_macos: tuple[int, int]) -> list[str]:
     found = []
     for file in files(root):
         commands = load_commands(file)
+        if commands.minimum_macos is None:
+            found.append(f"{file.name}: states no minimum macOS (LC_BUILD_VERSION)")
+        elif commands.minimum_macos > min_macos:
+            found.append(f"{file.name}: needs macOS {'.'.join(map(str, commands.minimum_macos))}, newer than "
+                         f"{'.'.join(map(str, min_macos))}")  # fmt: skip
         if commands.install_id is not None and not commands.install_id.startswith("@rpath/"):
             found.append(f"{file.name}: install name {commands.install_id} is outside the zip")
         for rpath in commands.rpaths:
@@ -143,14 +156,14 @@ def cmd_check(args: argparse.Namespace) -> int:
     if not emulators(args.root):
         print(f"FAIL: no qemu-system-* in {args.root / 'bin'}")
         return 1
-    found = problems(args.root)
+    found = problems(args.root, args.min_macos)
     for problem in found:
         print(f"FAIL: {problem}")
+    stated = sorted({load_commands(f).minimum_macos for f in files(args.root)} - {None})
+    print(f"info: LC_BUILD_VERSION minos of the Mach-O files: {', '.join(f'{a}.{b}' for a, b in stated) or 'none'}")
     if not found:
-        stated = [load_commands(f).minimum_macos for f in files(args.root)]
-        major, minor = max(filter(None, stated), default=(0, 0))
-        print(f"ok: {len(files(args.root))} Mach-O files, every dependency in the zip or the system")
-        print(f"info: the newest LC_BUILD_VERSION minos among them is macOS {major}.{minor}")
+        print(f"ok: {len(files(args.root))} Mach-O files, every dependency in the zip or the system, none newer than "
+              f"macOS {'.'.join(map(str, args.min_macos))}")  # fmt: skip
     return 1 if found else 0
 
 
@@ -163,8 +176,9 @@ def main() -> int:
     bundle.add_argument("--entitlements", type=Path, required=True, help="for the qemu-system-* emulators")
     bundle.set_defaults(func=cmd_bundle)
 
-    check = sub.add_parser("check", help="verify an extracted zip: dependencies, signatures, entitlement")
+    check = sub.add_parser("check", help="verify an extracted zip: dependencies, minimum macOS, signatures, entitlement")
     check.add_argument("root", type=Path)
+    check.add_argument("--min-macos", type=macos_version, required=True, help="e.g. 26 or 26.1 (pin.env)")
     check.set_defaults(func=cmd_check)
 
     args = parser.parse_args()

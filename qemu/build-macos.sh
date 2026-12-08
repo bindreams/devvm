@@ -3,9 +3,9 @@
 # functions that build-msys2.sh defines for Windows. The libraries are bundled afterwards by macho_deps.py, which also
 # signs the executables.
 
-# macOS ships bash 3.2, which lacks mapfile.
-if ((BASH_VERSINFO[0] < 4)); then
-    echo "build.sh: needs bash 4 or newer (brew install bash), not ${BASH_VERSION}" >&2
+# macOS ships bash 3.2; build.sh needs mapfile -d, new in 4.4.
+if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
+    echo "build.sh: needs bash 4.4 or newer (brew install bash), not ${BASH_VERSION}" >&2
     exit 1
 fi
 
@@ -46,6 +46,7 @@ prepare_source() {
 prepare_build_tools() {
     stage "e3: build tools"
     local dtc
+    export MACOSX_DEPLOYMENT_TARGET="${DARWIN_MIN_MACOS:?}"
     rm -rf "$WORK/python"
     python3 -m venv "$WORK/python"
     "$WORK/python/bin/python" -m pip install --quiet setuptools wheel

@@ -60,9 +60,8 @@ BLOB_RECIPES = ("roms/Makefile", "roms/edk2-build.config")
 
 
 HERE = Path(__file__).resolve().parent
-QEMU_VERSION = dict(line.split("=", 1) for line in (HERE / "pin.env").read_text().splitlines() if "=" in line)[
-    "QEMU_VERSION"
-]
+PIN = dict(line.split("=", 1) for line in (HERE / "pin.env").read_text().splitlines() if "=" in line)
+QEMU_VERSION = PIN["QEMU_VERSION"]
 # The line of BUILD-INFO.txt that lists the applied patches; build.sh writes it, the texts below point readers at it.
 PATCHES_LABEL = "Patches applied:"
 

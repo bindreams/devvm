@@ -269,7 +269,7 @@ def dependencies_and_manifest(z: Zip):
     assert uv is not None, "uv is not on PATH"
     try:
         done = subprocess.run(
-            [uv, "run", "--script", str(HERE / platform.DEPS_SCRIPT), "check", str(z.root)],
+            [uv, "run", "--script", str(HERE / platform.DEPS_SCRIPT), "check", str(z.root), *platform.deps_args(PIN)],
             env=z.original_env, capture_output=True, timeout=RUN_BOUND,
         )  # fmt: skip
     except subprocess.TimeoutExpired:

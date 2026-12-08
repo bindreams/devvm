@@ -404,6 +404,15 @@ LICENCE_PATHS = [
     ("README.md", False),
     ("libfdt/fdt.c", False),
     ("tests/gpl-test.c", False),
+    # Constructed: source files named like a licence, and licence texts with a family or version suffix.
+    ("src/license.c", False),
+    ("include/copyright.h", False),
+    ("notice-tool.py", False),
+    ("gpl-test.c", False),
+    ("LICENSE-MIT", True),
+    ("LICENSE_1_0.txt", True),
+    ("COPYING.LESSER", True),
+    ("LGPL-2.1", True),
 ]
 
 
@@ -415,6 +424,34 @@ def test_a_licence_text_in_an_upstream_archive_is_found_by_its_name(path, expect
 def test_the_keg_version_carries_the_revision_when_there_is_one():
     assert homebrew.pkg_version({"versions": {"stable": "2.90.2"}, "revision": 0}) == "2.90.2"
     assert homebrew.pkg_version({"versions": {"stable": "2.90.2"}, "revision": 1}) == "2.90.2_1"
+
+
+def homebrew_formula(patches: list[dict], resources: list[dict]) -> homebrew.Formula:
+    package = Package("foo", "1.0", "LGPL-2.1-or-later", "copyleft", "", "homebrew-foo-1.0.src.tar.gz", "")
+    return homebrew.Formula(package, "https://e.org/foo-1.0.tar.gz", "0" * 64, "abc123", "Formula/f/foo.rb",
+                            patches, resources)  # fmt: skip
+
+
+def test_mirrored_patches_and_resources_with_one_file_name_are_all_kept():
+    formula = homebrew_formula(
+        [{"kind": "external", "url": f"https://e.org/{d}/fix.patch", "sha256": "1" * 64} for d in ("a", "b")],
+        [{"url": f"https://e.org/{d}/data.tar.gz", "sha256": "2" * 64} for d in ("a", "b")],
+    )
+    members = [str(part.member) for part in homebrew.parts(formula)]
+    assert members == ["patches/0-fix.patch", "patches/1-fix.patch", "resources/0-data.tar.gz", "resources/1-data.tar.gz"]
+
+
+def test_a_local_patch_is_fetched_from_the_formula_commit_by_its_path_in_the_tap():
+    (part,) = homebrew.parts(homebrew_formula([{"kind": "inline"}, {"kind": "local", "file": "Patches/foo/a.diff"}], []))
+    assert part.url == f"{homebrew.RAW_CORE}/abc123/Patches/foo/a.diff"
+    assert str(part.member) == "patches/1-a.diff"
+    assert part.in_core
+
+
+@pytest.mark.parametrize("file", ["/opt/homebrew/Library/Taps/homebrew/homebrew-core/a.diff", "../../outside.diff"])
+def test_a_local_patch_outside_the_tap_fails(file):
+    with pytest.raises(Failure, match="outside"):
+        homebrew.parts(homebrew_formula([{"kind": "local", "file": file}], []))
 
 
 def test_the_homebrew_source_offer_names_lib_and_the_patches_and_no_windows_manifest(tmp_path):

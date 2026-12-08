@@ -12,6 +12,11 @@ NATIVE = "qemu-system-aarch64"  # the emulator of the host's architecture, which
 DEPS_SCRIPT = "macho_deps.py"
 
 
+def deps_args(pin: dict[str, str]) -> list[str]:
+    """The arguments of `DEPS_SCRIPT check` beyond the zip root: the lowest macOS every file must run on."""
+    return ["--min-macos", pin["DARWIN_MIN_MACOS"]]
+
+
 def child_env() -> dict[str, str]:
     """The environment of QEMU children: PATH of the system directories only and no DYLD_* variable, so no Homebrew
     library or tool helps."""
@@ -20,9 +25,10 @@ def child_env() -> dict[str, str]:
 
 
 def apply_modes(archive, root: Path):
-    """Give each extracted file the permission bits its zip entry records, as devvm's extraction does."""
+    """Give each extracted file the permission bits its zip entry records, as devvm's extraction does: 0644 when the
+    entry records none."""
     for info in archive.infolist():
-        (root / info.filename).chmod(info.external_attr >> 16)
+        (root / info.filename).chmod((info.external_attr >> 16 & 0o777) or 0o644)
 
 
 FIRST_CHECKS = []

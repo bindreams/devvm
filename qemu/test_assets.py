@@ -4,10 +4,14 @@ Run: uv run --with pytest pytest qemu/test_assets.py
 """
 
 import argparse
+import functools
+import http.server
 import random
 import shutil
 import subprocess
 import sys
+import threading
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -47,6 +51,32 @@ def test_a_missing_manifest_fails_once_a_qemu_release_is_published(tmp_path, mon
     monkeypatch.setattr(assets, "published_qemu_tags", lambda repo: ["qemu-11.1.2-1"])
     assert check_manifest(tmp_path / "qemu-manifest.toml") == 1
     assert "qemu-11.1.2-1" in capsys.readouterr().out
+
+
+def test_a_manifest_whose_targets_name_different_releases_passes(tmp_path, capsys):
+    served = tmp_path / "served"
+    tables = []
+    for tag, triple in (("qemu-11.1.2-4", "x86_64-pc-windows-msvc"), ("qemu-11.1.2-5", "aarch64-apple-darwin")):
+        (served / tag).mkdir(parents=True)
+        (served / tag / f"{tag}-{triple}.zip").write_bytes(tag.encode())
+        tables.append((tag, triple, assets.sha256_of(served / tag / f"{tag}-{triple}.zip")))
+
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=served)
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        manifest = tmp_path / "qemu-manifest.toml"
+        manifest.write_text(
+            "".join(
+                f'[targets.{triple}]\nqemu_version = "11.1.2"\nurl = "{base}/{tag}/{tag}-{triple}.zip"\n'
+                f'sha256 = "{digest}"\n'
+                for tag, triple, digest in tables
+            )
+        )
+        try:
+            assert check_manifest(manifest) == 0, capsys.readouterr().out
+        finally:
+            server.shutdown()
 
 
 # check-urls -----------------------------------------------------------------------------------------------------------
@@ -115,7 +145,7 @@ def test_a_release_page_of_another_tag_is_rejected(tmp_path, capsys):
 
 
 def release_notes(capsys) -> str:
-    assets.cmd_notes(argparse.Namespace(tag=TAG, repo=REPO))
+    assets.cmd_notes(argparse.Namespace(tag=TAG, repo=REPO, min_macos="26"))
     return capsys.readouterr().out
 
 
@@ -133,6 +163,48 @@ def test_the_notes_call_the_tarball_unpatched_and_the_build_scripts_the_home_of_
     assert "exact upstream source the build was made from" not in notes
 
 
+def test_the_notes_state_the_lowest_macos_the_build_runs_on(capsys):
+    assert "macOS 26 or newer" in release_notes(capsys)
+
+
+# stanza ---------------------------------------------------------------------------------------------------------------
+
+
+def built_zips(tmp_path: Path) -> list[Path]:
+    zips = [tmp_path / f"{TAG}-{triple}.zip" for triple in assets.TRIPLES]
+    for path in zips:
+        path.write_bytes(path.name.encode())
+    return zips
+
+
+def stanza(zips: list[Path], targets: str) -> int:
+    return assets.cmd_stanza(argparse.Namespace(zip=zips, tag=TAG, repo=REPO, targets=targets))
+
+
+def test_the_stanza_holds_only_the_targets_the_release_moves(tmp_path, capsys):
+    assert stanza(built_zips(tmp_path), "aarch64-apple-darwin") == 0
+    tables = tomllib.loads(capsys.readouterr().out)["targets"]
+    assert list(tables) == ["aarch64-apple-darwin"]
+    assert tables["aarch64-apple-darwin"]["url"].endswith(f"/{TAG}/{TAG}-aarch64-apple-darwin.zip")
+
+
+def test_the_stanza_holds_every_target_the_release_moves(tmp_path, capsys):
+    assert stanza(built_zips(tmp_path), "x86_64-pc-windows-msvc,aarch64-apple-darwin") == 0
+    assert sorted(tomllib.loads(capsys.readouterr().out)["targets"]) == sorted(assets.TRIPLES)
+
+
+@pytest.mark.parametrize("targets", ["riscv64-unknown-none", "aarch64-apple-darwin,", ""])
+def test_a_stanza_target_that_is_not_a_built_target_fails(tmp_path, targets):
+    with pytest.raises(SystemExit, match="FAIL"):
+        stanza(built_zips(tmp_path), targets)
+
+
+def test_a_stanza_target_without_a_zip_fails(tmp_path):
+    windows = [z for z in built_zips(tmp_path) if "windows" in z.name]
+    with pytest.raises(SystemExit, match="aarch64-apple-darwin"):
+        stanza(windows, "aarch64-apple-darwin")
+
+
 # The darwin archive ---------------------------------------------------------------------------------------------------
 
 HERE = Path(__file__).resolve().parent
@@ -147,22 +219,27 @@ def run(*argv) -> str:
     return done.stdout
 
 
+MIN_MACOS = third_party.PIN["DARWIN_MIN_MACOS"]
+
+
 def darwin_stage(tmp_path: Path) -> Path:
-    """A stage whose tools load a library from outside it, the way a Homebrew build's do, through another library."""
+    """A stage whose tools load a library from outside it, the way a Homebrew build's do, through another library. Built
+    for the pinned lowest macOS, as build-macos.sh builds."""
     outside = tmp_path / "homebrew" / "lib"
     outside.mkdir(parents=True)
     (tmp_path / "base.c").write_text("int base(void) { return 40; }\n")
     (tmp_path / "top.c").write_text("int base(void);\nint top(void) { return base() + 2; }\n")
     (tmp_path / "tool.c").write_text("int top(void);\nint main(void) { return top(); }\n")
-    run("clang", "-dynamiclib", "-o", outside / "libbase.dylib", "-install_name", outside / "libbase.dylib",
+    clang = ("clang", f"-mmacosx-version-min={MIN_MACOS}")
+    run(*clang, "-dynamiclib", "-o", outside / "libbase.dylib", "-install_name", outside / "libbase.dylib",
         tmp_path / "base.c")  # fmt: skip
-    run("clang", "-dynamiclib", "-o", outside / "libtop.dylib", "-install_name", outside / "libtop.dylib",
+    run(*clang, "-dynamiclib", "-o", outside / "libtop.dylib", "-install_name", outside / "libtop.dylib",
         tmp_path / "top.c", outside / "libbase.dylib")  # fmt: skip
 
     stage = tmp_path / "stage"
     (stage / "bin").mkdir(parents=True)
     for tool in TOOLS:
-        run("clang", "-o", stage / "bin" / tool, tmp_path / "tool.c", outside / "libtop.dylib")
+        run(*clang, "-o", stage / "bin" / tool, tmp_path / "tool.c", outside / "libtop.dylib")
     texts = ("licenses/qemu/COPYING", "BUILD-INFO.txt", "THIRD-PARTY.txt", "SOURCE.txt")
     for name in (*(f"share/{f}" for f in FIRMWARE), *texts):
         (stage / name).parent.mkdir(parents=True, exist_ok=True)
@@ -199,4 +276,4 @@ def test_darwin_archive_holds_the_tools_and_firmware(tmp_path):
     for system in ("qemu-system-x86_64", "qemu-system-aarch64"):
         shown = run("codesign", "-d", "--entitlements", "-", "--xml", root / "bin" / system)
         assert "com.apple.security.hypervisor" in shown
-    run(*uv, HERE / "macho_deps.py", "check", root)
+    run(*uv, HERE / "macho_deps.py", "check", root, "--min-macos", MIN_MACOS)

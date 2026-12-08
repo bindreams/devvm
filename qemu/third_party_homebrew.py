@@ -35,6 +35,9 @@ TEXTS = Texts(
 )
 
 LICENCE_NAME = re.compile(r"^(copying|licen[cs]e|copyright|notice|unlicense)([._-].*)?$|^readme\.licen[cs]e$", re.I)
+# The extension a licence text may have, besides none or a version number (`LGPL-2.1`): a text format, or a licence
+# family or variant (`COPYING.LIB`, `README.license`). Anything else (`license.c`) is a source file.
+TEXT_EXTENSIONS = {"txt", "md", "rst", "license", "licence", "lib", "lesser", "gpl", "lgpl", "mit", "bsd", "apache"}
 
 # The formula's patches and resources, as Homebrew's own Ruby API states them. A patch kept inline in the formula file
 # (DATA or a string) needs no file of its own: the formula file is mirrored.
@@ -43,7 +46,7 @@ require "json"
 out = ARGV.map do |name|
   stable = Formula[name].stable
   patches = stable.patches.map do |p|
-    if p.is_a?(LocalPatch) then { kind: "local", file: p.file.to_s }
+    if p.is_a?(LocalPatch) then { kind: "local", file: p.file.relative_path_from(Formula[name].tap.path).to_s }
     elsif p.is_a?(ExternalPatch) then { kind: "external", url: p.url, sha256: p.resource.checksum&.hexdigest }
     else { kind: "inline" }
     end
@@ -71,9 +74,42 @@ class Formula:
 def is_licence_file(member: PurePosixPath) -> bool:
     """Whether `member`, a path inside a source archive below its top directory, is a licence text."""
     name = member.name
+    _, dot, extension = name.rpartition(".")
+    if dot and not extension.isdigit() and extension.lower() not in TEXT_EXTENSIONS:
+        return False
     if LICENCE_NAME.match(name) or (len(member.parts) > 1 and member.parts[-2].upper() == "LICENSES"):
         return True
     return len(member.parts) == 1 and name.upper().startswith(COPYLEFT + PERMISSIVE)
+
+
+@dataclass
+class Part:
+    """A patch or resource of a formula, as its mirrored source archive holds it."""
+
+    member: PurePosixPath  # below the archive's top directory
+    url: str
+    sha256: str | None  # as the formula states it; downloading checks it
+    in_core: bool = False  # a file of homebrew-core, fetched at the formula's commit like the formula file
+
+
+def parts(formula: Formula) -> list[Part]:
+    """The formula's patches and resources, each under a member name of its own: its index, then its file name."""
+    found = []
+    for index, patch in enumerate(formula.patches):
+        if patch["kind"] == "local":
+            file = PurePosixPath(patch["file"])
+            if file.is_absolute() or ".." in file.parts:
+                raise Failure(f"{formula.package.name}: local patch {file} is outside homebrew-core")
+            url, sha256, in_core = f"{RAW_CORE}/{formula.commit}/{file}", None, True
+        elif patch["kind"] == "external":
+            url, sha256, in_core = patch["url"], patch["sha256"], False
+        else:
+            continue
+        found.append(Part(PurePosixPath("patches", f"{index}-{PurePosixPath(url).name}"), url, sha256, in_core))
+    for index, resource in enumerate(formula.resources):
+        member = PurePosixPath("resources", f"{index}-{PurePosixPath(resource['url']).name}")
+        found.append(Part(member, resource["url"], resource["sha256"]))
+    return found
 
 
 def pkg_version(info: dict) -> str:
@@ -184,17 +220,13 @@ def mirror(sources: Path, formula: Formula, archive: Path, work: Path) -> None:
         raise Failure(f"{formula.path} at {formula.commit} does not name {formula.url} with sha256 {formula.sha256}")
     members[root / PurePosixPath(formula.path).name] = recipe
 
-    for index, patch in enumerate(formula.patches):
-        if patch["kind"] == "local":
-            local = work / f"patch-{index}"
-            fetch(f"{RAW_CORE}/{formula.commit}/{patch['file']}", local)
-            members[root / patch["file"]] = local
-        elif patch["kind"] == "external":
-            name = PurePosixPath(patch["url"]).name
-            members[root / "patches" / name] = download(patch["url"], patch["sha256"], work / f"patch-{index}")
-    for index, resource in enumerate(formula.resources):
-        name = PurePosixPath(resource["url"]).name
-        members[root / "resources" / name] = download(resource["url"], resource["sha256"], work / f"resource-{index}")
+    for number, part in enumerate(parts(formula)):
+        local = work / f"part-{number}"
+        if part.in_core:
+            fetch(part.url, local)
+        else:
+            download(part.url, part.sha256, local)
+        members[root / part.member] = local
 
     sources.mkdir(parents=True, exist_ok=True)
     with tarfile.open(sources / formula.package.mirror_asset, "w:gz") as bundle:

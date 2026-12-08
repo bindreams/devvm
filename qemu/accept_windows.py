@@ -10,6 +10,11 @@ DEPS_SCRIPT = "pe_deps.py"
 ERROR_PIPE_BUSY = 231
 
 
+def deps_args(pin: dict[str, str]) -> list[str]:
+    """Nothing beyond the zip root."""
+    return []
+
+
 def child_env() -> dict[str, str]:
     """The environment of QEMU children: PATH of System32 and the Windows directory only."""
     system_root = os.environ["SystemRoot"]
