@@ -243,13 +243,19 @@ impl CopySide for HostSide<'_> {
         joined(base, name.as_ref())
     }
 
-    /// `.` for a relative name, which is in the working directory; `None` for `.` and a root.
+    /// `.` for a relative name, which is in the working directory; `None` for a root, `.` and a path that ends in `..`,
+    /// whose names do not tell what holds it.
     fn parent(&self, path: &PathBuf) -> Option<PathBuf> {
+        if matches!(
+            path.components().next_back(),
+            Some(Component::CurDir | Component::ParentDir)
+        ) {
+            return None;
+        }
         let dir = path.parent()?;
         match dir.as_os_str().is_empty() {
             false => Some(dir.to_owned()),
-            true if path.as_path() != Path::new(".") => Some(PathBuf::from(".")),
-            true => None,
+            true => Some(PathBuf::from(".")),
         }
     }
 
@@ -365,6 +371,14 @@ impl CopySide for HostSide<'_> {
         let Err(e) = made else {
             return Ok(MakeDirOutcome::Made);
         };
+        // Making the parents can cure only a missing one.
+        let parent_missing = matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        );
+        if !parent_missing && e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(self.create_error("cannot create the directory", path, e));
+        }
         // Whatever is there must be a directory (a link to one counts), or the copy cannot go on. Another process may
         // have made it since the look above.
         match self.present(path, true)? {
@@ -373,11 +387,12 @@ impl CopySide for HostSide<'_> {
                 ErrorKind::Io,
                 format!("the host path {} exists and is not a directory", self.name(path)),
             )),
-            Present::Nothing => Ok(MakeDirOutcome::Refused(self.create_error(
+            Present::Nothing if parent_missing => Ok(MakeDirOutcome::Refused(self.create_error(
                 "cannot create the directory",
                 path,
                 e,
             ))),
+            Present::Nothing => Err(self.create_error("cannot create the directory", path, e)),
         }
     }
 

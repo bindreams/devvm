@@ -1911,6 +1911,51 @@ fn a_destination_below_a_file_is_not_a_directory_in_plain_words(#[fixture(unicod
     }
 }
 
+/// A destination below a file, or below a link that leads to one, is refused before the copy announces anything; below
+/// a link to a directory, the copy goes through the link.
+#[skuld::test]
+fn a_destination_below_what_is_not_a_directory_is_refused_before_the_copy_starts(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let env = Env::new(home);
+    let proj = project(&env);
+    env.guest_file("in.txt", b"f");
+    env.guest_file("d/keep", b"k");
+    env.guest_link("/to-file", "/in.txt");
+    env.guest_link("/to-dir", "/d");
+    guest_project(&env);
+    let file = env.host_file("out.txt", b"x");
+    let dir = env.local.join("d");
+    std::fs::create_dir(&dir).unwrap();
+    symlink(&file, &env.local.join("to-file"));
+    symlink(&dir, &env.local.join("to-dir"));
+
+    for typed in ["out.txt/sub", "to-file/sub", "to-file/a/b"] {
+        let error = env.copy_out("/proj", &env.local.join(typed)).unwrap_err();
+        assert!(
+            error.message().contains("exists and is not a directory"),
+            "{typed}: {error}"
+        );
+        assert_eq!(env.progress.events(), [], "{typed}: nothing was announced");
+    }
+    for typed in ["/in.txt/sub", "/to-file/sub", "/to-file/a/b"] {
+        let error = env.copy_in(&proj, typed).unwrap_err();
+        assert!(
+            error.message().contains("exists and is not a directory"),
+            "{typed}: {error}"
+        );
+        assert_eq!(env.progress.events(), [], "{typed}: nothing was announced");
+    }
+    env.copy_in(&proj, "/to-dir/new").unwrap();
+    assert_eq!(
+        env.guest_tree("/d"),
+        ["keep", "new/", "new/a.txt", "new/sub/", "new/sub/b.txt"]
+    );
+    env.copy_out("/proj", &env.local.join("to-dir").join("new")).unwrap();
+    assert_eq!(tree(&dir), ["new/", "new/a.txt", "new/sub/", "new/sub/b.txt"]);
+}
+
 /// The same with a guest whose server is rooted elsewhere (OpenSSH's, in CI): the root is not the user's.
 #[skuld::test]
 fn errors_do_not_name_the_directory_the_server_is_rooted_at(#[fixture(unicode_home)] home: &Path) {
@@ -2843,6 +2888,27 @@ fn a_guest_directory_answers_which_names_it_takes_for_one_as_its_server_finds_th
     assert_eq!(copy::name_folding(&side, &env.g("/d")).unwrap(), measured);
     assert_eq!(copy::name_folding(&side, &env.g("/d/not/made")).unwrap(), measured);
     assert_eq!(tree(env.root()), ["d/"], "the probes are gone");
+}
+
+/// A guest path that ends in a name is in the directory before it, a relative name in `.`; a root, `.` and a path that
+/// ends in `..` have no parent their names tell.
+#[skuld::test(requires = [scripted_server])]
+fn the_guest_parent_of_a_path_is_what_its_names_tell(#[fixture(unicode_home)] home: &Path) {
+    let env = Env::new(home);
+    let side = guest_side(&env);
+    for (path, parent) in [
+        ("/a/b", Some("/a")),
+        ("/a", Some("/")),
+        ("a", Some(".")),
+        ("../a", Some("..")),
+        ("/", None),
+        (".", None),
+        ("..", None),
+        ("../..", None),
+        ("a/..", None),
+    ] {
+        assert_eq!(side.parent(&path.to_owned()).as_deref(), parent, "{path}");
+    }
 }
 
 /// A guest path at or below a link loop has no nearest directory: the loop is the error, never a part found absent.

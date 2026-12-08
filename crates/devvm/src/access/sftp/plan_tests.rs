@@ -150,6 +150,49 @@ fn a_failed_look_up_below_a_name_the_target_cannot_store_still_names_that_name()
     );
 }
 
+/// A destination below what is not a directory is refused before the copy starts, whatever the look below it found:
+/// nothing there or a failed look. What the destination itself is decides nothing here.
+#[skuld::test]
+fn a_destination_below_what_is_not_a_directory_is_refused() {
+    use Present::{Dir, File, Link, Nothing};
+    let rules = Rules {
+        from: "guest",
+        to: "this host",
+        problem: &|_| None,
+        times: "",
+    };
+    let chain: Vec<_> = (0..3).map(|i| (Some(format!("n{i}")), i)).collect();
+    let failed = || Err(crate::Error::new(ErrorKind::Io, "cannot inspect"));
+    // (what each part of the destination is from the outermost, `None` for a failed look; whether it is refused)
+    type Row = ([Option<Present>; 3], bool);
+    let table: &[Row] = &[
+        ([Some(File), Some(Nothing), Some(Nothing)], true),
+        ([Some(Dir), Some(File), Some(Nothing)], true),
+        ([Some(Link(Beyond::NotDir)), Some(Nothing), Some(Nothing)], true),
+        ([Some(File), None, None], true),
+        ([Some(Dir), Some(Link(Beyond::Dir)), Some(Nothing)], false),
+        ([Some(Dir), Some(Dir), Some(File)], false),
+        ([Some(Dir), Some(Dir), Some(Link(Beyond::NotDir))], false),
+        ([Some(Dir), Some(Nothing), Some(Nothing)], false),
+    ];
+    for (found, refused) in table {
+        let result = check_destination(
+            &chain,
+            &rules,
+            &mut |i: &usize| found[*i].map_or_else(failed, Ok),
+            &|i: &usize| format!("<{i}>"),
+        );
+        match (result, refused) {
+            (Err(error), true) => assert!(
+                error.message().contains("exists and is not a directory"),
+                "{found:?}: {error}"
+            ),
+            (Ok(()), false) => {}
+            (result, _) => panic!("{found:?}: {result:?}"),
+        }
+    }
+}
+
 /// No real file system lists a name twice, so the fake server cannot be made to; the check is tested directly.
 #[skuld::test]
 fn a_listing_that_names_one_entry_twice_is_refused() {

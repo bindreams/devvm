@@ -267,6 +267,39 @@ fn create_dir_refuses_a_file_in_the_way(#[fixture(unicode_home)] home: &Path) {
     assert!(create_dir(&side, &file.join("below"), None).is_err());
 }
 
+/// Only a missing parent makes a refusal to make a directory one that making the parents may cure: a parent that is
+/// there and not writable to the user fails it at once, naming that parent.
+#[cfg(unix)]
+#[skuld::test]
+fn a_host_directory_refused_for_a_reason_other_than_a_missing_parent_fails_at_once(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    use crate::access::sftp::copy::MakeDirOutcome;
+    use crate::test_support::file_mode;
+    use crate::test_support::root::refuse_root;
+
+    refuse_root("directory modes do not bind root");
+    let side = HostSide::new(&TestHost, Typed::none());
+    let ro = home.join("ro");
+    std::fs::create_dir(&ro).unwrap();
+    file_mode::set_mode(&ro, 0o555);
+    let made = side.make_dir(&ro.join("x"), None);
+    file_mode::set_mode(&ro, 0o755);
+    match made {
+        Err(error) => assert!(
+            error
+                .message()
+                .starts_with(&format!("the host directory {} is not writable to you", ro.display())),
+            "{error}"
+        ),
+        Ok(outcome) => panic!("{outcome:?}"),
+    }
+    assert!(matches!(
+        side.make_dir(&home.join("missing").join("x"), None),
+        Ok(MakeDirOutcome::Refused(_))
+    ));
+}
+
 /// A path below a file is not there, as it is to the rest of devvm ([`crate::host::is_absent`]), and a link to one
 /// leads to no directory.
 #[skuld::test]
@@ -384,6 +417,28 @@ fn a_move_that_fails_removes_a_temporary_that_is_a_link_to_a_directory(
     );
     assert!(std::fs::symlink_metadata(&temp).is_err(), "the temporary link is gone");
     assert!(aim.is_dir(), "what the link led to stays");
+}
+
+/// A path that ends in a name is in the directory before it, a relative name in `.`; a root, `.` and a path that ends
+/// in `..` have no parent their names tell.
+#[skuld::test]
+fn the_host_parent_of_a_path_is_what_its_names_tell() {
+    let side = HostSide::new(&TestHost, Typed::none());
+    let root = std::env::current_dir().unwrap().ancestors().last().unwrap().to_owned();
+    let sep = std::path::MAIN_SEPARATOR;
+    for (path, parent) in [
+        (format!("a{sep}b"), Some(PathBuf::from("a"))),
+        ("a".to_owned(), Some(PathBuf::from("."))),
+        (format!("..{sep}a"), Some(PathBuf::from(".."))),
+        (root.join("a").display().to_string(), Some(root.clone())),
+        (root.display().to_string(), None),
+        (".".to_owned(), None),
+        ("..".to_owned(), None),
+        (format!("..{sep}.."), None),
+        (format!("a{sep}.."), None),
+    ] {
+        assert_eq!(side.parent(&PathBuf::from(&path)), parent, "{path}");
+    }
 }
 
 #[skuld::test]
