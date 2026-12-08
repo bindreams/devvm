@@ -4,14 +4,12 @@ Run: uv run --with pytest pytest qemu/test_assets.py
 """
 
 import argparse
-import contextlib
-import functools
-import http.server
+import hashlib
+import io
 import random
 import shutil
 import subprocess
 import sys
-import threading
 import tomllib
 import zipfile
 from pathlib import Path
@@ -39,6 +37,17 @@ def test_add_file_compresses_at_the_level_of_the_archive(tmp_path):
     assert zipped_size(tmp_path, 9) < zipped_size(tmp_path, 1)
 
 
+VERSION = third_party.QEMU_VERSION
+TAG, REPO = f"qemu-{VERSION}-1", "o/r"
+WINDOWS, DARWIN = "x86_64-pc-windows-msvc", "aarch64-apple-darwin"
+WINDOWS_4 = (f"qemu-{VERSION}-4", WINDOWS)
+DARWIN_5 = (f"qemu-{VERSION}-5", DARWIN)
+
+
+def zip_bytes(tag: str, triple: str) -> bytes:
+    return f"{tag}-{triple}".encode()
+
+
 def released(*zips: tuple[str, str]) -> dict[str, list[str]]:
     """Published releases holding a build zip per (tag, triple), as `published_qemu_releases` returns them."""
     releases: dict[str, list[str]] = {}
@@ -47,68 +56,94 @@ def released(*zips: tuple[str, str]) -> dict[str, list[str]]:
     return releases
 
 
+def served(*zips: tuple[str, str]):
+    """Opens the release url of REPO's build zip of each (tag, triple), as urllib.request.urlopen does."""
+    bodies = {assets.release_url(REPO, tag, f"{tag}-{triple}.zip"): zip_bytes(tag, triple) for tag, triple in zips}
+    return lambda url: io.BytesIO(bodies[url])
+
+
+def write_manifest(path: Path, tables: dict[str, tuple[str, str]], qemu_versions: dict[str, str] | None = None) -> Path:
+    """A manifest with a `[targets.<key>]` table per key of `tables`, naming REPO's build zip of (tag, triple) with its
+    sha256, and the tag's QEMU version unless `qemu_versions` names another for the key."""
+    path.write_text(
+        "".join(
+            f"[targets.{key}]\n"
+            f'qemu_version = "{(qemu_versions or {}).get(key, assets.tag_version(tag))}"\n'
+            f'url = "{assets.release_url(REPO, tag, f"{tag}-{triple}.zip")}"\n'
+            f'sha256 = "{hashlib.sha256(zip_bytes(tag, triple)).hexdigest()}"\n'
+            for key, (tag, triple) in tables.items()
+        )
+    )
+    return path
+
+
+def check_manifest(manifest: Path, releases: dict[str, list[str]], *zips: tuple[str, str]) -> int:
+    return assets.check_manifest(manifest, REPO, releases, served(*zips))
+
+
 def test_a_missing_manifest_passes_while_no_qemu_release_is_published(tmp_path):
-    assert assets.check_manifest(tmp_path / "qemu-manifest.toml", {}) == 0
+    assert check_manifest(tmp_path / "qemu-manifest.toml", {}) == 0
 
 
 def test_a_missing_manifest_fails_once_a_qemu_release_is_published(tmp_path, capsys):
-    releases = released(("qemu-11.1.2-1", "x86_64-pc-windows-msvc"))
-    assert assets.check_manifest(tmp_path / "qemu-manifest.toml", releases) == 1
-    assert "qemu-11.1.2-1" in capsys.readouterr().out
-
-
-@contextlib.contextmanager
-def served_manifest(tmp_path: Path, releases: tuple[tuple[str, str], ...]):
-    """Serve a zip per (tag, triple) and write a manifest naming each; yields the manifest."""
-    served = tmp_path / "served"
-    tables = []
-    for tag, triple in releases:
-        (served / tag).mkdir(parents=True)
-        (served / tag / f"{tag}-{triple}.zip").write_bytes(tag.encode())
-        tables.append((tag, triple, assets.sha256_of(served / tag / f"{tag}-{triple}.zip")))
-
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=served)
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        base = f"http://127.0.0.1:{server.server_address[1]}"
-        manifest = tmp_path / "qemu-manifest.toml"
-        manifest.write_text(
-            "".join(
-                f'[targets.{triple}]\nqemu_version = "11.1.2"\nurl = "{base}/{tag}/{tag}-{triple}.zip"\n'
-                f'sha256 = "{digest}"\n'
-                for tag, triple, digest in tables
-            )
-        )
-        try:
-            yield manifest
-        finally:
-            server.shutdown()
-
-
-WINDOWS_4 = ("qemu-11.1.2-4", "x86_64-pc-windows-msvc")
-DARWIN_5 = ("qemu-11.1.2-5", "aarch64-apple-darwin")
+    assert check_manifest(tmp_path / "qemu-manifest.toml", released(WINDOWS_4)) == 1
+    assert WINDOWS_4[0] in capsys.readouterr().out
 
 
 def test_a_manifest_whose_targets_name_different_releases_passes(tmp_path, capsys):
-    with served_manifest(tmp_path, (WINDOWS_4, DARWIN_5)) as manifest:
-        assert assets.check_manifest(manifest, released(WINDOWS_4, DARWIN_5)) == 0, capsys.readouterr().out
+    manifest = write_manifest(tmp_path / "m.toml", {WINDOWS: WINDOWS_4, DARWIN: DARWIN_5})
+    assert check_manifest(manifest, released(WINDOWS_4, DARWIN_5), WINDOWS_4, DARWIN_5) == 0, capsys.readouterr().out
 
 
 def test_a_manifest_without_the_table_of_a_released_target_fails(tmp_path, capsys):
-    with served_manifest(tmp_path, (DARWIN_5,)) as manifest:
-        assert assets.check_manifest(manifest, released(WINDOWS_4, DARWIN_5)) == 1
-        assert "FAIL: x86_64-pc-windows-msvc: no table" in capsys.readouterr().out
+    manifest = write_manifest(tmp_path / "m.toml", {DARWIN: DARWIN_5})
+    assert check_manifest(manifest, released(WINDOWS_4, DARWIN_5), WINDOWS_4, DARWIN_5) == 1
+    assert f"FAIL: {WINDOWS}: no table" in capsys.readouterr().out
 
 
 def test_a_target_no_published_release_has_a_zip_for_needs_no_table(tmp_path, capsys):
-    with served_manifest(tmp_path, (WINDOWS_4,)) as manifest:
-        assert assets.check_manifest(manifest, released(WINDOWS_4)) == 0, capsys.readouterr().out
+    manifest = write_manifest(tmp_path / "m.toml", {WINDOWS: WINDOWS_4})
+    assert check_manifest(manifest, released(WINDOWS_4), WINDOWS_4) == 0, capsys.readouterr().out
+
+
+def test_a_manifest_without_target_tables_fails(tmp_path, capsys):
+    manifest = tmp_path / "m.toml"
+    manifest.write_text(assets.MANIFEST_HEADER + "\n")
+    assert check_manifest(manifest, {}) == 1
+    assert "no [targets.*] table" in capsys.readouterr().out
+
+
+def test_a_table_of_a_target_that_is_not_built_fails(tmp_path, capsys):
+    manifest = write_manifest(tmp_path / "m.toml", {WINDOWS: WINDOWS_4, "riscv64-unknown-none": WINDOWS_4})
+    assert check_manifest(manifest, released(WINDOWS_4), WINDOWS_4) == 1
+    assert "FAIL: riscv64-unknown-none: not a target" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("darwin", "releases"),
+    [
+        pytest.param(WINDOWS_4, released(WINDOWS_4, DARWIN_5), id="the-windows-zip"),
+        pytest.param((f"qemu-{VERSION}-6", DARWIN), released(WINDOWS_4, DARWIN_5), id="an-unpublished-release"),
+        pytest.param((WINDOWS_4[0], DARWIN), released(WINDOWS_4, DARWIN_5), id="a-release-without-the-zip"),
+    ],
+)
+def test_a_table_whose_url_is_not_a_published_zip_of_its_target_fails(tmp_path, capsys, darwin, releases):
+    """The url serves the bytes the table's sha256 names; only where it points is wrong."""
+    manifest = write_manifest(tmp_path / "m.toml", {WINDOWS: WINDOWS_4, DARWIN: darwin})
+    assert check_manifest(manifest, releases, WINDOWS_4, DARWIN_5, darwin) == 1
+    out = capsys.readouterr().out
+    assert f"FAIL: {DARWIN}: url" in out, out
+    assert f"ok: {WINDOWS}" in out, out
+
+
+def test_a_table_whose_qemu_version_is_not_its_releases_fails(tmp_path, capsys):
+    manifest = write_manifest(tmp_path / "m.toml", {WINDOWS: WINDOWS_4}, qemu_versions={WINDOWS: "11.0.0"})
+    assert check_manifest(manifest, released(WINDOWS_4), WINDOWS_4) == 1
+    assert f"FAIL: {WINDOWS}: qemu_version 11.0.0" in capsys.readouterr().out
 
 
 # check-urls -----------------------------------------------------------------------------------------------------------
 
-VERSION = third_party.QEMU_VERSION
-TAG, REPO = f"qemu-{VERSION}-1", "o/r"
 MIRROR = "mingw-w64-foo-1_2.0-1.src.tar.zst"
 
 
@@ -203,24 +238,12 @@ def built_zips(tmp_path: Path) -> list[Path]:
     return zips
 
 
-def committed(tmp_path: Path, tables: dict[str, str]) -> Path:
-    """A committed manifest with a table per target, each naming its QEMU version."""
-    path = tmp_path / "committed.toml"
-    path.write_text(
-        "".join(
-            f'[targets.{triple}]\nqemu_version = "{version}"\nurl = "https://e.org/{triple}.zip"\nsha256 = "0"\n'
-            for triple, version in tables.items()
-        )
-    )
-    return path
-
-
 def stanza(zips: list[Path], targets: str, manifest: Path) -> int:
     return assets.cmd_stanza(argparse.Namespace(zip=zips, tag=TAG, repo=REPO, targets=targets, manifest=manifest))
 
 
 def test_the_stanza_holds_only_the_targets_the_release_moves(tmp_path, capsys):
-    manifest = committed(tmp_path, {"x86_64-pc-windows-msvc": VERSION})
+    manifest = write_manifest(tmp_path / "committed.toml", {WINDOWS: WINDOWS_4})
     assert stanza(built_zips(tmp_path), "aarch64-apple-darwin", manifest) == 0
     tables = tomllib.loads(capsys.readouterr().out)["targets"]
     assert list(tables) == ["aarch64-apple-darwin"]
@@ -234,20 +257,20 @@ def test_the_stanza_holds_every_target_the_release_moves(tmp_path, capsys):
 
 @pytest.mark.parametrize("targets", ["riscv64-unknown-none", "aarch64-apple-darwin,", ""])
 def test_a_stanza_target_that_is_not_a_built_target_fails(tmp_path, targets):
-    manifest = committed(tmp_path, {"x86_64-pc-windows-msvc": VERSION})
+    manifest = write_manifest(tmp_path / "committed.toml", {WINDOWS: WINDOWS_4})
     with pytest.raises(SystemExit, match="FAIL"):
         stanza(built_zips(tmp_path), targets, manifest)
 
 
 def test_a_stanza_target_without_a_zip_fails(tmp_path):
     windows = [z for z in built_zips(tmp_path) if "windows" in z.name]
-    manifest = committed(tmp_path, {"x86_64-pc-windows-msvc": VERSION})
+    manifest = write_manifest(tmp_path / "committed.toml", {WINDOWS: WINDOWS_4})
     with pytest.raises(SystemExit, match="aarch64-apple-darwin"):
         stanza(windows, "aarch64-apple-darwin", manifest)
 
 
 def test_a_stanza_that_leaves_a_table_of_another_qemu_version_fails(tmp_path):
-    manifest = committed(tmp_path, {"x86_64-pc-windows-msvc": "11.0.0"})
+    manifest = write_manifest(tmp_path / "committed.toml", {WINDOWS: ("qemu-11.0.0-1", WINDOWS)})
     with pytest.raises(SystemExit, match="x86_64-pc-windows-msvc.*11.0.0"):
         stanza(built_zips(tmp_path), "aarch64-apple-darwin", manifest)
 
@@ -260,7 +283,6 @@ def test_a_stanza_that_leaves_a_target_without_a_table_fails(tmp_path):
 # The darwin archive ---------------------------------------------------------------------------------------------------
 
 HERE = Path(__file__).resolve().parent
-DARWIN = "aarch64-apple-darwin"
 FIRMWARE = ("edk2-x86_64-code.fd", "edk2-i386-vars.fd", "edk2-aarch64-code.fd", "edk2-arm-vars.fd")
 TOOLS = ("qemu-img", "qemu-system-x86_64", "qemu-system-aarch64")
 

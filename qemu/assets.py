@@ -27,7 +27,10 @@ import sys
 import tomllib
 import urllib.request
 import zipfile
+from collections.abc import Callable
+from contextlib import AbstractContextManager as ContextManager
 from pathlib import Path
+from typing import BinaryIO
 
 # The targets a release is built for, each with the suffix of its executables.
 TRIPLES = {"x86_64-pc-windows-msvc": ".exe", "aarch64-apple-darwin": ""}
@@ -281,12 +284,15 @@ def published_qemu_releases(repo: str) -> dict[str, list[str]]:
 
 
 def cmd_check_manifest(args: argparse.Namespace) -> int:
-    return check_manifest(args.manifest, published_qemu_releases(args.repo))
+    return check_manifest(args.manifest, args.repo, published_qemu_releases(args.repo), urllib.request.urlopen)
 
 
-def check_manifest(manifest: Path, releases: dict[str, list[str]]) -> int:
-    """Fail unless every target with a build zip in one of the published `releases` has a table in `manifest`, and each
-    table's url serves a zip of its qemu_version with its sha256."""
+def check_manifest(
+    manifest: Path, repo: str, releases: dict[str, list[str]], open_url: Callable[[str], ContextManager[BinaryIO]]
+) -> int:
+    """Fail unless `manifest` has a table for every target of TRIPLES with a build zip in one of the published
+    `releases` of `repo`, and for no other target, and each table names its target's zip in one of those releases: its
+    release url, the release's QEMU version, and the sha256 `open_url` downloads."""
     if not manifest.exists():
         if releases:
             print(f"FAIL: {manifest} does not exist, but {', '.join(releases)} is published; commit the manifest")
@@ -294,34 +300,54 @@ def check_manifest(manifest: Path, releases: dict[str, list[str]]) -> int:
         print(f"notice: {manifest} does not exist yet and no qemu release is published; nothing to check")
         return 0
     targets = manifest_targets(manifest)
+    if not targets:
+        print(f"FAIL: {manifest} has no [targets.*] table")
+        return 1
     failed = False
     for triple in TRIPLES:
         if triple not in targets and any(f"{tag}-{triple}.zip" in names for tag, names in releases.items()):
             print(f"FAIL: {triple}: no table in {manifest}, though a published release has its zip")
             failed = True
     for triple, entry in targets.items():
+        if triple not in TRIPLES:
+            print(f"FAIL: {triple}: not a target of {', '.join(TRIPLES)}")
+            failed = True
+            continue
         missing = [key for key in ("url", "qemu_version", "sha256") if key not in entry]
         if missing:
             print(f"FAIL: {triple}: missing {', '.join(missing)}")
             failed = True
             continue
+        url = entry["url"]
+        tags = [
+            tag
+            for tag, names in releases.items()
+            if f"{tag}-{triple}.zip" in names and url == release_url(repo, tag, f"{tag}-{triple}.zip")
+        ]
+        if not tags:
+            print(f"FAIL: {triple}: url {url} is not the {triple} zip of a published qemu release of {repo}")
+            failed = True
+            continue
+        (tag,) = tags
+        match = TAG.match(tag)
+        if match is None or match.group(1) != entry["qemu_version"]:
+            print(f"FAIL: {triple}: qemu_version {entry['qemu_version']}, but the url is a zip of the release {tag}")
+            failed = True
+            continue
         digest = hashlib.sha256()
         try:
-            with urllib.request.urlopen(entry["url"]) as response:
+            with open_url(url) as response:
                 for block in iter(lambda: response.read(1 << 20), b""):
                     digest.update(block)
         except (OSError, http.client.HTTPException) as error:  # URLError is an OSError
-            print(f"FAIL: {triple}: cannot download {entry['url']}: {error}")
+            print(f"FAIL: {triple}: cannot download {url}: {error}")
             failed = True
             continue
-        if f"/qemu-{entry['qemu_version']}-" not in entry["url"]:
-            print(f"FAIL: {triple}: url {entry['url']} does not match qemu_version {entry['qemu_version']}")
-            failed = True
-        elif digest.hexdigest() != entry["sha256"]:
-            print(f"FAIL: {triple}: {entry['url']} has sha256 {digest.hexdigest()}, the manifest says {entry['sha256']}")
+        if digest.hexdigest() != entry["sha256"]:
+            print(f"FAIL: {triple}: {url} has sha256 {digest.hexdigest()}, the manifest says {entry['sha256']}")
             failed = True
         else:
-            print(f"ok: {triple}: {entry['url']}")
+            print(f"ok: {triple}: {url}")
     return 1 if failed else 0
 
 
