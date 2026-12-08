@@ -25,6 +25,18 @@ impl Failure {
         }
     }
 
+    /// The failure, with `note` added to its message.
+    pub(super) fn noted(self, note: &str) -> Failure {
+        match self {
+            Failure::Ns { domain, code, message } => Failure::Ns {
+                domain,
+                code,
+                message: format!("{message}; {note}"),
+            },
+            Failure::Helper(message) => Failure::Helper(format!("{message}; {note}")),
+        }
+    }
+
     pub(super) fn event(&self) -> Event {
         match self {
             Failure::Ns { domain, code, message } => Event::from_error(domain, *code, message.clone()),

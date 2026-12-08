@@ -1,5 +1,9 @@
 //! The control socket's wire protocol: one JSON object per line. devvm connects and sends [`Request`]s; the helper
 //! answers with [`Event`]s.
+//!
+//! The helper serves one connection at a time and drops one that does not take its events as fast as they come. It
+//! creates the socket at `--control`, which must not exist, and removes it before its last event; a socket left by a
+//! helper that was killed is devvm's to remove before the next launch.
 
 use std::path::PathBuf;
 

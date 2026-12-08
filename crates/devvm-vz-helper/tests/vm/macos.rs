@@ -2,6 +2,8 @@
 //! drives it over its control socket. Every test joins the `vz_group` test group (see `test_groups/shared.rs`) and holds
 //! `vz_slot`: one test at a time, and none while macOS VMs that are not the suite's run on the host.
 
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -10,7 +12,7 @@ use devvm_vz_helper::protocol::{Event, Password, Provision, Request, VmState};
 
 use crate::test_groups::{Group, MACOS_IPSW_VAR, vz_group};
 use crate::test_harness::VZ;
-use driver::{Bundle, Helper, Signed, VM_END_BOUND, holders, ssh_when_up, vm_processes, wait_for};
+use driver::{Bundle, Helper, Signed, VM_END_BOUND, holders, macos_vm_processes, ssh_when_up, wait_for};
 
 #[path = "driver.rs"]
 mod driver;
@@ -38,9 +40,9 @@ fn vz_slot(#[fixture(vz_group)] _group: &Group) -> Result<Slot, String> {
     Ok(Slot)
 }
 
-/// Every VM of the suite has ended before the next starts, so any VM running now is another program's.
+/// Every VM of the suite has ended before the next starts, so any macOS VM running now is another program's.
 fn refuse_foreign_vms() -> Result<(), String> {
-    let running = vm_processes();
+    let running = macos_vm_processes();
     if running.is_empty() {
         Ok(())
     } else {
@@ -95,7 +97,6 @@ fn installed(#[fixture(vz_group)] _group: &Group, #[fixture(signed)] signed: &Si
     if !status.success() || events.last() != Some(&Event::Installed) {
         return Err(format!("the install ended ({status}) with {:?}", events.last()));
     }
-    std::fs::remove_file(bundle.control()).map_err(|e| e.to_string())?;
     Ok(Installed { root, events })
 }
 
@@ -190,7 +191,7 @@ fn killing_the_helper_ends_its_vm(
     wait_for(VM_END_BOUND, "the killed helper's VM ending", || {
         holders(&bundle.disk()).is_empty()
     });
-    assert!(vm_processes().is_empty(), "{:?}", vm_processes());
+    assert!(macos_vm_processes().is_empty(), "{:?}", macos_vm_processes());
 }
 
 #[skuld::test]
@@ -218,4 +219,159 @@ fn a_usb_disk_attached_to_a_running_vm_appears_in_the_guest(
 
     helper.send(&Request::Kill);
     assert_eq!(helper.next(VM_BOUND, "killing the VM"), Event::Stopped);
+}
+
+/// The files an install makes in its bundle.
+const INSTALL_MADE: [&str; 3] = ["hw.json", "machine-id.bin", "aux.img"];
+
+/// A bundle for an install: its directory and a sparse `disk.img` of `size`.
+fn install_bundle(root: &Path, size: u64) -> Bundle {
+    let bundle = Bundle {
+        dir: root.join("install"),
+    };
+    std::fs::create_dir(&bundle.dir).unwrap();
+    std::fs::File::create(bundle.disk())
+        .and_then(|disk| disk.set_len(size))
+        .unwrap();
+    bundle
+}
+
+/// The next event that is not `progress`.
+fn after_progress(helper: &mut Helper, awaiting: &str) -> Event {
+    loop {
+        match helper.next(INSTALL_BOUND, awaiting) {
+            Event::Progress { .. } => {}
+            event => return event,
+        }
+    }
+}
+
+fn assert_install_files_removed(bundle: &Bundle) {
+    for name in INSTALL_MADE {
+        assert!(!bundle.dir.join(name).exists(), "{name} is left");
+    }
+    assert!(bundle.disk().exists(), "devvm's disk.img is removed");
+}
+
+#[skuld::test]
+fn killing_an_install_reports_an_error_and_removes_what_it_made(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(signed)] signed: &Signed,
+) {
+    let ipsw = std::env::var(MACOS_IPSW_VAR).unwrap_or_else(|_| panic!("the group needs {MACOS_IPSW_VAR}"));
+    let root = tempfile::tempdir().unwrap();
+    let bundle = install_bundle(root.path(), DISK_SIZE);
+    let mut helper = Helper::spawn(&signed.binary, &bundle, &["--install", &ipsw]);
+    helper.send(&Request::Start { provision: None });
+    let Event::Progress { .. } = helper.next(INSTALL_BOUND, "the install's first progress") else {
+        panic!("the install ended before it made progress")
+    };
+    for name in INSTALL_MADE {
+        assert!(bundle.dir.join(name).exists(), "the install has not made {name}");
+    }
+
+    helper.send(&Request::Kill);
+    let event = after_progress(&mut helper, "killing the install");
+    assert!(matches!(event, Event::Error { .. }), "{event:?}");
+    assert!(!helper.exit().success());
+    assert_install_files_removed(&bundle);
+}
+
+/// A disk too small for macOS: the framework's installer refuses it.
+#[skuld::test]
+fn a_failed_install_reports_its_error_and_removes_what_it_made(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(signed)] signed: &Signed,
+) {
+    let ipsw = std::env::var(MACOS_IPSW_VAR).unwrap_or_else(|_| panic!("the group needs {MACOS_IPSW_VAR}"));
+    let root = tempfile::tempdir().unwrap();
+    let bundle = install_bundle(root.path(), 64 << 20);
+    let mut helper = Helper::spawn(&signed.binary, &bundle, &["--install", &ipsw]);
+    helper.send(&Request::Start { provision: None });
+    let event = after_progress(&mut helper, "installing onto a small disk");
+    assert!(matches!(event, Event::Error { .. }), "{event:?}");
+    assert!(!helper.exit().success());
+    assert_install_files_removed(&bundle);
+}
+
+// The control socket, with no VM ======================================================================================
+
+/// The helper as built, unsigned: with `--install` it makes no VM until `start`.
+fn unsigned() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_devvm-vz-helper"))
+}
+
+/// A helper that has made no VM: an install not yet started, of a restore image that does not exist.
+fn idle_helper(bundle: &Bundle) -> Helper {
+    Helper::spawn(unsigned(), bundle, &["--install", "/nonexistent/macos.ipsw"])
+}
+
+/// The failure bound of an idle helper's answer.
+const ANSWER_BOUND: Duration = Duration::from_secs(60);
+
+#[skuld::test]
+fn a_client_that_stops_reading_is_dropped_and_the_next_one_can_kill_the_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = Bundle {
+        dir: dir.path().to_owned(),
+    };
+    let mut helper = idle_helper(&bundle);
+    // Far more answers than the socket buffers hold, none of them read.
+    for _ in 0..200_000 {
+        if helper.try_send(&Request::State).is_err() {
+            break;
+        }
+    }
+
+    let mut next = UnixStream::connect(bundle.control()).unwrap();
+    next.write_all(b"{\"op\":\"kill\"}\n").unwrap();
+    next.set_read_timeout(Some(ANSWER_BOUND)).unwrap();
+    // The answers to the first client's requests still queued when it was dropped come here too.
+    let mut lines = BufReader::new(&next).lines();
+    let last = loop {
+        let line = lines
+            .next()
+            .expect("the helper ended without answering kill")
+            .unwrap_or_else(|e| panic!("no answer to kill within {ANSWER_BOUND:?}: {e}"));
+        match serde_json::from_str::<Event>(&line).unwrap() {
+            Event::State { .. } => {}
+            event => break event,
+        }
+    };
+    assert_eq!(last, Event::Stopped);
+    assert!(helper.exit().success());
+}
+
+#[skuld::test]
+fn the_helper_removes_its_control_socket_when_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = Bundle {
+        dir: dir.path().to_owned(),
+    };
+    let mut helper = idle_helper(&bundle);
+    helper.send(&Request::Kill);
+    assert_eq!(helper.next(ANSWER_BOUND, "killing the helper"), Event::Stopped);
+    assert!(helper.exit().success());
+    assert!(!bundle.control().exists(), "{} is left", bundle.control().display());
+}
+
+#[skuld::test]
+fn the_helper_removes_its_control_socket_when_its_bundle_cannot_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = Bundle {
+        dir: dir.path().to_owned(),
+    };
+    let status = Command::new(unsigned())
+        .arg("--control")
+        .arg(bundle.control())
+        .arg("--bundle")
+        .arg(&bundle.dir)
+        .args(["--cpus", "4", "--memory", "8192"])
+        .arg("--serial-log")
+        .arg(bundle.serial_log())
+        .stdin(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "a bundle without hw.json");
+    assert!(!bundle.control().exists(), "{} is left", bundle.control().display());
 }

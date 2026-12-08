@@ -2,11 +2,12 @@
 //! and `machine-id.bin` (its machine identifier, made on its first run when absent, so each copy of a bundle without
 //! one is a machine of its own).
 
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use devvm_vz_helper::file::create_new;
 use devvm_vz_helper::mac::MacAddress;
 use objc2::AnyThread;
 use objc2::rc::Retained;
@@ -43,15 +44,15 @@ impl Bundle {
         self.0.join("disk.img")
     }
 
-    fn aux(&self) -> PathBuf {
+    pub(super) fn aux(&self) -> PathBuf {
         self.0.join("aux.img")
     }
 
-    fn hardware_file(&self) -> PathBuf {
+    pub(super) fn hardware_file(&self) -> PathBuf {
         self.0.join("hw.json")
     }
 
-    fn machine_id_file(&self) -> PathBuf {
+    pub(super) fn machine_id_file(&self) -> PathBuf {
         self.0.join("machine-id.bin")
     }
 
@@ -85,7 +86,8 @@ impl Bundle {
             model: STANDARD.encode(data.to_vec()),
         };
         let text = serde_json::to_string(&file).expect("hw.json serializes");
-        create_new(&self.hardware_file(), text.as_bytes())
+        let path = self.hardware_file();
+        create_new(&path, text.as_bytes()).map_err(|e| io_failure("cannot create", &path, e))
     }
 
     /// The bundle's machine identifier, made and kept if the bundle has none.
@@ -118,7 +120,8 @@ impl Bundle {
         let id = unsafe { VZMacMachineIdentifier::init(VZMacMachineIdentifier::alloc()) };
         // SAFETY: a plain property read.
         let bytes = unsafe { id.dataRepresentation() }.to_vec();
-        create_new(&self.machine_id_file(), &bytes)?;
+        let path = self.machine_id_file();
+        create_new(&path, &bytes).map_err(|e| io_failure("cannot create", &path, e))?;
         Ok(MachineId {
             id,
             mac: MacAddress::from_machine_id(&bytes),
@@ -155,19 +158,6 @@ pub(super) fn file_url(path: &Path) -> Result<Retained<NSURL>, Failure> {
         .to_str()
         .ok_or_else(|| Failure::Helper(format!("{} is not UTF-8", path.display())))?;
     Ok(NSURL::fileURLWithPath(&NSString::from_str(text)))
-}
-
-/// Writes `bytes` to `path`, which must not exist yet. The file appears whole or not at all: it is written beside
-/// `path` and linked into place, which fails if `path` exists.
-fn create_new(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    let mut staged = path.as_os_str().to_owned();
-    staged.push(".new");
-    let staged = PathBuf::from(staged);
-    std::fs::File::create(&staged)
-        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
-        .map_err(|e| io_failure("cannot write", &staged, e))?;
-    std::fs::hard_link(&staged, path).map_err(|e| io_failure("cannot create", path, e))?;
-    std::fs::remove_file(&staged).map_err(|e| io_failure("cannot remove", &staged, e))
 }
 
 fn io_failure(what: &str, path: &Path, error: std::io::Error) -> Failure {

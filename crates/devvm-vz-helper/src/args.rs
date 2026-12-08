@@ -20,7 +20,7 @@ pub struct Args {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub cpus: u32,
     /// Memory in MiB.
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=MAX_MEMORY_MIB))]
     pub memory: u64,
     /// The file the VM's serial port writes to.
     #[arg(long)]
@@ -36,8 +36,12 @@ pub struct Args {
     pub relay: bool,
 }
 
+/// The most MiB whose bytes a `u64` holds.
+const MAX_MEMORY_MIB: u64 = u64::MAX >> 20;
+
 impl Args {
     pub fn memory_bytes(&self) -> u64 {
+        debug_assert!(self.memory <= MAX_MEMORY_MIB);
         self.memory << 20
     }
 }

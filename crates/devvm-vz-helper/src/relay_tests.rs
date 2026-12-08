@@ -1,11 +1,11 @@
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::mac::MacAddress;
-use crate::relay::Relay;
+use crate::relay::{LeaseBaseline, LeaseWatch, Relay};
 
 /// The failure bound of a read that waits on the OS reporting a change to the lease file.
 const NOTIFY_BOUND: Duration = Duration::from_secs(60);
@@ -14,8 +14,27 @@ fn guest_mac() -> MacAddress {
     MacAddress::from_str("02:0b:00:ee:07:81").unwrap()
 }
 
+/// Seconds since the epoch, the lease file's clock.
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
+/// A lease for `mac` at `address` that ends `ends_in` seconds from now.
+fn lease_at(mac: &str, address: &str, ends_in: i64) -> String {
+    format!(
+        "{{\n\tname=guest\n\tip_address={address}\n\thw_address=1,{mac}\n\tlease={:#x}\n}}\n",
+        now() + ends_in
+    )
+}
+
+/// A lease for `mac` at loopback, current for an hour.
 fn lease(mac: &str) -> String {
-    format!("{{\n\tname=guest\n\tip_address=127.0.0.1\n\thw_address=1,{mac}\n\tlease=0x6b13c6ec\n}}\n")
+    lease_at(mac, "127.0.0.1", 3600)
+}
+
+/// Starts a relay of the lease file `file` for the guest's MAC, as the file holds it now.
+fn start(file: &Path, guest_port: u16) -> Relay {
+    Relay::start(LeaseBaseline::read(file, guest_mac()).unwrap(), guest_port).unwrap()
 }
 
 /// The guest's SSH port: echoes one connection until its client half-closes, then closes.
@@ -51,8 +70,8 @@ fn leases_file(dir: &Path) -> PathBuf {
 #[skuld::test]
 fn a_connection_is_relayed_to_the_address_the_lease_names() {
     let dir = tempfile::tempdir().unwrap();
+    let relay = start(&leases_file(dir.path()), echo_server());
     std::fs::write(leases_file(dir.path()), lease("2:b:0:ee:7:81")).unwrap();
-    let relay = Relay::start(&leases_file(dir.path()), guest_mac(), echo_server()).unwrap();
 
     let mut client = connect(&relay);
     client.write_all(b"SSH-2.0-test\r\n").unwrap();
@@ -82,7 +101,7 @@ fn a_connection_made_before_the_lease_is_relayed_once_the_lease_appears() {
         if existed {
             std::fs::write(&file, lease("56:76:68:14:98:37")).unwrap();
         }
-        let relay = Relay::start(&file, guest_mac(), echo_server()).unwrap();
+        let relay = start(&file, echo_server());
 
         let mut client = connect(&relay);
         client.write_all(b"early").unwrap();
@@ -97,8 +116,8 @@ fn a_connection_made_before_the_lease_is_relayed_once_the_lease_appears() {
 #[skuld::test]
 fn a_half_close_reaches_the_guest_and_the_guest_close_reaches_the_client() {
     let dir = tempfile::tempdir().unwrap();
+    let relay = start(&leases_file(dir.path()), echo_server());
     std::fs::write(leases_file(dir.path()), lease("2:b:0:ee:7:81")).unwrap();
-    let relay = Relay::start(&leases_file(dir.path()), guest_mac(), echo_server()).unwrap();
 
     let mut client = connect(&relay);
     client.write_all(b"last words").unwrap();
@@ -115,8 +134,8 @@ fn a_connection_is_closed_when_the_guest_port_refuses() {
     closed.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
     let port = closed.local_addr().unwrap().as_socket().unwrap().port();
     let dir = tempfile::tempdir().unwrap();
+    let relay = start(&leases_file(dir.path()), port);
     std::fs::write(leases_file(dir.path()), lease("2:b:0:ee:7:81")).unwrap();
-    let relay = Relay::start(&leases_file(dir.path()), guest_mac(), port).unwrap();
 
     let mut client = connect(&relay);
     let mut buffer = [0; 1];
@@ -130,6 +149,28 @@ fn a_connection_is_closed_when_the_guest_port_refuses() {
 #[skuld::test]
 fn the_relay_listens_on_loopback() {
     let dir = tempfile::tempdir().unwrap();
-    let relay = Relay::start(&leases_file(dir.path()), guest_mac(), 1).unwrap();
+    let relay = start(&leases_file(dir.path()), 1);
     assert!(relay.address().ip().is_loopback(), "{}", relay.address());
+}
+
+/// The guest's previous run left a lease, current and at another address than the guest gets now.
+#[skuld::test]
+fn a_lease_the_guest_had_before_its_vm_started_is_not_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = leases_file(dir.path());
+    std::fs::write(&file, lease_at("2:b:0:ee:7:81", "192.168.64.9", 3600)).unwrap();
+    let watch = LeaseWatch::new(LeaseBaseline::read(&file, guest_mac()).unwrap());
+    assert_eq!(watch.current(), Ok(None));
+
+    std::fs::write(&file, lease_at("2:b:0:ee:7:81", "192.168.64.10", 3601)).unwrap();
+    assert_eq!(watch.current(), Ok(Some(Ipv4Addr::new(192, 168, 64, 10))));
+}
+
+#[skuld::test]
+fn an_expired_lease_is_not_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = leases_file(dir.path());
+    let watch = LeaseWatch::new(LeaseBaseline::read(&file, guest_mac()).unwrap());
+    std::fs::write(&file, lease_at("2:b:0:ee:7:81", "192.168.64.9", -60)).unwrap();
+    assert_eq!(watch.current(), Ok(None));
 }

@@ -81,9 +81,14 @@ impl Helper {
     }
 
     pub fn send(&mut self, request: &Request) {
+        self.try_send(request).unwrap();
+    }
+
+    /// Sends `request`; fails once the helper has closed the connection.
+    pub fn try_send(&mut self, request: &Request) -> std::io::Result<()> {
         let mut line = serde_json::to_string(request).unwrap();
         line.push('\n');
-        self.writer.write_all(line.as_bytes()).unwrap();
+        self.writer.write_all(line.as_bytes())
     }
 
     /// The next event. `bound` is the failure bound of the external event awaited, named by `awaiting`.
@@ -154,8 +159,11 @@ pub fn sign() -> Result<Signed, String> {
     Ok(Signed { _dir: dir, binary })
 }
 
-/// The processes Virtualization.framework runs the host's macOS VMs in, as `<pid> <command>` lines.
-pub fn vm_processes() -> Vec<String> {
+/// The processes Virtualization.framework runs the host's macOS VMs in, as `<pid> <command>` lines. Every VM, of any
+/// guest, runs in a process of the same command; one of a macOS guest holds a lock file in an `AVPLocks` directory
+/// (Apple Virtual Platform, the macOS guests' machine). A process whose files cannot be listed (another user's) is
+/// counted.
+pub fn macos_vm_processes() -> Vec<String> {
     let output = Command::new("pgrep")
         .args(["-lf", "com.apple.Virtualization.VirtualMachine"])
         .output()
@@ -163,6 +171,18 @@ pub fn vm_processes() -> Vec<String> {
     String::from_utf8(output.stdout)
         .unwrap()
         .lines()
+        .filter(|line| {
+            let pid = line.split_once(' ').map_or(*line, |(pid, _)| pid);
+            let files = Command::new("lsof")
+                .args(["-a", "-p", pid, "-Fn"])
+                .output()
+                .expect("lsof runs");
+            let files = String::from_utf8_lossy(&files.stdout);
+            files.is_empty()
+                || files
+                    .lines()
+                    .any(|line| line.starts_with('n') && line.contains("/AVPLocks/"))
+        })
         .map(str::to_owned)
         .collect()
 }

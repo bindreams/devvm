@@ -1,16 +1,15 @@
 //! An install: the restore image is read, the bundle gets the hardware model, machine identifier and auxiliary
 //! storage of the image's most featureful configuration, and Virtualization.framework installs macOS onto `disk.img`,
-//! reporting its progress. The process ends when the install does.
+//! reporting its progress. The process ends when the install does; an install that fails or is killed removes the files
+//! it made.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use block2::RcBlock;
 use devvm_vz_helper::protocol::{Event, Fraction, Provision, VmState};
-use dispatch2::{DispatchQueue, MainThreadBound};
+use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{AnyThread, MainThreadMarker, define_class, msg_send};
@@ -20,12 +19,12 @@ use objc2_foundation::{
 };
 use objc2_virtualization::{VZMacHardwareModel, VZMacOSInstaller, VZMacOSRestoreImage, VZVirtualMachine};
 
-use super::Shared;
 use super::bundle::file_url;
 use super::configuration::{Hardware, configuration};
 use super::control::finish;
 use super::failure::Failure;
 use super::machine::Machine;
+use super::{Shared, sendable};
 
 /// What a running install keeps alive.
 pub(super) struct Running {
@@ -40,7 +39,8 @@ struct Requirements {
     memory: u64,
 }
 
-pub(super) fn start(machine: &Rc<Machine>, ipsw: PathBuf, provision: Option<Provision>, mtm: MainThreadMarker) {
+pub(super) fn start(shared: &Shared, ipsw: PathBuf, provision: Option<Provision>, mtm: MainThreadMarker) {
+    let machine = shared.get(mtm);
     if provision.is_some() {
         return machine.refuse("an install is not provisioned; provision the first start of the installed bundle");
     }
@@ -52,20 +52,19 @@ pub(super) fn start(machine: &Rc<Machine>, ipsw: PathBuf, provision: Option<Prov
         Err(failure) => return machine.events.send(&failure.event()),
     };
     machine.state.set(VmState::Installing);
-    let shared: Shared = Arc::new(MainThreadBound::new(machine.clone(), mtm));
-    let loaded = RcBlock::new(move |image: *mut VZMacOSRestoreImage, error: *mut NSError| {
+    let shared = shared.clone();
+    let loaded = RcBlock::new(sendable(move |image: *mut VZMacOSRestoreImage, error: *mut NSError| {
         // SAFETY: the framework passes a valid image or a valid error, the other nil.
         let found = unsafe { requirements(image.as_ref(), error.as_ref()) };
         let shared = shared.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
-            let machine = shared.get(mtm);
             match found {
-                Ok(requirements) => install(machine, requirements),
-                Err(failure) => finish(&machine.events, &failure.event(), 1),
+                Ok(requirements) => install(&shared, requirements, mtm),
+                Err(failure) => fail(shared.get(mtm), failure),
             }
         });
-    });
+    }));
     // SAFETY: a file URL, and a completion that may run on any thread.
     unsafe { VZMacOSRestoreImage::loadFileURL_completionHandler(&url, &loaded) };
 }
@@ -91,7 +90,8 @@ unsafe fn requirements(image: Option<&VZMacOSRestoreImage>, error: Option<&NSErr
     }
 }
 
-fn install(machine: &Rc<Machine>, requirements: Requirements) {
+fn install(shared: &Shared, requirements: Requirements, mtm: MainThreadMarker) {
+    let machine = shared.get(mtm);
     let args = &machine.args;
     if (args.cpus as usize) < requirements.cpus || args.memory_bytes() < requirements.memory {
         let failure = Failure::Helper(format!(
@@ -99,13 +99,13 @@ fn install(machine: &Rc<Machine>, requirements: Requirements) {
             requirements.cpus,
             requirements.memory >> 20
         ));
-        finish(&machine.events, &failure.event(), 1);
+        fail(machine, failure);
     }
     let ipsw = args.install.as_ref().expect("an install has a restore image");
     let prepared = prepare(machine, &requirements).and_then(|config| Ok((config, file_url(ipsw)?)));
     let (config, url) = match prepared {
         Ok(prepared) => prepared,
-        Err(failure) => finish(&machine.events, &failure.event(), 1),
+        Err(failure) => fail(machine, failure),
     };
     // SAFETY: on the main thread, with a validated configuration; the VM then operates on the main queue.
     let vm = unsafe { VZVirtualMachine::initWithConfiguration(VZVirtualMachine::alloc(), &config) };
@@ -123,18 +123,37 @@ fn install(machine: &Rc<Machine>, requirements: Requirements) {
             std::ptr::null_mut(),
         );
     }
-    let events = machine.events.clone();
-    // SAFETY: the framework passes nil or a valid error.
-    let done = RcBlock::new(move |error: *mut NSError| match unsafe { error.as_ref() } {
-        Some(error) => finish(&events, &Failure::ns(error).event(), 1),
-        None => finish(&events, &Event::Installed, 0),
-    });
+    let shared = shared.clone();
+    let done = RcBlock::new(sendable(move |error: *mut NSError| {
+        let machine = shared.get(MainThreadMarker::new().expect("the VM's completions run on its queue, the main one"));
+        // SAFETY: the framework passes nil or a valid error.
+        match unsafe { error.as_ref() } {
+            Some(error) => fail(machine, Failure::ns(error)),
+            None => finish(&machine.events, &Event::Installed, 0),
+        }
+    }));
     // SAFETY: on the VM's queue, once.
     unsafe { installer.installWithCompletionHandler(&done) };
     *machine.install.borrow_mut() = Some(Running {
         _installer: installer,
         _observer: observer,
     });
+}
+
+/// Ends an install that is running, as killed.
+pub(super) fn abort(machine: &Machine) -> ! {
+    fail(machine, Failure::Helper("install killed".to_owned()))
+}
+
+/// Ends the install with `failure`, once the files it made are removed. One that cannot be removed is named in the
+/// error.
+fn fail(machine: &Machine, mut failure: Failure) -> ! {
+    for path in machine.install_made.borrow().iter() {
+        if let Err(e) = std::fs::remove_file(path) {
+            failure = failure.noted(&format!("cannot remove {}: {e}", path.display()));
+        }
+    }
+    finish(&machine.events, &failure.event(), 1)
 }
 
 /// Gives the bundle the image's hardware model, a new machine identifier and new auxiliary storage, and configures
@@ -151,9 +170,14 @@ fn prepare(
         )
     }
     .expect("the restore image's own hardware model");
-    machine.bundle.create_hardware(&model)?;
-    let id = machine.bundle.create_machine_id()?;
-    let aux = machine.bundle.create_auxiliary_storage(&model)?;
+    let bundle = &machine.bundle;
+    let made = |path: PathBuf| machine.install_made.borrow_mut().push(path);
+    bundle.create_hardware(&model)?;
+    made(bundle.hardware_file());
+    let id = bundle.create_machine_id()?;
+    made(bundle.machine_id_file());
+    let aux = bundle.create_auxiliary_storage(&model)?;
+    made(bundle.aux());
     configuration(
         &machine.args,
         &machine.bundle,

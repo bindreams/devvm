@@ -85,3 +85,19 @@ fn zero_cpus_or_memory_and_a_missing_argument_are_refused() {
     assert!(Args::try_parse_from(zero_memory).is_err());
     assert!(Args::try_parse_from(&BASE[..9]).is_err());
 }
+
+#[skuld::test]
+fn memory_whose_bytes_overflow_is_refused() {
+    let largest = (u64::MAX >> 20).to_string();
+    let mut fits = BASE;
+    fits[8] = &largest;
+    assert_eq!(
+        Args::try_parse_from(fits).unwrap().memory_bytes(),
+        (u64::MAX >> 20) << 20
+    );
+    let too_large = (u64::MAX >> 20) + 1;
+    let too_large = too_large.to_string();
+    let mut overflows = BASE;
+    overflows[8] = &too_large;
+    assert!(Args::try_parse_from(overflows).is_err());
+}

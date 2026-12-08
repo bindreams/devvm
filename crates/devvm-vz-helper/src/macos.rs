@@ -15,9 +15,7 @@ mod install;
 #[path = "macos/machine.rs"]
 mod machine;
 
-use std::os::unix::net::UnixListener;
 use std::process::ExitCode;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use clap::Parser;
@@ -26,15 +24,13 @@ use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::MainThreadMarker;
 use objc2_foundation::NSRunLoop;
 
-use control::Events;
 use machine::Machine;
 
 pub fn main() -> ExitCode {
     let args = Args::parse();
     let mtm = MainThreadMarker::new().expect("`main` runs on the main thread");
-    let events = Events::default();
-    let listener = match UnixListener::bind(&args.control) {
-        Ok(listener) => listener,
+    let (listener, events) = match control::listen(&args.control) {
+        Ok(listening) => listening,
         Err(e) => {
             eprintln!("devvm-vz-helper: cannot listen on {}: {e}", args.control.display());
             return ExitCode::from(1);
@@ -43,16 +39,17 @@ pub fn main() -> ExitCode {
     let machine = match Machine::new(args, events.clone(), mtm) {
         Ok(machine) => machine,
         Err(failure) => {
+            events.remove_socket();
             eprintln!("devvm-vz-helper: {failure}");
             return ExitCode::from(1);
         }
     };
-    let machine = Arc::new(MainThreadBound::new(machine, mtm));
+    let machine: Shared = Arc::new(MainThreadBound::new(machine, mtm));
     control::serve(listener, events, move |request| {
         let machine = machine.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
-            Machine::handle(machine.get(mtm), request, mtm);
+            Machine::handle(&machine, request, mtm);
         });
     });
     // The main run loop drains the main queue on the main thread, as the framework's main-thread-only calls need.
@@ -63,4 +60,10 @@ pub fn main() -> ExitCode {
 }
 
 /// A machine shared by the main queue's work items.
-type Shared = Arc<MainThreadBound<Rc<Machine>>>;
+type Shared = Arc<MainThreadBound<Machine>>;
+
+/// The closure of a block handed to Virtualization.framework, which may release the block on any thread: what it
+/// captures must be safe to drop there.
+fn sendable<F: Send>(f: F) -> F {
+    f
+}
