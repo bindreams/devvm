@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::backend::fake::FakeBackend;
-use crate::backend::table::table_tests::{as_qemu, no_backends, only, split};
+use crate::backend::table::table_tests::{as_qemu, no_backends, routed, split};
 use crate::backend::{Backend, MachineRecord};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
@@ -121,7 +121,7 @@ fn the_vm_of_a_dead_owner_is_killed_through_the_backend_of_its_guest_kind(#[fixt
         let home = &home.join(kind.as_str());
         std::fs::create_dir_all(home).unwrap();
         let stub = StubBackend::new(Attach::Running);
-        let fx = fixture_with(home, only(kind, stub.clone()));
+        let fx = fixture_with(home, routed(kind, stub.clone()));
         let owned = create_guest(&fx, Some("foo"), kind);
         set_machine(owned.dir(), dead_machine(Vec::new()));
         drop(owned);

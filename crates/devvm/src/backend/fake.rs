@@ -612,9 +612,26 @@ impl FakeMachine {
 pub(crate) struct FakeStorage {
     sizes: Mutex<Vec<Option<u64>>>,
     commit_fails: bool,
+    /// The `Internal` error text of every call, for a storage that refuses them all.
+    refusal: Option<String>,
 }
 
 impl FakeStorage {
+    /// A storage whose every call fails as `Internal` with the text `why`.
+    pub(crate) fn refusing(why: &str) -> FakeStorage {
+        FakeStorage {
+            refusal: Some(why.to_owned()),
+            ..FakeStorage::default()
+        }
+    }
+
+    fn refuse(&self) -> Result<()> {
+        match &self.refusal {
+            Some(why) => Err(Error::new(ErrorKind::Internal, why.clone())),
+            None => Ok(()),
+        }
+    }
+
     /// The `size` of every `create_instance_disk`, in call order.
     pub(crate) fn sizes(&self) -> Vec<Option<u64>> {
         self.sizes.lock().unwrap().clone()
@@ -623,6 +640,7 @@ impl FakeStorage {
 
 impl Storage for FakeStorage {
     fn create_instance_disk(&self, layer: &LayerDir, into: &Path, size: Option<u64>) -> Result<()> {
+        self.refuse()?;
         self.sizes.lock().unwrap().push(size);
         let text = format!("backing={}", layer.path().join(LAYER_DISK).display());
         std::fs::write(into, text)
@@ -630,6 +648,7 @@ impl Storage for FakeStorage {
     }
 
     fn import_base(&self, image: &Path, _arch: Arch, staging: &LayerDir) -> Result<()> {
+        self.refuse()?;
         let target = staging.path().join(LAYER_DISK);
         std::fs::copy(image, &target).map(drop).map_err(|e| {
             Error::io(
@@ -642,6 +661,7 @@ impl Storage for FakeStorage {
 
     /// The disk file says it is blank and how large; there are no firmware variables, as for `import_base`.
     fn create_blank_disk(&self, size: u64, _arch: Arch, staging: &LayerDir) -> Result<()> {
+        self.refuse()?;
         check_blank_disk_size(size)?;
         let target = staging.path().join(LAYER_DISK);
         std::fs::write(&target, format!("blank size={size}"))
@@ -650,6 +670,7 @@ impl Storage for FakeStorage {
 
     /// A file naming the backing file and each patch's offset and length.
     fn overlay_with_patches(&self, backing: &Path, patches: &[Patch], into: &Path) -> Result<()> {
+        self.refuse()?;
         check_overlay(backing, patches, into)?;
         let patches: Vec<String> = patches
             .iter()
@@ -671,6 +692,7 @@ impl Storage for FakeStorage {
     }
 
     fn commit_layer(&self, instance_disk: &Path, staging: &LayerDir) -> Result<()> {
+        self.refuse()?;
         if self.commit_fails {
             return Err(Error::new(ErrorKind::Io, "the fake storage cannot commit"));
         }

@@ -23,8 +23,8 @@ mod checks_tests;
 impl Engine {
     /// Every line of `devvm doctor` for this process's environment, in the order to print them. Builds the engine as
     /// [`Engine::from_env`] does, reaping included, but does not fail on an unreadable `config.yaml`: the QEMU line
-    /// says so instead. The one `Err` left is `Dirs::from_env`, before any line exists. Used by `devvm-cli`; not a
-    /// documented API.
+    /// says so instead. The `Err`s left come before any line exists: `Dirs::from_env`, and `Internal` for a backend
+    /// table of this build that names a guest kind twice. Used by `devvm-cli`; not a documented API.
     #[doc(hidden)]
     pub fn doctor_checks(progress: Arc<dyn Progress>, transport: Arc<dyn Transport>) -> Result<Vec<Check>> {
         Engine::build_from_env(progress, transport).map(|(engine, _)| engine.checks())

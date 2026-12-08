@@ -153,7 +153,7 @@ impl Recipe {
 }
 
 /// Whether this host can run VMs; what is missing otherwise. An engine that cannot be made (an unreadable
-/// `config.yaml`) is what is missing.
+/// `config.yaml`, or `Internal` for a backend table of this build that names a guest kind twice) is what is missing.
 pub fn availability() -> std::result::Result<(), Unavailable> {
     Engine::from_env_stderr(Arc::new(LazyHttp::new()))
         .map_err(|e| Unavailable {

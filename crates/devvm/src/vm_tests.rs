@@ -5,7 +5,7 @@ use std::sync::mpsc::Receiver;
 
 use crate::backend::MachineRecord;
 use crate::backend::fake::FakeBackend;
-use crate::backend::table::table_tests::{as_qemu, no_backends, only};
+use crate::backend::table::table_tests::{as_qemu, no_backends, routed};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::engine_tests::{
@@ -415,12 +415,12 @@ fn start_asks_the_backend_whether_the_recorded_machine_runs(#[fixture(unicode_ho
     assert_eq!(fx.fake.launches(), 0);
 }
 
-/// A `kind` instance `foo` under `home/<kind>` whose recorded machine the engine's one backend, a stub that runs only
-/// `kind` guests, finds running.
+/// A `kind` instance `foo` under `home/<kind>` whose recorded machine the stub that runs `kind` guests, in a [`routed`]
+/// table, finds running.
 fn found_by_the_backend_of(home: &Path, kind: GuestKind) -> (EngineFixture, Arc<StubBackend>) {
     let home = &home.join(kind.as_str());
     std::fs::create_dir_all(home).unwrap();
-    let (fx, stub, _) = stub_fixture_over(home, Attach::Running, |stub| only(kind, stub));
+    let (fx, stub, _) = stub_fixture_over(home, Attach::Running, |stub| routed(kind, stub));
     let dir = guest_instance_in(&fx, kind, "foo", home);
     record_machine(&dir, &dead_machine(Vec::new()));
     (fx, stub)

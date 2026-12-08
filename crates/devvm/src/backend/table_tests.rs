@@ -5,6 +5,7 @@ use crate::backend::Backend;
 use crate::backend::fake::FakeBackend;
 use crate::backend::qemu;
 use crate::test_support::host::TestHost;
+use crate::test_support::stub_backend::StubBackend;
 use crate::{ErrorKind, GuestKind};
 
 /// The table of QEMU's guests, with `backend` in QEMU's place: what a Windows host has.
@@ -17,9 +18,20 @@ pub(crate) fn no_backends() -> Backends {
     Backends::new(Vec::new()).unwrap()
 }
 
-/// A table that runs only `kind` guests, on `backend`: a call that asks for the backend of another kind fails.
-pub(crate) fn only(kind: GuestKind, backend: Arc<dyn Backend>) -> Backends {
-    Backends::new(vec![(kind, backend)]).unwrap()
+/// `kind` guests on `backend`, after another kind on a backend that refuses every call: a call site that takes the
+/// table's first backend instead of its guest kind's fails.
+pub(crate) fn routed(kind: GuestKind, backend: Arc<dyn Backend>) -> Backends {
+    let other = if kind == GuestKind::Linux {
+        GuestKind::Windows
+    } else {
+        GuestKind::Linux
+    };
+    let refusing = StubBackend::refusing(&format!(
+        "a {} call reached the {} backend",
+        kind.as_str(),
+        other.as_str()
+    ));
+    Backends::new(vec![(other, refusing), (kind, backend)]).unwrap()
 }
 
 /// Linux guests on `linux`, Windows guests on `windows`.
@@ -42,7 +54,7 @@ fn for_guest_returns_the_backend_registered_for_the_kind() {
 
 #[skuld::test]
 fn for_guest_on_an_unregistered_kind_is_not_supported_naming_kind_and_os() {
-    let table = only(GuestKind::Linux, fake());
+    let table = split(fake(), fake());
 
     let error = table
         .for_guest(GuestKind::Macos)

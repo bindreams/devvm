@@ -84,6 +84,7 @@ fn availability_names_the_missing_piece_for_each_cause(#[fixture(unicode_home)] 
     engine.availability().expect("everything passes");
 }
 
+// Pins today's rule that any backend's failing line makes the host unavailable, which the VZ backend changes.
 #[skuld::test]
 fn availability_names_the_failing_line_of_the_second_backend_when_the_first_passes(
     #[fixture(unicode_home)] home: &Path,

@@ -6,7 +6,7 @@ use crate::access::VmExit;
 use crate::access::keys::InstanceKeys;
 use crate::access::ssh_config::SshConfigEntry;
 use crate::backend::fake::FakeBackend;
-use crate::backend::table::table_tests::{as_qemu, no_backends, only};
+use crate::backend::table::table_tests::{as_qemu, no_backends, routed};
 use crate::backend::{Backend, Backends, Endpoint, MachineRecord, SshEndpoint};
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, LaunchHooks, ListFilter, NoHooks};
@@ -79,10 +79,10 @@ pub(crate) fn engine_fixture_from(
     engine_fixture_over(home, progress, hooks, fake, |fake| as_qemu(wrap(fake)))
 }
 
-/// `engine_fixture` whose only backend is the fake one, running only `kind` guests.
+/// `engine_fixture` whose fake backend runs `kind` guests, in a [`routed`] table.
 pub(crate) fn engine_fixture_for(home: &Path, kind: GuestKind) -> EngineFixture {
     engine_fixture_over(home, memory(), Arc::new(NoHooks), FakeBackend::new(&TestHost), |fake| {
-        only(kind, fake)
+        routed(kind, fake)
     })
 }
 
@@ -616,7 +616,7 @@ fn list_asks_the_backend_of_each_instances_guest_kind(#[fixture(unicode_home)] h
     for kind in [GuestKind::Linux, GuestKind::Windows] {
         let home = &home.join(kind.as_str());
         std::fs::create_dir_all(home).unwrap();
-        let (fx, stub, _) = stub_fixture_over(home, Attach::Running, |stub| only(kind, stub));
+        let (fx, stub, _) = stub_fixture_over(home, Attach::Running, |stub| routed(kind, stub));
         let dir = guest_instance_in(&fx, kind, "foo", home);
         record_machine(&dir, &dead_machine(Vec::new()));
 

@@ -4,7 +4,7 @@ use std::path::Path;
 use secrecy::ExposeSecret;
 
 use crate::access::keys::InstanceKeys;
-use crate::backend::table::table_tests::only;
+use crate::backend::table::table_tests::routed;
 use crate::engine::engine_tests::{
     engine_fixture, guest_instance_in, instance_in, memory, record_machine, running_machine, stub_fixture_over,
 };
@@ -210,7 +210,7 @@ fn the_target_is_found_through_the_backend_of_the_instances_guest_kind(#[fixture
     for kind in [GuestKind::Linux, GuestKind::Windows] {
         let home = &home.join(kind.as_str());
         std::fs::create_dir_all(home).unwrap();
-        let (fx, stub, _) = stub_fixture_over(home, Attach::Running, |stub| only(kind, stub));
+        let (fx, stub, _) = stub_fixture_over(home, Attach::Running, |stub| routed(kind, stub));
         let dir = guest_instance_in(&fx, kind, "foo", home);
         {
             let op = dir.op_exclusive().unwrap();

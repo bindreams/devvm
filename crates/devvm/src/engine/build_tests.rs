@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::access::keys::InstanceKeys;
 use crate::backend::fake::{FakeBackend, FakeStorage};
-use crate::backend::table::table_tests::{as_qemu, no_backends, only};
+use crate::backend::table::table_tests::{as_qemu, no_backends, routed};
 use crate::backend::{Backend, Backends};
 use crate::engine::build::{LINE_CHUNK, Lines, Tail, guest_destination, root_of};
 use crate::engine::engine_tests::{engine_with, is_there, memory};
@@ -46,9 +46,9 @@ fn fixture_over(home: &Path, backend: FakeBackend) -> Fixture {
     fixture_with_table(home, backend, as_qemu)
 }
 
-/// `fixture` whose only backend is the fake one, running only `kind` guests.
+/// `fixture` whose fake backend runs `kind` guests, in a [`routed`] table.
 pub(super) fn fixture_for(home: &Path, kind: GuestKind) -> Fixture {
-    fixture_with_table(home, FakeBackend::new(&TestHost), |fake| only(kind, fake))
+    fixture_with_table(home, FakeBackend::new(&TestHost), |fake| routed(kind, fake))
 }
 
 /// `fixture_over` with the engine's table made from the fake backend by `table`.
