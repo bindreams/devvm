@@ -35,21 +35,27 @@ TEXTS = Texts(
 )
 
 LICENCE_NAME = re.compile(r"^(copying|licen[cs]e|copyright|notice|unlicense)([._-].*)?$|^readme\.licen[cs]e$", re.I)
-# The extension a licence text may have, besides none or a version number (`LGPL-2.1`): a text format, or a licence
-# family or variant (`COPYING.LIB`, `README.license`). Anything else (`license.c`) is a source file.
-TEXT_EXTENSIONS = {"txt", "md", "rst", "license", "licence", "lib", "lesser", "gpl", "lgpl", "mit", "bsd", "apache"}
+# The extensions of source files, scripts and build inputs, which a file named like a licence (`license.c`) is not a
+# text of. Any other extension may be a licence family or variant (`COPYING.GPLv2`, `LICENSE.BSD-3-Clause`).
+CODE_EXTENSIONS = {
+    "c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx", "m", "mm", "s", "asm", "rs", "go", "java", "cs",
+    "py", "sh", "bash", "pl", "pm", "rb", "js", "ts", "lua", "tcl", "awk", "sed",
+    "in", "am", "ac", "m4", "mk", "mak", "cmake", "build", "pc",
+}  # fmt: skip
+
 
 # The formula's patches and resources, as Homebrew's own Ruby API states them. A patch kept inline in the formula file
 # (DATA or a string) needs no file of its own: the formula file is mirrored. A local patch's file is passed on relative
-# to the tap: Homebrew's API states it so, a tap clone may state it absolute.
+# to the tap: Homebrew's API states it so, a tap clone may state it absolute. A formula with no tap passes it on as
+# stated, and `formulae` refuses the formula.
 PARTS_RB = """
 require "json"
 out = ARGV.map do |name|
   stable = Formula[name].stable
   patches = stable.patches.map do |p|
     if p.is_a?(LocalPatch)
-      tap = Formula[name].tap.path
-      { kind: "local", file: Pathname(p.file).expand_path(tap).relative_path_from(tap).to_s }
+      tap = Formula[name].tap&.path
+      { kind: "local", file: tap ? Pathname(p.file).expand_path(tap).relative_path_from(tap).to_s : p.file.to_s }
     elsif p.is_a?(ExternalPatch) then { kind: "external", url: p.url, sha256: p.resource.checksum&.hexdigest }
     else { kind: "inline" }
     end
@@ -75,14 +81,13 @@ class Formula:
 
 
 def is_licence_file(member: PurePosixPath) -> bool:
-    """Whether `member`, a path inside a source archive below its top directory, is a licence text."""
-    name = member.name
-    _, dot, extension = name.rpartition(".")
-    if dot and not extension.isdigit() and extension.lower() not in TEXT_EXTENSIONS:
-        return False
-    if LICENCE_NAME.match(name) or (len(member.parts) > 1 and member.parts[-2].upper() == "LICENSES"):
+    """Whether `member`, a path inside a source archive below its top directory, is a licence text: any file in a
+    LICENSES directory, or a file named like one that is not code."""
+    if len(member.parts) > 1 and member.parts[-2].upper() == "LICENSES":
         return True
-    return len(member.parts) == 1 and name.upper().startswith(COPYLEFT + PERMISSIVE)
+    name = member.name
+    named = LICENCE_NAME.match(name) or (len(member.parts) == 1 and name.upper().startswith(COPYLEFT + PERMISSIVE))
+    return bool(named) and member.suffix.removeprefix(".").lower() not in CODE_EXTENSIONS
 
 
 @dataclass

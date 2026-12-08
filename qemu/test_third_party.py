@@ -413,6 +413,14 @@ LICENCE_PATHS = [
     ("LICENSE_1_0.txt", True),
     ("COPYING.LESSER", True),
     ("LGPL-2.1", True),
+    ("LICENSES/GPL-2.0-or-later", True),
+    ("COPYING.GPLv2", True),
+    ("COPYING.LGPLv3", True),
+    ("LICENSE.APACHE2", True),
+    ("LICENSE.BSD-3-Clause", True),
+    ("COPYING.RUNTIME", True),
+    ("Copyright.sh", False),
+    ("license.in", False),
 ]
 
 
