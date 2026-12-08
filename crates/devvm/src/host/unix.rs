@@ -9,6 +9,7 @@ use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
 use rustix::io::Errno;
 
 use super::entry;
+use super::names::NameFolding;
 use super::posix::{UnixOs, claim_then_rename};
 use super::unix_os;
 use super::{
@@ -27,12 +28,12 @@ impl UnixOs for UnixHost {
         unix_os::accelerator(arch)
     }
 
-    fn detach(&self, cmd: &mut cosca::Command) {
-        unix_os::detach(cmd);
+    fn detach(&self, cmd: &mut cosca::Command) -> Option<cosca::Containment> {
+        unix_os::detach(cmd)
     }
 
-    fn existing_dir_ignores_case(&self, existing: &Path) -> std::io::Result<bool> {
-        unix_os::dir_ignores_case(existing)
+    fn existing_name_folding(&self, existing: &Path) -> std::io::Result<NameFolding> {
+        unix_os::name_folding(existing)
     }
 
     fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {

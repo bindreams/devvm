@@ -44,7 +44,8 @@ pub(crate) struct VmProcess {
 }
 
 enum State {
-    Frozen(cosca::SuspendedChild, Lifetime),
+    /// With the containment the host's detach needs, checked once the process can be asked.
+    Frozen(cosca::SuspendedChild, Lifetime, Option<cosca::Containment>),
     Running(cosca::Child, Lifetime),
     /// Started by this process, containment disarmed.
     Released,
@@ -95,12 +96,23 @@ pub(crate) fn frozen_spawn_error(error: cosca::error::Error) -> Error {
             source,
         } if op == "spawn_suspended" => {
             let text = format!(
-                "cannot start the VM: frozen spawn needs Windows in 0.1.0 (this host is {platform}: {detail}{})",
+                "VMs cannot start on {platform} hosts in this version of devvm ({detail}{})",
                 caused_by(source)
             );
             Error::new(ErrorKind::NotSupported, text).with_source(error)
         }
         _ => cosca_error("cannot start the VM process frozen", error),
+    }
+}
+
+/// Refuses the VM process `pid`, contained by `got`, when the host's detach needs it `required`.
+pub(crate) fn check_containment(required: Option<cosca::Containment>, got: cosca::Containment, pid: u32) -> Result<()> {
+    match required {
+        Some(required) if required != got => Err(Error::new(
+            ErrorKind::Io,
+            format!("cannot start the VM: cosca contained its process {pid} by {got}, not by {required}"),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -118,7 +130,8 @@ impl VmProcess {
     /// Starts the program at `program` frozen: the process exists and has an identity, and has not run. Record the
     /// identity (`record`), then `resume`. Dropping a frozen `VmProcess` kills the process, so it never runs.
     ///
-    /// The process is always contained (killed when this process dies), has no console (the host's detach) and
+    /// The process is always contained (killed when this process dies), is apart from devvm's terminal (the host's
+    /// detach) and
     /// inherits none of this process's handles or pipes: stdin is null, and stdout and stderr are appended to the file
     /// `log`, which is created. Both lifetimes start alike; `release` is what lets an `OutlivesOwner` VM outlive its
     /// owner.
@@ -163,7 +176,7 @@ impl VmProcess {
             .and_then(|cmd| cmd.fd(cosca::Fd::STDOUT, cosca::Stdio::from_file(file)))
             .and_then(|cmd| cmd.fd(cosca::Fd::STDERR, cosca::Stdio::merge(cosca::Fd::STDOUT)))
             .map_err(|e| cosca_error("cannot set up the VM process's stdio", e))?;
-        host.detach(&mut cmd)?;
+        let required = host.detach(&mut cmd)?;
         let frozen = cmd.spawn_suspended().map_err(frozen_spawn_error)?;
         // Dropping `frozen` kills the process, so one without an identity never runs.
         let Some(id) = frozen.id() else {
@@ -177,15 +190,16 @@ impl VmProcess {
         };
         Ok(VmProcess {
             id,
-            state: State::Frozen(frozen, lifetime),
+            state: State::Frozen(frozen, lifetime, required),
         })
     }
 
-    /// Lets a frozen process run; it stays contained. A failed resume leaves no process running. `Internal` unless
-    /// the process is frozen.
+    /// Lets a frozen process run; it stays contained. One that cosca contained more weakly than the host's detach
+    /// needs ([`check_containment`]) is killed: a frozen process cannot say how it is contained. A failed resume leaves
+    /// no process running. `Internal` unless the process is frozen.
     pub(crate) fn resume(&mut self) -> Result<()> {
         let pid = self.id().pid();
-        let Some((frozen, lifetime)) = self.take_frozen() else {
+        let Some((frozen, lifetime, required)) = self.take_frozen() else {
             return Err(Error::new(
                 ErrorKind::Internal,
                 format!("cannot resume the VM process {pid}: it is not frozen"),
@@ -194,6 +208,8 @@ impl VmProcess {
         let child = frozen
             .resume()
             .map_err(|e| cosca_error(&format!("cannot resume the VM process {pid}"), e))?;
+        // Dropping `child` kills it.
+        check_containment(required, child.containment(), pid)?;
         self.state = State::Running(child, lifetime);
         Ok(())
     }
@@ -236,14 +252,14 @@ impl VmProcess {
         })
     }
 
-    fn take_frozen(&mut self) -> Option<(cosca::SuspendedChild, Lifetime)> {
+    fn take_frozen(&mut self) -> Option<(cosca::SuspendedChild, Lifetime, Option<cosca::Containment>)> {
         if !matches!(self.state, State::Frozen(..)) {
             return None;
         }
         // What is left behind is the identity alone: if the resume fails nothing of the process is still held.
         let left = State::Foreign;
         match std::mem::replace(&mut self.state, left) {
-            State::Frozen(frozen, lifetime) => Some((frozen, lifetime)),
+            State::Frozen(frozen, lifetime, required) => Some((frozen, lifetime, required)),
             _ => unreachable!("checked just above"),
         }
     }

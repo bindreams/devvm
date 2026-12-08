@@ -19,7 +19,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::Hold;
 use super::entry;
-use super::names::{windows_colon_path, windows_problem, windows_run_dir};
+use super::names::{NameFolding, windows_colon_path, windows_problem, windows_run_dir};
 use super::{
     Accel, ChangeDirModeError, Entry, FileId, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome, ProcessWatch,
     SystemDirs, Unavailable, fill_new,
@@ -144,10 +144,11 @@ impl Host for WindowsHost {
         Some(unsafe { GetACP() })
     }
 
-    /// `DETACHED_PROCESS`: the VM has no console, so no console control event can reach it.
-    fn detach(&self, cmd: &mut cosca::Command) -> Result<()> {
+    /// `DETACHED_PROCESS`: the VM has no console, so no console control event can reach it. Its containment is
+    /// whatever `cmd` asked for.
+    fn detach(&self, cmd: &mut cosca::Command) -> Result<Option<cosca::Containment>> {
         cmd.detached();
-        Ok(())
+        Ok(None)
     }
 
     fn exit_width(&self) -> ExitWidth {
@@ -306,8 +307,8 @@ impl Host for WindowsHost {
         volume::free_bytes(super::nearest_existing_dir(dir)?)
     }
 
-    fn dir_ignores_case(&self, dir: &Path) -> std::io::Result<bool> {
-        volume::dir_ignores_case(super::nearest_existing_dir(dir)?)
+    fn name_folding(&self, dir: &Path) -> std::io::Result<NameFolding> {
+        volume::name_folding(super::nearest_existing_dir(dir)?)
     }
 
     fn clone_file(&self, _from: &Path, _to: &Path) -> std::io::Result<()> {

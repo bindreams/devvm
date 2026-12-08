@@ -70,9 +70,6 @@ pub(crate) trait GuestOs: Send + Sync {
     /// Whether the guest's files keep Unix permission bits for a copy to carry. A Windows guest's access is its ACLs:
     /// the bits its SFTP server shows are made up, and those it is sent are not kept as they are.
     fn keeps_permission_bits(&self) -> bool;
-    /// Whether the guest's file system takes two names that differ only in case for one name (NTFS as Windows uses
-    /// it), so a copy into it must not carry both.
-    fn ignores_case(&self) -> bool;
     /// The command of a `copy` step that makes `destination`, extracts the tar at `archive` into it (over files that are
     /// there) and removes `archive` whatever the extraction did, ending with the extraction's status. Both are guest
     /// paths as the user types them, absolute; the command quotes them. It runs as the user.

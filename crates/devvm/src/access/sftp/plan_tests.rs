@@ -1,13 +1,13 @@
 use super::{
-    Beyond, CaseTwins, Conflict, Item, Kind, Mode, ModeChange, Place, Present, Rules, Source, after_filling, base_name,
-    case_refusal, case_twins, check_destination, check_listing, check_names, normalize_user, parent_of, place,
-    time_notes, while_filling,
+    Beyond, Conflict, Item, Kind, Mode, ModeChange, Place, Present, Rules, Source, Twins, after_filling, base_name,
+    check_destination, check_listing, check_names, normalize_user, parent_of, place, time_notes, twins, twins_refusal,
+    while_filling,
 };
 use std::collections::HashSet;
 
 use crate::guest::Guests;
 use crate::guest::fake::FakeGuests;
-use crate::host::names;
+use crate::host::names::{self, NameFolding};
 use crate::{ErrorKind, GuestKind};
 
 #[skuld::test]
@@ -471,20 +471,48 @@ fn a_made_parent_gets_the_owner_write_and_search_bits_the_umask_took() {
     }
 }
 
-// Names that differ only in case ======================================================================================
+// Names a directory takes for one =====================================================================================
 
-/// `case_twins` of `paths`, as the directory and the entries of each set, `/`-joined.
+/// `twins` of `paths`, as the directory and the entries of each set, `/`-joined.
 fn twins_of(paths: &[&str]) -> Vec<(String, Vec<String>)> {
-    case_twins(&items(paths))
+    twins(&items(paths))
         .into_iter()
-        .map(|CaseTwins { dir, entries }| (dir.join("/"), entries.iter().map(|entry| entry.join("/")).collect()))
+        .map(|Twins { dir, entries }| (dir.join("/"), entries.iter().map(|entry| entry.join("/")).collect()))
         .collect()
 }
+
+/// The entries of the one set of twins of `paths` that a directory ignoring what `folding` says takes for one name.
+fn one_name_of(paths: &[&str], folding: NameFolding) -> Option<Vec<String>> {
+    let items = items(paths);
+    let sets = twins(&items);
+    assert_eq!(sets.len(), 1, "{paths:?}");
+    sets[0]
+        .one_name_in(folding)
+        .map(|entries| entries.iter().map(|entry| entry.join("/")).collect())
+}
+
+const CASE: NameFolding = NameFolding {
+    case: true,
+    normalization: false,
+};
+const NORMALIZATION: NameFolding = NameFolding {
+    case: false,
+    normalization: true,
+};
 
 #[skuld::test]
 fn names_of_one_directory_that_differ_only_in_case_are_twins() {
     let found = twins_of(&["README", "Readme", "readme.md", "src", "src/a"]);
     assert_eq!(found, [(String::new(), vec!["README".to_owned(), "Readme".to_owned()])]);
+}
+
+#[skuld::test]
+fn names_of_one_directory_that_differ_only_in_normalization_are_twins() {
+    let found = twins_of(&["caf\u{e9}", "cafe\u{301}", "cafe"]);
+    assert_eq!(
+        found,
+        [(String::new(), vec!["caf\u{e9}".to_owned(), "cafe\u{301}".to_owned()])]
+    );
 }
 
 #[skuld::test]
@@ -510,45 +538,52 @@ fn every_set_of_twins_is_found_in_walk_order_with_all_its_names() {
     assert_eq!(three[0].1, ["ab", "AB", "aB"]);
 }
 
-/// Pairs that Windows (the uppercase of each UTF-16 unit) or APFS (Unicode case folding) takes for one name.
+/// A directory that tells case apart but not normalization (case-sensitive APFS) takes only the normalization twins
+/// for one; one that ignores case alone (NTFS) only the case twins.
 #[skuld::test]
-fn names_that_a_case_insensitive_host_takes_for_one_are_twins() {
-    for (a, b) in [
-        ("readme", "README"),
-        // Final and medial sigma share an uppercase.
-        ("σας", "σασ"),
-        // The sharp s and its capital fold to `ss` on APFS.
-        ("ß", "ẞ"),
-        ("ǅ", "ǆ"),
-        ("ǅ", "Ǆ"),
-    ] {
-        assert_eq!(twins_of(&[a, b]).len(), 1, "{a} and {b}");
-    }
-    for (a, b) in [("a", "b"), ("i", "İ"), ("e", "é")] {
-        assert!(twins_of(&[a, b]).is_empty(), "{a} and {b}");
-    }
+fn twins_are_one_name_only_in_a_directory_that_ignores_what_sets_them_apart() {
+    let paths = ["CAF\u{c9}", "caf\u{e9}", "cafe\u{301}"];
+    assert_eq!(
+        one_name_of(&paths, CASE),
+        Some(vec!["CAF\u{c9}".to_owned(), "caf\u{e9}".to_owned()])
+    );
+    assert_eq!(
+        one_name_of(&paths, NORMALIZATION),
+        Some(vec!["caf\u{e9}".to_owned(), "cafe\u{301}".to_owned()])
+    );
+    assert_eq!(one_name_of(&paths, NameFolding::ALL).unwrap().len(), 3);
+    assert_eq!(one_name_of(&paths, NameFolding::NONE), None);
+    assert_eq!(one_name_of(&["README", "Readme"], NORMALIZATION), None);
 }
 
 #[skuld::test]
-fn the_case_refusal_names_every_source_path_and_the_destination_directory() {
+fn the_twins_refusal_names_every_source_path_the_destination_directory_and_what_it_ignores() {
     let rules = Rules {
         from: "guest",
         to: "this host",
         problem: &names::posix_problem,
         times: "",
     };
-    let two = case_refusal(&rules, &["/s/README".to_owned(), "/s/Readme".to_owned()], r"C:\out");
+    let two = twins_refusal(
+        &rules,
+        &["/s/README".to_owned(), "/s/Readme".to_owned()],
+        r"C:\out",
+        CASE,
+    );
     assert_eq!(two.kind(), ErrorKind::Io);
     assert_eq!(
         two.message(),
-        r"cannot copy the guest paths /s/README and /s/Readme to this host: their names differ only in case, which C:\out takes for one name"
+        r"cannot copy the guest paths /s/README and /s/Readme to this host: C:\out takes their names for one, as it ignores case"
     );
-    let three = case_refusal(&rules, &["/a".to_owned(), "/A".to_owned(), "/aB".to_owned()], "/out");
-    assert!(
-        three
-            .message()
-            .starts_with("cannot copy the guest paths /a, /A and /aB to this host"),
-        "{}",
-        three.message()
+    let three = twins_refusal(
+        &rules,
+        &["/a".to_owned(), "/A".to_owned(), "/aB".to_owned()],
+        "/out",
+        NameFolding::ALL,
+    );
+    assert_eq!(
+        three.message(),
+        "cannot copy the guest paths /a, /A and /aB to this host: /out takes their names for one, as it ignores case \
+         and Unicode normalization"
     );
 }

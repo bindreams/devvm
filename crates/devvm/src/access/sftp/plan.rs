@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::guest::GuestOs;
+use crate::host::names::NameFolding;
 use crate::{Error, ErrorKind, Result};
 
 #[cfg(test)]
@@ -383,26 +384,42 @@ pub(super) fn check_names(items: &[Item], rules: &Rules) -> Result<()> {
         .try_for_each(|part| check_name(part, rules))
 }
 
-/// Entries of one directory of a tree whose names differ only in case.
+/// Entries of one directory of a tree whose names some directory takes for one ([`NameFolding::ALL`]).
 #[derive(Debug)]
-pub(super) struct CaseTwins<'a> {
+pub(super) struct Twins<'a> {
     /// The directory, relative to the tree's root.
     pub dir: &'a [String],
     /// The entries, relative to the root, in walk order.
     pub entries: Vec<&'a [String]>,
 }
 
-/// Every set of entries of `items` that share a directory and whose names differ only in case, in the walk order of
-/// each set's first entry. Entries of two directories are never compared, even when the directories are twins: those
-/// are refused first.
-pub(super) fn case_twins(items: &[Item]) -> Vec<CaseTwins<'_>> {
-    let mut sets: Vec<CaseTwins> = Vec::new();
-    // Where each directory's name, case folded, is in `sets`.
+impl<'a> Twins<'a> {
+    /// The first entries, in walk order, whose names a directory that ignores what `folding` says takes for one: at
+    /// least two, or `None`.
+    pub(super) fn one_name_in(&self, folding: NameFolding) -> Option<Vec<&'a [String]>> {
+        let mut groups: Vec<(String, Vec<&'a [String]>)> = Vec::new();
+        for entry in &self.entries {
+            let key = folding.key(entry.last().expect("a tree entry has a name"));
+            match groups.iter_mut().find(|(seen, _)| *seen == key) {
+                Some((_, group)) => group.push(entry),
+                None => groups.push((key, vec![entry])),
+            }
+        }
+        groups.into_iter().map(|(_, group)| group).find(|group| group.len() > 1)
+    }
+}
+
+/// Every set of entries of `items` that share a directory and whose names some directory takes for one, in the walk
+/// order of each set's first entry. Entries of two directories are never compared, even when the directories are
+/// twins: those are refused first.
+pub(super) fn twins(items: &[Item]) -> Vec<Twins<'_>> {
+    let mut sets: Vec<Twins> = Vec::new();
+    // Where each directory's name, folded, is in `sets`.
     let mut index: HashMap<(&[String], String), usize> = HashMap::new();
     for item in items {
         let (name, dir) = item.rel.split_last().expect("a tree entry has a name");
-        let set = *index.entry((dir, case_folded(name))).or_insert_with(|| {
-            sets.push(CaseTwins {
+        let set = *index.entry((dir, NameFolding::ALL.key(name))).or_insert_with(|| {
+            sets.push(Twins {
                 dir,
                 entries: Vec::new(),
             });
@@ -414,27 +431,18 @@ pub(super) fn case_twins(items: &[Item]) -> Vec<CaseTwins<'_>> {
     sets
 }
 
-/// `name` lowercased, then uppercased: two names one of them gives one key are one name on Windows, which compares the
-/// uppercase of each UTF-16 unit, and on APFS, which folds case (`ß` and `ẞ`). It joins a few names neither host does
-/// (`ß` and `ss`), which costs no more than a refusal.
-fn case_folded(name: &str) -> String {
-    name.chars()
-        .flat_map(char::to_lowercase)
-        .flat_map(char::to_uppercase)
-        .collect()
-}
-
 /// The error for the source entries at `sources` (their paths, in the words of their side), which would land in the
-/// destination directory `dir` that takes their names, which differ only in case, for one.
-pub(super) fn case_refusal(rules: &Rules, sources: &[String], dir: &str) -> Error {
+/// destination directory `dir` that takes their names for one, as it ignores what `folding` says.
+pub(super) fn twins_refusal(rules: &Rules, sources: &[String], dir: &str, folding: NameFolding) -> Error {
     let (last, rest) = sources.split_last().expect("twins are at least two");
     Error::new(
         ErrorKind::Io,
         format!(
-            "cannot copy the {} paths {} and {last} to {}: their names differ only in case, which {dir} takes for one name",
+            "cannot copy the {} paths {} and {last} to {}: {dir} takes their names for one, as it ignores {}",
             rules.from,
             rest.join(", "),
-            rules.to
+            rules.to,
+            folding.ignored()
         ),
     )
 }

@@ -5,7 +5,9 @@ use std::sync::mpsc;
 use cosca::error::RecordErrorKind;
 use cosca::identity::{Liveness, ProcessIdRecord};
 
-use crate::contain::{Lifetime, VmCommand, VmProcess, frozen_spawn_error, refused_record, unknown_liveness};
+use crate::contain::{
+    Lifetime, VmCommand, VmProcess, check_containment, frozen_spawn_error, refused_record, unknown_liveness,
+};
 use crate::test_support::helper;
 use crate::{ErrorKind, Result};
 
@@ -167,12 +169,35 @@ fn a_host_that_cannot_freeze_a_process_is_not_supported_naming_the_host() {
     let error = frozen_spawn_error(refusal);
     assert_eq!(error.kind(), ErrorKind::NotSupported);
     assert!(
-        error.message().contains("frozen spawn needs Windows in 0.1.0")
-            && error.message().contains("plan9")
+        error
+            .message()
+            .starts_with("VMs cannot start on plan9 hosts in this version of devvm (no gate before exec: ")
             && error.message().contains("no such call"),
         "{}",
         error.message()
     );
+}
+
+/// On macOS cosca contains a detached VM by its fd marker, or, where it could not install one, by a session the VM can
+/// leave: the host's detach names what it needs, and a VM contained otherwise is refused.
+#[skuld::test]
+fn a_vm_contained_otherwise_than_the_hosts_detach_needs_is_refused() {
+    use cosca::Containment::{FdMarker, JobObject, Session};
+    assert!(check_containment(Some(FdMarker), FdMarker, 7).is_ok());
+    for (required, got) in [(Some(FdMarker), Session), (Some(JobObject), FdMarker)] {
+        let error = check_containment(required, got, 7).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Io);
+        assert_eq!(
+            error.message(),
+            format!(
+                "cannot start the VM: cosca contained its process 7 by {got}, not by {}",
+                required.unwrap()
+            )
+        );
+    }
+    for got in [Session, FdMarker, JobObject] {
+        assert!(check_containment(None, got, 7).is_ok(), "{got}");
+    }
 }
 
 #[skuld::test]

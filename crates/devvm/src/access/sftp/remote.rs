@@ -18,6 +18,7 @@ use super::{Failed, LSETSTAT, Moved, NO_REQUEST_LIMIT_SECS, POSIX_RENAME, local_
 use crate::access::session::watched::Watched;
 use crate::access::session::{Inner, Transport, Watch, not_started};
 use crate::guest::GuestOs;
+use crate::host::names::NameFolding;
 use crate::{Error, ErrorKind, Result};
 
 /// How a guest source is read.
@@ -643,25 +644,7 @@ impl Remote {
     /// Whether the guest can make symlinks where a copy to `dest` would: `None` when it can, else what it said. The
     /// probe is a link made and removed beside where the copy writes.
     pub(super) async fn probe_links(self, dest: String) -> Result<Option<String>> {
-        let mut dir = dest;
-        loop {
-            match self.stat(&dir).await? {
-                Some(attrs) if attrs.file_type().is_dir() => break,
-                _ => {
-                    let parent = parent_of(&dir);
-                    if parent == dir {
-                        return Err(Error::new(
-                            ErrorKind::Io,
-                            format!(
-                                "the guest has no existing directory above {dir}",
-                                dir = self.shown(&dir)
-                            ),
-                        ));
-                    }
-                    dir = parent;
-                }
-            }
-        }
+        let dir = self.nearest_dir(dest).await?;
         let probe = join(&dir, &partial_name());
         match self.session.symlink(".", probe.as_str()).await {
             Ok(()) => {}
@@ -688,6 +671,67 @@ impl Remote {
             )
         })?;
         Ok(None)
+    }
+
+    /// Which names the guest directory `dest`, or the nearest one above it that exists, takes for one. The probe is a
+    /// file made there and removed, whose name has letters and a composed `é`: the directory ignores case where its
+    /// other case is found, and normalization where its decomposed form is.
+    pub(super) async fn name_folding(self, dest: String) -> Result<NameFolding> {
+        let dir = self.nearest_dir(dest).await?;
+        let stem = partial_name();
+        let probe = join(&dir, &format!("{stem}-\u{e9}"));
+        let other_case = join(&dir, &format!("{}-\u{e9}", stem.to_ascii_uppercase()));
+        let decomposed = join(&dir, &format!("{stem}-e\u{301}"));
+        let awaiting = format!(
+            "cannot test which names the guest directory {dir} takes for one",
+            dir = self.shown(&dir)
+        );
+        self.session
+            .open_with_flags(
+                probe.as_str(),
+                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+            )
+            .await
+            .map_err(|e| self.create_error(&probe, &awaiting, e))?
+            .shutdown()
+            .await
+            .map_err(|e| self.guest_io(&awaiting, e))?;
+        let found = async { Ok((self.lstat(&other_case).await?, self.lstat(&decomposed).await?)) }.await;
+        let removed = self.session.remove_file(probe.as_str()).await.map_err(|e| {
+            self.error(
+                &format!("cannot remove the test file {probe}", probe = self.shown(&probe)),
+                e,
+            )
+        });
+        let (other_case, decomposed): (Option<FileAttributes>, Option<FileAttributes>) = found?;
+        removed?;
+        Ok(NameFolding {
+            case: other_case.is_some(),
+            normalization: decomposed.is_some(),
+        })
+    }
+
+    /// `dest`, or the nearest directory above it that exists.
+    async fn nearest_dir(&self, dest: String) -> Result<String> {
+        let mut dir = dest;
+        loop {
+            match self.stat(&dir).await? {
+                Some(attrs) if attrs.file_type().is_dir() => return Ok(dir),
+                _ => {
+                    let parent = parent_of(&dir);
+                    if parent == dir {
+                        return Err(Error::new(
+                            ErrorKind::Io,
+                            format!(
+                                "the guest has no existing directory above {dir}",
+                                dir = self.shown(&dir)
+                            ),
+                        ));
+                    }
+                    dir = parent;
+                }
+            }
+        }
     }
 
     /// Sets the modification time of the guest directory `path`, after its children are written.

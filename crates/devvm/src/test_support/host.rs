@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use cosca::identity::ProcessId;
 
 use crate::exit::ExitWidth;
+use crate::host::names::NameFolding;
 use crate::host::{
     self, Accel, ChangeDirModeError, Entry, FileId, Hold, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome,
     ProcessWatch, SystemDirs, Unavailable, names,
@@ -45,7 +46,7 @@ impl Host for TestHost {
         host::current().ansi_code_page()
     }
 
-    fn detach(&self, cmd: &mut cosca::Command) -> Result<()> {
+    fn detach(&self, cmd: &mut cosca::Command) -> Result<Option<cosca::Containment>> {
         host::current().detach(cmd)
     }
 
@@ -137,8 +138,8 @@ impl Host for TestHost {
         host::current().free_space(dir)
     }
 
-    fn dir_ignores_case(&self, dir: &Path) -> std::io::Result<bool> {
-        host::current().dir_ignores_case(dir)
+    fn name_folding(&self, dir: &Path) -> std::io::Result<NameFolding> {
+        host::current().name_folding(dir)
     }
 
     fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
@@ -227,7 +228,7 @@ impl Host for NoAccelHost {
         TestHost.ansi_code_page()
     }
 
-    fn detach(&self, cmd: &mut cosca::Command) -> Result<()> {
+    fn detach(&self, cmd: &mut cosca::Command) -> Result<Option<cosca::Containment>> {
         TestHost.detach(cmd)
     }
 
@@ -319,8 +320,8 @@ impl Host for NoAccelHost {
         TestHost.free_space(dir)
     }
 
-    fn dir_ignores_case(&self, dir: &Path) -> std::io::Result<bool> {
-        TestHost.dir_ignores_case(dir)
+    fn name_folding(&self, dir: &Path) -> std::io::Result<NameFolding> {
+        TestHost.name_folding(dir)
     }
 
     fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
@@ -405,8 +406,8 @@ pub struct RecordingHost {
     fail_sync_dir_of: Mutex<Option<PathBuf>>,
     /// What `free_space` answers for a directory; the real host answers for any other.
     free_space: Mutex<HashMap<PathBuf, std::result::Result<u64, String>>>,
-    /// What `dir_ignores_case` answers for a directory; the real host answers for any other.
-    ignores_case: Mutex<HashMap<PathBuf, bool>>,
+    /// What `name_folding` answers for a directory; the real host answers for any other.
+    name_foldings: Mutex<HashMap<PathBuf, NameFolding>>,
 }
 
 /// What [`RecordingHost`] saw done to directories, in order.
@@ -515,9 +516,9 @@ impl RecordingHost {
             .insert(dir.to_owned(), answer.map_err(str::to_owned));
     }
 
-    /// Makes `dir_ignores_case` of exactly `dir` answer `ignores`.
-    pub fn tell_ignores_case(&self, dir: &Path, ignores: bool) {
-        self.ignores_case.lock().unwrap().insert(dir.to_owned(), ignores);
+    /// Makes `name_folding` of exactly `dir` answer `folding`.
+    pub fn tell_name_folding(&self, dir: &Path, folding: NameFolding) {
+        self.name_foldings.lock().unwrap().insert(dir.to_owned(), folding);
     }
 
     /// The paths given to `write_private`, in call order, failed calls included.
@@ -556,7 +557,7 @@ impl Host for RecordingHost {
         TestHost.ansi_code_page()
     }
 
-    fn detach(&self, cmd: &mut cosca::Command) -> Result<()> {
+    fn detach(&self, cmd: &mut cosca::Command) -> Result<Option<cosca::Containment>> {
         TestHost.detach(cmd)
     }
 
@@ -694,10 +695,10 @@ impl Host for RecordingHost {
         }
     }
 
-    fn dir_ignores_case(&self, dir: &Path) -> std::io::Result<bool> {
-        match self.ignores_case.lock().unwrap().get(dir) {
-            Some(ignores) => Ok(*ignores),
-            None => TestHost.dir_ignores_case(dir),
+    fn name_folding(&self, dir: &Path) -> std::io::Result<NameFolding> {
+        match self.name_foldings.lock().unwrap().get(dir) {
+            Some(folding) => Ok(*folding),
+            None => TestHost.name_folding(dir),
         }
     }
 
@@ -804,7 +805,7 @@ impl Host for NoGuestReset {
         host::current().ansi_code_page()
     }
 
-    fn detach(&self, cmd: &mut cosca::Command) -> Result<()> {
+    fn detach(&self, cmd: &mut cosca::Command) -> Result<Option<cosca::Containment>> {
         host::current().detach(cmd)
     }
 
@@ -896,8 +897,8 @@ impl Host for NoGuestReset {
         host::current().free_space(dir)
     }
 
-    fn dir_ignores_case(&self, dir: &Path) -> std::io::Result<bool> {
-        host::current().dir_ignores_case(dir)
+    fn name_folding(&self, dir: &Path) -> std::io::Result<NameFolding> {
+        host::current().name_folding(dir)
     }
 
     fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {

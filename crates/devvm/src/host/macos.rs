@@ -1,4 +1,4 @@
-//! What a macOS host does in its own way: HVF, a session of its own for a VM, the volume's case rule, APFS clones and
+//! What a macOS host does in its own way: HVF, a session of its own for a VM, the volume's name rules, APFS clones and
 //! the OS version.
 
 use std::ffi::{CStr, CString};
@@ -6,6 +6,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
+use super::names::NameFolding;
 use super::{Accel, Unavailable, failed};
 use crate::Arch;
 
@@ -53,27 +54,37 @@ fn hv_support() -> io::Result<bool> {
     Ok(value != 0)
 }
 
-/// cosca's `Session` containment `setsid`s the child; its default puts the child in a process group of its own inside
-/// devvm's session. Both keep the fd marker that contains a child on macOS.
-pub(super) fn detach(cmd: &mut cosca::Command) {
+/// cosca's `Session` containment `setsid`s the child (its default puts the child in a process group of its own inside
+/// devvm's session). cosca contains the session leader by the inherited-fd marker; one whose marker it could not
+/// install it contains by the session, which the process can leave, so the marker is required.
+pub(super) fn detach(cmd: &mut cosca::Command) -> Option<cosca::Containment> {
     cmd.contain_with(cosca::ContainMode::Session);
+    Some(cosca::Containment::FdMarker)
 }
 
-pub(super) fn dir_ignores_case(existing: &Path) -> io::Result<bool> {
+/// APFS compares names normalized and HFS+ stores them decomposed, so every volume ignores normalization; only case
+/// is asked.
+pub(super) fn name_folding(existing: &Path) -> io::Result<NameFolding> {
     let path = c_path(existing)?;
     // `pathconf` returns -1 without setting `errno` for a value the volume does not have, so `errno` starts at 0.
     // SAFETY: `__error` is this thread's `errno`.
     unsafe { *libc::__error() = 0 };
     // SAFETY: the path is NUL-terminated.
-    match unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) } {
-        -1 => {
-            let e = io::Error::last_os_error();
-            Err(match e.raw_os_error() {
-                Some(0) => io::Error::new(io::ErrorKind::Unsupported, "the volume does not say"),
-                _ => e,
-            })
-        }
-        0 => Ok(true),
+    let answer = unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+    let errno = io::Error::last_os_error();
+    Ok(NameFolding {
+        case: ignores_case(answer, errno)?,
+        normalization: true,
+    })
+}
+
+/// Whether a volume ignores case, from `pathconf(_PC_CASE_SENSITIVE)`'s `answer` and the `errno` after it. A volume
+/// that does not say (-1 with `errno` unset, or `EINVAL`) ignores case: refusing twins is the safe side.
+fn ignores_case(answer: libc::c_long, errno: io::Error) -> io::Result<bool> {
+    match (answer, errno.raw_os_error()) {
+        (-1, Some(0 | libc::EINVAL)) => Ok(true),
+        (-1, _) => Err(errno),
+        (0, _) => Ok(true),
         _ => Ok(false),
     }
 }

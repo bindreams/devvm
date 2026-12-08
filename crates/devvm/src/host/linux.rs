@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use super::names::NameFolding;
 use super::posix::{cannot_clone, not_supported};
 use super::{Accel, Unavailable};
 use crate::Arch;
@@ -16,11 +17,14 @@ pub(super) fn accelerator(_arch: Arch) -> Result<Accel, Unavailable> {
 }
 
 /// A plain spawn already outlives its parent; the host is refused earlier by `accelerator`.
-pub(super) fn detach(_cmd: &mut cosca::Command) {}
+pub(super) fn detach(_cmd: &mut cosca::Command) -> Option<cosca::Containment> {
+    None
+}
 
-/// Names are told apart as they are spelled; vfat and case-folded ext4 directories, which do not, are not looked for.
-pub(super) fn dir_ignores_case(_existing: &Path) -> std::io::Result<bool> {
-    Ok(false)
+/// Names are told apart as they are spelled; vfat and case-folded ext4 directories, which do not, are not looked for:
+/// the host is refused earlier by `accelerator`.
+pub(super) fn name_folding(_existing: &Path) -> std::io::Result<NameFolding> {
+    Ok(NameFolding::NONE)
 }
 
 pub(super) fn clone_file(_from: &Path, _to: &Path) -> std::io::Result<()> {

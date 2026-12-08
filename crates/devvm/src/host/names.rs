@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
 
 #[cfg(test)]
 #[path = "names_tests.rs"]
@@ -38,6 +39,65 @@ pub(crate) fn is_device_name(name: &str) -> bool {
             .is_some_and(|rest| matches!(rest, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
     };
     numbered("COM") || numbered("LPT")
+}
+
+/// Which differences between two names a directory ignores, taking the two for one name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NameFolding {
+    /// `README` and `Readme` are one name: Windows, and APFS and HFS+ as macOS formats them.
+    pub case: bool,
+    /// `café` composed (NFC) and decomposed (NFD) are one name: APFS and HFS+, whatever their case rule.
+    pub normalization: bool,
+}
+
+impl NameFolding {
+    /// Tells apart every two names that are not the same bytes.
+    pub(crate) const NONE: NameFolding = NameFolding {
+        case: false,
+        normalization: false,
+    };
+
+    /// Ignores every difference any directory ignores.
+    pub(crate) const ALL: NameFolding = NameFolding {
+        case: true,
+        normalization: true,
+    };
+
+    /// What two names that this folding takes for one share. With both, it is Unicode's canonical caseless match
+    /// (NFD, case fold, NFD), the case fold being the lowercase's uppercase: Windows compares the uppercase of each
+    /// UTF-16 unit, APFS folds case (`ß` and `ẞ`). It joins a few names neither does (`ß` and `ss`), which costs no
+    /// more than a refusal.
+    pub(crate) fn key(self, name: &str) -> String {
+        let decomposed = |text: &str| -> String {
+            match self.normalization {
+                true => text.nfd().collect(),
+                false => text.to_owned(),
+            }
+        };
+        let name = decomposed(name);
+        match self.case {
+            true => decomposed(
+                &name
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .flat_map(char::to_uppercase)
+                    .collect::<String>(),
+            ),
+            false => name,
+        }
+    }
+
+    /// The differences it ignores, as a person reads them: `case`, `Unicode normalization` or both.
+    pub(crate) fn ignored(self) -> String {
+        [
+            self.case.then_some("case"),
+            self.normalization.then_some("Unicode normalization"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" and ")
+    }
 }
 
 /// The longest a file name can be: in bytes of UTF-8 on Unix, in UTF-16 units on NTFS.

@@ -12,6 +12,7 @@ use super::guest::GuestSide;
 use super::plan::{Beyond, Item, Kind, Mode, ModeChange, Present};
 use super::typed::Typed;
 use super::{local_error, partial_name};
+use crate::host::names::NameFolding;
 use crate::host::{ChangeDirModeError, Host, nearest_existing, remove_if_present, remove_symlink};
 use crate::{Error, ErrorKind, Result};
 
@@ -416,12 +417,12 @@ impl CopySide for HostSide<'_> {
         remove_symlink(path).map_err(|e| local_error("cannot replace the symlink", self.name(path), e))
     }
 
-    fn ignores_case(&self, dir: &PathBuf) -> Result<bool> {
-        self.host.dir_ignores_case(dir).map_err(|e| {
+    fn name_folding(&self, dir: &PathBuf) -> Result<NameFolding> {
+        self.host.name_folding(dir).map_err(|e| {
             Error::io(
                 ErrorKind::Io,
                 format!(
-                    "cannot tell whether the host directory {} tells names apart by case",
+                    "cannot tell which names the host directory {} takes for one",
                     self.name(dir)
                 ),
                 e,

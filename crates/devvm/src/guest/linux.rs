@@ -194,10 +194,6 @@ impl GuestOs for LinuxGuest {
         true
     }
 
-    fn ignores_case(&self) -> bool {
-        false
-    }
-
     fn copy_scratch_dir(&self) -> &'static str {
         "/tmp"
     }

@@ -6,13 +6,14 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{Status, StatusCode};
 
 use crate::access::SshSession;
-use crate::access::sftp::copy::{self, ChangeDirModeOutcome};
+use crate::access::sftp::copy::{self, ChangeDirModeOutcome, CopySide};
 use crate::access::sftp::guest::GuestSide;
 use crate::access::sftp::plan::ModeChange;
 use crate::access::sftp::{CHUNK, Failed, Sftp, pump};
 use crate::guest::GuestOs;
 use crate::guest::Guests;
 use crate::guest::fake::FakeGuests;
+use crate::host::names::NameFolding;
 use crate::progress::{Event, Level, Outcome, Total};
 use crate::test_groups::{Group, openssh_sftp, symlinks};
 use crate::test_harness::SFTP;
@@ -2773,10 +2774,21 @@ fn cp_out_refuses_a_guest_name_a_windows_host_cannot_hold(#[fixture(unicode_home
     }
 }
 
+// Names a directory takes for one -------------------------------------------------------------------------------------
+
+const CASE: NameFolding = NameFolding {
+    case: true,
+    normalization: false,
+};
+const NORMALIZATION: NameFolding = NameFolding {
+    case: false,
+    normalization: true,
+};
+
 /// A Mac's and a Windows host's volumes take `README` and `Readme` for one name: copying both would write one over the
-/// other.
-#[skuld::test]
-fn copy_from_guest_refuses_two_names_differing_only_by_case_on_a_case_insensitive_volume(
+/// other. The guest makes up the two names, which a host that ignores case could not hold.
+#[skuld::test(requires = [scripted_server])]
+fn copy_from_guest_refuses_two_names_differing_only_by_case_where_the_host_directory_ignores_case(
     #[fixture(unicode_home)] home: &Path,
 ) {
     let env = Env::new(home);
@@ -2785,23 +2797,114 @@ fn copy_from_guest_refuses_two_names_differing_only_by_case_on_a_case_insensitiv
     env.guest_named_file("/t/Readme", 3);
     env.guest_named_file("/t/other", 3);
     let out = env.local.join("out");
-    env.host.tell_ignores_case(&out, true);
+    env.host.tell_name_folding(&out, CASE);
 
     let error = env.copy_out("/t", &out).unwrap_err();
 
     assert_eq!(error.kind(), ErrorKind::Io, "{error}");
-    for named in [env.g("/t/README"), env.g("/t/Readme"), out.display().to_string()] {
-        assert!(error.message().contains(&named), "{named}: {error}");
-    }
+    assert_eq!(
+        error.message(),
+        format!(
+            "cannot copy the guest paths /t/README and /t/Readme to this host: {} takes their names for one, as it \
+             ignores case",
+            out.display()
+        )
+    );
     assert!(!out.exists(), "refused before anything was created");
 }
 
-/// Only a host whose volume tells case apart can hold the two names; a Mac's and a Windows host's cannot.
-#[cfg(target_os = "linux")]
+/// Every macOS volume takes `café` composed and decomposed for one name, whether or not it ignores case.
+#[skuld::test(requires = [scripted_server])]
+fn copy_from_guest_refuses_two_names_differing_only_by_normalization_where_the_host_directory_ignores_it(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let env = Env::new(home);
+    std::fs::create_dir(env.root().join("t")).unwrap();
+    env.guest_named_file("/t/caf\u{e9}", 3);
+    env.guest_named_file("/t/cafe\u{301}", 3);
+    let out = env.local.join("out");
+    env.host.tell_name_folding(&out, NORMALIZATION);
+
+    let error = env.copy_out("/t", &out).unwrap_err();
+
+    assert!(
+        error.message().ends_with(&format!(
+            "{} takes their names for one, as it ignores Unicode normalization",
+            out.display()
+        )),
+        "{error}"
+    );
+    assert!(!out.exists(), "refused before anything was created");
+}
+
+/// What the file system of the guest directory `dir` finds by a file's other case and by its decomposed name.
+fn measured_folding(env: &Env, dir: &str) -> NameFolding {
+    let finds = |made: &str, asked: &str| {
+        let made = env.at(&format!("{dir}/{made}"));
+        std::fs::write(&made, b"").unwrap();
+        let found = env.at(&format!("{dir}/{asked}")).exists();
+        std::fs::remove_file(made).unwrap();
+        found
+    };
+    NameFolding {
+        case: finds("x", "X"),
+        normalization: finds("caf\u{e9}", "cafe\u{301}"),
+    }
+}
+
+fn guest_side(env: &Env) -> GuestSide<'_> {
+    GuestSide {
+        sftp: &env.sftp,
+        guest: &*env.guest,
+        link_kinds: false,
+    }
+}
+
+/// The probe answers what the server's directory does, for that directory and for one not made yet below it, and
+/// leaves nothing behind.
 #[skuld::test]
-fn copy_into_a_windows_guest_refuses_two_host_names_differing_only_by_case(#[fixture(unicode_home)] home: &Path) {
+fn a_guest_directory_answers_which_names_it_takes_for_one_as_its_server_finds_them(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let env = Env::new(home);
+    std::fs::create_dir(env.root().join("d")).unwrap();
+    let measured = measured_folding(&env, "/d");
+
+    let side = guest_side(&env);
+    assert_eq!(side.name_folding(&env.g("/d")).unwrap(), measured);
+    assert_eq!(side.name_folding(&env.g("/d/not/made")).unwrap(), measured);
+    assert_eq!(tree(env.root()), ["d/"], "the probes are gone");
+}
+
+/// Each way a guest directory can compare names (a Windows directory set up for WSL tells case apart, a vfat or
+/// case-folded ext4 one ignores it) is what the probe finds.
+#[skuld::test(requires = [scripted_server])]
+fn a_guest_directory_that_compares_names_in_any_way_is_found_out_by_the_probe(#[fixture(unicode_home)] home: &Path) {
+    let env = Env::new(home);
+    let side = guest_side(&env);
+    for (dir, folding) in [
+        ("/none", NameFolding::NONE),
+        ("/case", CASE),
+        ("/normalization", NORMALIZATION),
+        ("/all", NameFolding::ALL),
+    ] {
+        std::fs::create_dir(env.at(dir)).unwrap();
+        env.rig.sshd.fold_names_in(dir, folding);
+        assert_eq!(side.name_folding(&dir.to_owned()).unwrap(), folding, "{dir}");
+        assert!(tree(&env.at(dir)).is_empty(), "{dir}: the probe is gone");
+    }
+}
+
+/// A guest directory that ignores case (a Windows guest's, as NTFS comes) cannot hold `README` and `Readme`. Only a
+/// host that tells case apart can hold the two names to copy.
+#[cfg(target_os = "linux")]
+#[skuld::test(requires = [scripted_server])]
+fn copy_into_a_guest_directory_that_ignores_case_refuses_two_names_differing_only_by_case(
+    #[fixture(unicode_home)] home: &Path,
+) {
     let mut env = Env::new(home);
     env.guest = env.os(GuestKind::Windows);
+    env.rig.sshd.fold_names_in("/", CASE);
     env.host_file("t/sub/README", b"a");
     env.host_file("t/sub/Readme", b"b");
 
@@ -2809,27 +2912,40 @@ fn copy_into_a_windows_guest_refuses_two_host_names_differing_only_by_case(#[fix
 
     assert_eq!(error.kind(), ErrorKind::Io, "{error}");
     let (upper, mixed) = (env.local.join("t/sub/README"), env.local.join("t/sub/Readme"));
-    for named in [
-        upper.display().to_string(),
-        mixed.display().to_string(),
-        env.g("/d/sub"),
-    ] {
-        assert!(error.message().contains(&named), "{named}: {error}");
-    }
-    assert!(tree(env.root()).is_empty(), "nothing was created");
+    assert_eq!(
+        error.message(),
+        format!(
+            "cannot copy the host paths {} and {} to the guest: /d/sub takes their names for one, as it ignores case",
+            upper.display(),
+            mixed.display()
+        )
+    );
+    assert!(
+        tree(env.root()).is_empty(),
+        "nothing was created, and the probe is gone"
+    );
 }
 
-/// A Linux guest tells `README` and `Readme` apart, so both go in.
+/// A guest directory that tells case apart (a Windows one set up for WSL; a Linux one) takes both names.
 #[cfg(target_os = "linux")]
-#[skuld::test]
-fn copy_into_a_linux_guest_carries_two_host_names_differing_only_by_case(#[fixture(unicode_home)] home: &Path) {
-    let env = Env::new(home);
-    env.host_file("t/README", b"a");
-    env.host_file("t/Readme", b"b");
+#[skuld::test(requires = [scripted_server])]
+fn copy_into_a_guest_directory_that_tells_case_apart_carries_two_names_differing_only_by_case(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    for kind in [GuestKind::Windows, GuestKind::Linux] {
+        let home = home.join(format!("{kind:?}"));
+        std::fs::create_dir(&home).unwrap();
+        let mut env = Env::new(&home);
+        env.guest = env.os(kind);
+        std::fs::create_dir(env.at("/d")).unwrap();
+        env.rig.sshd.fold_names_in("/d", NameFolding::NONE);
+        env.host_file("t/README", b"a");
+        env.host_file("t/Readme", b"b");
 
-    env.copy_in(&env.local.join("t"), "/d").unwrap();
+        env.copy_in(&env.local.join("t"), "/d/t").unwrap();
 
-    assert_eq!(tree(&env.root().join("d")), ["README", "Readme"]);
+        assert_eq!(tree(&env.at("/d/t")), ["README", "Readme"], "{kind:?}");
+    }
 }
 
 #[skuld::test]

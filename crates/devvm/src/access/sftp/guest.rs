@@ -9,6 +9,7 @@ use super::local::HostSide;
 use super::plan::{self, Item, Kind, Mode, ModeChange, Present};
 use super::remote::Reading;
 use crate::guest::GuestOs;
+use crate::host::names::NameFolding;
 use crate::{Error, ErrorKind, Result};
 
 /// The guest end of a copy.
@@ -83,9 +84,17 @@ impl CopySide for GuestSide<'_> {
         self.guest.file_name_problem(name)
     }
 
-    /// What the guest's OS uses, whatever the directory.
-    fn ignores_case(&self, _dir: &String) -> Result<bool> {
-        Ok(self.guest.ignores_case())
+    fn name_folding(&self, dir: &String) -> Result<NameFolding> {
+        self.sftp.call(
+            &format!(
+                "testing which names the guest directory {} takes for one",
+                self.show(dir)
+            ),
+            {
+                let dir = dir.clone();
+                move |remote| remote.name_folding(dir)
+            },
+        )
     }
 
     fn inspect(&self, path: &String, follow: bool) -> Result<Kind> {

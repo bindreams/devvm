@@ -1,7 +1,8 @@
 use std::path::Path;
 
-use super::{clone_error, hvf, major_minor};
+use super::{clone_error, hvf, ignores_case, major_minor};
 use crate::Arch;
+use crate::host::names::NameFolding;
 use crate::host::{Accel, current};
 use crate::test_groups::Group;
 use crate::test_support::fixtures::unicode_home;
@@ -30,12 +31,13 @@ fn hvf_needs_the_macs_hypervisor_support() {
     assert!(unread.starts_with("cannot read kern.hv_support: "), "{unread}");
 }
 
+/// The detached child leads a session of its own, and cosca contains it as the detach says it must: by the fd marker.
 #[skuld::test]
-fn a_detached_command_leads_a_session_of_its_own() {
+fn a_detached_command_leads_a_session_of_its_own_contained_by_the_fd_marker() {
     let mut cmd = helper::cosca_command("sleeper", &[]);
     cmd.contain();
     cmd.stdin(cosca::Stdio::pipe_in()).unwrap();
-    current().detach(&mut cmd).unwrap();
+    let required = current().detach(&mut cmd).unwrap();
     let mut child = cmd.spawn().unwrap();
     let pid = libc::pid_t::try_from(child.pid()).unwrap();
 
@@ -43,16 +45,47 @@ fn a_detached_command_leads_a_session_of_its_own() {
     let (theirs, ours) = unsafe { (libc::getsid(pid), libc::getsid(0)) };
     assert_eq!(theirs, pid, "the detached child leads its own session");
     assert_ne!(theirs, ours);
+    assert_eq!(required, Some(cosca::Containment::FdMarker));
+    assert_eq!(child.containment(), cosca::Containment::FdMarker);
 
     drop(child.stdin());
     child.wait().unwrap();
 }
 
+/// Whether the directory `dir` finds the file it was given as `made` by the name `asked`.
+fn finds(dir: &Path, made: &str, asked: &str) -> bool {
+    std::fs::write(dir.join(made), b"").unwrap();
+    let found = dir.join(asked).exists();
+    std::fs::remove_file(dir.join(made)).unwrap();
+    found
+}
+
+/// What the home volume does with a file's other case and its decomposed name, measured, is what the host says,
+/// for the home directory and for a directory not made yet below it.
 #[skuld::test]
-fn the_home_volume_of_a_mac_ignores_case(#[fixture(unicode_home)] home: &Path) {
-    // APFS as macOS formats it.
-    assert!(current().dir_ignores_case(home).unwrap());
-    assert!(current().dir_ignores_case(&home.join("not").join("made")).unwrap());
+fn the_name_folding_of_a_macs_home_volume_is_what_the_volume_does(#[fixture(unicode_home)] home: &Path) {
+    let measured = NameFolding {
+        case: finds(home, "x", "X"),
+        normalization: finds(home, "caf\u{e9}", "cafe\u{301}"),
+    };
+    assert_eq!(current().name_folding(home).unwrap(), measured);
+    assert_eq!(
+        current().name_folding(&home.join("not").join("made")).unwrap(),
+        measured
+    );
+}
+
+/// `pathconf(_PC_CASE_SENSITIVE)` is 1 where case is told apart and 0 where it is not; a volume that does not say
+/// (-1, `errno` unset or `EINVAL`) is taken to ignore case, and any other failure is the error.
+#[skuld::test]
+fn a_volume_ignores_case_unless_it_says_it_tells_case_apart() {
+    let errno = std::io::Error::from_raw_os_error;
+    assert!(!ignores_case(1, errno(0)).unwrap());
+    assert!(ignores_case(0, errno(0)).unwrap());
+    assert!(ignores_case(-1, errno(0)).unwrap());
+    assert!(ignores_case(-1, errno(libc::EINVAL)).unwrap());
+    let error = ignores_case(-1, errno(libc::EACCES)).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EACCES));
 }
 
 #[skuld::test]
@@ -65,6 +98,19 @@ fn a_clone_has_its_sources_bytes_and_a_write_to_it_leaves_the_source(#[fixture(u
 
     std::fs::write(&to, b"instance").unwrap();
     assert_eq!(std::fs::read(&from).unwrap(), b"layer");
+}
+
+/// A link is cloned as a link holding the same target; its target is not copied.
+#[skuld::test]
+fn a_clone_of_a_symlink_is_a_symlink_to_the_same_target(#[fixture(unicode_home)] home: &Path) {
+    let (target, from, to) = (home.join("target.img"), home.join("link"), home.join("clone"));
+    std::fs::write(&target, b"layer").unwrap();
+    std::os::unix::fs::symlink("target.img", &from).unwrap();
+
+    current().clone_file(&from, &to).unwrap();
+
+    assert!(std::fs::symlink_metadata(&to).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_link(&to).unwrap(), Path::new("target.img"));
 }
 
 #[skuld::test]

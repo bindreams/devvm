@@ -272,13 +272,6 @@ impl GuestOs for FakeGuestOs {
         }
     }
 
-    fn ignores_case(&self) -> bool {
-        match self.kind {
-            GuestKind::Windows => WindowsGuest.ignores_case(),
-            GuestKind::Linux | GuestKind::Macos => LinuxGuest.ignores_case(),
-        }
-    }
-
     fn file_name_problem(&self, name: &str) -> Option<String> {
         match self.kind {
             GuestKind::Windows => names::windows_problem(name),

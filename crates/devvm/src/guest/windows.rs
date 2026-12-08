@@ -164,11 +164,6 @@ impl GuestOs for WindowsGuest {
         false
     }
 
-    /// A directory set up for WSL tells case apart; a copy does not look for one.
-    fn ignores_case(&self) -> bool {
-        true
-    }
-
     fn copy_scratch_dir(&self) -> &'static str {
         extract::SCRATCH_DIR
     }

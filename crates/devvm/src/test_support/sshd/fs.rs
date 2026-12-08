@@ -12,6 +12,7 @@ use russh_sftp::protocol::{
 use russh_sftp::server::{Handler, StatusReply};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
+use unicode_normalization::UnicodeNormalization;
 
 use super::State;
 
@@ -163,6 +164,34 @@ impl SftpFs {
             .fold(self.state.root.clone(), |dir, part| dir.join(part))
     }
 
+    /// The real file `path` names: in a directory declared with [`super::TestSshd::fold_names_in`], the entry whose
+    /// name the declared folding takes for `path`'s, and "no such file" where none does.
+    fn real_folded(&self, path: &str) -> Result<PathBuf, StatusReply> {
+        let dir = parent(path);
+        let folding = self.state.foldings.lock().unwrap().get(&dir).copied();
+        let Some(folding) = folding.filter(|_| path != "/") else {
+            return Ok(self.real(path));
+        };
+        let fold = |name: &str| -> String {
+            let name: String = match folding.normalization {
+                true => name.nfd().collect(),
+                false => name.to_owned(),
+            };
+            match folding.case {
+                true => name.to_lowercase(),
+                false => name,
+            }
+        };
+        let wanted = fold(&path[path.rfind('/').expect("a normalized path starts with /") + 1..]);
+        for entry in std::fs::read_dir(self.real(&dir)).map_err(from_io)? {
+            let entry = entry.map_err(from_io)?;
+            if fold(&entry.file_name().to_string_lossy()) == wanted {
+                return Ok(entry.path());
+            }
+        }
+        Err(StatusCode::NoSuchFile.into())
+    }
+
     /// Follows virtual symlinks: the last component if `follow`, and every directory component always. A loop is
     /// "no such file".
     fn resolve(&self, path: &str, follow: bool) -> Result<String, StatusReply> {
@@ -231,7 +260,7 @@ impl SftpFs {
             attrs.size = Some(*len);
             attrs.permissions = Some(0o100000 | mode.unwrap_or(0o644));
         } else {
-            let metadata = std::fs::metadata(self.real(&path)).map_err(from_io)?;
+            let metadata = std::fs::metadata(self.real_folded(&path)?).map_err(from_io)?;
             attrs.size = Some(metadata.len());
             // SFTP v3 carries 32-bit seconds, and OpenSSH sends the low 32 bits: a time before 1970 is its two's
             // complement, a time after 2106 wraps around.

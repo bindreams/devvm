@@ -52,6 +52,7 @@ use crate::Error;
 use crate::access::keys::InstanceKeys;
 use crate::access::runtime;
 use crate::access::{BootBound, Keepalive, SshSession, SshTarget, VmExit};
+use crate::host::names::NameFolding;
 use crate::progress::NullProgress;
 use crate::test_groups::openssh_sftp;
 
@@ -172,6 +173,8 @@ pub(crate) struct State {
     pub(crate) links: Mutex<HashMap<String, String>>,
     pub(crate) modes: Mutex<HashMap<String, u32>>,
     pub(crate) read_only_dirs: Mutex<HashSet<String>>,
+    /// The directories whose entries are looked up by name as declared, whatever the host's file system does.
+    pub(crate) foldings: Mutex<HashMap<String, NameFolding>>,
     pub(crate) failing_data: Mutex<HashSet<String>>,
     /// How many handles are open on each file path, while [`SshdOptions::windows_open_files`] is set.
     pub(crate) open_files: Mutex<HashMap<String, usize>>,
@@ -254,6 +257,7 @@ impl TestSshd {
             links: Mutex::default(),
             modes: Mutex::default(),
             read_only_dirs: Mutex::default(),
+            foldings: Mutex::default(),
             failing_data: Mutex::default(),
             open_files: Mutex::default(),
             phantoms: Mutex::default(),
@@ -452,6 +456,13 @@ impl TestSshd {
     /// writable, as in a directory the user cannot write to.
     pub fn make_dir_read_only(&self, dir: &str) {
         self.state.read_only_dirs.lock().unwrap().insert(dir.to_owned());
+    }
+
+    /// Looking up an entry of the directory `dir` finds the entry whose name `folding` takes for the one asked, and
+    /// only that, whatever the host's file system does: a lookup by another case or another normalization finds it
+    /// where `folding` ignores that.
+    pub fn fold_names_in(&self, dir: &str, folding: NameFolding) {
+        self.state.foldings.lock().unwrap().insert(dir.to_owned(), folding);
     }
 
     /// A directory listing names `path`, which cannot be inspected: how a file whose name is not valid UTF-8 looks to

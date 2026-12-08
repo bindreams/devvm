@@ -6,7 +6,10 @@
 //! the source or the destination meanwhile. Such an account can have the copy read, replace or change the mode and time
 //! of anything the user could.
 
+use std::collections::HashMap;
+
 use super::plan::{self, Beyond, Conflict, Item, Kind, Mode, ModeChange, Place, Present, Rules, Source};
+use crate::host::names::NameFolding;
 use crate::progress::{Progress, Total, human_bytes};
 use crate::{Error, ErrorKind, Result};
 
@@ -71,9 +74,8 @@ pub(super) trait CopySide {
     /// Whether symlinks can be made where a copy to `dest` would: `None` when they can, else what was said. The probe
     /// is a link made and removed in the nearest directory that exists.
     fn probe_links(&self, dest: &Self::Path) -> Result<Option<String>>;
-    /// Whether the directory `dir`, or the nearest one above it that exists, takes two names that differ only in case
-    /// for one name.
-    fn ignores_case(&self, dir: &Self::Path) -> Result<bool>;
+    /// Which names the directory `dir`, or the nearest one above it that exists, takes for one.
+    fn name_folding(&self, dir: &Self::Path) -> Result<NameFolding>;
 
     /// `rel` below `base`.
     fn join_all(&self, base: &Self::Path, rel: &[String]) -> Self::Path {
@@ -393,8 +395,8 @@ where
 /// Copies the file, symlink or directory `from` of `src` (a symlink is followed when `follow`) to the destination
 /// `dest` of `dst`, written with a trailing `/` when `slash`. `dest` has no trailing `/` and no `.` or `..` segment.
 ///
-/// Two names of one source directory that differ only in case are refused where the destination directory takes them
-/// for one name.
+/// Names of one source directory that the destination directory takes for one (they differ only in case, or in Unicode
+/// normalization) are refused.
 ///
 /// Contract: a copied tree has no name ending in a dot or a space and no Windows device name. Nothing checks this, and
 /// a tree that breaks it may be copied wrongly.
@@ -466,11 +468,21 @@ where
         &|rel| (source_path(rel), dst.show(&dest_path(rel))),
     )?;
     if single.is_none() {
-        for twins in plan::case_twins(&items) {
+        // A guest answers by a probe, so each directory is asked once.
+        let mut foldings: HashMap<&[String], NameFolding> = HashMap::new();
+        for twins in plan::twins(&items) {
             let dir = dest_path(twins.dir);
-            if dst.ignores_case(&dir)? {
-                let sources: Vec<String> = twins.entries.iter().map(|rel| source_path(rel)).collect();
-                return Err(plan::case_refusal(&rules, &sources, &dst.show(&dir)));
+            let folding = match foldings.get(twins.dir) {
+                Some(folding) => *folding,
+                None => {
+                    let folding = dst.name_folding(&dir)?;
+                    foldings.insert(twins.dir, folding);
+                    folding
+                }
+            };
+            if let Some(entries) = twins.one_name_in(folding) {
+                let sources: Vec<String> = entries.iter().map(|rel| source_path(rel)).collect();
+                return Err(plan::twins_refusal(&rules, &sources, &dst.show(&dir), folding));
             }
         }
     }

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use cosca::identity::ProcessId;
 
 use crate::exit::ExitWidth;
+use crate::host::names::NameFolding;
 use crate::{Arch, Result};
 
 #[cfg(test)]
@@ -196,9 +197,13 @@ pub(crate) trait Host: Send + Sync {
 
     /// Starts the contained `cmd` apart from devvm's terminal, so no console control event or terminal signal reaches
     /// the VM: Windows gives it no console, macOS a session of its own (`setsid`, through cosca's `Session`
-    /// containment, which keeps it contained). It never breaks the process away from an enclosing job: whatever the
-    /// outer process installed is not devvm's business.
-    fn detach(&self, cmd: &mut cosca::Command) -> Result<()>;
+    /// containment). It never breaks the process away from an enclosing job: whatever the outer process installed is
+    /// not devvm's business.
+    ///
+    /// Returns the containment the spawned process must report, where detaching can leave it weaker than `cmd` asked:
+    /// cosca contains a macOS session leader by its inherited-fd marker, and one whose marker it could not install by
+    /// the session alone, which the process can leave.
+    fn detach(&self, cmd: &mut cosca::Command) -> Result<Option<cosca::Containment>>;
 
     /// How many bits of a guest exit code this host's processes can pass on.
     fn exit_width(&self) -> ExitWidth;
@@ -373,11 +378,13 @@ pub(crate) trait Host: Send + Sync {
     /// below (`NotADirectory`). A host that cannot tell fails `Unsupported`.
     fn free_space(&self, dir: &Path) -> std::io::Result<u64>;
 
-    /// Whether the directory `dir`, or its nearest ancestor that exists when `dir` is not made yet (a new directory
-    /// takes after it), takes two names that differ only in case for one name. macOS asks the volume
-    /// (`_PC_CASE_SENSITIVE`); Windows the directory's case-sensitivity flag, which only a directory set up for WSL has.
-    /// A host that cannot tell fails with what the OS said.
-    fn dir_ignores_case(&self, dir: &Path) -> std::io::Result<bool>;
+    /// Which names the directory `dir`, or its nearest ancestor that exists when `dir` is not made yet (a new directory
+    /// takes after it), takes for one. macOS asks the volume about case (`_PC_CASE_SENSITIVE`), and a volume that does
+    /// not say ignores it; every macOS volume ignores Unicode normalization (APFS compares names normalized, HFS+
+    /// stores them decomposed). Windows reads the directory's case-sensitivity flag, which only a directory set up for
+    /// WSL has, and a volume with no such flag ignores case; NTFS keeps names as they are spelled. A failure is what
+    /// the OS said.
+    fn name_folding(&self, dir: &Path) -> std::io::Result<NameFolding>;
 
     /// Makes `to`, which must not exist (`AlreadyExists`), a copy of the file `from` that shares its blocks until
     /// either is written: APFS `clonefile`. A link at `from` is cloned as a link. A failure names both paths, and says

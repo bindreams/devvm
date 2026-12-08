@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::host::names::{
-    is_device_name, posix_problem, unix_run_dir, windows_colon_path, windows_problem, windows_run_dir,
+    NameFolding, is_device_name, posix_problem, unix_run_dir, windows_colon_path, windows_problem, windows_run_dir,
 };
 use crate::random;
 use crate::test_groups::{Group, ntfs_names};
@@ -322,4 +322,81 @@ fn two_sids_give_two_names_and_one_sid_gives_one() {
 fn the_run_dir_name_of_a_sid_does_not_change() {
     let dir = windows_run_dir(Path::new(r"C:\ProgramData"), "S-1-5-18");
     assert_eq!(dir.file_name().unwrap(), "devvm-run-593347bdfcc9bfa7");
+}
+
+// Names a directory takes for one =====================================================================================
+
+/// `café` composed (NFC) and decomposed (NFD), and `CAFÉ` likewise.
+const NFC: &str = "caf\u{e9}";
+const NFD: &str = "cafe\u{301}";
+const UPPER_NFC: &str = "CAF\u{c9}";
+const UPPER_NFD: &str = "CAFE\u{301}";
+
+const CASE: NameFolding = NameFolding {
+    case: true,
+    normalization: false,
+};
+const NORMALIZATION: NameFolding = NameFolding {
+    case: false,
+    normalization: true,
+};
+
+fn one_name(folding: NameFolding, a: &str, b: &str) -> bool {
+    folding.key(a) == folding.key(b)
+}
+
+/// Windows (the uppercase of each UTF-16 unit) and APFS (Unicode case folding) take these for one name.
+#[skuld::test]
+fn a_directory_that_ignores_case_takes_names_differing_in_case_for_one() {
+    for (a, b) in [
+        ("readme", "README"),
+        // Final and medial sigma share an uppercase.
+        ("σας", "σασ"),
+        // The sharp s and its capital fold to `ss` on APFS.
+        ("ß", "ẞ"),
+        ("ǅ", "ǆ"),
+        ("ǅ", "Ǆ"),
+        (NFC, UPPER_NFC),
+    ] {
+        for folding in [CASE, NameFolding::ALL] {
+            assert!(one_name(folding, a, b), "{folding:?}: {a} and {b}");
+        }
+        for folding in [NORMALIZATION, NameFolding::NONE] {
+            assert!(!one_name(folding, a, b), "{folding:?}: {a} and {b}");
+        }
+    }
+}
+
+#[skuld::test]
+fn a_directory_that_ignores_normalization_takes_composed_and_decomposed_names_for_one() {
+    for folding in [NORMALIZATION, NameFolding::ALL] {
+        assert!(one_name(folding, NFC, NFD), "{folding:?}");
+    }
+    for folding in [CASE, NameFolding::NONE] {
+        assert!(!one_name(folding, NFC, NFD), "{folding:?}");
+    }
+}
+
+/// A name and its other case in the other form are one name only where both are ignored.
+#[skuld::test]
+fn a_directory_that_ignores_both_takes_another_case_in_another_form_for_one_name() {
+    assert!(one_name(NameFolding::ALL, NFC, UPPER_NFD));
+    assert!(one_name(NameFolding::ALL, NFD, UPPER_NFC));
+    for folding in [CASE, NORMALIZATION, NameFolding::NONE] {
+        assert!(!one_name(folding, NFC, UPPER_NFD), "{folding:?}");
+    }
+}
+
+#[skuld::test]
+fn names_no_directory_takes_for_one_stay_apart() {
+    for (a, b) in [("a", "b"), ("i", "İ"), ("e", "é"), (NFC, "cafe")] {
+        assert!(!one_name(NameFolding::ALL, a, b), "{a} and {b}");
+    }
+}
+
+#[skuld::test]
+fn a_folding_names_what_it_ignores() {
+    assert_eq!(CASE.ignored(), "case");
+    assert_eq!(NORMALIZATION.ignored(), "Unicode normalization");
+    assert_eq!(NameFolding::ALL.ignored(), "case and Unicode normalization");
 }

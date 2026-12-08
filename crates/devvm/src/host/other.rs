@@ -5,6 +5,7 @@ use std::fs::{DirBuilder, File, Metadata, OpenOptions};
 use std::path::Path;
 use std::time::SystemTime;
 
+use super::names::NameFolding;
 use super::posix::{UnixOs, cannot_clone, claim_then_rename, not_supported};
 use super::{Accel, ChangeDirModeError, Entry, FileId, MakePrivateError, MakePrivateOutcome, Unavailable, is_a_link};
 use crate::Arch;
@@ -23,11 +24,13 @@ impl UnixOs for OtherHost {
     }
 
     /// Nothing to detach from: the host is refused earlier by `accelerator`.
-    fn detach(&self, _cmd: &mut cosca::Command) {}
+    fn detach(&self, _cmd: &mut cosca::Command) -> Option<cosca::Containment> {
+        None
+    }
 
     /// Names are told apart as they are spelled.
-    fn existing_dir_ignores_case(&self, _existing: &Path) -> std::io::Result<bool> {
-        Ok(false)
+    fn existing_name_folding(&self, _existing: &Path) -> std::io::Result<NameFolding> {
+        Ok(NameFolding::NONE)
     }
 
     fn clone_file(&self, _from: &Path, _to: &Path) -> std::io::Result<()> {
