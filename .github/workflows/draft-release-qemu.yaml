@@ -47,7 +47,7 @@ jobs:
       title: ${{ needs.qemu.outputs.title }}
       latest: false
       notes-file: notes.md
-      sha256sums: ${{ needs.qemu.outputs.zip_sha256 }}  ${{ needs.qemu.outputs.zip }}
+      sha256sums: ${{ needs.qemu.outputs.sha256sums }}
       attest: |
         ${{ needs.qemu.outputs.tag }}-*.zip
         ${{ needs.qemu.outputs.tag }}-build-scripts.tar.gz
@@ -67,5 +67,5 @@ jobs:
       attested: |
         ${{ needs.qemu.outputs.tag }}-*.zip
         ${{ needs.qemu.outputs.tag }}-build-scripts.tar.gz
-      sha256sums: ${{ needs.qemu.outputs.zip_sha256 }}  ${{ needs.qemu.outputs.zip }}
+      sha256sums: ${{ needs.qemu.outputs.sha256sums }}
       check-script: qemu/verify-release.sh
