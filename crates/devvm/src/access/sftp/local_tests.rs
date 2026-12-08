@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use super::super::typed::Typed;
 use super::{HostSide, finish_file, joined, lexically_normal, replace, without_trailing_separator};
 use crate::access::sftp::copy::{CopySide, create_dir};
-use crate::access::sftp::plan::ModeChange;
+use crate::access::sftp::plan::{Beyond, ModeChange, Present};
 use crate::host::ChangeDirModeError;
 use crate::test_groups::{Group, symlinks};
 use crate::test_support::fixtures::{non_unicode_name, unicode_home};
@@ -267,6 +267,43 @@ fn create_dir_refuses_a_file_in_the_way(#[fixture(unicode_home)] home: &Path) {
     assert!(create_dir(&side, &file.join("below"), None).is_err());
 }
 
+/// A path below a file is not there, as it is to the rest of devvm ([`crate::host::is_absent`]), and a link to one
+/// leads to no directory.
+#[skuld::test]
+fn a_path_below_a_file_is_not_there_and_a_link_to_one_leads_to_no_directory(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let side = HostSide::new(&TestHost, Typed::none());
+    let below = home.join("file").join("below");
+    std::fs::write(home.join("file"), "x").unwrap();
+    let link = home.join("link");
+    symlink(&below, &link);
+
+    assert_eq!(side.present(&below, false).unwrap(), Present::Nothing);
+    assert_eq!(side.present(&link, true).unwrap(), Present::Link(Beyond::NotDir));
+}
+
+/// A directory to be made where a link loop is fails for the loop, not as a file in the way.
+#[skuld::test]
+fn a_directory_to_be_made_at_a_link_loop_fails_for_the_loop(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let side = HostSide::new(&TestHost, Typed::none());
+    let looped = home.join("loop");
+    symlink(&looped, &looped);
+
+    let error = side.make_dir(&looped, None).unwrap_err();
+    assert!(
+        error.message().starts_with(&format!(
+            "cannot inspect where the symlink leads at {}: ",
+            looped.display()
+        )),
+        "{error}"
+    );
+}
+
 /// A umask without the owner write bit, or an ACL that lets the user create but not write, leaves the downloaded file
 /// unopenable for write.
 #[skuld::test]
@@ -409,75 +446,4 @@ fn a_directory_mode_the_host_cannot_set_is_said_with_its_error(#[fixture(unicode
         let error = side.change_dir_mode(&dir, ModeChange::To(0o500)).unwrap_err();
         assert_eq!(error.message(), said);
     }
-}
-
-/// The nearest directory of a path is the path, or the directory holding the nearest part of it that is there: a file
-/// or a link leading nowhere is not a directory, and a relative path with nothing of it there is in the working
-/// directory.
-#[skuld::test]
-fn the_nearest_directory_holds_whatever_is_in_the_way(
-    #[fixture(unicode_home)] home: &Path,
-    #[fixture(symlinks)] _group: &Group,
-) {
-    let side = HostSide::new(&TestHost, Typed::none());
-    let file = home.join("file");
-    std::fs::write(&file, "x").unwrap();
-    let dangling = home.join("dangling");
-    symlink(&home.join("nowhere"), &dangling);
-    let linked = home.join("linked");
-    symlink(home, &linked);
-
-    assert_eq!(side.nearest_dir(&home.to_owned()).unwrap(), home);
-    assert_eq!(side.nearest_dir(&home.join("not").join("made")).unwrap(), home);
-    assert_eq!(side.nearest_dir(&file).unwrap(), home);
-    assert_eq!(side.nearest_dir(&file.join("below")).unwrap(), home);
-    assert_eq!(side.nearest_dir(&dangling).unwrap(), home);
-    assert_eq!(side.nearest_dir(&linked.join("new")).unwrap(), linked);
-    let relative = PathBuf::from(format!("devvm-not-there-{}", std::process::id())).join("x");
-    assert_eq!(side.nearest_dir(&relative).unwrap(), Path::new("."));
-}
-
-/// A look that fails on the way up is an error, never a part found absent: a path through a symlink loop has no nearest
-/// directory.
-#[skuld::test]
-fn a_look_that_fails_finds_no_nearest_directory(
-    #[fixture(unicode_home)] home: &Path,
-    #[fixture(symlinks)] _group: &Group,
-) {
-    let side = HostSide::new(&TestHost, Typed::none());
-    let looped = home.join("loop");
-    symlink(&looped, &looped);
-    let path = looped.join("x");
-
-    let error = side.nearest_dir(&path).unwrap_err();
-    assert!(
-        error.message().starts_with(&format!(
-            "cannot look up {}: cannot look at {}: ",
-            path.display(),
-            path.display()
-        )),
-        "{error}"
-    );
-}
-
-/// A link whose target cannot be looked at is an error, never a link leading to no directory: only an absent target
-/// sends the copy to the link's directory.
-#[skuld::test]
-fn a_link_whose_target_cannot_be_looked_at_has_no_nearest_directory(
-    #[fixture(unicode_home)] home: &Path,
-    #[fixture(symlinks)] _group: &Group,
-) {
-    let side = HostSide::new(&TestHost, Typed::none());
-    let looped = home.join("loop");
-    symlink(&looped, &looped);
-
-    let error = side.nearest_dir(&looped).unwrap_err();
-    assert!(
-        error.message().starts_with(&format!(
-            "cannot look up {}: cannot look at {}: ",
-            looped.display(),
-            looped.display()
-        )),
-        "{error}"
-    );
 }

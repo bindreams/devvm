@@ -1,6 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::{Filled, byte_total, finish, name_folding, total, with_removal};
+use super::{Filled, byte_total, finish, name_folding, nearest_dir, total, with_removal};
 use crate::access::sftp::local::HostSide;
 use crate::access::sftp::plan::{Item, Kind, Mode};
 use crate::access::sftp::sftp_tests::tree;
@@ -143,7 +143,7 @@ fn a_failed_probe_names_the_directory_it_was_for(
     let error = name_folding(&side, &dir).unwrap_err();
     assert!(
         error.message().starts_with(&format!(
-            "cannot test which names the host directory {} takes for one: cannot look up {}: ",
+            "cannot test which names the host directory {} takes for one: cannot inspect {}: ",
             dir.display(),
             dir.display()
         )),
@@ -172,5 +172,79 @@ fn a_failed_removal_of_a_test_directory_is_reported_with_any_failure_before_it()
             .unwrap_err()
             .message(),
         "cannot inspect x; removing the test directory failed as well (io: cannot remove y)"
+    );
+}
+
+/// The nearest directory of a path is the path, or the directory holding the nearest part of it that is there: a file
+/// or a link leading nowhere is not a directory, and a relative path with nothing of it there is in the working
+/// directory.
+#[skuld::test]
+fn the_nearest_directory_holds_whatever_is_in_the_way(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let side = HostSide::new(&TestHost, Typed::none());
+    let file = home.join("file");
+    std::fs::write(&file, "x").unwrap();
+    let dangling = home.join("dangling");
+    symlink(&home.join("nowhere"), &dangling);
+    let linked = home.join("linked");
+    symlink(home, &linked);
+
+    assert_eq!(nearest_dir(&side, &home.to_owned()).unwrap(), home);
+    assert_eq!(nearest_dir(&side, &home.join("not").join("made")).unwrap(), home);
+    assert_eq!(nearest_dir(&side, &file).unwrap(), home);
+    assert_eq!(nearest_dir(&side, &file.join("below")).unwrap(), home);
+    assert_eq!(nearest_dir(&side, &dangling).unwrap(), home);
+    assert_eq!(nearest_dir(&side, &linked.join("new")).unwrap(), linked);
+    let relative = PathBuf::from(format!("devvm-not-there-{}", std::process::id())).join("x");
+    assert_eq!(nearest_dir(&side, &relative).unwrap(), Path::new("."));
+}
+
+/// A look that fails on the way up is an error, never a part found absent: a path through a symlink loop, at the loop
+/// or below it, has no nearest directory.
+#[skuld::test]
+fn a_link_loop_at_or_above_a_path_leaves_it_no_nearest_directory(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let side = HostSide::new(&TestHost, Typed::none());
+    let looped = home.join("loop");
+    symlink(&looped, &looped);
+
+    let error = nearest_dir(&side, &looped).unwrap_err();
+    let said = format!("cannot inspect where the symlink leads at {}: ", looped.display());
+    assert!(error.message().starts_with(&said), "{error}");
+    for path in [looped.join("x"), looped.join("a").join("b")] {
+        let error = nearest_dir(&side, &path).unwrap_err();
+        assert!(
+            error
+                .message()
+                .starts_with(&format!("cannot inspect {}: ", path.display())),
+            "{error}"
+        );
+    }
+}
+
+/// A directory that cannot be searched hides what is below it: the look fails, and the path has no nearest directory.
+#[cfg(unix)]
+#[skuld::test]
+fn a_path_below_a_directory_that_cannot_be_searched_has_no_nearest_directory(#[fixture(unicode_home)] home: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let side = HostSide::new(&TestHost, Typed::none());
+    let locked = home.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let path = locked.join("x");
+
+    let found = nearest_dir(&side, &path);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let error = found.unwrap_err();
+    assert!(
+        error
+            .message()
+            .starts_with(&format!("cannot inspect {}: ", path.display())),
+        "{error}"
     );
 }

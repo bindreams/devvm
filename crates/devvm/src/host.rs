@@ -48,7 +48,7 @@ pub(crate) mod watch;
 pub(crate) mod windows;
 
 pub(crate) use entry::{
-    Entry, failed, is_a_link, is_absent, look_failed, nearest_existing, nearest_existing_dir, refused_as_link,
+    Entry, failed, is_a_link, is_absent, look_failed, nearest_existing_dir, refused_as_link,
     symlink_metadata_if_present,
 };
 pub(crate) use file_id::{Comparison, FileId};

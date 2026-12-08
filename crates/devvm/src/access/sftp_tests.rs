@@ -6,7 +6,7 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{Status, StatusCode};
 
 use crate::access::SshSession;
-use crate::access::sftp::copy::{self, ChangeDirModeOutcome};
+use crate::access::sftp::copy::{self, ChangeDirModeOutcome, CopySide};
 use crate::access::sftp::guest::GuestSide;
 use crate::access::sftp::plan::ModeChange;
 use crate::access::sftp::{CHUNK, Failed, Sftp, pump};
@@ -2843,6 +2843,46 @@ fn a_guest_directory_answers_which_names_it_takes_for_one_as_its_server_finds_th
     assert_eq!(copy::name_folding(&side, &env.g("/d")).unwrap(), measured);
     assert_eq!(copy::name_folding(&side, &env.g("/d/not/made")).unwrap(), measured);
     assert_eq!(tree(env.root()), ["d/"], "the probes are gone");
+}
+
+/// A guest path at or below a link loop has no nearest directory: the loop is the error, never a part found absent.
+#[skuld::test]
+fn a_guest_link_loop_at_or_above_a_path_leaves_it_no_nearest_directory(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let env = Env::new(home);
+    env.guest_link("/loop", "/loop");
+    let side = guest_side(&env);
+    for path in ["/loop", "/loop/new", "/loop/a/b"] {
+        let error = copy::nearest_dir(&side, &env.g(path)).unwrap_err();
+        assert!(error.message().contains(&env.g("/loop")), "{path}: {error}");
+        assert!(error.message().contains("symbolic links"), "{path}: {error}");
+    }
+}
+
+/// A directory to be made where a guest link leads nowhere, or loops, fails naming what is there; it is not a missing
+/// parent to make.
+#[skuld::test]
+fn a_guest_directory_to_be_made_at_a_link_that_leads_to_no_directory_fails_naming_it(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let env = Env::new(home);
+    env.guest_link("/dangling", "/nowhere");
+    env.guest_link("/loop", "/loop");
+    let side = guest_side(&env);
+
+    let error = side.make_dir(&env.g("/dangling"), None).unwrap_err();
+    assert!(
+        error.message().contains(&format!(
+            "the guest path {} exists and is not a directory",
+            env.g("/dangling")
+        )),
+        "{error}"
+    );
+    let error = side.make_dir(&env.g("/loop"), None).unwrap_err();
+    assert!(error.message().contains("symbolic links"), "{error}");
 }
 
 /// Each way a guest directory can compare names (a Windows directory set up for WSL tells case apart, a vfat or

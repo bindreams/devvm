@@ -180,20 +180,14 @@ impl CopySide for GuestSide<'_> {
             })
     }
 
-    fn nearest_dir(&self, path: &String) -> Result<String> {
-        self.sftp
-            .call(&format!("inspecting the guest path {}", self.show(path)), {
-                let path = path.clone();
-                move |remote| async move { remote.nearest_dir(path).await }
-            })
-    }
-
-    fn probe_links(&self, dest: &String) -> Result<Option<String>> {
-        self.sftp
-            .call(&format!("testing symlinks in the guest path {}", self.show(dest)), {
-                let dest = dest.clone();
-                move |remote| remote.probe_links(dest)
-            })
+    fn probe_links(&self, dir: &String) -> Result<Option<String>> {
+        self.sftp.call(
+            &format!("testing symlinks in the guest directory {}", self.show(dir)),
+            {
+                let dir = dir.clone();
+                move |remote| remote.probe_links(dir)
+            },
+        )
     }
 }
 

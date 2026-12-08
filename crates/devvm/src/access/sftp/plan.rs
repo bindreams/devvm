@@ -151,7 +151,8 @@ pub(super) enum Present {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Beyond {
     Dir,
-    /// A file, a dangling link, a loop: anything that is not a directory.
+    /// Looked at with `follow` ([`super::copy::CopySide::present`]), a link to a file or to nothing; a loop fails that
+    /// look instead. Without `follow`, every link.
     NotDir,
 }
 

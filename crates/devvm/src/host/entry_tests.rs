@@ -181,21 +181,21 @@ fn a_failed_open_that_says_the_name_is_absent_is_the_error_it_was(
 #[skuld::test]
 fn the_nearest_existing_path_is_the_path_itself_when_it_exists(#[fixture(unicode_home)] home: &Path) {
     std::fs::create_dir(home.join("dir")).unwrap();
-    assert_eq!(nearest_existing(&home.join("dir")).unwrap().0, home.join("dir"));
+    assert_eq!(nearest_existing(&home.join("dir")).unwrap(), home.join("dir"));
 }
 
 #[skuld::test]
 fn the_nearest_existing_path_skips_every_missing_component(#[fixture(unicode_home)] home: &Path) {
     std::fs::create_dir(home.join("dir")).unwrap();
     let missing = home.join("dir").join("a").join("b").join("c");
-    assert_eq!(nearest_existing(&missing).unwrap().0, home.join("dir"));
+    assert_eq!(nearest_existing(&missing).unwrap(), home.join("dir"));
 }
 
 #[skuld::test]
 fn below_a_file_the_nearest_existing_path_is_the_file(#[fixture(unicode_home)] home: &Path) {
     std::fs::write(home.join("file"), b"x").unwrap();
     assert_eq!(
-        nearest_existing(&home.join("file").join("x")).unwrap().0,
+        nearest_existing(&home.join("file").join("x")).unwrap(),
         home.join("file")
     );
 }

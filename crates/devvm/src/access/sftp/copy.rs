@@ -74,11 +74,9 @@ pub(super) trait CopySide {
     fn set_dir_time(&self, path: &Self::Path, seconds: u32) -> Result<()>;
     /// Removes the empty directory `path`.
     fn remove_dir(&self, path: &Self::Path) -> Result<()>;
-    /// `path`, or the nearest directory above it that exists (a link to one counts).
-    fn nearest_dir(&self, path: &Self::Path) -> Result<Self::Path>;
-    /// Whether symlinks can be made where a copy to `dest` would: `None` when they can, else what was said. The probe
-    /// is a link made and removed in the nearest directory that exists.
-    fn probe_links(&self, dest: &Self::Path) -> Result<Option<String>>;
+    /// Whether symlinks can be made in the directory `dir`: `None` when they can, else what was said. The probe is a
+    /// link made there and removed.
+    fn probe_links(&self, dir: &Self::Path) -> Result<Option<String>>;
 
     /// `rel` below `base`.
     fn join_all(&self, base: &Self::Path, rel: &[String]) -> Self::Path {
@@ -229,6 +227,30 @@ fn lend_parent<D: CopySide>(dst: &D, dir: &D::Path) -> Result<()> {
     }
 }
 
+/// `path`, or the nearest directory above it that is there (a link to one counts): where what is missing of `path` is
+/// made. A file, or a link that leads to no directory, is in a directory, which is the answer; the copy replaces or
+/// refuses what is in the way. A look that fails is the error, never a part found absent.
+pub(super) fn nearest_dir<D: CopySide>(dst: &D, path: &D::Path) -> Result<D::Path> {
+    let mut here = path.clone();
+    loop {
+        let in_the_way = match dst.present(&here, true)? {
+            Present::Dir | Present::Link(Beyond::Dir) => return Ok(here),
+            Present::File | Present::Link(Beyond::NotDir) => true,
+            Present::Nothing => false,
+        };
+        let Some(parent) = dst.parent(&here) else {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                format!("the {} has no directory at or above {}", D::NAME, dst.show(path)),
+            ));
+        };
+        if in_the_way {
+            return Ok(parent);
+        }
+        here = parent;
+    }
+}
+
 /// Which names the directory `dir` of `dst`, or the nearest one above it that exists, takes for one: a new directory
 /// takes after the one it is made in. The probe is a directory made there and removed, which needs no more right than
 /// the copy needs to write there. Its name has letters and a composed `é`: the directory ignores case where its name in
@@ -249,7 +271,7 @@ pub(super) fn name_folding<D: CopySide>(dst: &D, dir: &D::Path) -> Result<NameFo
 
 /// [`name_folding`], its failure as the step that failed said it.
 fn probe_folding<D: CopySide>(dst: &D, dir: &D::Path) -> Result<NameFolding> {
-    let dir = dst.nearest_dir(dir)?;
+    let dir = nearest_dir(dst, dir)?;
     let stem = partial_name();
     let probe = dst.join(&dir, &format!("{stem}-\u{e9}"));
     match dst.make_dir(&probe, None)? {
@@ -546,7 +568,7 @@ where
     }
     // Last: the probe makes a link, which no failing check may leave behind.
     if let Some(link) = plan::first_link(&top, &items, &source_path)
-        && let Some(cause) = dst.probe_links(dest)?
+        && let Some(cause) = dst.probe_links(&nearest_dir(dst, dest)?)?
     {
         return Err(plan::link_refusal(&rules, &link, &cause));
     }

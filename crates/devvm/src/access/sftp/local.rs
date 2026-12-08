@@ -7,13 +7,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use os_str_bytes::OsStrBytesExt;
 
-use super::copy::{ChangeDirModeOutcome, CopySide, MakeDirOutcome, Receives, not_writable};
+use super::copy::{ChangeDirModeOutcome, CopySide, MakeDirOutcome, Receives, nearest_dir, not_writable};
 use super::guest::GuestSide;
 use super::plan::{Beyond, Item, Kind, Mode, ModeChange, Present};
 use super::typed::Typed;
 use super::{local_error, partial_name};
 use crate::host::{
-    ChangeDirModeError, Host, is_absent, look_failed, nearest_existing, remove_if_present, remove_symlink,
+    ChangeDirModeError, Host, is_absent, remove_if_present, remove_symlink, symlink_metadata_if_present,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -143,12 +143,12 @@ fn kind_of(path: &Path, metadata: &std::fs::Metadata, side: &HostSide) -> Result
 
 // Writing =============================================================================================================
 
-/// Whether the symlink `path` leads to a directory. A dangling link leads to none; a target that cannot be looked at (a
-/// loop, no permission) is an error.
+/// Whether the symlink `path` leads to a directory. A dangling link leads to none ([`is_absent`]); a target that cannot
+/// be looked at (a loop, no permission) is an error.
 fn leads_to_dir(path: &Path, side: &HostSide) -> Result<bool> {
     match std::fs::metadata(path) {
         Ok(metadata) => Ok(metadata.is_dir()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) if is_absent(&e) => Ok(false),
         Err(e) => Err(local_error(
             "cannot inspect where the symlink leads at",
             side.name(path),
@@ -215,35 +215,16 @@ impl<'a> HostSide<'a> {
     }
 
     /// The failure `e` to make `path`, which `what` says: a refusal says that the nearest directory above `path` that
-    /// exists is not writable to the user. Where that directory cannot be looked up, `e` is said as it is.
+    /// exists ([`nearest_dir`]) is not writable to the user. Where that directory cannot be looked up, `e` is said as it
+    /// is.
     fn create_error(&self, what: &str, path: &Path, e: std::io::Error) -> Error {
         if e.kind() != std::io::ErrorKind::PermissionDenied {
             return local_error(what, self.name(path), e);
         }
-        let dir = match nearest_existing(path) {
-            Ok((dir, _)) => dir.to_owned(),
-            // A relative path with nothing of it there is in the working directory.
-            Err(look) if look.kind() == std::io::ErrorKind::NotFound => PathBuf::from("."),
-            Err(look) => {
-                return local_error(what, self.name(path), e)
-                    .with_step_naming(&local_error("cannot look up", self.name(path), look), |look| {
-                        look.to_owned()
-                    });
-            }
-        };
-        not_writable("host", &self.name(&dir), &e.to_string()).with_source(e)
-    }
-
-    /// The error for a directory `path` that cannot be made because the nearest part of it that exists is not a
-    /// directory; `None` when it is one, or nothing of `path` can be looked at.
-    fn file_in_the_way(&self, path: &Path) -> Option<Error> {
-        let existing = path.ancestors().find(|part| std::fs::symlink_metadata(part).is_ok())?;
-        (!existing.is_dir()).then(|| {
-            Error::new(
-                ErrorKind::Io,
-                format!("the host path {} exists and is not a directory", self.name(existing)),
-            )
-        })
+        match nearest_dir(self, &path.to_owned()) {
+            Ok(dir) => not_writable("host", &self.name(&dir), &e.to_string()).with_source(e),
+            Err(look) => local_error(what, self.name(path), e).with_step_naming(&look, |look| look.to_owned()),
+        }
     }
 }
 
@@ -262,10 +243,14 @@ impl CopySide for HostSide<'_> {
         joined(base, name.as_ref())
     }
 
+    /// `.` for a relative name, which is in the working directory; `None` for `.` and a root.
     fn parent(&self, path: &PathBuf) -> Option<PathBuf> {
-        path.parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map(Path::to_owned)
+        let dir = path.parent()?;
+        match dir.as_os_str().is_empty() {
+            false => Some(dir.to_owned()),
+            true if path.as_path() != Path::new(".") => Some(PathBuf::from(".")),
+            true => None,
+        }
     }
 
     fn file_name(&self, path: &PathBuf) -> Result<String> {
@@ -351,47 +336,48 @@ impl CopySide for HostSide<'_> {
     }
 
     fn present(&self, path: &PathBuf, follow: bool) -> Result<Present> {
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                Ok(Present::Link(if follow && leads_to_dir(path, self)? {
+        let metadata =
+            symlink_metadata_if_present(path).map_err(|e| local_error("cannot inspect", self.name(path), e))?;
+        Ok(match metadata {
+            None => Present::Nothing,
+            Some(metadata) if metadata.file_type().is_symlink() => {
+                Present::Link(if follow && leads_to_dir(path, self)? {
                     Beyond::Dir
                 } else {
                     Beyond::NotDir
-                }))
+                })
             }
-            Ok(metadata) if metadata.is_dir() => Ok(Present::Dir),
-            Ok(_) => Ok(Present::File),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Present::Nothing),
-            Err(e) => Err(local_error("cannot inspect", self.name(path), e)),
-        }
+            Some(metadata) if metadata.is_dir() => Present::Dir,
+            Some(_) => Present::File,
+        })
     }
 
     fn make_dir(&self, path: &PathBuf, mode: Option<Mode>) -> Result<MakeDirOutcome> {
         // Looked at first: creating an existing Windows drive or share root fails with access denied, not with
         // already exists.
-        if path.is_dir() {
+        if matches!(self.present(path, true)?, Present::Dir | Present::Link(Beyond::Dir)) {
             return Ok(MakeDirOutcome::Existed);
         }
         let made = match mode {
             Some(mode) => self.host.create_dir_with_mode(path, mode.bits()),
             None => std::fs::create_dir(path),
         };
-        match made {
-            Ok(()) => Ok(MakeDirOutcome::Made),
-            // Whatever is there must be a directory (a link to one counts), or the copy cannot go on. Another process
-            // may have made it since the look above.
-            Err(_) if path.is_dir() => Ok(MakeDirOutcome::Existed),
-            Err(e) => {
-                let missing = e.kind() == std::io::ErrorKind::NotFound;
-                let error = self
-                    .file_in_the_way(path)
-                    .unwrap_or_else(|| self.create_error("cannot create the directory", path, e));
-                if missing {
-                    Ok(MakeDirOutcome::Refused(error))
-                } else {
-                    Err(error)
-                }
-            }
+        let Err(e) = made else {
+            return Ok(MakeDirOutcome::Made);
+        };
+        // Whatever is there must be a directory (a link to one counts), or the copy cannot go on. Another process may
+        // have made it since the look above.
+        match self.present(path, true)? {
+            Present::Dir | Present::Link(Beyond::Dir) => Ok(MakeDirOutcome::Existed),
+            Present::File | Present::Link(Beyond::NotDir) => Err(Error::new(
+                ErrorKind::Io,
+                format!("the host path {} exists and is not a directory", self.name(path)),
+            )),
+            Present::Nothing => Ok(MakeDirOutcome::Refused(self.create_error(
+                "cannot create the directory",
+                path,
+                e,
+            ))),
         }
     }
 
@@ -422,38 +408,8 @@ impl CopySide for HostSide<'_> {
         std::fs::remove_dir(path).map_err(|e| local_error("cannot remove the directory", self.name(path), e))
     }
 
-    fn nearest_dir(&self, path: &PathBuf) -> Result<PathBuf> {
-        let looked_up = nearest_existing(path).and_then(|(existing, meta)| {
-            // A link is followed; one whose target is absent leads to no directory.
-            let is_dir = if meta.is_symlink() {
-                match std::fs::metadata(existing) {
-                    Ok(target) => target.is_dir(),
-                    Err(e) if is_absent(&e) => false,
-                    Err(e) => return Err(look_failed(existing, e)),
-                }
-            } else {
-                meta.is_dir()
-            };
-            Ok((existing, is_dir))
-        });
-        let found = match looked_up {
-            Ok((existing, true)) => existing,
-            // A file, or a link that leads to no directory, is replaced by the copy or refused by it.
-            Ok((existing, false)) => existing.parent().unwrap_or(existing),
-            // A relative path with nothing of it there is in the working directory.
-            Err(look) if look.kind() == std::io::ErrorKind::NotFound && path.is_relative() => Path::new(""),
-            Err(look) => return Err(local_error("cannot look up", self.name(path), look)),
-        };
-        Ok(if found.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            found.to_owned()
-        })
-    }
-
-    fn probe_links(&self, dest: &PathBuf) -> Result<Option<String>> {
-        let dir = self.nearest_dir(dest)?;
-        let probe = joined(&dir, partial_name().as_ref());
+    fn probe_links(&self, dir: &PathBuf) -> Result<Option<String>> {
+        let probe = joined(dir, partial_name().as_ref());
         if let Err(e) = self.host.make_symlink(".", &probe, false) {
             return Ok(Some(e.to_string()));
         }

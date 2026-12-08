@@ -443,16 +443,16 @@ impl Remote {
         let Err(refused) = self.raw.mkdir(path, attrs).await else {
             return Ok(MakeDirOutcome::Made);
         };
-        match self.stat(path).await? {
-            Some(attrs) if attrs.file_type().is_dir() => Ok(MakeDirOutcome::Existed),
-            Some(_) => Err(Error::new(
+        match self.clone().present(path.to_owned(), true).await? {
+            Present::Dir | Present::Link(Beyond::Dir) => Ok(MakeDirOutcome::Existed),
+            Present::File | Present::Link(Beyond::NotDir) => Err(Error::new(
                 ErrorKind::Io,
                 format!(
                     "the guest path {path} exists and is not a directory",
                     path = self.shown(path)
                 ),
             )),
-            None => Ok(MakeDirOutcome::Refused(self.create_error(
+            Present::Nothing => Ok(MakeDirOutcome::Refused(self.create_error(
                 path,
                 &format!("cannot create the guest directory {path}", path = self.shown(path)),
                 refused,
@@ -650,10 +650,9 @@ impl Remote {
         .await
     }
 
-    /// Whether the guest can make symlinks where a copy to `dest` would: `None` when it can, else what it said. The
-    /// probe is a link made and removed beside where the copy writes.
-    pub(super) async fn probe_links(self, dest: String) -> Result<Option<String>> {
-        let dir = self.nearest_dir(dest).await?;
+    /// Whether the guest can make symlinks in the directory `dir`: `None` when it can, else what it said. The probe is
+    /// a link made there and removed.
+    pub(super) async fn probe_links(self, dir: String) -> Result<Option<String>> {
         let probe = join(&dir, &partial_name());
         match self.session.symlink(".", probe.as_str()).await {
             Ok(()) => {}
@@ -680,29 +679,6 @@ impl Remote {
             )
         })?;
         Ok(None)
-    }
-
-    /// `dest`, or the nearest directory above it that exists.
-    pub(super) async fn nearest_dir(&self, dest: String) -> Result<String> {
-        let mut dir = dest;
-        loop {
-            match self.stat(&dir).await? {
-                Some(attrs) if attrs.file_type().is_dir() => return Ok(dir),
-                _ => {
-                    let parent = parent_of(&dir);
-                    if parent == dir {
-                        return Err(Error::new(
-                            ErrorKind::Io,
-                            format!(
-                                "the guest has no existing directory above {dir}",
-                                dir = self.shown(&dir)
-                            ),
-                        ));
-                    }
-                    dir = parent;
-                }
-            }
-        }
     }
 
     /// Sets the modification time of the guest directory `path`, after its children are written.
