@@ -209,9 +209,9 @@ jobs:
           echo "WORK=${RUNNER_TEMP}/qemu-work" >> "$GITHUB_ENV"
           echo "SOURCES=${RUNNER_TEMP}/qemu-sources" >> "$GITHUB_ENV"
 
-      # bash: build.sh needs bash 4.4 or newer; macOS ships 3.2. LIBRARIES: the formulae whose libraries the build
-      # bundles, with their dependencies. The image may hold older kegs of those, which third_party.py refuses (it reads
-      # the licence and source of the version Homebrew's formula states), so they are upgraded.
+      # bash: see build-macos.sh. LIBRARIES: the formulae whose libraries the build bundles, with their dependencies.
+      # The image may hold older kegs of those, which third_party.py refuses (it reads the licence and source of the
+      # version Homebrew's formula states), so they are upgraded.
       - name: Install the build tools and libraries
         env:
           LIBRARIES: glib pixman libslirp dtc

@@ -11,8 +11,7 @@ signs everything ad hoc again, the `qemu-system-*` emulators with `--entitlement
 release zip: every dependency of every Mach-O file is a system library or a file of the zip reached through
 `@loader_path`, `@executable_path` or `@rpath`, no install name or rpath names a path outside the zip, no file needs a
 macOS newer than `--min-macos` (LC_BUILD_VERSION minos), every signature verifies, and each emulator carries the
-hypervisor entitlement. System libraries are those under /usr/lib and /System, never "a file that happens to exist on
-the build machine".
+hypervisor entitlement. System libraries are those under /usr/lib and /System.
 """
 
 import argparse
@@ -135,7 +134,10 @@ def problems(root: Path, min_macos: tuple[int, int]) -> list[str]:
             found.append(f"{file.name}: signature does not verify: {verify.stderr.strip()}")
     for emulator in emulators(root):
         shown = codesign("--display", "--entitlements", "-", "--xml", str(emulator))
-        entitlements = plistlib.loads(shown.stdout.encode()) if shown.returncode == 0 and shown.stdout.strip() else {}
+        if shown.returncode != 0:
+            found.append(f"{emulator.name}: codesign --display failed: {shown.stderr.strip()}")
+            continue
+        entitlements = plistlib.loads(shown.stdout.encode()) if shown.stdout.strip() else {}
         if entitlements.get(HYPERVISOR) is not True:
             found.append(f"{emulator.name}: lacks the {HYPERVISOR} entitlement")
     return found
