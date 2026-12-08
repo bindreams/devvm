@@ -201,7 +201,9 @@ pub(crate) trait Host: Send + Sync {
     ///
     /// Returns the containment the spawned process must report, where detaching can leave it weaker than `cmd` asked:
     /// cosca contains a macOS session leader by its inherited-fd marker, and one whose marker it could not install by
-    /// the session alone, which the process can leave.
+    /// the session alone, which the process can leave. Inside another contained process tree cosca makes no session
+    /// (`Delegated`), and [`check_containment`](crate::contain::check_containment) refuses such a VM where the marker
+    /// is required.
     fn detach(&self, cmd: &mut cosca::Command) -> Result<Option<cosca::Containment>>;
 
     /// How many bits of a guest exit code this host's processes can pass on.
