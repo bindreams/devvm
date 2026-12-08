@@ -232,8 +232,19 @@ fn lend_parent<D: CopySide>(dst: &D, dir: &D::Path) -> Result<()> {
 /// Which names the directory `dir` of `dst`, or the nearest one above it that exists, takes for one: a new directory
 /// takes after the one it is made in. The probe is a directory made there and removed, which needs no more right than
 /// the copy needs to write there. Its name has letters and a composed `é`: the directory ignores case where its name in
-/// upper case finds it, and normalization where its decomposed name does.
+/// upper case finds it, and normalization where its decomposed name does. A failure names `dir`.
 pub(super) fn name_folding<D: CopySide>(dst: &D, dir: &D::Path) -> Result<NameFolding> {
+    probe_folding(dst, dir).map_err(|error| {
+        let kind = error.kind();
+        error.with_context(
+            kind,
+            format_args!("cannot test which names the {} directory {} takes for one", D::NAME, dst.show(dir)),
+        )
+    })
+}
+
+/// [`name_folding`], its failure as the step that failed said it.
+fn probe_folding<D: CopySide>(dst: &D, dir: &D::Path) -> Result<NameFolding> {
     let dir = dst.nearest_dir(dir)?;
     let stem = partial_name();
     let probe = dst.join(&dir, &format!("{stem}-\u{e9}"));

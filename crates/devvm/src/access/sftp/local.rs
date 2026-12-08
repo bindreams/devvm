@@ -421,17 +421,19 @@ impl CopySide for HostSide<'_> {
     }
 
     fn nearest_dir(&self, path: &PathBuf) -> Result<PathBuf> {
-        path.ancestors()
-            .map(|path| {
-                if path.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    path
-                }
-            })
-            .find(|path| path.is_dir())
-            .map(Path::to_owned)
-            .ok_or_else(|| Error::new(ErrorKind::Io, format!("no directory above {} exists", self.name(path))))
+        let found = match nearest_existing(path) {
+            // A file, or a link that leads to no directory, is replaced by the copy or refused by it.
+            Ok(existing) if existing.is_dir() => existing,
+            Ok(existing) => existing.parent().unwrap_or(existing),
+            // A relative path with nothing of it there is in the working directory.
+            Err(look) if look.kind() == std::io::ErrorKind::NotFound && path.is_relative() => Path::new(""),
+            Err(look) => return Err(local_error("cannot look up", self.name(path), look)),
+        };
+        Ok(if found.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            found.to_owned()
+        })
     }
 
     fn probe_links(&self, dest: &PathBuf) -> Result<Option<String>> {

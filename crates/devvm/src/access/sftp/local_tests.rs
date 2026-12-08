@@ -410,3 +410,50 @@ fn a_directory_mode_the_host_cannot_set_is_said_with_its_error(#[fixture(unicode
         assert_eq!(error.message(), said);
     }
 }
+
+/// The nearest directory of a path is the path, or the directory holding the nearest part of it that is there: a file
+/// or a link leading nowhere is not a directory, and a relative path with nothing of it there is in the working
+/// directory.
+#[skuld::test]
+fn the_nearest_directory_holds_whatever_is_in_the_way(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let side = HostSide::new(&TestHost, Typed::none());
+    let file = home.join("file");
+    std::fs::write(&file, "x").unwrap();
+    let dangling = home.join("dangling");
+    symlink(&home.join("nowhere"), &dangling);
+    let linked = home.join("linked");
+    symlink(home, &linked);
+
+    assert_eq!(side.nearest_dir(&home.to_owned()).unwrap(), home);
+    assert_eq!(side.nearest_dir(&home.join("not").join("made")).unwrap(), home);
+    assert_eq!(side.nearest_dir(&file).unwrap(), home);
+    assert_eq!(side.nearest_dir(&file.join("below")).unwrap(), home);
+    assert_eq!(side.nearest_dir(&dangling).unwrap(), home);
+    assert_eq!(side.nearest_dir(&linked.join("new")).unwrap(), linked);
+    let relative = PathBuf::from(format!("devvm-not-there-{}", std::process::id())).join("x");
+    assert_eq!(side.nearest_dir(&relative).unwrap(), Path::new("."));
+}
+
+/// A look that fails on the way up is an error, never a part found absent: a path through a symlink loop has no nearest
+/// directory.
+#[skuld::test]
+fn a_look_that_fails_finds_no_nearest_directory(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let side = HostSide::new(&TestHost, Typed::none());
+    let looped = home.join("loop");
+    symlink(&looped, &looped);
+    let path = looped.join("x");
+
+    let error = side.nearest_dir(&path).unwrap_err();
+    assert!(
+        error
+            .message()
+            .starts_with(&format!("cannot look up {}: cannot look at {}: ", path.display(), path.display())),
+        "{error}"
+    );
+}

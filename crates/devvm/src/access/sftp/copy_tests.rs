@@ -5,9 +5,11 @@ use crate::access::sftp::local::HostSide;
 use crate::access::sftp::plan::{Item, Kind, Mode};
 use crate::access::sftp::sftp_tests::tree;
 use crate::access::sftp::typed::Typed;
+use crate::test_groups::{Group, symlinks};
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::{RecordingHost, TestHost};
 use crate::test_support::name_folding::measured_folding;
+use crate::test_support::symlink::symlink;
 use crate::{Error, ErrorKind};
 
 fn file(size: u64) -> Item {
@@ -108,6 +110,28 @@ fn a_host_directory_answers_which_names_it_takes_for_one_as_its_file_system_find
     assert_eq!(name_folding(&side, &home.to_owned()).unwrap(), measured);
     assert_eq!(name_folding(&side, &home.join("not").join("made")).unwrap(), measured);
     assert!(tree(home).is_empty(), "the probes are gone: {:?}", tree(home));
+}
+
+/// A probe that fails names the directory it was for.
+#[skuld::test]
+fn a_failed_probe_names_the_directory_it_was_for(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let side = HostSide::new(&TestHost, Typed::none());
+    let looped = home.join("loop");
+    symlink(&looped, &looped);
+    let dir = looped.join("x");
+
+    let error = name_folding(&side, &dir).unwrap_err();
+    assert!(
+        error.message().starts_with(&format!(
+            "cannot test which names the host directory {} takes for one: cannot look up {}: ",
+            dir.display(),
+            dir.display()
+        )),
+        "{error}"
+    );
 }
 
 /// A step done in a test directory fails with its own error; a failed removal of the directory after it is the error
