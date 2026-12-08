@@ -451,9 +451,11 @@ fn a_look_that_fails_finds_no_nearest_directory(
 
     let error = side.nearest_dir(&path).unwrap_err();
     assert!(
-        error
-            .message()
-            .starts_with(&format!("cannot look up {}: cannot look at {}: ", path.display(), path.display())),
+        error.message().starts_with(&format!(
+            "cannot look up {}: cannot look at {}: ",
+            path.display(),
+            path.display()
+        )),
         "{error}"
     );
 }

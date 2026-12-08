@@ -5,9 +5,9 @@ use crate::access::sftp::local::HostSide;
 use crate::access::sftp::plan::{Item, Kind, Mode};
 use crate::access::sftp::sftp_tests::tree;
 use crate::access::sftp::typed::Typed;
+use crate::test_groups::{Group, symlinks};
 #[cfg(windows)]
 use crate::test_support::exfat::exfat_drive;
-use crate::test_groups::{Group, symlinks};
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::{RecordingHost, TestHost};
 use crate::test_support::name_folding::measured_folding;

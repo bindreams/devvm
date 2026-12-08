@@ -238,7 +238,11 @@ pub(super) fn name_folding<D: CopySide>(dst: &D, dir: &D::Path) -> Result<NameFo
         let kind = error.kind();
         error.with_context(
             kind,
-            format_args!("cannot test which names the {} directory {} takes for one", D::NAME, dst.show(dir)),
+            format_args!(
+                "cannot test which names the {} directory {} takes for one",
+                D::NAME,
+                dst.show(dir)
+            ),
         )
     })
 }
