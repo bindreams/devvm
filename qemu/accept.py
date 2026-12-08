@@ -23,13 +23,14 @@ import threading
 import zipfile
 from pathlib import Path, PurePath
 
+from third_party import PIN
+
 if sys.platform == "win32":
     import accept_windows as platform
 else:
     import accept_macos as platform
 
 HERE = Path(__file__).resolve().parent
-PIN = dict(line.split("=", 1) for line in (HERE / "pin.env").read_text().splitlines() if "=" in line)
 VERSION = PIN["QEMU_VERSION"]
 
 CHECKS = []
