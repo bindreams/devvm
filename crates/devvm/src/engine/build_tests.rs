@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::access::keys::InstanceKeys;
-use crate::backend::Backend;
 use crate::backend::fake::{FakeBackend, FakeStorage};
+use crate::backend::table::table_tests::{as_qemu, no_backends, routed};
+use crate::backend::{Backend, Backends};
 use crate::engine::build::{LINE_CHUNK, Lines, Tail, guest_destination, root_of};
 use crate::engine::engine_tests::{engine_with, is_there, memory};
 use crate::engine::{Engine, ListFilter};
@@ -42,6 +43,16 @@ pub(super) fn fixture(home: &Path) -> Fixture {
 }
 
 fn fixture_over(home: &Path, backend: FakeBackend) -> Fixture {
+    fixture_with_table(home, backend, as_qemu)
+}
+
+/// `fixture` whose fake backend runs `kind` guests, in a [`routed`] table.
+pub(super) fn fixture_for(home: &Path, kind: GuestKind) -> Fixture {
+    fixture_with_table(home, FakeBackend::new(&TestHost), |fake| routed(kind, fake))
+}
+
+/// `fixture_over` with the engine's table made from the fake backend by `table`.
+fn fixture_with_table(home: &Path, backend: FakeBackend, table: impl FnOnce(Arc<dyn Backend>) -> Backends) -> Fixture {
     let dirs = Dirs::under(home);
     let server = Arc::new(TestSshd::start(SshdOptions {
         client_public: InstanceKeys::generate().unwrap().client_public,
@@ -56,7 +67,7 @@ fn fixture_over(home: &Path, backend: FakeBackend) -> Fixture {
     let engine = engine_with(
         dirs.clone(),
         &TestHost,
-        Some(fake.clone() as Arc<dyn Backend>),
+        table(fake.clone()),
         guests.clone(),
         progress.clone(),
     );
@@ -318,7 +329,7 @@ fn an_iso_root_is_refused_when_its_edition_has_no_key_or_the_key_does_not_fit_it
 #[skuld::test]
 fn a_build_with_no_backend_fails_before_the_iso_is_read(#[fixture(unicode_home)] home: &Path) {
     let dirs = Dirs::under(home);
-    let engine = engine_with(dirs.clone(), &TestHost, None, Arc::new(FakeGuests), memory());
+    let engine = engine_with(dirs.clone(), &TestHost, no_backends(), Arc::new(FakeGuests), memory());
     let recipe = Recipe::parse("from: { iso: missing.iso }\nsteps: []\n", &home.join("r.devvm.yaml")).unwrap();
     let error = engine.build(&recipe, &BuildOptions::default()).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::NotSupported, "{error}");
@@ -416,7 +427,13 @@ fn the_linux_extract_command_is_the_one_the_engine_built_before() {
 
 #[skuld::test]
 fn a_linux_recipe_with_set_uac_is_refused_naming_the_guest_not_silently_accepted(#[fixture(unicode_home)] home: &Path) {
-    let engine = engine_with(Dirs::under(home), &TestHost, None, Arc::new(FakeGuests), memory());
+    let engine = engine_with(
+        Dirs::under(home),
+        &TestHost,
+        no_backends(),
+        Arc::new(FakeGuests),
+        memory(),
+    );
     let recipe = recipe(home, &["run: echo one", "set: { uac: auto-approve }"]);
 
     let error = engine.build(&recipe, &BuildOptions::default()).err().unwrap();
@@ -466,7 +483,13 @@ fn a_refused_step_of_the_parent_recipe_names_the_parent(#[fixture(unicode_home)]
 
 #[skuld::test]
 fn an_engine_without_a_backend_cannot_build_and_makes_nothing(#[fixture(unicode_home)] home: &Path) {
-    let engine = engine_with(Dirs::under(home), &TestHost, None, Arc::new(FakeGuests), memory());
+    let engine = engine_with(
+        Dirs::under(home),
+        &TestHost,
+        no_backends(),
+        Arc::new(FakeGuests),
+        memory(),
+    );
 
     let error = engine
         .build(&recipe(home, &["run: echo one"]), &BuildOptions::default())
@@ -806,7 +829,7 @@ fn a_run_step_the_guest_cannot_be_given_fails_before_any_base_is_built(#[fixture
         (oversize.as_str(), ErrorKind::Usage, "too long for a Windows guest"),
     ] {
         let dirs = Dirs::under(home);
-        let engine = engine_with(dirs.clone(), &TestHost, None, qemu_guests(home), memory());
+        let engine = engine_with(dirs.clone(), &TestHost, no_backends(), qemu_guests(home), memory());
         let recipe = Recipe::parse(
             &format!("from: {{ iso: missing.iso }}\nsteps:\n  - {step}\n"),
             &home.join("r.devvm.yaml"),
@@ -827,7 +850,7 @@ fn a_run_step_the_guest_cannot_be_given_fails_before_any_base_is_built(#[fixture
 #[skuld::test]
 fn a_copy_step_passes_the_upfront_check_on_a_windows_guest(#[fixture(unicode_home)] home: &Path) {
     let dirs = Dirs::under(home);
-    let engine = engine_with(dirs.clone(), &TestHost, None, qemu_guests(home), memory());
+    let engine = engine_with(dirs.clone(), &TestHost, no_backends(), qemu_guests(home), memory());
     let recipe = Recipe::parse(
         "from: { iso: missing.iso }\nsteps:\n  - copy: { from: git-tracked, to: C:/x }\n",
         &home.join("r.devvm.yaml"),
@@ -837,7 +860,7 @@ fn a_copy_step_passes_the_upfront_check_on_a_windows_guest(#[fixture(unicode_hom
     let error = engine.build(&recipe, &BuildOptions::default()).err().unwrap();
 
     assert_eq!(error.kind(), ErrorKind::NotSupported, "{error}");
-    assert!(error.message().contains("no VM backend"), "{error}");
+    assert!(error.message().contains("windows guests cannot run on"), "{error}");
     assert!(!error.message().contains("step 1 of 1"), "{error}");
 }
 
@@ -851,7 +874,7 @@ fn build_with_a_base_that_ends(home: &Path, expires: std::time::SystemTime) -> c
     let engine = engine_with(
         Dirs::under(home),
         &TestHost,
-        Some(Arc::new(FakeBackend::new(&TestHost))),
+        as_qemu(Arc::new(FakeBackend::new(&TestHost))),
         Arc::new(crate::guest::fake::ExpiringGuests(expires)),
         memory(),
     );

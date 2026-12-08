@@ -29,7 +29,7 @@ fn record(sock: &Sock, no_reboot: bool) -> (VmProcess, MachineRecord) {
     };
     let record = MachineRecord {
         process: id.to_record().unwrap(),
-        qmp: sock.endpoint.path().display().to_string(),
+        control: sock.endpoint.path().display().to_string(),
         ssh: Vec::new(),
         serial_log: sock.endpoint.path().with_file_name("serial.log"),
         leftovers: Vec::new(),

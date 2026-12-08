@@ -5,6 +5,7 @@ use super::private_claim_kind;
 use crate::Dirs;
 use crate::backend::Backend;
 use crate::backend::qemu::qmp::QmpEndpoint;
+use crate::backend::table::table_tests::as_qemu;
 use crate::host::{self, Hold, HoldOutcome, deleting_name, new_name};
 use crate::instance::registry::Registry;
 use crate::progress::NullProgress;
@@ -258,7 +259,7 @@ fn two_registries_over_one_run_dir_never_delete_each_others_live_socket(#[fixtur
     let progress = Arc::new(MemoryProgress::default());
     let registry = |dirs: &Dirs| {
         let backend: Arc<dyn Backend> = backend_in(run.path(), progress.clone());
-        Registry::new(dirs, progress.clone(), Some(backend), host::current())
+        Registry::new(dirs, progress.clone(), as_qemu(backend), host::current())
     };
     let (registry_a, registry_b) = (registry(&a), registry(&b));
     let mut machine = Machine::new(run.path(), STEM_A);

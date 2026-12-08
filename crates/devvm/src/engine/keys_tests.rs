@@ -3,9 +3,11 @@ use std::path::Path;
 
 use secrecy::ExposeSecret;
 
-use crate::ErrorKind;
 use crate::access::keys::InstanceKeys;
-use crate::engine::engine_tests::{engine_fixture, instance_in, memory, record_machine, running_machine};
+use crate::backend::table::table_tests::routed;
+use crate::engine::engine_tests::{
+    engine_fixture, guest_instance_in, instance_in, memory, record_machine, running_machine, stub_fixture_over,
+};
 use crate::engine::keys::{SSH_USER, ensure_keys, keys_dir, read_target};
 use crate::host::symlink_metadata_if_present;
 use crate::instance::dir::InstanceDir;
@@ -13,7 +15,9 @@ use crate::test_groups::{Group, symlinks};
 use crate::test_support::file_mode;
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::host::{RecordingHost, TestHost};
+use crate::test_support::stub_backend::Attach;
 use crate::test_support::symlink::symlink;
+use crate::{ErrorKind, GuestKind};
 
 const FILES: [&str; 4] = ["client", "client.pub", "host", "host.pub"];
 
@@ -199,6 +203,28 @@ fn the_target_of_a_running_machine_comes_from_its_record_and_the_keys(#[fixture(
         target.client_private.expose_secret(),
         keys.client_private.expose_secret()
     );
+}
+
+#[skuld::test]
+fn the_target_is_found_through_the_backend_of_the_instances_guest_kind(#[fixture(unicode_home)] home: &Path) {
+    for kind in [GuestKind::Linux, GuestKind::Windows] {
+        let home = &home.join(kind.as_str());
+        std::fs::create_dir_all(home).unwrap();
+        let (fx, stub, _) = stub_fixture_over(home, Attach::Running, |stub| routed(kind, stub));
+        let dir = guest_instance_in(&fx, kind, "foo", home);
+        {
+            let op = dir.op_exclusive().unwrap();
+            ensure_keys(&dir, &op, &TestHost, &mut |_| {}).unwrap();
+        }
+        let addr: SocketAddr = "127.0.0.1:2222".parse().unwrap();
+        record_machine(&dir, &running_machine(home, addr));
+
+        let op = dir.op_shared().unwrap();
+        let running = read_target(&fx.engine, &dir, &op).unwrap();
+
+        assert_eq!(running.target.addr, addr, "{}", kind.as_str());
+        assert_eq!(stub.calls(), ["attach"], "{}", kind.as_str());
+    }
 }
 
 #[skuld::test]

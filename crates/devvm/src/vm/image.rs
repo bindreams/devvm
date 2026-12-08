@@ -121,7 +121,7 @@ impl Image {
 
     /// A new instance on this image, owned by this process.
     fn create_owned(&self, name: Option<InstanceName>, opts: &StartOptions) -> Result<Owned> {
-        let backend = self.engine.backend()?;
+        let backend = self.engine.backends().for_guest(self.guest)?;
         let created_from = std::env::current_dir()
             .map_err(|e| Error::io(ErrorKind::Io, "cannot tell which directory this command runs in", e))?;
         // The chain is already leased by this handle; the guard keeps garbage collection out until the record names it.
@@ -153,7 +153,7 @@ impl Recipe {
 }
 
 /// Whether this host can run VMs; what is missing otherwise. An engine that cannot be made (an unreadable
-/// `config.yaml`) is what is missing.
+/// `config.yaml`, or `Internal` for a backend table of this build that names a guest kind twice) is what is missing.
 pub fn availability() -> std::result::Result<(), Unavailable> {
     Engine::from_env_stderr(Arc::new(LazyHttp::new()))
         .map_err(|e| Unavailable {

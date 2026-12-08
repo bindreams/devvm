@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::backend::{Backend, Storage};
+use crate::backend::{Backends, Storage};
 use crate::host::{Host, remove_tree, symlink_metadata_if_present};
 use crate::instance::dir::InstanceDir;
 use crate::instance::locks::Locks;
@@ -29,8 +29,9 @@ pub(crate) struct Registry {
     quarantine: PathBuf,
     locks: Arc<Locks>,
     progress: Arc<dyn Progress>,
-    /// How the reaper finds and kills the machines of dead owners; `None` in a build without a VM backend.
-    backend: Option<Arc<dyn Backend>>,
+    /// The reaper's copy of the engine's backend table: how it finds and kills the machines of dead owners, and what it
+    /// sweeps.
+    backends: Backends,
     host: &'static dyn Host,
 }
 
@@ -87,7 +88,7 @@ impl Registry {
     pub(crate) fn new(
         dirs: &Dirs,
         progress: Arc<dyn Progress>,
-        backend: Option<Arc<dyn Backend>>,
+        backends: Backends,
         host: &'static dyn Host,
     ) -> Registry {
         Registry {
@@ -95,7 +96,7 @@ impl Registry {
             quarantine: dirs.instance_quarantine(),
             locks: Arc::new(Locks::new(dirs.instance_locks(), host)),
             progress,
-            backend,
+            backends,
             host,
         }
     }
@@ -104,8 +105,8 @@ impl Registry {
         self.host
     }
 
-    pub(super) fn backend(&self) -> Option<&Arc<dyn Backend>> {
-        self.backend.as_ref()
+    pub(super) fn backends(&self) -> &Backends {
+        &self.backends
     }
 
     pub(crate) fn locks(&self) -> &Arc<Locks> {

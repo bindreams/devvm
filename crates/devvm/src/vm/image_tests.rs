@@ -5,7 +5,8 @@ use crate::access::keys::InstanceKeys;
 use crate::access::{Keepalive, SshSession, VmExit, runtime};
 use crate::backend::{Backend, Machine};
 use crate::engine::engine_tests::{
-    EngineFixture, dead_machine, engine_fixture, image_of, image_with, is_there, stub_fixture, write_conf,
+    EngineFixture, dead_machine, engine_fixture, engine_fixture_for, image_for, image_of, image_with, is_there,
+    stub_fixture, write_conf,
 };
 use crate::engine::keys::{ensure_keys, read_target};
 use crate::instance::expiry::expiry_tests::running_expiring;
@@ -18,7 +19,8 @@ use crate::test_support::stub_backend::{Attach, StubBackend};
 use crate::vm::ops::ops_tests::{running_instance, short_bound_instance};
 use crate::vm::{Guest, Handle, ops};
 use crate::{
-    Command, Dirs, Error, ErrorKind, Image, Instance, InstanceState, ListFilter, StartOptions, Vm, availability,
+    Command, Dirs, Error, ErrorKind, GuestKind, Image, Instance, InstanceState, ListFilter, StartOptions, Vm,
+    availability,
 };
 use secrecy::ExposeSecret;
 use skuld::env;
@@ -53,6 +55,21 @@ fn image_create_leaves_a_stopped_ownerless_instance(#[fixture(unicode_home)] hom
         image.create("foo", &opts).err().unwrap().kind(),
         ErrorKind::AlreadyExists
     );
+}
+
+#[skuld::test]
+fn image_create_makes_the_disk_through_the_backend_of_the_images_guest_kind(#[fixture(unicode_home)] home: &Path) {
+    for kind in [GuestKind::Linux, GuestKind::Windows] {
+        let home = &home.join(kind.as_str());
+        std::fs::create_dir_all(home).unwrap();
+        let fx = engine_fixture_for(home, kind);
+
+        image_for(&fx.engine, kind, Resources::default())
+            .create("foo", &StartOptions::default())
+            .unwrap();
+
+        assert_eq!(fx.fake.disk_sizes().len(), 1, "{}", kind.as_str());
+    }
 }
 
 #[skuld::test]

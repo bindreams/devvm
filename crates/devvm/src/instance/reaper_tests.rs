@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::ErrorKind;
-use crate::backend::MachineRecord;
 use crate::backend::fake::FakeBackend;
+use crate::backend::table::table_tests::{as_qemu, no_backends, routed, split};
+use crate::backend::{Backend, MachineRecord};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::engine_tests::dead_machine;
@@ -13,17 +13,18 @@ use crate::instance::locks::Probe;
 use crate::instance::name::InstanceName;
 use crate::instance::reaper::{Entries, ReapReport};
 use crate::instance::record::{InstanceId, InstanceRecord, MarkerRead, Owner, RecordRead, read_marker};
-use crate::instance::registry::registry_tests::{Fixture, create, fixture, fixture_with, lock_files};
+use crate::instance::registry::registry_tests::{Fixture, create, create_guest, fixture, fixture_with, lock_files};
 use crate::store::layers::layers_tests::names;
 use crate::test_support::claimed::claimed;
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::host::TestHost;
 use crate::test_support::stub_backend::{Attach, StubBackend};
+use crate::{ErrorKind, GuestKind};
 
 fn machine(sleeper: &Sleeper) -> MachineRecord {
     MachineRecord {
         process: sleeper.record(),
-        qmp: String::new(),
+        control: String::new(),
         ssh: Vec::new(),
         serial_log: PathBuf::new(),
         leftovers: Vec::new(),
@@ -84,7 +85,7 @@ fn an_owned_instance_with_a_dead_owner_is_reaped_with_its_vm(#[fixture(unicode_h
 #[skuld::test]
 fn the_vm_of_a_dead_owner_is_found_and_killed_through_the_backend(#[fixture(unicode_home)] home: &Path) {
     let stub = StubBackend::new(Attach::Running);
-    let fx = fixture_with(home, Some(stub.clone()));
+    let fx = fixture_with(home, as_qemu(stub.clone()));
     let socket = home.join("machine.sock");
     std::fs::write(&socket, b"x").unwrap();
     let owned = create(&fx, Some("foo"));
@@ -99,10 +100,44 @@ fn the_vm_of_a_dead_owner_is_found_and_killed_through_the_backend(#[fixture(unic
 }
 
 #[skuld::test]
+fn the_reap_sweeps_every_backend(#[fixture(unicode_home)] home: &Path) {
+    let backend = |text| Arc::new(FakeBackend::new(&TestHost).with_sweep_warning(text)) as Arc<dyn Backend>;
+    let fx = fixture_with(
+        home,
+        split(backend("the Linux backend swept"), backend("the Windows backend swept")),
+    );
+
+    let report = fx.registry.reap();
+
+    assert_eq!(
+        report.warnings,
+        ["the Linux backend swept", "the Windows backend swept"]
+    );
+}
+
+#[skuld::test]
+fn the_vm_of_a_dead_owner_is_killed_through_the_backend_of_its_guest_kind(#[fixture(unicode_home)] home: &Path) {
+    for kind in [GuestKind::Linux, GuestKind::Windows] {
+        let home = &home.join(kind.as_str());
+        std::fs::create_dir_all(home).unwrap();
+        let stub = StubBackend::new(Attach::Running);
+        let fx = fixture_with(home, routed(kind, stub.clone()));
+        let owned = create_guest(&fx, Some("foo"), kind);
+        set_machine(owned.dir(), dead_machine(Vec::new()));
+        drop(owned);
+
+        let report = fx.registry.reap();
+
+        assert_eq!(report.reaped, ["foo"], "{}: {:?}", kind.as_str(), report.warnings);
+        assert_eq!(stub.calls(), ["attach", "kill"], "{}", kind.as_str());
+    }
+}
+
+#[skuld::test]
 fn an_instance_whose_vm_cannot_be_killed_is_left_for_the_next_pass(#[fixture(unicode_home)] home: &Path) {
     let stub = StubBackend::new(Attach::Running);
     stub.fail_stops();
-    let fx = fixture_with(home, Some(stub.clone()));
+    let fx = fixture_with(home, as_qemu(stub.clone()));
     let owned = create(&fx, Some("foo"));
     let machine = dead_machine(Vec::new());
     set_machine(owned.dir(), machine.clone());
@@ -127,7 +162,7 @@ fn an_instance_whose_vm_cannot_be_killed_is_left_for_the_next_pass(#[fixture(uni
 
 #[skuld::test]
 fn an_instance_whose_vm_cannot_be_looked_for_is_left_for_the_next_pass(#[fixture(unicode_home)] home: &Path) {
-    let fx = fixture_with(home, Some(StubBackend::new(Attach::Fails(ErrorKind::Io))));
+    let fx = fixture_with(home, as_qemu(StubBackend::new(Attach::Fails(ErrorKind::Io))));
     let owned = create(&fx, Some("foo"));
     set_machine(owned.dir(), dead_machine(Vec::new()));
     drop(owned);
@@ -150,7 +185,7 @@ fn an_instance_whose_vm_cannot_be_looked_for_is_left_for_the_next_pass(#[fixture
 fn an_unreadable_process_record_is_reported_with_the_step_by_hand_and_the_instance_named_once(
     #[fixture(unicode_home)] home: &Path,
 ) {
-    let fx = fixture_with(home, Some(Arc::new(FakeBackend::new(&TestHost))));
+    let fx = fixture_with(home, as_qemu(Arc::new(FakeBackend::new(&TestHost))));
     let owned = create(&fx, Some("foo"));
     let mut machine = dead_machine(Vec::new());
     machine.process.version = cosca::identity::RECORD_VERSION + 1;
@@ -176,8 +211,8 @@ fn an_unreadable_process_record_is_reported_with_the_step_by_hand_and_the_instan
 }
 
 #[skuld::test]
-fn an_instance_with_a_recorded_vm_is_left_alone_when_the_build_has_no_backend(#[fixture(unicode_home)] home: &Path) {
-    let fx = fixture_with(home, None);
+fn an_instance_with_a_recorded_vm_is_left_alone_when_no_backend_runs_its_guest(#[fixture(unicode_home)] home: &Path) {
+    let fx = fixture_with(home, no_backends());
     let owned = create(&fx, Some("foo"));
     set_machine(owned.dir(), dead_machine(Vec::new()));
     drop(owned);
@@ -185,14 +220,12 @@ fn an_instance_with_a_recorded_vm_is_left_alone_when_the_build_has_no_backend(#[
     let report = fx.registry.reap();
 
     assert!(report.reaped.is_empty());
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|w| w.contains("foo") && w.contains("no VM backend")),
-        "{:?}",
-        report.warnings
+    let why = no_backends().for_guest(GuestKind::Linux).err().unwrap();
+    let expected = format!(
+        "cannot stop the VM of instance foo: {}; it is left for the next devvm command",
+        why.message()
     );
+    assert!(report.warnings.contains(&expected), "{:?}", report.warnings);
     assert_eq!(names(&root(&fx)), ["foo"]);
 }
 
@@ -593,7 +626,7 @@ fn a_leftover_that_cannot_be_deleted_is_a_warning_and_the_instance_still_goes(#[
     // A backend that does not clean up after a kill: the reaper's own step meets the stuck file.
     let fx = fixture_with(
         home,
-        Some(Arc::new(FakeBackend::new(&TestHost).with_leftovers_in(home, false))),
+        as_qemu(Arc::new(FakeBackend::new(&TestHost).with_leftovers_in(home, false))),
     );
     let sleeper = Sleeper::spawn();
     let (stuck, socket) = (home.join("stuck"), home.join("machine.sock"));

@@ -35,12 +35,24 @@ pub struct StubBackend {
 
 impl StubBackend {
     pub fn new(attach: Attach) -> Arc<StubBackend> {
+        StubBackend::answering(attach, FakeStorage::default())
+    }
+
+    /// A backend whose `attach` and storage calls fail as `Internal` with the text `why`; it launches nothing either.
+    pub fn refusing(why: &str) -> Arc<StubBackend> {
+        StubBackend::answering(
+            Attach::FailsWith(Error::new(ErrorKind::Internal, why)),
+            FakeStorage::refusing(why),
+        )
+    }
+
+    fn answering(attach: Attach, storage: FakeStorage) -> Arc<StubBackend> {
         Arc::new(StubBackend {
             attach: Mutex::new(attach),
             stop_fails: Mutex::new(false),
             calls: Arc::new(Mutex::new(Vec::new())),
             on_stop: OnStop::default(),
-            storage: FakeStorage::default(),
+            storage,
         })
     }
 

@@ -62,7 +62,7 @@ impl Watches {
         self.endpoints
             .lock()
             .unwrap()
-            .insert(id, QmpEndpoint::from_record(&record.qmp));
+            .insert(id, QmpEndpoint::from_record(&record.control));
     }
 }
 
@@ -519,7 +519,7 @@ fn watch_of(record: &MachineRecord) -> Arc<dyn ProcessWatch> {
 
 /// A QMP session with the machine of `record`.
 fn session_of(record: &MachineRecord) -> Qmp {
-    let endpoint = QmpEndpoint::from_record(&record.qmp);
+    let endpoint = QmpEndpoint::from_record(&record.control);
     let claim = record.claim.as_ref().expect("a QEMU machine has a claim");
     Qmp::connect(
         host::current(),
@@ -702,7 +702,7 @@ fn vm_qemu_deleting_an_earlier_machines_leftovers_leaves_the_next_launches_files
     let mut second = target.backend().launch(&spec).unwrap();
     let second_record = second.record();
     assert_ne!(
-        first_record.qmp, second_record.qmp,
+        first_record.control, second_record.control,
         "a launch has its own control socket"
     );
 
@@ -781,7 +781,7 @@ fn vm_qemu_launches_in_the_default_runtime_directory(
     let (spec, _parent) = target.prepared(home, 0, |_| {});
     let backend = backend_over(&install.bin, host::current(), &run);
     let mut machine = backend.launch(&spec).unwrap();
-    assert!(machine.record().qmp.starts_with(&run.display().to_string()));
+    assert!(machine.record().control.starts_with(&run.display().to_string()));
 
     machine.resume().unwrap();
 

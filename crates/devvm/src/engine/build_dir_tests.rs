@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::Dirs;
+use crate::backend::table::table_tests::no_backends;
 use crate::engine::build_dir::{BuildDir, is_directory, sweep};
 use crate::engine::engine_tests::{engine_with, is_there, memory};
 use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, NoHooks};
@@ -14,7 +15,13 @@ use crate::test_support::host::{RecordingHost, TestHost};
 
 /// An engine over `Dirs::under(home)` that has no backend: nothing a sweep does needs one.
 fn engine_at(home: &Path, progress: Arc<MemoryProgress>) -> Arc<Engine> {
-    engine_with(Dirs::under(home), &TestHost, None, Arc::new(FakeGuests), progress)
+    engine_with(
+        Dirs::under(home),
+        &TestHost,
+        no_backends(),
+        Arc::new(FakeGuests),
+        progress,
+    )
 }
 
 fn hex() -> String {
@@ -208,7 +215,7 @@ fn a_failed_look_at_a_lock_file_warns_and_deletes_nothing(#[fixture(unicode_home
     let engine = Engine::with_parts(EngineParts {
         dirs: dirs.clone(),
         host: failing,
-        backend: None,
+        backends: no_backends(),
         guests: Arc::new(FakeGuests),
         clock: Arc::new(SystemClock),
         progress: progress.clone(),
