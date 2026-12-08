@@ -44,7 +44,7 @@ fn machine() -> MachineRecord {
             pid_ns: None,
             token_kind: None,
         },
-        qmp: "/run/devvm-ab.sock".to_owned(),
+        control: "/run/devvm-ab.sock".to_owned(),
         serial_log: std::path::PathBuf::from("/state/serial.log"),
         leftovers: Vec::new(),
         claim: None,
@@ -212,6 +212,16 @@ fn record_json_is_stable(#[fixture(unicode_home)] home: &Path) {
     assert_eq!(written, GOLDEN);
     std::fs::write(home.join("record.json"), GOLDEN).unwrap();
     assert_eq!(read_valid(home), record(PathBuf::from("/work/project")));
+}
+
+/// Records written by released versions name the control socket `qmp`.
+#[skuld::test]
+fn a_record_written_with_qmp_reads_into_control(#[fixture(unicode_home)] home: &Path) {
+    std::fs::write(home.join("record.json"), GOLDEN).unwrap();
+
+    let machine = read_valid(home).machine.expect("the golden record has a machine");
+
+    assert_eq!(machine.control, "/run/devvm-ab.sock");
 }
 
 #[skuld::test]

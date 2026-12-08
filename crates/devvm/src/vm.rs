@@ -147,11 +147,13 @@ impl Instance {
     pub fn stop(&self) -> Result<()> {
         let dir = self.dir();
         let op = dir.op_exclusive()?;
-        let Some(machine) = dir.record()?.machine else {
+        let record = dir.record()?;
+        let Some(machine) = record.machine else {
             return Ok(());
         };
         // A machine the backend does not find is not running: the record is stale.
-        if let Some(mut running) = dir.find_machine(&**self.engine.backend()?, &machine)? {
+        let backend = self.engine.backends().for_guest(record.guest)?;
+        if let Some(mut running) = dir.find_machine(&**backend, &machine)? {
             running.shutdown()?;
         }
         dir.retire_machine(&op, &machine, self.engine.host(), &mut warn_for(&self.engine, dir))
@@ -164,7 +166,8 @@ impl Instance {
         let op = dir.op_exclusive()?;
         let record = dir.record()?;
         if let Some(machine) = &record.machine {
-            if let Some(mut running) = dir.find_machine(&**self.engine.backend()?, machine)? {
+            let backend = self.engine.backends().for_guest(record.guest)?;
+            if let Some(mut running) = dir.find_machine(&**backend, machine)? {
                 running.kill()?;
             }
             // A destroy that fails below must not leave a record naming a dead machine.

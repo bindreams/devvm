@@ -121,7 +121,7 @@ impl Image {
 
     /// A new instance on this image, owned by this process.
     fn create_owned(&self, name: Option<InstanceName>, opts: &StartOptions) -> Result<Owned> {
-        let backend = self.engine.backend()?;
+        let backend = self.engine.backends().for_guest(self.guest)?;
         let created_from = std::env::current_dir()
             .map_err(|e| Error::io(ErrorKind::Io, "cannot tell which directory this command runs in", e))?;
         // The chain is already leased by this handle; the guard keeps garbage collection out until the record names it.

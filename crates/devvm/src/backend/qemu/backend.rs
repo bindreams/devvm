@@ -159,7 +159,7 @@ impl Backend for QemuBackend {
             Ok((parts, watch)) => {
                 let record = MachineRecord {
                     process: parts.process,
-                    qmp: endpoint.path().display().to_string(),
+                    control: endpoint.path().display().to_string(),
                     ssh: Vec::new(),
                     serial_log: spec.serial_log.clone(),
                     leftovers: endpoint.launch_files().to_vec(),
@@ -188,7 +188,7 @@ impl Backend for QemuBackend {
         let Some(claim) = record.claim.clone() else {
             return Err(Error::new(
                 ErrorKind::Internal,
-                format!("the record of the machine at {} has no claim file", record.qmp),
+                format!("the record of the machine at {} has no claim file", record.control),
             ));
         };
         let Some(vm) = VmProcess::attach(&record.process)? else {

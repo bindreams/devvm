@@ -8,6 +8,7 @@ use crate::access::keys::InstanceKeys;
 use crate::access::{Keepalive, SshSession, VmExit};
 use crate::backend::contract::KillsOnDrop;
 use crate::backend::fake::FakeBackend;
+use crate::backend::table::table_tests::as_qemu;
 use crate::backend::{Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, Storage};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
@@ -450,7 +451,7 @@ struct LateMachine {
 impl Machine for LateMachine {
     fn record(&self) -> MachineRecord {
         let mut record = self.inner.record();
-        record.qmp = (if self.resumed { AFTER_RESUME } else { BEFORE_RESUME }).to_owned();
+        record.control = (if self.resumed { AFTER_RESUME } else { BEFORE_RESUME }).to_owned();
         record
     }
 
@@ -495,7 +496,7 @@ impl LaunchHooks for SeesRecord {
     fn reached(&self, step: LaunchStep, _machine: &MachineRecord) {
         let dir = self.instance_dir.get().expect("the test set the directory");
         let qmp = match InstanceRecord::read(dir).unwrap() {
-            RecordRead::Valid(record) => record.machine.map(|m| m.qmp).unwrap_or_default(),
+            RecordRead::Valid(record) => record.machine.map(|m| m.control).unwrap_or_default(),
             _ => panic!("no readable record"),
         };
         self.seen.lock().unwrap().push((step, qmp));
@@ -526,7 +527,7 @@ fn start_records_the_machine_again_after_it_resumed(#[fixture(unicode_home)] hom
             (LaunchStep::Resumed, BEFORE_RESUME.to_owned()),
         ]
     );
-    assert_eq!(recorded(&instance).unwrap().qmp, AFTER_RESUME);
+    assert_eq!(recorded(&instance).unwrap().control, AFTER_RESUME);
     instance.remove().unwrap();
 }
 
@@ -575,7 +576,7 @@ fn start_over_a_stale_record_deletes_the_old_machines_leftovers(#[fixture(unicod
     let (leftovers, claim) = claimed(vec![socket.clone()]);
     let stale = MachineRecord {
         process: sleeper.record(),
-        qmp: String::new(),
+        control: String::new(),
         ssh: Vec::new(),
         serial_log: std::path::PathBuf::new(),
         leftovers,
@@ -895,7 +896,7 @@ fn notes_op_lock_engine(
     crate::engine::Engine::with_parts(crate::engine::EngineParts {
         dirs: fx.env.dirs.clone(),
         host: &crate::test_support::host::TestHost,
-        backend: Some(Arc::new(NotesOpLock {
+        backends: as_qemu(Arc::new(NotesOpLock {
             inner: fx.fake.clone(),
             dir: dir.clone(),
             held_at_release: held_at_release.clone(),
@@ -1191,7 +1192,7 @@ fn an_unready_guest_reports_what_it_awaited_and_the_serial_log(#[fixture(unicode
     let engine = engine_with_bound(
         fx.env.dirs.clone(),
         &TestHost,
-        Some(backend),
+        as_qemu(backend),
         fx.guests.clone(),
         Arc::new(MemoryProgress::default()),
         std::time::Duration::from_millis(300),
@@ -1310,7 +1311,7 @@ fn a_second_process_builds_its_target_from_the_record_and_the_keys(#[fixture(uni
     let other = engine_over(
         &fx,
         &TestHost,
-        Some(fx.fake.clone()),
+        as_qemu(fx.fake.clone()),
         Arc::new(MemoryProgress::default()),
     );
     let instance = Instance::open_in(&other, "foo").unwrap();

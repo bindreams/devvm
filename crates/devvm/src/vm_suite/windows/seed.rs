@@ -10,6 +10,7 @@ use std::sync::mpsc::TryRecvError;
 use super::bounds::BOOT_BOUND;
 use super::session::ssh_remote;
 use super::{PACE, SharedWindowsGuest, WindowsBase, shared_windows_guest, windows_base, windows_options};
+use crate::GuestKind;
 use crate::engine::Engine;
 use crate::engine::keys::{read_record, running_of};
 use crate::host::{self, is_absent, read_from};
@@ -156,7 +157,7 @@ fn windows_a_hard_reset_right_after_the_seed_write_keeps_the_seeded_host_key(
 ) {
     let up = Up::created(&base.image, "w-hard-reset", &windows_options()).unwrap();
     let held = base.launches.hold_resumed();
-    let backend = base.engine.backend().unwrap();
+    let backend = base.engine.backends().for_guest(GuestKind::Windows).unwrap();
 
     step("booting an instance and resetting it at the seed write");
     let (reset, started) = std::thread::scope(|scope| {

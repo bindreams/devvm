@@ -87,7 +87,7 @@ impl Registry {
             Err(e) => report.warn(self, format!("cannot list instances: {}", e.message())),
         }
         self.sweep_locks(&mut report);
-        if let Some(backend) = self.backend() {
+        for backend in self.backends().all() {
             backend.sweep(&mut |text| report.warn(self, text));
         }
         report
@@ -264,15 +264,18 @@ impl Registry {
             }
         };
         if let Some(machine) = &record.machine {
-            let Some(backend) = self.backend() else {
-                report.warn(
-                    self,
-                    format!(
-                        "cannot stop the VM of instance {name}: this build of devvm has no VM backend; it is left for \
-                         the next devvm command"
-                    ),
-                );
-                return;
+            let backend = match self.backends().for_guest(record.guest) {
+                Ok(backend) => backend,
+                Err(e) => {
+                    report.warn(
+                        self,
+                        format!(
+                            "cannot stop the VM of instance {name}: {}; it is left for the next devvm command",
+                            e.message()
+                        ),
+                    );
+                    return;
+                }
             };
             match dir.find_machine(&**backend, machine) {
                 Ok(Some(mut running)) => {

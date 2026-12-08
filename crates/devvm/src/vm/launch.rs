@@ -70,7 +70,7 @@ fn launch_machine(
     lifetime: Lifetime,
 ) -> Result<Option<Launched>> {
     let record = read_record(engine, dir, op)?;
-    let backend = engine.backend()?;
+    let backend = engine.backends().for_guest(record.guest)?;
     if let Some(machine) = &record.machine {
         if dir.find_machine(&**backend, machine)?.is_some() {
             return Ok(None);

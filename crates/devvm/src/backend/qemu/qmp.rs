@@ -212,7 +212,7 @@ impl QmpEndpoint {
         QmpEndpoint { path }
     }
 
-    /// The endpoint a `MachineRecord.qmp` names.
+    /// The endpoint a `MachineRecord::control` names.
     pub(crate) fn from_record(qmp: &str) -> QmpEndpoint {
         QmpEndpoint::from_path(PathBuf::from(qmp))
     }

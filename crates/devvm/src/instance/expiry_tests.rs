@@ -4,7 +4,8 @@ use std::time::SystemTime;
 
 use secrecy::ExposeSecret;
 
-use crate::backend::Backend;
+use crate::backend::table::table_tests::{as_qemu, no_backends};
+use crate::backend::{Backend, Backends};
 use crate::engine::engine_tests::{
     EngineFixture, engine_fixture, memory, record_machine, running_machine, stub_fixture,
 };
@@ -26,13 +27,13 @@ fn engine_with(
     fx: &EngineFixture,
     now: SystemTime,
     progress: Arc<MemoryProgress>,
-    backend: Option<Arc<dyn Backend>>,
+    backends: Backends,
     guests: Arc<dyn Guests>,
 ) -> Arc<Engine> {
     Engine::with_parts(EngineParts {
         dirs: fx.env.dirs.clone(),
         host: &TestHost,
-        backend,
+        backends,
         guests,
         clock: Arc::new(FakeClock::new(now)),
         progress,
@@ -43,7 +44,7 @@ fn engine_with(
 
 /// An engine with no VM backend: a call that reaches a VM fails without starting one.
 fn engine_at(fx: &EngineFixture, now: SystemTime, progress: Arc<MemoryProgress>) -> Arc<Engine> {
-    engine_with(fx, now, progress, None, Arc::new(FakeGuests))
+    engine_with(fx, now, progress, no_backends(), Arc::new(FakeGuests))
 }
 
 /// The stopped, ownerless instance `name`, created from `created_from` on the layer `layer`, whose recorded expiry is
@@ -89,7 +90,7 @@ pub(crate) fn running_expiring(
     fx.server
         .install(&keys.client_public, keys.host_private.expose_secret());
     record_machine(&dir, &running_machine(home, fx.server.addr()));
-    let engine = engine_with(fx, now, progress, Some(fx.fake.clone()), fx.guests.clone());
+    let engine = engine_with(fx, now, progress, as_qemu(fx.fake.clone()), fx.guests.clone());
     Instance::open_in(&engine, "foo").unwrap()
 }
 
@@ -263,7 +264,13 @@ fn start_of_an_instance_whose_machine_runs_warns_once(#[fixture(unicode_home)] h
     let dir = instance_expiring(&fx, home, Some(t0() + days(20)));
     record_machine(&dir, &running_machine(home, fx.server.addr()));
     let progress = memory();
-    let engine = engine_with(&fx, t0() + days(30), progress.clone(), Some(stub), Arc::new(FakeGuests));
+    let engine = engine_with(
+        &fx,
+        t0() + days(30),
+        progress.clone(),
+        as_qemu(stub),
+        Arc::new(FakeGuests),
+    );
 
     Instance::open_in(&engine, "foo").unwrap().start().unwrap();
 

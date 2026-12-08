@@ -108,7 +108,7 @@ pub(crate) fn running_of(
     let Some(machine) = &record.machine else {
         return Err(not_running(record));
     };
-    let Some(found) = dir.find_machine(&**engine.backend()?, machine)? else {
+    let Some(found) = dir.find_machine(&**engine.backends().for_guest(record.guest)?, machine)? else {
         return Err(not_running(record));
     };
     let target = target_for(

@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use super::{host_checks, iso_check, iso_checks, tool_check};
 use crate::backend::fake::FakeBackend;
-use crate::backend::{Backend, Check, Detail};
+use crate::backend::table::table_tests::{as_qemu, no_backends};
+use crate::backend::{Check, Detail};
 use crate::copy::heap_tests::sha256_of;
 use crate::engine::Engine;
 use crate::engine::engine_tests::{engine_with, memory};
@@ -30,10 +31,13 @@ fn failing(name: &str, why: &str) -> Check {
     }
 }
 
-/// An engine on `host` over a fake backend whose checks are `checks`, or over no backend.
+/// An engine on `host` over a fake backend whose checks are `checks`, or over an empty table.
 fn engine_checking(home: &Path, host: &'static dyn Host, checks: Option<Vec<Check>>) -> Arc<Engine> {
-    let backend = checks.map(|checks| Arc::new(FakeBackend::new(&TestHost).with_checks(checks)) as Arc<dyn Backend>);
-    engine_with(Dirs::under(home), host, backend, Arc::new(FakeGuests), memory())
+    let backends = match checks {
+        Some(checks) => as_qemu(Arc::new(FakeBackend::new(&TestHost).with_checks(checks))),
+        None => no_backends(),
+    };
+    engine_with(Dirs::under(home), host, backends, Arc::new(FakeGuests), memory())
 }
 
 fn missing(result: Result<(), Unavailable>) -> String {
@@ -60,7 +64,7 @@ fn availability_names_the_missing_piece_for_each_cause(#[fixture(unicode_home)] 
 
     // No backend in this build.
     let engine = engine_checking(home, &TestHost, None);
-    assert!(missing(engine.availability()).contains("no VM backend"));
+    assert!(missing(engine.availability()).starts_with("no guests can run on"));
 
     // Nothing is missing.
     let engine = engine_checking(home, &TestHost, Some(vec![passing("qemu")]));
@@ -75,7 +79,7 @@ fn availability_ignores_what_only_doctor_reports(#[fixture(unicode_home)] home: 
     let engine = engine_with(
         dirs,
         host,
-        Some(Arc::new(FakeBackend::new(&TestHost))),
+        as_qemu(Arc::new(FakeBackend::new(&TestHost))),
         Arc::new(FakeGuests),
         memory(),
     );
@@ -91,7 +95,7 @@ fn availability_asks_the_backend_for_brief_lines_and_doctor_for_full_ones(#[fixt
     let engine = engine_with(
         Dirs::under(home),
         &TestHost,
-        Some(backend.clone()),
+        as_qemu(backend.clone()),
         Arc::new(FakeGuests),
         memory(),
     );
@@ -108,7 +112,7 @@ fn availability_does_not_ask_the_backend_once_the_accelerator_has_failed(#[fixtu
     let engine = engine_with(
         Dirs::under(home),
         &NoAccelHost,
-        Some(backend.clone()),
+        as_qemu(backend.clone()),
         Arc::new(FakeGuests),
         memory(),
     );
@@ -292,6 +296,24 @@ fn the_engine_lists_the_host_checks_then_the_tools_then_the_backends(#[fixture(u
             "git",
             "qemu"
         ]
+    );
+}
+
+#[skuld::test]
+fn doctor_with_an_empty_table_prints_one_backend_line_saying_so(#[fixture(unicode_home)] home: &Path) {
+    let engine = engine_checking(home, &TestHost, None);
+
+    let checks = engine.checks();
+
+    let backend: Vec<_> = checks.iter().filter(|check| check.name == "backend").collect();
+    assert_eq!(backend.len(), 1, "{checks:?}");
+    assert_eq!(checks.last(), Some(backend[0]), "{checks:?}");
+    assert_eq!(
+        backend[0].outcome,
+        Err(format!(
+            "no guests can run on {} hosts in this build of devvm",
+            std::env::consts::OS
+        ))
     );
 }
 

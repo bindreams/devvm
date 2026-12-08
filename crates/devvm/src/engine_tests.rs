@@ -6,7 +6,8 @@ use crate::access::VmExit;
 use crate::access::keys::InstanceKeys;
 use crate::access::ssh_config::SshConfigEntry;
 use crate::backend::fake::FakeBackend;
-use crate::backend::{Backend, Endpoint, MachineRecord, SshEndpoint};
+use crate::backend::table::table_tests::{as_qemu, no_backends};
+use crate::backend::{Backend, Backends, Endpoint, MachineRecord, SshEndpoint};
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, LaunchHooks, ListFilter, NoHooks};
 use crate::guest::Guests;
@@ -84,7 +85,7 @@ pub(crate) fn engine_fixture_from(
     let engine = Engine::with_parts(EngineParts {
         dirs: env.dirs.clone(),
         host: &TestHost,
-        backend: Some(wrap(fake.clone())),
+        backends: as_qemu(wrap(fake.clone())),
         guests: guests.clone(),
         clock: Arc::new(SystemClock),
         progress,
@@ -101,28 +102,28 @@ pub(crate) fn engine_fixture_from(
     }
 }
 
-/// An engine over the fixture's state with its own `host` and `backend`.
+/// An engine over the fixture's state with its own `host` and `backends`.
 pub(crate) fn engine_over(
     fx: &EngineFixture,
     host: &'static dyn Host,
-    backend: Option<Arc<dyn Backend>>,
+    backends: Backends,
     progress: Arc<dyn Progress>,
 ) -> Arc<Engine> {
-    engine_with(fx.env.dirs.clone(), host, backend, Arc::new(FakeGuests), progress)
+    engine_with(fx.env.dirs.clone(), host, backends, Arc::new(FakeGuests), progress)
 }
 
-/// An engine over `dirs` with its own `host`, `backend` and `guests`.
+/// An engine over `dirs` with its own `host`, `backends` and `guests`.
 pub(crate) fn engine_with(
     dirs: Dirs,
     host: &'static dyn Host,
-    backend: Option<Arc<dyn Backend>>,
+    backends: Backends,
     guests: Arc<dyn Guests>,
     progress: Arc<dyn Progress>,
 ) -> Arc<Engine> {
     engine_with_bound(
         dirs,
         host,
-        backend,
+        backends,
         guests,
         progress,
         DEFAULT_BOOT_BOUND,
@@ -134,7 +135,7 @@ pub(crate) fn engine_with(
 pub(crate) fn engine_with_bound(
     dirs: Dirs,
     host: &'static dyn Host,
-    backend: Option<Arc<dyn Backend>>,
+    backends: Backends,
     guests: Arc<dyn Guests>,
     progress: Arc<dyn Progress>,
     boot_bound: Duration,
@@ -143,7 +144,7 @@ pub(crate) fn engine_with_bound(
     Engine::with_parts(EngineParts {
         dirs,
         host,
-        backend,
+        backends,
         guests,
         clock: Arc::new(SystemClock),
         progress,
@@ -167,7 +168,7 @@ pub(crate) fn dead_machine(leftovers: Vec<PathBuf>) -> MachineRecord {
     let (leftovers, claim) = claimed(leftovers);
     let machine = MachineRecord {
         process: sleeper.record(),
-        qmp: String::new(),
+        control: String::new(),
         ssh: Vec::new(),
         serial_log: PathBuf::new(),
         leftovers,
@@ -228,7 +229,7 @@ pub(crate) fn running_machine(home: &Path, ssh: std::net::SocketAddr) -> Machine
         process: ProcessId::current()
             .to_record()
             .expect("this process has an identity record"),
-        qmp: String::new(),
+        control: String::new(),
         ssh: vec![SshEndpoint {
             endpoint: Endpoint::Normal,
             addr: ssh,
@@ -370,7 +371,7 @@ fn list_marks_running_by_recorded_identity(#[fixture(unicode_home)] home: &Path)
     let sleeper = Sleeper::spawn();
     let record = MachineRecord {
         process: sleeper.record(),
-        qmp: String::new(),
+        control: String::new(),
         ssh: Vec::new(),
         serial_log: std::path::PathBuf::new(),
         leftovers: Vec::new(),
@@ -540,7 +541,7 @@ fn with_parts_keeps_the_boot_bound_it_is_given(#[fixture(unicode_home)] home: &P
     let engine = Engine::with_parts(EngineParts {
         dirs: env.dirs.clone(),
         host: &TestHost,
-        backend: None,
+        backends: no_backends(),
         guests: Arc::new(FakeGuests),
         clock: Arc::new(SystemClock),
         progress: Arc::new(MemoryProgress::default()),
@@ -612,12 +613,12 @@ fn list_cannot_tell_for_an_unreadable_process_record_and_says_the_step_by_hand(#
 }
 
 #[skuld::test]
-fn list_cannot_tell_for_a_recorded_machine_when_the_build_has_no_backend(#[fixture(unicode_home)] home: &Path) {
+fn list_cannot_tell_for_a_recorded_machine_when_no_backend_runs_its_guest(#[fixture(unicode_home)] home: &Path) {
     let fx = engine_fixture(home, memory());
     let dir = instance_in(&fx, "foo", home);
     record_machine(&dir, &dead_machine(Vec::new()));
     let progress = memory();
-    let engine = engine_over(&fx, &TestHost, None, progress.clone());
+    let engine = engine_over(&fx, &TestHost, no_backends(), progress.clone());
 
     let infos = engine.list(ListFilter::All).unwrap();
 
@@ -626,7 +627,7 @@ fn list_cannot_tell_for_a_recorded_machine_when_the_build_has_no_backend(#[fixtu
     assert!(
         messages
             .iter()
-            .any(|m| m.contains("foo") && m.contains("no VM backend")),
+            .any(|m| m.contains("foo") && m.contains("linux guests cannot run on")),
         "the cause is the missing backend: {messages:?}"
     );
 }

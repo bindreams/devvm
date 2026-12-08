@@ -14,9 +14,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::backend::MachineRecord;
 use crate::backend::qemu::qemu_parts;
 use crate::backend::qemu::sidecar::QemuInstall;
+use crate::backend::{Backends, MachineRecord};
 use crate::config::Config;
 use crate::engine::engine_tests::engine_with_bound;
 use crate::engine::{DEFAULT_BOOT_BOUND, Engine, LaunchHooks, LaunchStep};
@@ -162,7 +162,7 @@ pub(super) fn engine_reporting_to(
     engine_with_bound(
         dirs.clone(),
         host::current(),
-        Some(parts.backend),
+        Backends::new(parts.by_guest),
         parts.guests,
         progress,
         DEFAULT_BOOT_BOUND,

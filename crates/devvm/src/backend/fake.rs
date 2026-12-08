@@ -334,7 +334,7 @@ impl Backend for FakeBackend {
         };
         let record = MachineRecord {
             process: vm.record()?,
-            qmp: String::new(),
+            control: String::new(),
             ssh: Vec::new(),
             serial_log: spec.serial_log.clone(),
             leftovers,

@@ -1,6 +1,6 @@
 //! What `devvm doctor` checks, and what `availability` is made of.
 //!
-//! The engine states the host's own pieces (the accelerator, room to work in, the tools devvm runs) and the backend
+//! The engine states the host's own pieces (the accelerator, room to work in, the tools devvm runs) and each backend
 //! states its own, so no QEMU name appears here.
 
 use std::path::Path;
@@ -31,7 +31,7 @@ impl Engine {
     }
 
     /// Every line of `devvm doctor`, in the order to print them: the host's accelerator, the free space of the data, the
-    /// cache and the state directory, the `ssh` and `git` that devvm runs, then the backend's own. A line that fails
+    /// cache and the state directory, the `ssh` and `git` that devvm runs, then each backend's own. A line that fails
     /// does not stop the others.
     pub(crate) fn checks(&self) -> Vec<Check> {
         let mut checks = host_checks(self.host, &self.dirs);
@@ -43,7 +43,7 @@ impl Engine {
     }
 
     /// Whether this host can run VMs; what is missing otherwise. The first failing line among the accelerator and the
-    /// backend's, with the backend asked only when the accelerator passes, and only [`Detail::Brief`]. Free space and
+    /// backends', with the backends asked only when the accelerator passes, and only [`Detail::Brief`]. Free space and
     /// the tools are `doctor` lines only.
     pub fn availability(&self) -> std::result::Result<(), Unavailable> {
         accelerator_check(self.host)
@@ -57,15 +57,19 @@ impl Engine {
             .map_or(Ok(()), |missing| Err(Unavailable { missing }))
     }
 
-    /// The backend's lines, or the one line that says there is no backend.
+    /// The lines of each backend, or the one line that says there is none.
     fn backend_checks(&self, detail: Detail) -> Vec<Check> {
-        match self.backend() {
-            Ok(backend) => backend.checks(detail),
-            Err(e) => vec![Check {
+        let mut backends = self.backends().all().peekable();
+        if backends.peek().is_none() {
+            return vec![Check {
                 name: "backend".to_owned(),
-                outcome: Err(e.message().to_owned()),
-            }],
+                outcome: Err(format!(
+                    "no guests can run on {} hosts in this build of devvm",
+                    std::env::consts::OS
+                )),
+            }];
         }
+        backends.flat_map(|backend| backend.checks(detail)).collect()
     }
 }
 
