@@ -165,7 +165,8 @@ impl SftpFs {
 
     /// The real entry `path` names. In a directory declared with [`super::TestSshd::fold_names_in`], it is the entry
     /// whose name has the declared folding's key of `path`'s last name, or `None` where none has; elsewhere it is
-    /// [`SftpFs::real`]. Two real entries with that key are a test that set the directory up wrong: a panic.
+    /// [`SftpFs::real`]. Two real entries with that key are a test that set the directory up wrong: a failure, recorded
+    /// for [`super::TestSshd`] to fail the test with.
     fn real_entry(&self, path: &str) -> Result<Option<PathBuf>, StatusReply> {
         let dir = parent(path);
         let folding = self.state.foldings.lock().unwrap().get(&dir).copied();
@@ -178,11 +179,13 @@ impl SftpFs {
             let entry = entry.map_err(from_io)?;
             if folding.key(&entry.file_name().to_string_lossy()) == wanted {
                 if let Some(first) = &found {
-                    panic!(
+                    let error = format!(
                         "the folded directory {dir} holds {} and {}, which {folding:?} takes for one name",
                         first.display(),
                         entry.path().display()
                     );
+                    self.state.setup_errors.lock().unwrap().push(error.clone());
+                    return Err(failure(error));
                 }
                 found = Some(entry.path());
             }

@@ -175,6 +175,8 @@ pub(crate) struct State {
     pub(crate) read_only_dirs: Mutex<HashSet<String>>,
     /// The directories whose entries are looked up by name as declared, whatever the host's file system does.
     pub(crate) foldings: Mutex<HashMap<String, NameFolding>>,
+    /// What the server found the test set up wrong; [`TestSshd`] fails the test with it when dropped.
+    pub(crate) setup_errors: Mutex<Vec<String>>,
     pub(crate) failing_data: Mutex<HashSet<String>>,
     /// How many handles are open on each file path, while [`SshdOptions::windows_open_files`] is set.
     pub(crate) open_files: Mutex<HashMap<String, usize>>,
@@ -258,6 +260,7 @@ impl TestSshd {
             modes: Mutex::default(),
             read_only_dirs: Mutex::default(),
             foldings: Mutex::default(),
+            setup_errors: Mutex::default(),
             failing_data: Mutex::default(),
             open_files: Mutex::default(),
             phantoms: Mutex::default(),
@@ -537,6 +540,16 @@ impl Drop for TestSshd {
         self.accept.abort();
         // Wakes every connection, which then ends.
         self.state.kill.notify_waiters();
+        let setup_errors = std::mem::take(&mut *self.state.setup_errors.lock().unwrap());
+        if !setup_errors.is_empty() {
+            let message = format!("the test set the sshd up wrong: {}", setup_errors.join("; "));
+            // A second panic while the test is already failing would abort the run.
+            if std::thread::panicking() {
+                eprintln!("{message}");
+            } else {
+                panic!("{message}");
+            }
+        }
     }
 }
 
