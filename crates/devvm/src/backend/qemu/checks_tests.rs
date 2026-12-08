@@ -32,7 +32,7 @@ fn install_over(dirs: &Dirs, entry: crate::Result<ManifestEntry>) -> (LazyInstal
     let progress = Arc::new(MemoryProgress::default());
     let fetcher = Arc::new(Fetcher::new(dirs.downloads(), transport.clone(), progress.clone()));
     let verify = Arc::new(|_: &_, _: &str| panic!("the check never runs a QEMU tool"));
-    let source = Source::new(dirs.clone(), fetcher, progress, entry, verify);
+    let source = Source::new(crate::host::current(), dirs.clone(), fetcher, progress, entry, verify);
     (LazyInstall::from_source(source), transport)
 }
 

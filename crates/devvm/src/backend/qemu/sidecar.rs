@@ -169,6 +169,7 @@ fn run_version(host: &dyn Host, install: &QemuInstall, name: &str) -> Result<Str
 /// Where an install comes from: the configuration, or the manifest's pinned build. The configuration is read by the
 /// first use that needs it.
 pub(crate) struct Source {
+    host: &'static dyn Host,
     dirs: Dirs,
     config: Lazy<Config>,
     fetcher: Arc<Fetcher>,
@@ -179,6 +180,7 @@ pub(crate) struct Source {
 
 impl Source {
     pub(crate) fn new(
+        host: &'static dyn Host,
         dirs: Dirs,
         fetcher: Arc<Fetcher>,
         progress: Arc<dyn Progress>,
@@ -186,6 +188,7 @@ impl Source {
         verify: Verify,
     ) -> Source {
         Source {
+            host,
             dirs,
             config: Lazy::new(),
             fetcher,
@@ -262,7 +265,7 @@ impl Source {
                     e,
                 )
             })?;
-        extract(&zip, staging.path())?;
+        extract(self.host, &zip, staging.path())?;
         let install = self.install_at(staging.path(), entry);
         require_tools(&install.bin, ARCHIVE_TOOLS, ErrorKind::Store)?;
         require_firmware(&install.share, ARCHIVE_FIRMWARE, ErrorKind::Store)?;
@@ -392,8 +395,10 @@ fn remove_stale_extractions(qemu: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Unpacks `zip` into `dest`. An entry that would land outside `dest`, and a symbolic link, are refused.
-fn extract(zip: &Path, dest: &Path) -> Result<()> {
+/// Unpacks `zip` into `dest`, each file with the permission bits its entry records (`0644` when it records none) less the
+/// umask. An entry that would land outside `dest`, a symbolic link, and two entries of one name are refused; an entry
+/// landing on a file already extracted (a name differing only in case, on a case-insensitive volume) fails.
+fn extract(host: &dyn Host, zip: &Path, dest: &Path) -> Result<()> {
     let store = |what: String, source: &dyn std::fmt::Display| {
         Error::new(
             ErrorKind::Store,
@@ -404,6 +409,13 @@ fn extract(zip: &Path, dest: &Path) -> Result<()> {
         std::fs::File::open(zip).map_err(|e| Error::io(ErrorKind::Io, format!("cannot open {}", zip.display()), e))?;
     let mut archive =
         zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| store("not a zip archive".to_owned(), &e))?;
+    // The archive lists one entry per name, so a second of a name would otherwise be dropped unseen.
+    if archive.has_duplicate_names() {
+        return Err(Error::new(
+            ErrorKind::Store,
+            format!("{} holds two entries of one name", zip.display()),
+        ));
+    }
     for index in 0..archive.len() {
         let mut entry = archive
             .by_index(index)
@@ -434,7 +446,9 @@ fn extract(zip: &Path, dest: &Path) -> Result<()> {
             std::fs::create_dir_all(parent)
                 .map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", parent.display()), e))?;
         }
-        let mut out = std::fs::File::create(&target)
+        let mode = entry.unix_mode().map_or(0o644, |mode| mode & 0o777);
+        let mut out = host
+            .create_new_with_mode(&target, mode)
             .map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", target.display()), e))?;
         std::io::copy(&mut entry, &mut out).map_err(|e| {
             Error::io(
@@ -463,6 +477,7 @@ impl LazyInstall {
         host: &'static dyn Host,
     ) -> LazyInstall {
         LazyInstall::from_source(Source::new(
+            host,
             dirs,
             fetcher,
             progress,

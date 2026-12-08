@@ -1,7 +1,8 @@
 name: QEMU
 
-# Builds the pinned QEMU in qemu/pin.env for Windows x64 and proves it on a runner whose ANSI code page is not UTF-8.
-# A pull request runs it for checking. draft-release-qemu.yaml calls it, then drafts a release from its artifacts.
+# Builds the pinned QEMU in qemu/pin.env for Windows x64 and for aarch64 macOS, and proves each zip on a runner of its
+# own (for Windows, one whose ANSI code page is not UTF-8). A pull request runs it for checking. draft-release-qemu.yaml
+# calls it, then drafts a release from its artifacts.
 
 on:
   pull_request:
@@ -17,12 +18,9 @@ on:
       title:
         description: "The release title"
         value: ${{ jobs.build.outputs.title }}
-      zip:
-        description: "The file name of the tested zip"
-        value: ${{ jobs.build.outputs.zip }}
-      zip_sha256:
-        description: "The sha256 of the tested zip"
-        value: ${{ jobs.build.outputs.zip_sha256 }}
+      sha256sums:
+        description: "`<sha256>  <file name>` lines: the tested zips"
+        value: ${{ jobs.manifest-and-notes.outputs.sha256sums }}
 
 # No workflow-level `concurrency`: runs of different commits of one branch must be able to coexist.
 
@@ -33,14 +31,13 @@ defaults:
   run:
     shell: bash
 
-env:
-  TRIPLE: x86_64-pc-windows-msvc
-
 jobs:
   build:
     name: Build (windows)
     runs-on: windows-latest
     timeout-minutes: 120
+    env:
+      TRIPLE: x86_64-pc-windows-msvc
     outputs:
       tag: ${{ steps.pin.outputs.tag }}
       title: ${{ steps.pin.outputs.title }}
@@ -106,7 +103,7 @@ jobs:
         run: uv run --script qemu/pe_deps.py bundle --stage "$STAGE" --search "${MSYS2_LOCATION}\ucrt64\bin"
 
       - name: Test the licence and asset tooling
-        run: uv run --with pytest pytest qemu/test_third_party.py qemu/test_assets.py
+        run: uv run --with pytest pytest qemu/test_third_party.py qemu/test_assets.py -m "not macos"
 
       # Licence texts, THIRD-PARTY.txt, SOURCE.txt and the source archives of the bundled copyleft libraries. After
       # `bundle`, so the list matches the DLLs shipped; before `zip`, so the files are in the zip.
@@ -127,7 +124,7 @@ jobs:
           source qemu/pin.env
           zip="qemu-${QEMU_VERSION}-${QEMU_REVISION}-${TRIPLE}.zip"
           mkdir -p "${RUNNER_TEMP}/zip"
-          uv run --script qemu/assets.py zip --stage "$STAGE" --out "${RUNNER_TEMP}/zip/${zip}"
+          uv run --script qemu/assets.py zip --stage "$STAGE" --triple "$TRIPLE" --out "${RUNNER_TEMP}/zip/${zip}"
           sha256="$(uv run --script qemu/assets.py sha256 "${RUNNER_TEMP}/zip/${zip}")"
           echo "zip=${zip}" >> "$GITHUB_OUTPUT"
           echo "zip_sha256=${sha256}" >> "$GITHUB_OUTPUT"
@@ -135,17 +132,16 @@ jobs:
       - name: Upload the zip
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: qemu-zip
+          name: qemu-zip-windows
           path: ${{ runner.temp }}/zip
           if-no-files-found: error
 
-      # Everything else a release carries, plus notes.md (the release notes, not an asset). The zip travels in its own
-      # artifact so `test` need not download these.
+      # The release assets that do not depend on the target. The zip travels in its own artifact so `test` need not
+      # download these.
       - name: Collect the other release assets
         id: assets
         env:
           TAG: ${{ steps.pin.outputs.tag }}
-          ZIP: ${{ steps.zip.outputs.zip }}
         run: |
           set -euo pipefail
           source qemu/pin.env
@@ -155,15 +151,178 @@ jobs:
           cp -R "${SOURCES}/." "${assets}/sources/"
           uv run --script qemu/assets.py qapi --source "${WORK}/src/qemu-${QEMU_VERSION}" --out "${assets}/${TAG}-qapi.zip"
           git archive --format=tar.gz --output="${assets}/${TAG}-build-scripts.tar.gz" "$GITHUB_SHA" qemu .github/workflows/qemu.yaml
-          uv run --script qemu/assets.py notes --tag "$TAG" --repo "$GITHUB_REPOSITORY" > "${assets}/notes.md"
-          uv run --script qemu/assets.py stanza --zip "${RUNNER_TEMP}/zip/${ZIP}" --tag "$TAG" --repo "$GITHUB_REPOSITORY" \
-            > "${assets}/qemu-manifest.toml"
 
       - name: Upload the other release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qemu-assets
           path: ${{ runner.temp }}/assets
+          if-no-files-found: error
+
+  # The macOS runner label, macos-<DARWIN_MIN_MACOS>: Homebrew's bottles need the macOS they were built for, so the
+  # runner's major version is the build's lowest macOS, and pin.env alone sets both.
+  macos-runner:
+    name: macOS runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      label: ${{ steps.pin.outputs.label }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Read the pin
+        id: pin
+        run: |
+          set -euo pipefail
+          source qemu/pin.env
+          if [[ ! "${DARWIN_MIN_MACOS:?}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error file=qemu/pin.env::DARWIN_MIN_MACOS=${DARWIN_MIN_MACOS} is not a bare macOS major version such as 26"
+            exit 1
+          fi
+          echo "label=macos-${DARWIN_MIN_MACOS}" >> "$GITHUB_OUTPUT"
+
+  # Homebrew supplies the build tools and libraries; the libraries are bundled into lib/ and every executable is signed
+  # ad hoc, so the zip references no Homebrew path. Homebrew is a rolling repository: the versions are recorded in
+  # BUILD-INFO.txt, not pinned.
+  build-macos:
+    name: Build (macos)
+    needs: macos-runner
+    runs-on: ${{ needs.macos-runner.outputs.label }}
+    timeout-minutes: 120
+    env:
+      TRIPLE: aarch64-apple-darwin
+    outputs:
+      zip: ${{ steps.zip.outputs.zip }}
+      zip_sha256: ${{ steps.zip.outputs.zip_sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Read the pin
+        id: pin
+        run: |
+          set -euo pipefail
+          source qemu/pin.env
+          echo "tag=qemu-${QEMU_VERSION}-${QEMU_REVISION}" >> "$GITHUB_OUTPUT"
+          echo "STAGE=${RUNNER_TEMP}/qemu-stage" >> "$GITHUB_ENV"
+          echo "WORK=${RUNNER_TEMP}/qemu-work" >> "$GITHUB_ENV"
+          echo "SOURCES=${RUNNER_TEMP}/qemu-sources" >> "$GITHUB_ENV"
+
+      # bash: see build-macos.sh. LIBRARIES: the formulae whose libraries the build bundles, with their dependencies.
+      # The image may hold older kegs of those, which third_party.py refuses (it reads the licence and source of the
+      # version Homebrew's formula states), so they are upgraded.
+      - name: Install the build tools and libraries
+        env:
+          LIBRARIES: glib pixman libslirp dtc
+        run: |
+          set -euo pipefail
+          read -ra libraries <<< "$LIBRARIES"
+          brew install bash meson ninja pkgconf gnupg "${libraries[@]}"
+          deps="$(brew deps "${libraries[@]}")"
+          # shellcheck disable=SC2086 # one formula name per word
+          brew upgrade "${libraries[@]}" $deps
+
+      - name: Build QEMU
+        run: ./qemu/build.sh
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Bundle dylibs and sign
+        run: uv run --script qemu/macho_deps.py bundle --stage "$STAGE" --entitlements qemu/hypervisor.entitlements
+
+      - name: Test the licence and asset tooling
+        run: uv run --with pytest pytest qemu/test_third_party.py qemu/test_assets.py -m "not msys2"
+
+      # After `bundle`, so the list matches the dylibs shipped; before `zip`, so the files are in the zip.
+      - name: Document and mirror the bundled libraries
+        env:
+          TAG: ${{ steps.pin.outputs.tag }}
+        run: |
+          set -euo pipefail
+          source qemu/pin.env
+          python3 qemu/third_party.py --stage "$STAGE" --sources "$SOURCES" --qemu-source "${WORK}/src/qemu-${QEMU_VERSION}" \
+            --tag "$TAG" --repo "$GITHUB_REPOSITORY"
+
+      - name: Zip
+        id: zip
+        run: |
+          set -euo pipefail
+          source qemu/pin.env
+          zip="qemu-${QEMU_VERSION}-${QEMU_REVISION}-${TRIPLE}.zip"
+          mkdir -p "${RUNNER_TEMP}/zip"
+          uv run --script qemu/assets.py zip --stage "$STAGE" --triple "$TRIPLE" --out "${RUNNER_TEMP}/zip/${zip}"
+          sha256="$(uv run --script qemu/assets.py sha256 "${RUNNER_TEMP}/zip/${zip}")"
+          echo "zip=${zip}" >> "$GITHUB_OUTPUT"
+          echo "zip_sha256=${sha256}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the zip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qemu-zip-macos
+          path: ${{ runner.temp }}/zip
+          if-no-files-found: error
+
+      - name: Upload the source archives of the bundled libraries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qemu-sources-macos
+          path: ${{ runner.temp }}/qemu-sources
+          if-no-files-found: error
+
+  # The release notes (notes.md, not an asset) and qemu-manifest.toml, the tables of the targets this release moves
+  # devvm to (pin.env QEMU_MANIFEST_TARGETS).
+  manifest-and-notes:
+    name: Manifest and notes
+    needs: [build, build-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      sha256sums: ${{ steps.manifest.outputs.sha256sums }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Download the zips
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: qemu-zip-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/zip
+
+      - name: Write the manifest and the notes
+        id: manifest
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          SUMS: |
+            ${{ needs.build.outputs.zip_sha256 }}  ${{ needs.build.outputs.zip }}
+            ${{ needs.build-macos.outputs.zip_sha256 }}  ${{ needs.build-macos.outputs.zip }}
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/manifest"
+          mkdir -p "$out"
+          (cd "${RUNNER_TEMP}/zip" && sha256sum --check --strict <<< "$SUMS")
+          source qemu/pin.env
+          uv run --script qemu/assets.py notes --tag "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --min-macos "$DARWIN_MIN_MACOS" > "${out}/notes.md"
+          uv run --script qemu/assets.py stanza --zip "${RUNNER_TEMP}/zip/"*.zip --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" --targets "$QEMU_MANIFEST_TARGETS" \
+            --manifest crates/devvm/qemu-manifest.toml > "${out}/qemu-manifest.toml"
+          {
+            echo "sha256sums<<SHA256SUMS_EOF"
+            echo "$SUMS"
+            echo "SHA256SUMS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload the manifest and the notes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qemu-manifest
+          path: ${{ runner.temp }}/manifest
           if-no-files-found: error
 
   # A plain windows-latest job: its ANSI code page is whatever the image ships, which accept.py records and refuses to
@@ -174,6 +333,8 @@ jobs:
     needs: build
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      TRIPLE: x86_64-pc-windows-msvc
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -184,7 +345,7 @@ jobs:
       - name: Download the zip
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: qemu-zip
+          name: qemu-zip-windows
           path: ${{ runner.temp }}/zip
 
       # Well under the job's 30 minutes, so a hang is cancelled by the step and the job still reports.
@@ -204,8 +365,47 @@ jobs:
           fi
           uv run --script qemu/accept.py "$zip" "${RUNNER_TEMP}/accept"
 
-  # The committed qemu-manifest.toml names a release and its hash; both must be real. It may be absent only while no
-  # qemu release is published.
+  # A plain job on the build's runner, whose macOS is the lowest the build supports. Homebrew is installed on the image,
+  # so the isolation proof is the static dependency walk (macho_deps.py check) and QEMU children running with the system
+  # PATH, not the machine.
+  test-macos:
+    name: Test (macos)
+    needs: [macos-runner, build-macos]
+    runs-on: ${{ needs.macos-runner.outputs.label }}
+    timeout-minutes: 30
+    env:
+      TRIPLE: aarch64-apple-darwin
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Download the zip
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qemu-zip-macos
+          path: ${{ runner.temp }}/zip
+
+      # Well under the job's 30 minutes, so a hang is cancelled by the step and the job still reports.
+      - name: Accept
+        timeout-minutes: 15
+        env:
+          EXPECTED_SHA256: ${{ needs.build-macos.outputs.zip_sha256 }}
+        run: |
+          set -euo pipefail
+          source qemu/pin.env
+          zip="${RUNNER_TEMP}/zip/qemu-${QEMU_VERSION}-${QEMU_REVISION}-${TRIPLE}.zip"
+          actual="$(shasum -a 256 < "$zip")"
+          if [[ "${actual%% *}" != "$EXPECTED_SHA256" ]]; then
+            echo "::error::the downloaded zip is not the one the build produced: ${actual%% *} != ${EXPECTED_SHA256}"
+            exit 1
+          fi
+          uv run --script qemu/accept.py "$zip" "${RUNNER_TEMP}/accept"
+
+  # The committed qemu-manifest.toml names a release and a hash per target; each must be real. Every target with a zip
+  # in a published qemu release has a table; the manifest may be absent only while no qemu release is published.
   manifest:
     name: Manifest matches its release
     runs-on: ubuntu-latest
