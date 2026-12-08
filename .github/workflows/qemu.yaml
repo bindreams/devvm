@@ -176,7 +176,11 @@ jobs:
         run: |
           set -euo pipefail
           source qemu/pin.env
-          echo "label=macos-${DARWIN_MIN_MACOS:?}" >> "$GITHUB_OUTPUT"
+          if [[ ! "${DARWIN_MIN_MACOS:?}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error file=qemu/pin.env::DARWIN_MIN_MACOS=${DARWIN_MIN_MACOS} is not a bare macOS major version such as 26"
+            exit 1
+          fi
+          echo "label=macos-${DARWIN_MIN_MACOS}" >> "$GITHUB_OUTPUT"
 
   # Homebrew supplies the build tools and libraries; the libraries are bundled into lib/ and every executable is signed
   # ad hoc, so the zip references no Homebrew path. Homebrew is a rolling repository: the versions are recorded in
