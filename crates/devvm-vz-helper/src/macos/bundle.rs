@@ -87,7 +87,7 @@ impl Bundle {
         };
         let text = serde_json::to_string(&file).expect("hw.json serializes");
         let path = self.hardware_file();
-        create_new(&path, text.as_bytes()).map_err(|e| io_failure("cannot create", &path, e))
+        create_new(&path, text.as_bytes(), sync_dir).map_err(|e| io_failure("cannot create", &path, e))
     }
 
     /// The bundle's machine identifier, made and kept if the bundle has none.
@@ -121,7 +121,7 @@ impl Bundle {
         // SAFETY: a plain property read.
         let bytes = unsafe { id.dataRepresentation() }.to_vec();
         let path = self.machine_id_file();
-        create_new(&path, &bytes).map_err(|e| io_failure("cannot create", &path, e))?;
+        create_new(&path, &bytes, sync_dir).map_err(|e| io_failure("cannot create", &path, e))?;
         Ok(MachineId {
             id,
             mac: MacAddress::from_machine_id(&bytes),
@@ -165,6 +165,11 @@ pub(super) fn file_url(path: &Path) -> Result<Retained<NSURL>, Failure> {
     Ok(NSURL::fileURLWithPath(&NSString::from_str(text)))
 }
 
-fn io_failure(what: &str, path: &Path, error: std::io::Error) -> Failure {
+fn io_failure(what: &str, path: &Path, error: impl std::fmt::Display) -> Failure {
     Failure::Helper(format!("{what} {}: {error}", path.display()))
+}
+
+/// Makes the entries of directory `dir` durable.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
 }

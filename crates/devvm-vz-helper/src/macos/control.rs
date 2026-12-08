@@ -1,10 +1,9 @@
 //! The control socket. One thread serves one connection at a time and is the only one that touches it: the others
 //! queue whole lines in the connection's buffer and wake the serving thread through a pipe. Each request is handed on
 //! with the connection it came on, so its answers go there or nowhere; see the protocol for which events are answers.
-//! A request handed on holds a [`Ticket`] until it is carried out: the thread reads no more from a connection while its
-//! tickets and unsent lines together pass `CONNECTION_BOUND` bytes.
+//! A request handed on holds a [`Ticket`] until it is carried out, and counts against the connection's bound until
+//! then.
 
-use std::collections::VecDeque;
 use std::io::{ErrorKind, PipeReader, PipeWriter, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
@@ -12,7 +11,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
-use devvm_vz_helper::protocol::{CONNECTION_BOUND, Event, Request};
+use devvm_vz_helper::connection::Connection;
+use devvm_vz_helper::protocol::{Event, Fraction, Request};
 
 /// Where events go.
 #[derive(Clone)]
@@ -37,17 +37,14 @@ struct State {
     served: Option<Served>,
     /// The last event is queued: nothing follows it.
     finishing: bool,
+    /// The last whole percent of progress queued.
+    percent: Option<i64>,
 }
 
 /// The connection being served.
 struct Served {
     id: ConnectionId,
-    /// Whole lines not yet written, at most `CONNECTION_BOUND` bytes.
-    out: VecDeque<u8>,
-    /// The bytes of the requests handed on and not yet carried out.
-    in_flight: usize,
-    /// It fell `CONNECTION_BOUND` bytes behind: the serving thread closes it.
-    dropped: bool,
+    connection: Connection,
 }
 
 /// The socket, and the end of the pipe that wakes the thread serving it.
@@ -72,27 +69,32 @@ pub(super) fn listen(socket: &Path) -> std::io::Result<(Listener, Events)> {
 }
 
 impl Events {
-    /// Queues `event` for the connection being served, if any.
-    pub(super) fn send(&self, event: &Event) {
-        self.queue(None, event);
-    }
-
     /// Queues `event` for connection `to`, if it is still served.
     pub(super) fn answer(&self, to: ConnectionId, event: &Event) {
-        self.queue(Some(to), event);
+        let mut state = self.0.state.lock().unwrap();
+        if state.queue(Some(to), event) {
+            self.0.wake();
+        }
+    }
+
+    /// Queues a `progress` event for the connection being served, if `fraction` reaches a whole percent that the last
+    /// one queued did not.
+    pub(super) fn progress(&self, fraction: Fraction) {
+        let percent = (fraction.get() * 100.0).floor() as i64;
+        let mut state = self.0.state.lock().unwrap();
+        if state.percent.is_some_and(|last| last >= percent) {
+            return;
+        }
+        state.percent = Some(percent);
+        if state.queue(None, &Event::Progress { fraction }) {
+            self.0.wake();
+        }
     }
 
     /// Removes the socket, so no client finds it once the helper ends.
     pub(super) fn remove_socket(&self) {
         if let Err(e) = std::fs::remove_file(&self.0.socket) {
             eprintln!("devvm-vz-helper: cannot remove {}: {e}", self.0.socket.display());
-        }
-    }
-
-    fn queue(&self, to: Option<ConnectionId>, event: &Event) {
-        let mut state = self.0.state.lock().unwrap();
-        if state.queue(to, event) {
-            self.0.wake();
         }
     }
 }
@@ -103,21 +105,10 @@ impl State {
         if self.finishing {
             return false;
         }
-        let Some(served) = self
-            .served
+        self.served
             .as_mut()
-            .filter(|served| !served.dropped && to.is_none_or(|to| to == served.id))
-        else {
-            return false;
-        };
-        let line = event.to_line();
-        if served.out.len() + line.len() > CONNECTION_BOUND {
-            served.dropped = true;
-            served.out = VecDeque::new();
-        } else {
-            served.out.extend(line.as_bytes());
-        }
-        true
+            .filter(|served| to.is_none_or(|to| to == served.id))
+            .is_some_and(|served| served.connection.queue(&event.to_line()))
     }
 }
 
@@ -133,9 +124,7 @@ impl Control {
     fn attach(&self, id: ConnectionId) {
         self.state.lock().unwrap().served = Some(Served {
             id,
-            out: VecDeque::new(),
-            in_flight: 0,
-            dropped: false,
+            connection: Connection::default(),
         });
     }
 
@@ -150,16 +139,17 @@ impl Control {
     /// What the serving thread does next for connection `id`.
     fn duty(&self, id: ConnectionId) -> Duty {
         match &self.state.lock().unwrap().served {
-            Some(served) if served.id == id && !served.dropped => Duty::Serve {
-                read: served.in_flight + served.out.len() < CONNECTION_BOUND,
-                write: !served.out.is_empty(),
+            Some(served) if served.id == id && !served.connection.dropped() => Duty::Serve {
+                room: served.connection.room(),
+                write: !served.connection.unsent().is_empty(),
             },
             _ => Duty::Close,
         }
     }
 
-    /// A ticket for a request of `bytes` from connection `id`, counted until it is dropped.
-    fn ticket(self: &Arc<Control>, id: ConnectionId, bytes: usize) -> Ticket {
+    /// Connection `id` sent whole lines of `lines` bytes each, handed on with the tickets this gives, one per line, and
+    /// `partial` bytes of the next line.
+    fn received(self: &Arc<Control>, id: ConnectionId, lines: &[usize], partial: usize) -> Vec<Ticket> {
         if let Some(served) = self
             .state
             .lock()
@@ -168,13 +158,16 @@ impl Control {
             .as_mut()
             .filter(|served| served.id == id)
         {
-            served.in_flight += bytes;
+            served.connection.received(lines.iter().sum(), partial);
         }
-        Ticket {
-            control: self.clone(),
-            id,
-            bytes,
-        }
+        lines
+            .iter()
+            .map(|&bytes| Ticket {
+                control: self.clone(),
+                id,
+                bytes,
+            })
+            .collect()
     }
 
     /// Writes what `stream` takes now of connection `id`'s buffer.
@@ -183,13 +176,12 @@ impl Control {
         let Some(served) = state.served.as_mut().filter(|served| served.id == id) else {
             return Ok(());
         };
-        let (front, _) = served.out.as_slices();
-        match stream.write(front) {
-            Ok(n) => drop(served.out.drain(..n)),
+        match stream.write(served.connection.unsent()) {
+            Ok(n) => served.connection.sent(n),
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             Err(e) => return Err(e),
         }
-        if served.out.is_empty() {
+        if served.connection.flushed() {
             self.flushed.notify_all();
         }
         Ok(())
@@ -197,11 +189,17 @@ impl Control {
 }
 
 enum Duty {
-    Serve { read: bool, write: bool },
+    /// Read at most `room` bytes, none if 0, and write if `write`.
+    Serve {
+        room: usize,
+        write: bool,
+    },
     Close,
 }
 
-/// Held while a request is carried out: until it is dropped, the request's bytes count against its connection's bound.
+/// Held while a line is carried out: until it is dropped, its bytes count against its connection's bound. A line that
+/// is not a request is carried out by answering it with an error, on the same queue as requests, so answers keep the
+/// lines' order.
 pub(super) struct Ticket {
     control: Arc<Control>,
     id: ConnectionId,
@@ -212,7 +210,7 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         let mut state = self.control.state.lock().unwrap();
         if let Some(served) = state.served.as_mut().filter(|served| served.id == self.id) {
-            served.in_flight -= self.bytes;
+            served.connection.carried_out(self.bytes);
         }
         drop(state);
         self.control.wake();
@@ -232,21 +230,21 @@ pub(super) fn finish(events: &Events, event: &Event, code: i32) -> ! {
     let _flushed = control
         .flushed
         .wait_while(state, |state| {
-            state
-                .served
-                .as_ref()
-                .is_some_and(|served| !served.dropped && !served.out.is_empty())
+            state.served.as_ref().is_some_and(|served| !served.connection.flushed())
         })
         .unwrap();
     std::process::exit(code)
 }
 
-/// Serves `listener` on a thread of its own, handing each request to `dispatch` with the connection it came on and a
+/// A line from a client: a request, or why it is not one.
+pub(super) type Line = Result<Request, serde_json::Error>;
+
+/// Serves `listener` on a thread of its own, handing each line to `dispatch` with the connection it came on and a
 /// ticket to drop once it is carried out.
 pub(super) fn serve(
     listener: Listener,
     events: Events,
-    dispatch: impl Fn(Request, ConnectionId, Ticket) + Send + 'static,
+    dispatch: impl Fn(Line, ConnectionId, Ticket) + Send + 'static,
 ) {
     std::thread::spawn(move || {
         let Listener { listener, woken } = listener;
@@ -274,15 +272,16 @@ fn connection(
     id: ConnectionId,
     events: &Events,
     mut woken: &PipeReader,
-    dispatch: &impl Fn(Request, ConnectionId, Ticket),
+    dispatch: &impl Fn(Line, ConnectionId, Ticket),
 ) -> std::io::Result<()> {
     let mut inbound = Vec::new();
     let mut chunk = [0; 8192];
     loop {
-        let (read, write) = match events.0.duty(id) {
-            Duty::Serve { read, write } => (read, write),
+        let (room, write) = match events.0.duty(id) {
+            Duty::Serve { room, write } => (room, write),
             Duty::Close => return Ok(()),
         };
+        let read = room > 0;
         let want = (if read { libc::POLLIN } else { 0 }) | (if write { libc::POLLOUT } else { 0 });
         // Nothing to do on the socket: poll leaves it out, as it would report a hang-up whatever is asked.
         let fd = if want == 0 { -1 } else { stream.as_raw_fd() };
@@ -293,30 +292,25 @@ fn connection(
         // One read per wait, so a client that keeps sending cannot hold the thread from its writes. A hang-up or an
         // error with no read asked for is the write's to report.
         if read && socket & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            match stream.read(&mut chunk) {
+            let take = room.min(chunk.len());
+            match stream.read(&mut chunk[..take]) {
                 Ok(0) => return Ok(()),
                 Ok(n) => inbound.extend_from_slice(&chunk[..n]),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
                 Err(e) => return Err(e),
             }
+            let mut lines = Vec::new();
+            let mut lengths = Vec::new();
             let mut start = 0;
             while let Some(end) = inbound[start..].iter().position(|&byte| byte == b'\n') {
-                let line = &inbound[start..start + end];
+                lines.push(serde_json::from_slice::<Request>(&inbound[start..start + end]));
+                lengths.push(end + 1);
                 start += end + 1;
-                match serde_json::from_slice::<Request>(line) {
-                    Ok(request) => dispatch(request, id, events.0.ticket(id, end + 1)),
-                    Err(e) => events.answer(
-                        id,
-                        &Event::Error {
-                            vz_code: None,
-                            message: format!("not a request: {e}"),
-                        },
-                    ),
-                }
             }
             inbound.drain(..start);
-            if inbound.len() > CONNECTION_BOUND {
-                return Ok(());
+            let tickets = events.0.received(id, &lengths, inbound.len());
+            for (line, ticket) in lines.into_iter().zip(tickets) {
+                dispatch(line, id, ticket);
             }
         }
         if write && socket & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) != 0 {

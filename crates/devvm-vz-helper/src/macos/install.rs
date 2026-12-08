@@ -5,7 +5,6 @@
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
 
 use block2::RcBlock;
 use devvm_vz_helper::protocol::{Event, Fraction, Provision, VmState};
@@ -199,15 +198,13 @@ fn prepare(
 }
 
 define_class!(
-    /// Sends a `progress` event each time the install's progress passes a whole percent. Key-value observing calls it
-    /// on whichever thread changed the progress.
+    /// Hands the install's progress to [`Events::progress`] each time it changes. Key-value observing calls it on
+    /// whichever thread changed the progress.
     // SAFETY: NSObject has no subclassing requirements, and `ProgressObserver` does not implement `Drop`.
     #[unsafe(super(NSObject))]
     #[name = "DevvmVzHelperProgressObserver"]
     struct ProgressObserver {
         events: Events,
-        /// The last whole percent sent.
-        percent: AtomicI64,
     }
 
     impl ProgressObserver {
@@ -222,12 +219,8 @@ define_class!(
             let Some(progress) = object.and_then(|object| object.downcast_ref::<NSProgress>()) else {
                 return;
             };
-            let fraction = progress.fractionCompleted();
-            let percent = (fraction * 100.0).floor() as i64;
-            if self.percent().fetch_max(percent, Ordering::Relaxed) < percent
-                && let Some(fraction) = Fraction::new(fraction)
-            {
-                self.events().send(&Event::Progress { fraction });
+            if let Some(fraction) = Fraction::new(progress.fractionCompleted()) {
+                self.events().progress(fraction);
             }
         }
     }
@@ -237,10 +230,7 @@ define_class!(
 
 impl ProgressObserver {
     fn new(events: Events) -> Retained<ProgressObserver> {
-        let this = ProgressObserver::alloc().set_ivars(objc2::Ivars::<ProgressObserver> {
-            events,
-            percent: AtomicI64::new(-1),
-        });
+        let this = ProgressObserver::alloc().set_ivars(objc2::Ivars::<ProgressObserver> { events });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
     }

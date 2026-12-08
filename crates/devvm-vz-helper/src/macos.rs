@@ -45,11 +45,14 @@ pub fn main() -> ExitCode {
         }
     };
     let machine: Shared = Arc::new(MainThreadBound::new(machine, mtm));
-    control::serve(listener, events, move |request, from, ticket| {
+    control::serve(listener, events, move |line, from, ticket| {
         let machine = machine.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
-            Machine::handle(&machine, request, from, mtm);
+            match line {
+                Ok(request) => Machine::handle(&machine, request, from, mtm),
+                Err(e) => machine.get(mtm).refuse(from, &format!("not a request: {e}")),
+            }
             drop(ticket);
         });
     });

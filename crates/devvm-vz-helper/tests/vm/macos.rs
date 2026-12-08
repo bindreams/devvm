@@ -1,6 +1,7 @@
 //! The helper's VM tests, on an Apple-silicon Mac on macOS 27 or later. Each starts the helper binary as devvm does and
 //! drives it over its control socket. Every test joins the `vz_group` test group (see `test_groups/shared.rs`) and holds
-//! `vz_slot`: one test at a time, each started once no other macOS VM runs on the host.
+//! `vz_slot`: one test at a time, each started once the VMs of earlier tests have ended, and refused while another
+//! program's macOS VM runs.
 
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -13,7 +14,7 @@ use devvm_vz_helper::protocol::{CONNECTION_BOUND, Event, Password, Provision, Re
 use crate::test_groups::{Group, MACOS_IPSW_VAR, vz_group};
 use crate::test_harness::VZ;
 use driver::{
-    Bundle, EventReader, Helper, Signed, VM_END_BOUND, holders, runs, ssh_when_up, wait_for, wait_for_no_macos_vms,
+    Bundle, EventReader, Helper, Signed, VM_END_BOUND, holders, runs, ssh_when_up, wait_for, wait_for_our_macos_vms,
 };
 
 #[path = "driver.rs"]
@@ -32,13 +33,13 @@ const PASSWORD: &str = "devvm-test";
 
 // Fixtures ============================================================================================================
 
-/// Held by every test that boots a VM: macOS allows two running macOS VMs, so the suite runs one test at a time and
-/// starts each once the previous test's VM process, and any other program's macOS VM, has ended.
+/// Held by every test that boots a VM: macOS allows two running macOS VMs, so the suite runs one test at a time, starts
+/// each once the previous test's VM process has ended, and refuses to start one beside another program's macOS VM.
 struct Slot;
 
 #[skuld::fixture(scope = test, serial = VZ, labels = [VZ])]
 fn vz_slot(#[fixture(vz_group)] _group: &Group) -> Result<Slot, String> {
-    wait_for_no_macos_vms();
+    wait_for_our_macos_vms()?;
     Ok(Slot)
 }
 
@@ -57,7 +58,7 @@ struct Installed {
 fn installed(#[fixture(vz_group)] _group: &Group, #[fixture(signed)] signed: &Signed) -> Result<Installed, String> {
     let ipsw = std::env::var_os(MACOS_IPSW_VAR)
         .ok_or_else(|| format!("the group needs {MACOS_IPSW_VAR} to name a macOS 27 restore image (IPSW)"))?;
-    wait_for_no_macos_vms();
+    wait_for_our_macos_vms()?;
     let root = tempfile::tempdir().map_err(|e| e.to_string())?;
     let bundle = Bundle {
         dir: root.path().join("base"),
@@ -289,6 +290,36 @@ fn killing_an_install_reports_an_error_and_removes_what_it_made(
     assert_install_files_removed(&bundle);
 }
 
+/// The installer reports the end of the VM it installs on: the helper does not wait for it forever.
+#[skuld::test]
+fn an_install_whose_vm_process_ends_reports_an_error_and_removes_what_it_made(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(signed)] signed: &Signed,
+) {
+    let ipsw = std::env::var(MACOS_IPSW_VAR).unwrap_or_else(|_| panic!("the group needs {MACOS_IPSW_VAR}"));
+    let root = tempfile::tempdir().unwrap();
+    let bundle = install_bundle(root.path(), DISK_SIZE);
+    let mut helper = Helper::spawn(&signed.binary, &bundle, &["--install", &ipsw]);
+    helper.send(&Request::Start { provision: None });
+    let Event::Progress { .. } = helper.next(INSTALL_BOUND, "the install's first progress") else {
+        panic!("the install ended before it made progress")
+    };
+    let vm: Vec<u32> = holders(&bundle.disk())
+        .into_iter()
+        .filter(|pid| *pid != helper.pid())
+        .collect();
+    assert!(!vm.is_empty(), "no process outside the helper holds the install's disk");
+
+    for pid in vm {
+        let status = Command::new("kill").args(["-KILL", &pid.to_string()]).status().unwrap();
+        assert!(status.success(), "kill {pid}: {status}");
+    }
+    let event = after_progress(&mut helper, "the install's end once its VM process was killed");
+    assert!(matches!(event, Event::Error { .. }), "{event:?}");
+    assert!(!helper.exit().success());
+    assert_install_files_removed(&bundle);
+}
+
 /// A disk too small for macOS: the framework's installer refuses it.
 #[skuld::test]
 fn a_failed_install_reports_its_error_and_removes_what_it_made(
@@ -363,6 +394,34 @@ fn a_client_that_reads_late_gets_every_answer_then_the_last_event() {
         assert_eq!(helper.next(ANSWER_BOUND, &format!("reading answer {n}")), state);
     }
     assert_eq!(helper.next(ANSWER_BOUND, "reading kill's answer"), Event::Stopped);
+    assert!(helper.exit().success());
+}
+
+#[skuld::test]
+fn answers_keep_the_order_of_the_lines_they_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = Bundle {
+        dir: dir.path().to_owned(),
+    };
+    let mut helper = idle_helper(&bundle);
+    let states = 100;
+    let mut lines = serde_json::to_string(&Request::State).unwrap();
+    lines.push('\n');
+    let mut lines = lines.repeat(states);
+    lines.push_str("not a request\n");
+    helper.send_bytes(lines.as_bytes()).unwrap();
+
+    let state = Event::State {
+        state: VmState::Created,
+        relay: None,
+    };
+    for n in 0..states {
+        assert_eq!(helper.next(ANSWER_BOUND, &format!("reading answer {n}")), state);
+    }
+    let error = helper.next(ANSWER_BOUND, "reading the last line's answer");
+    assert!(matches!(error, Event::Error { .. }), "{error:?}");
+    helper.send(&Request::Kill);
+    assert_eq!(helper.next(ANSWER_BOUND, "killing the helper"), Event::Stopped);
     assert!(helper.exit().success());
 }
 

@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -31,10 +32,11 @@ impl Bundle {
     }
 }
 
-/// A running helper and its control connection. Dropping it kills the helper and waits for its VM to end.
+/// A running helper and its control connection. Dropping it kills the helper.
 pub struct Helper {
     child: Child,
-    disk: PathBuf,
+    /// Its entry in `HELPER_SPANS`.
+    span: usize,
     events: EventReader,
     writer: UnixStream,
 }
@@ -42,6 +44,14 @@ pub struct Helper {
 impl Helper {
     /// Starts the helper `binary` on `bundle` with 4 CPUs and 8 GiB, and `extra` arguments, and connects to it.
     pub fn spawn(binary: &Path, bundle: &Bundle, extra: &[&str]) -> Helper {
+        let span = {
+            let mut spans = HELPER_SPANS.lock().unwrap();
+            spans.push(Span {
+                after: newest_process_id(),
+                before: None,
+            });
+            spans.len() - 1
+        };
         let mut child = Command::new(binary)
             .arg("--control")
             .arg(bundle.control())
@@ -71,7 +81,7 @@ impl Helper {
         };
         Helper {
             child,
-            disk: bundle.disk(),
+            span,
             events: EventReader::new(stream.try_clone().unwrap()),
             writer: stream,
         }
@@ -89,7 +99,12 @@ impl Helper {
     pub fn try_send(&mut self, request: &Request, times: usize) -> std::io::Result<()> {
         let mut line = serde_json::to_string(request).unwrap();
         line.push('\n');
-        self.writer.write_all(line.repeat(times).as_bytes())
+        self.send_bytes(line.repeat(times).as_bytes())
+    }
+
+    /// Sends `bytes` as they are, in one write; fails once the helper has closed the connection.
+    pub fn send_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.writer.write_all(bytes)
     }
 
     /// The next event. `bound` is the failure bound of the external event awaited, named by `awaiting`.
@@ -113,20 +128,68 @@ impl Helper {
 }
 
 impl Drop for Helper {
-    /// The VM runs in a process of the framework's, which holds the disk until the VM has ended.
+    /// Kills the helper and closes its span. Its VM, in a process of the framework's, may outlive it: the next test
+    /// waits for that process to end.
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let start = Instant::now();
-        while !holders(&self.disk).is_empty() {
-            if start.elapsed() > VM_END_BOUND {
-                // A panic here would abort an unwinding test; the next test refuses, naming the process.
-                eprintln!("the VM of {} did not end within {VM_END_BOUND:?}", self.disk.display());
-                return;
-            }
-            std::thread::sleep(PACE);
-        }
+        HELPER_SPANS.lock().unwrap()[self.span].before = Some(newest_process_id());
     }
+}
+
+/// The processes made while one of this suite's helpers ran, as a span of the kernel's process ids (`p_uniqueid`, given
+/// to each new process in increasing order): the VM processes the helper made are in it.
+struct Span {
+    /// The id of a process made just before the helper.
+    after: u64,
+    /// The id of a process made just after the helper ended; `None` while it runs.
+    before: Option<u64>,
+}
+
+static HELPER_SPANS: Mutex<Vec<Span>> = Mutex::new(Vec::new());
+
+/// The kernel's id of a process made now.
+fn newest_process_id() -> u64 {
+    let mut marker = Command::new("cat").stdin(Stdio::piped()).spawn().expect("cat starts");
+    let id = process_id(marker.id()).expect("the id of a process of ours that runs");
+    drop(marker.stdin.take());
+    marker.wait().unwrap();
+    id
+}
+
+/// The kernel's id (`p_uniqueid`) of process `pid`, unique for the host's uptime; `None` once it has exited.
+fn process_id(pid: u32) -> Option<u64> {
+    /// `struct proc_uniqidentifierinfo` of `<sys/proc_info.h>`.
+    #[repr(C)]
+    struct UniqueIdInfo {
+        uuid: [u8; 16],
+        unique_id: u64,
+        parent_unique_id: u64,
+        id_version: i32,
+        reserved: [u32; 1],
+        reserved_more: [u64; 2],
+    }
+    /// `PROC_PIDUNIQIDENTIFIERINFO` of `<sys/proc_info.h>`.
+    const UNIQUE_ID_INFO: libc::c_int = 17;
+    let mut info = std::mem::MaybeUninit::<UniqueIdInfo>::zeroed();
+    let size = std::mem::size_of::<UniqueIdInfo>() as libc::c_int;
+    // SAFETY: a buffer of `size` bytes for the flavour's struct, which outlives the call.
+    let written = unsafe { libc::proc_pidinfo(pid as libc::c_int, UNIQUE_ID_INFO, 0, info.as_mut_ptr().cast(), size) };
+    // SAFETY: the kernel filled the whole struct.
+    (written == size).then(|| unsafe { info.assume_init() }.unique_id)
+}
+
+/// Whether one of this suite's helpers made process `pid`: it was made while the helper ran. Another program's VM made
+/// in such a span is taken for the suite's, and waited for.
+fn made_by_a_helper(pid: u32) -> bool {
+    let Some(id) = process_id(pid) else {
+        return false;
+    };
+    HELPER_SPANS
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|span| span.after < id && span.before.is_none_or(|before| id < before))
 }
 
 /// The events of a control connection, read on a thread of their own. A timed read would need a read timeout, and
@@ -223,16 +286,29 @@ pub fn runs(pid: &str) -> bool {
         .success()
 }
 
-/// Waits, re-checking with no bound, until no macOS VM runs on the host; says once what it waits for.
-pub fn wait_for_no_macos_vms() {
+/// Waits, re-checking with no bound, until no macOS VM that this suite's helpers made runs on the host, and says once
+/// what it waits for. Another program's macOS VM is refused at once, by name.
+pub fn wait_for_our_macos_vms() -> Result<(), String> {
     let mut said = false;
     loop {
-        let running = macos_vm_processes();
-        if running.is_empty() {
-            return;
+        let (ours, theirs): (Vec<String>, Vec<String>) = macos_vm_processes().into_iter().partition(|line| {
+            let pid = line.split_once(' ').map_or(line.as_str(), |(pid, _)| pid);
+            made_by_a_helper(pid.parse().unwrap())
+        });
+        if !theirs.is_empty() {
+            return Err(format!(
+                "macOS VMs that are not this suite's are running on the host; stop them first: {}",
+                theirs.join("; ")
+            ));
+        }
+        if ours.is_empty() {
+            return Ok(());
         }
         if !said {
-            eprintln!("waiting for these macOS VMs to end: {}", running.join("; "));
+            eprintln!(
+                "waiting for these macOS VMs of earlier tests to end: {}",
+                ours.join("; ")
+            );
             said = true;
         }
         std::thread::sleep(PACE);

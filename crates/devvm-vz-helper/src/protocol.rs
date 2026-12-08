@@ -3,13 +3,18 @@
 //!
 //! The helper serves one connection at a time, until the client closes its sending side. Each request's answers go
 //! only to the connection that sent it, and nowhere once that connection has ended. The other events, `progress` and
-//! the helper's last event, go to the connection being served. A connection that falls [`CONNECTION_BOUND`] bytes of
-//! events behind, or sends a longer line, is closed, possibly within a line. The helper reads no more requests from a
-//! connection while those it has read and not yet carried out, with the events not yet sent, pass that bound.
+//! the helper's last event, go to the connection being served. Lines are carried out in the order they came, and a line
+//! that is not a request is answered with an `error`; so answers keep that order, except that `start` and `attach_usb`
+//! report their success once the VM has done what they ask.
+//!
+//! The helper holds at most [`CONNECTION_BOUND`] bytes for a connection, and reads from it only while it holds less. It
+//! closes the connection, possibly within a line, when an event does not fit, or when it holds the whole bound with no
+//! request in flight.
 //!
 //! The helper creates the socket at `--control`, which must not exist, and removes it before its last event. It exits
-//! once that event is written to the connection being served, or that connection has ended. After a helper is killed
-//! by a signal, devvm removes the socket, and the files an install made in the bundle.
+//! once that event is written to the connection being served, or that connection has ended: a client that stops
+//! reading with its socket full holds the helper until then, so devvm reads each connection to its end. After a helper
+//! is killed by a signal, devvm removes the socket, and the files an install made in the bundle.
 
 use std::path::PathBuf;
 
@@ -19,7 +24,8 @@ use serde::{Deserialize, Serialize};
 #[path = "protocol_tests.rs"]
 mod protocol_tests;
 
-/// The most bytes the helper holds for one connection: its events not yet sent, or a request line not yet ended.
+/// The most bytes the helper holds for one connection: the request line it is reading, the requests it has read and not
+/// yet carried out, and the events not yet sent.
 pub const CONNECTION_BOUND: usize = 1 << 20;
 
 /// The value of Virtualization.framework's `VZErrorDomain`.
