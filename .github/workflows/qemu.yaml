@@ -159,13 +159,32 @@ jobs:
           path: ${{ runner.temp }}/assets
           if-no-files-found: error
 
+  # The macOS runner label, macos-<DARWIN_MIN_MACOS>: Homebrew's bottles need the macOS they were built for, so the
+  # runner's major version is the build's lowest macOS, and pin.env alone sets both.
+  macos-runner:
+    name: macOS runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      label: ${{ steps.pin.outputs.label }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Read the pin
+        id: pin
+        run: |
+          set -euo pipefail
+          source qemu/pin.env
+          echo "label=macos-${DARWIN_MIN_MACOS:?}" >> "$GITHUB_OUTPUT"
+
   # Homebrew supplies the build tools and libraries; the libraries are bundled into lib/ and every executable is signed
   # ad hoc, so the zip references no Homebrew path. Homebrew is a rolling repository: the versions are recorded in
-  # BUILD-INFO.txt, not pinned. The runner's macOS is pinned: Homebrew's bottles need the macOS they were built for, so
-  # its major version is the build's lowest macOS, pin.env's DARWIN_MIN_MACOS.
+  # BUILD-INFO.txt, not pinned.
   build-macos:
     name: Build (macos)
-    runs-on: macos-26
+    needs: macos-runner
+    runs-on: ${{ needs.macos-runner.outputs.label }}
     timeout-minutes: 120
     env:
       TRIPLE: aarch64-apple-darwin
@@ -346,8 +365,8 @@ jobs:
   # PATH, not the machine.
   test-macos:
     name: Test (macos)
-    needs: build-macos
-    runs-on: macos-26
+    needs: [macos-runner, build-macos]
+    runs-on: ${{ needs.macos-runner.outputs.label }}
     timeout-minutes: 30
     env:
       TRIPLE: aarch64-apple-darwin
