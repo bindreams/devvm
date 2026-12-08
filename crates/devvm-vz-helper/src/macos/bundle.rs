@@ -134,19 +134,24 @@ impl Bundle {
         Ok(unsafe { VZMacAuxiliaryStorage::initWithURL(VZMacAuxiliaryStorage::alloc(), &url) })
     }
 
-    /// New auxiliary storage for `model`, which must not exist yet.
+    /// New auxiliary storage for `model`, which must not exist yet. `claimed` runs once the file is the helper's: from
+    /// then on a failure may leave it, partly written.
     pub(super) fn create_auxiliary_storage(
         &self,
         model: &VZMacHardwareModel,
+        claimed: impl FnOnce(),
     ) -> Result<Retained<VZMacAuxiliaryStorage>, Failure> {
-        let url = file_url(&self.aux())?;
-        // SAFETY: without `AllowOverwrite` the call fails rather than replace an existing file.
+        let path = self.aux();
+        let url = file_url(&path)?;
+        std::fs::File::create_new(&path).map_err(|e| io_failure("cannot create", &path, e))?;
+        claimed();
+        // SAFETY: `AllowOverwrite` replaces only the empty file made above, which is the helper's.
         unsafe {
             VZMacAuxiliaryStorage::initCreatingStorageAtURL_hardwareModel_options_error(
                 VZMacAuxiliaryStorage::alloc(),
                 &url,
                 model,
-                VZMacAuxiliaryStorageInitializationOptions::empty(),
+                VZMacAuxiliaryStorageInitializationOptions::AllowOverwrite,
             )
         }
         .map_err(|e| Failure::ns(&e))

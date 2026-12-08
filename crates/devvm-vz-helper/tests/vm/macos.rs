@@ -1,18 +1,20 @@
 //! The helper's VM tests, on an Apple-silicon Mac on macOS 27 or later. Each starts the helper binary as devvm does and
 //! drives it over its control socket. Every test joins the `vz_group` test group (see `test_groups/shared.rs`) and holds
-//! `vz_slot`: one test at a time, and none while macOS VMs that are not the suite's run on the host.
+//! `vz_slot`: one test at a time, each started once no other macOS VM runs on the host.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use devvm_vz_helper::protocol::{Event, Password, Provision, Request, VmState};
+use devvm_vz_helper::protocol::{CONNECTION_BOUND, Event, Password, Provision, Request, VmState};
 
 use crate::test_groups::{Group, MACOS_IPSW_VAR, vz_group};
 use crate::test_harness::VZ;
-use driver::{Bundle, Helper, Signed, VM_END_BOUND, holders, macos_vm_processes, ssh_when_up, wait_for};
+use driver::{
+    Bundle, EventReader, Helper, Signed, VM_END_BOUND, holders, runs, ssh_when_up, wait_for, wait_for_no_macos_vms,
+};
 
 #[path = "driver.rs"]
 mod driver;
@@ -31,26 +33,13 @@ const PASSWORD: &str = "devvm-test";
 // Fixtures ============================================================================================================
 
 /// Held by every test that boots a VM: macOS allows two running macOS VMs, so the suite runs one test at a time and
-/// starts none while another program's macOS VMs run.
+/// starts each once the previous test's VM process, and any other program's macOS VM, has ended.
 struct Slot;
 
 #[skuld::fixture(scope = test, serial = VZ, labels = [VZ])]
 fn vz_slot(#[fixture(vz_group)] _group: &Group) -> Result<Slot, String> {
-    refuse_foreign_vms()?;
+    wait_for_no_macos_vms();
     Ok(Slot)
-}
-
-/// Every VM of the suite has ended before the next starts, so any macOS VM running now is another program's.
-fn refuse_foreign_vms() -> Result<(), String> {
-    let running = macos_vm_processes();
-    if running.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "macOS VMs that are not this suite's are running on the host; stop them first: {}",
-            running.join("; ")
-        ))
-    }
 }
 
 #[skuld::fixture(scope = process)]
@@ -68,7 +57,7 @@ struct Installed {
 fn installed(#[fixture(vz_group)] _group: &Group, #[fixture(signed)] signed: &Signed) -> Result<Installed, String> {
     let ipsw = std::env::var_os(MACOS_IPSW_VAR)
         .ok_or_else(|| format!("the group needs {MACOS_IPSW_VAR} to name a macOS 27 restore image (IPSW)"))?;
-    refuse_foreign_vms()?;
+    wait_for_no_macos_vms();
     let root = tempfile::tempdir().map_err(|e| e.to_string())?;
     let bundle = Bundle {
         dir: root.path().join("base"),
@@ -125,9 +114,12 @@ fn provision() -> Provision {
 
 /// Starts `helper`'s VM provisioned, and returns its relay port once it runs.
 fn start_provisioned(helper: &mut Helper) -> u16 {
-    helper.send(&Request::Start {
-        provision: Some(provision()),
-    });
+    start_relayed(helper, Some(provision()))
+}
+
+/// Starts `helper`'s VM, and returns its relay port once it runs.
+fn start_relayed(helper: &mut Helper, provision: Option<Provision>) -> u16 {
+    helper.send(&Request::Start { provision });
     let Event::Relay { port } = helper.next(VM_BOUND, "starting the VM") else {
         panic!("the VM started without a relay")
     };
@@ -163,6 +155,24 @@ fn install_then_provisioned_start_reaches_running_and_relays_ssh(
     assert!(helper.exit().success());
 }
 
+/// The guest's second boot renews the lease of its first while it is current: the relay takes the renewal.
+#[skuld::test]
+fn a_bundle_started_again_relays_ssh_again(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(signed)] signed: &Signed,
+    #[fixture(installed)] installed: &Installed,
+) {
+    let bundle = installed.clone_as("again");
+    for provision in [Some(provision()), None] {
+        let mut helper = Helper::spawn(&signed.binary, &bundle, &["--relay"]);
+        let port = start_relayed(&mut helper, provision);
+        let version = ssh_when_up(port, PASSWORD, "sw_vers -productVersion", BOOT_BOUND);
+        assert!(version.starts_with("27."), "{version:?}");
+        helper.send(&Request::Kill);
+        assert_eq!(helper.next(VM_BOUND, "killing the VM"), Event::Stopped);
+    }
+}
+
 #[skuld::test]
 fn killing_the_helper_ends_its_vm(
     #[fixture(vz_slot)] _slot: &Slot,
@@ -191,7 +201,9 @@ fn killing_the_helper_ends_its_vm(
     wait_for(VM_END_BOUND, "the killed helper's VM ending", || {
         holders(&bundle.disk()).is_empty()
     });
-    assert!(macos_vm_processes().is_empty(), "{:?}", macos_vm_processes());
+    wait_for(VM_END_BOUND, "the killed helper's VM process exiting", || {
+        vm.iter().all(|pid| !runs(&pid.to_string()))
+    });
 }
 
 #[skuld::test]
@@ -316,29 +328,41 @@ fn a_client_that_stops_reading_is_dropped_and_the_next_one_can_kill_the_helper()
         dir: dir.path().to_owned(),
     };
     let mut helper = idle_helper(&bundle);
-    // Far more answers than the socket buffers hold, none of them read.
-    for _ in 0..200_000 {
-        if helper.try_send(&Request::State).is_err() {
-            break;
-        }
-    }
-
+    // Waits in the listen queue, to be served once the first connection ends.
     let mut next = UnixStream::connect(bundle.control()).unwrap();
     next.write_all(b"{\"op\":\"kill\"}\n").unwrap();
-    next.set_read_timeout(Some(ANSWER_BOUND)).unwrap();
-    // The answers to the first client's requests still queued when it was dropped come here too.
-    let mut lines = BufReader::new(&next).lines();
-    let last = loop {
-        let line = lines
-            .next()
-            .expect("the helper ended without answering kill")
-            .unwrap_or_else(|e| panic!("no answer to kill within {ANSWER_BOUND:?}: {e}"));
-        match serde_json::from_str::<Event>(&line).unwrap() {
-            Event::State { .. } => {}
-            event => break event,
-        }
+    // Answers pile up unread until the helper closes the connection, which then takes no more requests. Requests go in
+    // batches, so the helper has many still to carry out when it does.
+    while helper.try_send(&Request::State, 1000).is_ok() {}
+
+    // The first connection's answers went nowhere: the next one's first event answers its kill.
+    let first = EventReader::new(next).next(ANSWER_BOUND, "awaiting kill's answer");
+    assert_eq!(first, Some(Event::Stopped));
+    assert!(helper.exit().success());
+}
+
+#[skuld::test]
+fn a_client_that_reads_late_gets_every_answer_then_the_last_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = Bundle {
+        dir: dir.path().to_owned(),
     };
-    assert_eq!(last, Event::Stopped);
+    let mut helper = idle_helper(&bundle);
+    let state = Event::State {
+        state: VmState::Created,
+        relay: None,
+    };
+    // Far more than the socket buffers hold, and half of what the helper holds for a connection.
+    let answers = CONNECTION_BOUND / state.to_line().len() / 2;
+    for _ in 0..answers {
+        helper.send(&Request::State);
+    }
+    helper.send(&Request::Kill);
+
+    for n in 0..answers {
+        assert_eq!(helper.next(ANSWER_BOUND, &format!("reading answer {n}")), state);
+    }
+    assert_eq!(helper.next(ANSWER_BOUND, "reading kill's answer"), Event::Stopped);
     assert!(helper.exit().success());
 }
 

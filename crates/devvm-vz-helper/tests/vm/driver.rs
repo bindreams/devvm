@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use devvm_vz_helper::protocol::{Event, Request};
@@ -34,7 +35,7 @@ impl Bundle {
 pub struct Helper {
     child: Child,
     disk: PathBuf,
-    reader: BufReader<UnixStream>,
+    events: EventReader,
     writer: UnixStream,
 }
 
@@ -71,7 +72,7 @@ impl Helper {
         Helper {
             child,
             disk: bundle.disk(),
-            reader: BufReader::new(stream.try_clone().unwrap()),
+            events: EventReader::new(stream.try_clone().unwrap()),
             writer: stream,
         }
     }
@@ -81,28 +82,22 @@ impl Helper {
     }
 
     pub fn send(&mut self, request: &Request) {
-        self.try_send(request).unwrap();
+        self.try_send(request, 1).unwrap();
     }
 
-    /// Sends `request`; fails once the helper has closed the connection.
-    pub fn try_send(&mut self, request: &Request) -> std::io::Result<()> {
+    /// Sends `request` `times` times in one write; fails once the helper has closed the connection.
+    pub fn try_send(&mut self, request: &Request, times: usize) -> std::io::Result<()> {
         let mut line = serde_json::to_string(request).unwrap();
         line.push('\n');
-        self.writer.write_all(line.as_bytes())
+        self.writer.write_all(line.repeat(times).as_bytes())
     }
 
     /// The next event. `bound` is the failure bound of the external event awaited, named by `awaiting`.
     pub fn next(&mut self, bound: Duration, awaiting: &str) -> Event {
-        self.reader.get_ref().set_read_timeout(Some(bound)).unwrap();
-        let mut line = String::new();
-        match self.reader.read_line(&mut line) {
-            Ok(0) => {
-                let status = self.child.wait().unwrap();
-                panic!("the helper ended ({status}) while {awaiting}")
-            }
-            Ok(_) => serde_json::from_str(&line).unwrap_or_else(|e| panic!("not an event: {line:?}: {e}")),
-            Err(e) => panic!("no event within {bound:?} while {awaiting}: {e}"),
-        }
+        self.events.next(bound, awaiting).unwrap_or_else(|| {
+            let status = self.child.wait().unwrap();
+            panic!("the helper ended ({status}) while {awaiting}")
+        })
     }
 
     /// Waits for the helper's exit, which follows its last event.
@@ -134,6 +129,35 @@ impl Drop for Helper {
     }
 }
 
+/// The events of a control connection, read on a thread of their own. A timed read would need a read timeout, and
+/// macOS refuses to set one (`EINVAL`) on a socket whose peer has closed, though lines are still buffered in it.
+pub struct EventReader(Receiver<std::io::Result<String>>);
+
+impl EventReader {
+    pub fn new(stream: UnixStream) -> EventReader {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines() {
+                if sender.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        EventReader(receiver)
+    }
+
+    /// The next event; `None` once the helper has closed the connection. `bound` is the failure bound of the external
+    /// event awaited, named by `awaiting`.
+    pub fn next(&self, bound: Duration, awaiting: &str) -> Option<Event> {
+        match self.0.recv_timeout(bound) {
+            Ok(Ok(line)) => Some(serde_json::from_str(&line).unwrap_or_else(|e| panic!("not an event: {line:?}: {e}"))),
+            Ok(Err(e)) => panic!("cannot read an event while {awaiting}: {e}"),
+            Err(RecvTimeoutError::Disconnected) => None,
+            Err(RecvTimeoutError::Timeout) => panic!("no event within {bound:?} while {awaiting}"),
+        }
+    }
+}
+
 /// The failure bound of a VM's end once its helper has gone.
 pub const VM_END_BOUND: Duration = Duration::from_secs(5 * 60);
 
@@ -161,8 +185,8 @@ pub fn sign() -> Result<Signed, String> {
 
 /// The processes Virtualization.framework runs the host's macOS VMs in, as `<pid> <command>` lines. Every VM, of any
 /// guest, runs in a process of the same command; one of a macOS guest holds a lock file in an `AVPLocks` directory
-/// (Apple Virtual Platform, the macOS guests' machine). A process whose files cannot be listed (another user's) is
-/// counted.
+/// (Apple Virtual Platform, the macOS guests' machine). A process whose files cannot be listed is counted if it still
+/// runs (another user's), and not if it has exited.
 pub fn macos_vm_processes() -> Vec<String> {
     let output = Command::new("pgrep")
         .args(["-lf", "com.apple.Virtualization.VirtualMachine"])
@@ -178,13 +202,41 @@ pub fn macos_vm_processes() -> Vec<String> {
                 .output()
                 .expect("lsof runs");
             let files = String::from_utf8_lossy(&files.stdout);
-            files.is_empty()
-                || files
-                    .lines()
-                    .any(|line| line.starts_with('n') && line.contains("/AVPLocks/"))
+            if files.is_empty() {
+                return runs(pid);
+            }
+            files
+                .lines()
+                .any(|line| line.starts_with('n') && line.contains("/AVPLocks/"))
         })
         .map(str::to_owned)
         .collect()
+}
+
+/// Whether process `pid` exists, whoever's it is.
+pub fn runs(pid: &str) -> bool {
+    Command::new("ps")
+        .args(["-p", pid])
+        .stdout(Stdio::null())
+        .status()
+        .expect("ps runs")
+        .success()
+}
+
+/// Waits, re-checking with no bound, until no macOS VM runs on the host; says once what it waits for.
+pub fn wait_for_no_macos_vms() {
+    let mut said = false;
+    loop {
+        let running = macos_vm_processes();
+        if running.is_empty() {
+            return;
+        }
+        if !said {
+            eprintln!("waiting for these macOS VMs to end: {}", running.join("; "));
+            said = true;
+        }
+        std::thread::sleep(PACE);
+    }
 }
 
 /// The processes that hold `file` open.

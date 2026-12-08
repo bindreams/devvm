@@ -1,7 +1,7 @@
 //! An install: the restore image is read, the bundle gets the hardware model, machine identifier and auxiliary
 //! storage of the image's most featureful configuration, and Virtualization.framework installs macOS onto `disk.img`,
-//! reporting its progress. The process ends when the install does; an install that fails or is killed removes the files
-//! it made.
+//! reporting its progress. The process ends when the install does; an install that fails or ends on a `kill` request
+//! removes the files it made.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -21,7 +21,7 @@ use objc2_virtualization::{VZMacHardwareModel, VZMacOSInstaller, VZMacOSRestoreI
 
 use super::bundle::file_url;
 use super::configuration::{Hardware, configuration};
-use super::control::finish;
+use super::control::{ConnectionId, Events, finish};
 use super::failure::Failure;
 use super::machine::Machine;
 use super::{Shared, sendable};
@@ -39,17 +39,27 @@ struct Requirements {
     memory: u64,
 }
 
-pub(super) fn start(shared: &Shared, ipsw: PathBuf, provision: Option<Provision>, mtm: MainThreadMarker) {
+/// Starts the install that the request from connection `from` asked for.
+pub(super) fn start(
+    shared: &Shared,
+    ipsw: PathBuf,
+    provision: Option<Provision>,
+    from: ConnectionId,
+    mtm: MainThreadMarker,
+) {
     let machine = shared.get(mtm);
     if provision.is_some() {
-        return machine.refuse("an install is not provisioned; provision the first start of the installed bundle");
+        return machine.refuse(
+            from,
+            "an install is not provisioned; provision the first start of the installed bundle",
+        );
     }
     if machine.state.get() != VmState::Created {
-        return machine.refuse("the install has already been started");
+        return machine.refuse(from, "the install has already been started");
     }
     let url = match file_url(&ipsw) {
         Ok(url) => url,
-        Err(failure) => return machine.events.send(&failure.event()),
+        Err(failure) => return machine.events.answer(from, &failure.event()),
     };
     machine.state.set(VmState::Installing);
     let shared = shared.clone();
@@ -176,8 +186,7 @@ fn prepare(
     made(bundle.hardware_file());
     let id = bundle.create_machine_id()?;
     made(bundle.machine_id_file());
-    let aux = bundle.create_auxiliary_storage(&model)?;
-    made(bundle.aux());
+    let aux = bundle.create_auxiliary_storage(&model, || made(bundle.aux()))?;
     configuration(
         &machine.args,
         &machine.bundle,
@@ -196,7 +205,7 @@ define_class!(
     #[unsafe(super(NSObject))]
     #[name = "DevvmVzHelperProgressObserver"]
     struct ProgressObserver {
-        events: super::control::Events,
+        events: Events,
         /// The last whole percent sent.
         percent: AtomicI64,
     }
@@ -227,7 +236,7 @@ define_class!(
 );
 
 impl ProgressObserver {
-    fn new(events: super::control::Events) -> Retained<ProgressObserver> {
+    fn new(events: Events) -> Retained<ProgressObserver> {
         let this = ProgressObserver::alloc().set_ivars(objc2::Ivars::<ProgressObserver> {
             events,
             percent: AtomicI64::new(-1),

@@ -1,9 +1,15 @@
 //! The control socket's wire protocol: one JSON object per line. devvm connects and sends [`Request`]s; the helper
 //! answers with [`Event`]s.
 //!
-//! The helper serves one connection at a time and drops one that does not take its events as fast as they come. It
-//! creates the socket at `--control`, which must not exist, and removes it before its last event; a socket left by a
-//! helper that was killed is devvm's to remove before the next launch.
+//! The helper serves one connection at a time, until the client closes its sending side. Each request's answers go
+//! only to the connection that sent it, and nowhere once that connection has ended. The other events, `progress` and
+//! the helper's last event, go to the connection being served. A connection that falls [`CONNECTION_BOUND`] bytes of
+//! events behind, or sends a longer line, is closed, possibly within a line. The helper reads no more requests from a
+//! connection while those it has read and not yet carried out, with the events not yet sent, pass that bound.
+//!
+//! The helper creates the socket at `--control`, which must not exist, and removes it before its last event. It exits
+//! once that event is written to the connection being served, or that connection has ended. After a helper is killed
+//! by a signal, devvm removes the socket, and the files an install made in the bundle.
 
 use std::path::PathBuf;
 
@@ -12,6 +18,9 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 #[path = "protocol_tests.rs"]
 mod protocol_tests;
+
+/// The most bytes the helper holds for one connection: its events not yet sent, or a request line not yet ended.
+pub const CONNECTION_BOUND: usize = 1 << 20;
 
 /// The value of Virtualization.framework's `VZErrorDomain`.
 pub const VZ_ERROR_DOMAIN: &str = "VZErrorDomain";

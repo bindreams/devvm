@@ -45,11 +45,12 @@ pub fn main() -> ExitCode {
         }
     };
     let machine: Shared = Arc::new(MainThreadBound::new(machine, mtm));
-    control::serve(listener, events, move |request| {
+    control::serve(listener, events, move |request, from, ticket| {
         let machine = machine.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
-            Machine::handle(&machine, request, mtm);
+            Machine::handle(&machine, request, from, mtm);
+            drop(ticket);
         });
     });
     // The main run loop drains the main queue on the main thread, as the framework's main-thread-only calls need.
