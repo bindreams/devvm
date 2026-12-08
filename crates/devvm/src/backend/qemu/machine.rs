@@ -94,7 +94,7 @@ impl QemuMachine {
         progress: Arc<dyn Progress>,
     ) -> QemuMachine {
         QemuMachine {
-            endpoint: QmpEndpoint::from_record(&record.qmp),
+            endpoint: QmpEndpoint::from_record(&record.control),
             process,
             log,
             log_from,
@@ -122,7 +122,7 @@ impl QemuMachine {
     ) -> Result<QemuMachine> {
         let log = qemu_log(directory_of(&record.serial_log, "the machine's serial log")?);
         Ok(QemuMachine {
-            endpoint: QmpEndpoint::from_record(&record.qmp),
+            endpoint: QmpEndpoint::from_record(&record.control),
             process,
             log,
             log_from: 0,

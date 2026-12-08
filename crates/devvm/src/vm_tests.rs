@@ -5,11 +5,12 @@ use std::sync::mpsc::Receiver;
 
 use crate::backend::MachineRecord;
 use crate::backend::fake::FakeBackend;
+use crate::backend::table::table_tests::{as_qemu, no_backends, routed};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::engine_tests::{
-    dead_machine, engine_fixture, engine_over, image_of, instance_in, is_there, record_machine, stub_fixture,
-    write_conf,
+    EngineFixture, dead_machine, engine_fixture, engine_over, guest_instance_in, image_of, instance_in, is_there,
+    record_machine, stub_fixture, stub_fixture_over, write_conf,
 };
 use crate::engine::{Engine, EngineParts, LaunchHooks, LaunchStep};
 use crate::guest::fake::ServedGuests;
@@ -22,8 +23,8 @@ use crate::test_support::fake_vm::{connect_when_up, started_port};
 use crate::test_support::fixtures::{ChannelProgress, MemoryProgress, stderr_progress, unicode_home};
 use crate::test_support::host::{NO_ACCELERATOR, NoAccelHost, TestHost};
 use crate::test_support::sshd::TestSshd;
-use crate::test_support::stub_backend::Attach;
-use crate::{Dirs, ErrorKind, Instance, StartOptions};
+use crate::test_support::stub_backend::{Attach, StubBackend};
+use crate::{Dirs, ErrorKind, GuestKind, Instance, StartOptions};
 
 /// Reads progress messages until `count` of them say `waiting for`: that many commands are provably queued on a lock.
 pub(crate) fn queued(messages: &Receiver<String>, count: usize) {
@@ -42,7 +43,7 @@ fn remove_kills_a_running_machine_by_recorded_identity_and_deletes_everything(#[
     let sleeper = Sleeper::spawn();
     let machine = MachineRecord {
         process: sleeper.record(),
-        qmp: String::new(),
+        control: String::new(),
         ssh: Vec::new(),
         serial_log: std::path::PathBuf::new(),
         leftovers: Vec::new(),
@@ -79,7 +80,7 @@ fn remove_deletes_the_leftovers_of_the_machine(#[fixture(unicode_home)] home: &P
         &dir,
         &MachineRecord {
             process: sleeper.record(),
-            qmp: String::new(),
+            control: String::new(),
             ssh: Vec::new(),
             serial_log: std::path::PathBuf::new(),
             leftovers,
@@ -102,7 +103,7 @@ fn stop_deletes_the_leftovers_of_a_machine_that_is_already_gone(#[fixture(unicod
     let (leftovers, claim) = claimed(vec![socket.clone()]);
     let machine = MachineRecord {
         process: sleeper.record(),
-        qmp: String::new(),
+        control: String::new(),
         ssh: Vec::new(),
         serial_log: std::path::PathBuf::new(),
         leftovers,
@@ -414,6 +415,53 @@ fn start_asks_the_backend_whether_the_recorded_machine_runs(#[fixture(unicode_ho
     assert_eq!(fx.fake.launches(), 0);
 }
 
+/// A `kind` instance `foo` under `home/<kind>` whose recorded machine the stub that runs `kind` guests, in a [`routed`]
+/// table, finds running.
+fn found_by_the_backend_of(home: &Path, kind: GuestKind) -> (EngineFixture, Arc<StubBackend>) {
+    let home = &home.join(kind.as_str());
+    std::fs::create_dir_all(home).unwrap();
+    let (fx, stub, _) = stub_fixture_over(home, Attach::Running, |stub| routed(kind, stub));
+    let dir = guest_instance_in(&fx, kind, "foo", home);
+    record_machine(&dir, &dead_machine(Vec::new()));
+    (fx, stub)
+}
+
+#[skuld::test]
+fn stop_shuts_the_machine_down_through_the_backend_of_its_guest_kind(#[fixture(unicode_home)] home: &Path) {
+    for kind in [GuestKind::Linux, GuestKind::Windows] {
+        let (fx, stub) = found_by_the_backend_of(home, kind);
+
+        Instance::open_in(&fx.engine, "foo").unwrap().stop().unwrap();
+
+        assert_eq!(stub.calls(), ["attach", "shutdown"], "{}", kind.as_str());
+    }
+}
+
+#[skuld::test]
+fn remove_kills_the_machine_through_the_backend_of_its_guest_kind(#[fixture(unicode_home)] home: &Path) {
+    for kind in [GuestKind::Linux, GuestKind::Windows] {
+        let (fx, stub) = found_by_the_backend_of(home, kind);
+
+        Instance::open_in(&fx.engine, "foo").unwrap().remove().unwrap();
+
+        assert_eq!(stub.calls(), ["attach", "kill"], "{}", kind.as_str());
+    }
+}
+
+#[skuld::test]
+fn start_asks_the_backend_of_the_instances_guest_kind(#[fixture(unicode_home)] home: &Path) {
+    for kind in [GuestKind::Linux, GuestKind::Windows] {
+        let (fx, stub) = found_by_the_backend_of(home, kind);
+
+        Instance::open_in(&fx.engine, "foo")
+            .unwrap()
+            .start()
+            .expect("a machine the backend finds is a running one");
+
+        assert_eq!(stub.calls(), ["attach"], "{}", kind.as_str());
+    }
+}
+
 #[skuld::test]
 fn start_when_the_backend_cannot_look_fails_and_launches_nothing(#[fixture(unicode_home)] home: &Path) {
     let (fx, _, _) = stub_fixture(home, Attach::Fails(ErrorKind::Io));
@@ -430,10 +478,15 @@ fn start_when_the_backend_cannot_look_fails_and_launches_nothing(#[fixture(unico
 }
 
 #[skuld::test]
-fn start_in_a_build_without_a_backend_is_not_supported(#[fixture(unicode_home)] home: &Path) {
+fn start_where_no_backend_runs_the_guest_is_not_supported(#[fixture(unicode_home)] home: &Path) {
     let fx = engine_fixture(home, std::sync::Arc::new(MemoryProgress::default()));
     instance_in(&fx, "foo", home);
-    let engine = engine_over(&fx, &TestHost, None, std::sync::Arc::new(MemoryProgress::default()));
+    let engine = engine_over(
+        &fx,
+        &TestHost,
+        no_backends(),
+        std::sync::Arc::new(MemoryProgress::default()),
+    );
 
     let error = Instance::open_in(&engine, "foo")
         .unwrap()
@@ -441,8 +494,11 @@ fn start_in_a_build_without_a_backend_is_not_supported(#[fixture(unicode_home)] 
         .expect_err("there is no backend to launch with");
 
     assert_eq!(error.kind(), ErrorKind::NotSupported);
-    assert!(error.message().contains("no VM backend"), "{}", error.message());
-    assert_eq!(engine.backend().err().unwrap().kind(), ErrorKind::NotSupported);
+    assert!(
+        error.message().contains("linux guests cannot run on"),
+        "{}",
+        error.message()
+    );
 }
 
 #[skuld::test]
@@ -452,7 +508,7 @@ fn start_on_a_host_without_a_hypervisor_is_unavailable_and_launches_nothing(#[fi
     let engine = engine_over(
         &fx,
         &NoAccelHost,
-        Some(fx.fake.clone()),
+        as_qemu(fx.fake.clone()),
         std::sync::Arc::new(MemoryProgress::default()),
     );
 
@@ -514,7 +570,7 @@ pub(crate) fn helper_engine(home: &Path, hooks: Arc<dyn LaunchHooks>) -> Arc<Eng
     Engine::with_parts(EngineParts {
         dirs: Dirs::under(home),
         host: &TestHost,
-        backend: Some(Arc::new(FakeBackend::new(&TestHost).with_ssh_endpoint(server.addr()))),
+        backends: as_qemu(Arc::new(FakeBackend::new(&TestHost).with_ssh_endpoint(server.addr()))),
         guests: Arc::new(ServedGuests::new(server)),
         clock: Arc::new(crate::store::layers::SystemClock),
         progress: stderr_progress(),

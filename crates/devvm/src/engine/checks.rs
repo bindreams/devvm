@@ -1,6 +1,6 @@
 //! What `devvm doctor` checks, and what `availability` is made of.
 //!
-//! The engine states the host's own pieces (the accelerator, room to work in, the tools devvm runs) and the backend
+//! The engine states the host's own pieces (the accelerator, room to work in, the tools devvm runs) and each backend
 //! states its own, so no QEMU name appears here.
 
 use std::path::Path;
@@ -23,49 +23,39 @@ mod checks_tests;
 impl Engine {
     /// Every line of `devvm doctor` for this process's environment, in the order to print them. Builds the engine as
     /// [`Engine::from_env`] does, reaping included, but does not fail on an unreadable `config.yaml`: the QEMU line
-    /// says so instead. The one `Err` left is `Dirs::from_env`, before any line exists. Used by `devvm-cli`; not a
-    /// documented API.
+    /// says so instead. The `Err`s left come before any line exists: `Dirs::from_env`, and `Internal` for a backend
+    /// table of this build that names a guest kind twice. Used by `devvm-cli`; not a documented API.
     #[doc(hidden)]
     pub fn doctor_checks(progress: Arc<dyn Progress>, transport: Arc<dyn Transport>) -> Result<Vec<Check>> {
         Engine::build_from_env(progress, transport).map(|(engine, _)| engine.checks())
     }
 
     /// Every line of `devvm doctor`, in the order to print them: the host's accelerator, the free space of the data, the
-    /// cache and the state directory, the `ssh` and `git` that devvm runs, then the backend's own. A line that fails
+    /// cache and the state directory, the `ssh` and `git` that devvm runs, then each backend's own. A line that fails
     /// does not stop the others.
     pub(crate) fn checks(&self) -> Vec<Check> {
         let mut checks = host_checks(self.host, &self.dirs);
         checks.push(ssh_check(self.host));
         checks.push(git_check(self.host, self.progress.as_ref()));
         checks.extend(iso_checks(&IsoMemo::new(&self.dirs), self.host, self.progress.as_ref()));
-        checks.extend(self.backend_checks(Detail::Full));
+        checks.extend(self.backends().checks(Detail::Full));
         checks
     }
 
     /// Whether this host can run VMs; what is missing otherwise. The first failing line among the accelerator and the
-    /// backend's, with the backend asked only when the accelerator passes, and only [`Detail::Brief`]. Free space and
+    /// backends', with the backends asked only when the accelerator passes, and only [`Detail::Brief`]. Free space and
     /// the tools are `doctor` lines only.
     pub fn availability(&self) -> std::result::Result<(), Unavailable> {
         accelerator_check(self.host)
             .outcome
             .err()
             .or_else(|| {
-                self.backend_checks(Detail::Brief)
+                self.backends()
+                    .checks(Detail::Brief)
                     .into_iter()
                     .find_map(|check| check.outcome.err())
             })
             .map_or(Ok(()), |missing| Err(Unavailable { missing }))
-    }
-
-    /// The backend's lines, or the one line that says there is no backend.
-    fn backend_checks(&self, detail: Detail) -> Vec<Check> {
-        match self.backend() {
-            Ok(backend) => backend.checks(detail),
-            Err(e) => vec![Check {
-                name: "backend".to_owned(),
-                outcome: Err(e.message().to_owned()),
-            }],
-        }
     }
 }
 

@@ -22,6 +22,9 @@ pub(crate) mod contract;
 #[cfg(test)]
 pub(crate) mod fake;
 pub(crate) mod qemu;
+pub(crate) mod table;
+
+pub(crate) use table::Backends;
 
 pub(crate) trait Backend: Send + Sync {
     /// Starts a machine and returns it **frozen**: its identity is known (`Machine::record`) but it has not run. The
@@ -372,8 +375,9 @@ pub(crate) struct SshEndpoint {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MachineRecord {
     pub process: ProcessIdRecord,
-    /// Where the machine's control channel listens.
-    pub qmp: String,
+    /// Where the machine's control channel listens. `qmp` on disk, so records from released versions still read.
+    #[serde(rename = "qmp")]
+    pub control: String,
     pub ssh: Vec<SshEndpoint>,
     /// The machine's serial console log, named in boot-failure errors by a machine found with `Backend::attach`.
     pub serial_log: PathBuf,

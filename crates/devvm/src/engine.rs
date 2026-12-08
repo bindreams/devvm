@@ -1,4 +1,4 @@
-//! The engine: the collaborators every devvm operation needs (directories, host, backend, layer store, instance
+//! The engine: the collaborators every devvm operation needs (directories, host, backends, layer store, instance
 //! registry), created once per process.
 
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use crate::access::ssh_config::SshConfigDir;
 use crate::access::{VmExit, WatchEnd};
 use crate::backend::qemu::sidecar::LazyInstall;
 use crate::backend::qemu::{QemuParts, qemu_parts};
-use crate::backend::{Backend, MachineRecord};
+use crate::backend::{Backends, MachineRecord};
 use crate::contain::VmProcess;
 use crate::guest::Guests;
 use crate::host::{self, Host};
@@ -25,7 +25,7 @@ use crate::lazy::Lazy;
 use crate::progress::{LineProgress, Look, Progress};
 use crate::store::fetch::{Fetcher, Transport};
 use crate::store::layers::{Clock, LayerStore, SystemClock};
-use crate::{Dirs, Error, ErrorKind, Instance, Result};
+use crate::{Dirs, Error, ErrorKind, GuestKind, Instance, Result};
 
 mod build;
 mod build_dir;
@@ -78,7 +78,7 @@ impl LaunchHooks for NoHooks {}
 pub(crate) struct EngineParts {
     pub dirs: Dirs,
     pub host: &'static dyn Host,
-    pub backend: Option<Arc<dyn Backend>>,
+    pub backends: Backends,
     pub guests: Arc<dyn Guests>,
     pub clock: Arc<dyn Clock>,
     pub progress: Arc<dyn Progress>,
@@ -89,7 +89,7 @@ pub(crate) struct EngineParts {
 pub struct Engine {
     dirs: Dirs,
     host: &'static dyn Host,
-    backend: Option<Arc<dyn Backend>>,
+    backends: Backends,
     guests: Arc<dyn Guests>,
     clock: Arc<dyn Clock>,
     progress: Arc<dyn Progress>,
@@ -104,7 +104,7 @@ pub struct Engine {
 
 impl Engine {
     /// The engine for this process: the real host, the directories and the configuration file from the environment,
-    /// the QEMU backend and the Linux guest. Downloads go through `transport`. Downloads nothing. Reaps the leftovers
+    /// the QEMU backend and its guests. Downloads go through `transport`. Downloads nothing. Reaps the leftovers
     /// of dead devvm processes (see [`Engine::reap`]), which warns on `progress` and never fails; then an unreadable
     /// `config.yaml` fails here, naming the file, so that no command can forget the check. `devvm doctor` is the one
     /// caller that must not fail on it, and goes through [`Engine::doctor_checks`].
@@ -123,14 +123,14 @@ impl Engine {
         let host = host::current();
         let fetcher = Arc::new(Fetcher::new(dirs.downloads(), transport, progress.clone()));
         let QemuParts {
-            backend,
+            by_guest,
             guests,
             install,
         } = qemu_parts(&dirs, fetcher, host, progress.clone());
         let engine = Engine::with_parts(EngineParts {
             dirs,
             host,
-            backend: Some(backend),
+            backends: Backends::new(by_guest)?,
             guests,
             clock: Arc::new(SystemClock),
             progress,
@@ -149,11 +149,11 @@ impl Engine {
     }
 
     pub(crate) fn with_parts(parts: EngineParts) -> Arc<Engine> {
-        let registry = Registry::new(&parts.dirs, parts.progress.clone(), parts.backend.clone(), parts.host);
+        let registry = Registry::new(&parts.dirs, parts.progress.clone(), parts.backends.clone(), parts.host);
         Arc::new(Engine {
             dirs: parts.dirs,
             host: parts.host,
-            backend: parts.backend,
+            backends: parts.backends,
             guests: parts.guests,
             clock: parts.clock,
             progress: parts.progress,
@@ -295,7 +295,7 @@ impl Engine {
             infos.push(InstanceInfo {
                 name: record.name.as_str().to_owned(),
                 hostname: record.id.hostname(),
-                state: self.state_of(&record.machine, &dir),
+                state: self.state_of(record.guest, &record.machine, &dir),
                 guest: record.guest,
                 arch: record.arch,
                 created: record.created,
@@ -307,11 +307,15 @@ impl Engine {
         Ok(infos)
     }
 
-    fn state_of(&self, machine: &Option<MachineRecord>, dir: &InstanceDir) -> InstanceState {
+    fn state_of(&self, guest: GuestKind, machine: &Option<MachineRecord>, dir: &InstanceDir) -> InstanceState {
         let Some(machine) = machine else {
             return InstanceState::Stopped;
         };
-        match self.backend().and_then(|backend| dir.find_machine(&**backend, machine)) {
+        match self
+            .backends()
+            .for_guest(guest)
+            .and_then(|backend| dir.find_machine(&**backend, machine))
+        {
             Ok(Some(_)) => InstanceState::Running,
             Ok(None) => InstanceState::Stopped,
             Err(e) => {
@@ -354,11 +358,8 @@ impl Engine {
         &self.progress
     }
 
-    /// The VM backend, or `not-supported` when this build has none.
-    pub(crate) fn backend(&self) -> Result<&Arc<dyn Backend>> {
-        self.backend
-            .as_ref()
-            .ok_or_else(|| Error::new(ErrorKind::NotSupported, "this build of devvm has no VM backend"))
+    pub(crate) fn backends(&self) -> &Backends {
+        &self.backends
     }
 
     /// The layer store, opened on first use (opening creates its directories).

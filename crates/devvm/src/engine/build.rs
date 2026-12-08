@@ -57,7 +57,7 @@ impl Engine {
         // recipe's mistake.
         refuse_unavailable_commands(&flat, &*guest)?;
         let builder = self.guests.builder(flat.guest)?;
-        self.backend()?;
+        self.backends().for_guest(flat.guest)?;
         let store = self.store()?;
         let memo = IsoMemo::new(&self.dirs);
         let (root, base) = root_of(&flat.root, arch, &|iso, edition, product_key| {
@@ -300,7 +300,8 @@ impl StepRun<'_> {
         self.flush(&vm)?;
         vm.shutdown().during("shutting the guest down")?;
         engine
-            .backend()
+            .backends()
+            .for_guest(self.flat.guest)
             .during("committing the step's layer")?
             .storage()
             .commit_layer(&vm.instance().dir().disk(), staging.dir)

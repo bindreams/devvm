@@ -3,7 +3,8 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use crate::backend::fake::FakeBackend;
-use crate::backend::{Backend, Patch, Storage};
+use crate::backend::table::table_tests::{as_qemu, no_backends};
+use crate::backend::{Backends, Patch, Storage};
 use crate::instance::name::InstanceName;
 use crate::instance::record::{InstanceRecord, MarkerRead, Owner, RecordRead, read_marker};
 use crate::instance::registry::{CreateSeams, NewInstance, Owned, Placement, Registry, place};
@@ -52,15 +53,15 @@ pub(crate) struct Fixture {
 }
 
 pub(crate) fn fixture(home: &Path) -> Fixture {
-    fixture_with(home, Some(Arc::new(FakeBackend::new(&TestHost))))
+    fixture_with(home, as_qemu(Arc::new(FakeBackend::new(&TestHost))))
 }
 
-/// `fixture` whose registry reaches machines through `backend`.
-pub(crate) fn fixture_with(home: &Path, backend: Option<Arc<dyn Backend>>) -> Fixture {
+/// `fixture` whose registry reaches machines through `backends`.
+pub(crate) fn fixture_with(home: &Path, backends: Backends) -> Fixture {
     let env = env(home);
     let chain = build(&env, key(1), None);
     let progress = Arc::new(MemoryProgress::default());
-    let registry = Registry::new(&env.dirs, progress.clone(), backend, &TestHost);
+    let registry = Registry::new(&env.dirs, progress.clone(), backends, &TestHost);
     Fixture {
         env,
         chain,
@@ -94,10 +95,18 @@ pub(crate) fn new_instance_on<'a>(
 }
 
 pub(crate) fn create(fx: &Fixture, name: Option<&str>) -> Owned {
+    create_guest(fx, name, GuestKind::Linux)
+}
+
+/// `create` of a `guest` instance.
+pub(crate) fn create_guest(fx: &Fixture, name: Option<&str>, guest: GuestKind) -> Owned {
     let guard = fx.env.store.begin_record().unwrap();
-    fx.registry
-        .create(new_instance(fx, name, &TestStorage { fail: false }), &guard)
-        .unwrap()
+    let storage = TestStorage { fail: false };
+    let new = NewInstance {
+        guest,
+        ..new_instance(fx, name, &storage)
+    };
+    fx.registry.create(new, &guard).unwrap()
 }
 
 fn instances(fx: &Fixture) -> PathBuf {
@@ -376,7 +385,7 @@ fn make_ownerless_with_a_failing_disarm_flips_nothing(#[fixture(unicode_home)] h
 #[skuld::test]
 fn a_bad_name_is_rejected_by_parse_and_the_state_directory_is_never_created(#[fixture(unicode_home)] home: &Path) {
     let dirs = Dirs::under(home);
-    let registry = Registry::new(&dirs, Arc::new(MemoryProgress::default()), None, &TestHost);
+    let registry = Registry::new(&dirs, Arc::new(MemoryProgress::default()), no_backends(), &TestHost);
     for text in ["../x", "con", "a*", &"a".repeat(64)] {
         assert_eq!(InstanceName::parse(text).unwrap_err().kind(), ErrorKind::InvalidName);
     }
@@ -447,7 +456,7 @@ fn a_waiter_on_the_op_lock_of_a_removed_and_recreated_name_gets_not_found(#[fixt
     let (progress, messages) = ChannelProgress::new();
     let env = env(home);
     let chain = build(&env, key(1), None);
-    let registry = Registry::new(&env.dirs, progress, None, &TestHost);
+    let registry = Registry::new(&env.dirs, progress, no_backends(), &TestHost);
     let fx = Fixture {
         env,
         chain,

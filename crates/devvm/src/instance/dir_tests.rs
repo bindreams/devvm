@@ -284,7 +284,7 @@ fn finding_a_machine_whose_process_record_cannot_be_read_says_how_to_recover(#[f
     process.version = cosca::identity::RECORD_VERSION + 1;
     let machine = MachineRecord {
         process,
-        qmp: sock.endpoint.path().display().to_string(),
+        control: sock.endpoint.path().display().to_string(),
         ssh: Vec::new(),
         serial_log: sock.endpoint.path().with_file_name("serial.log"),
         leftovers: Vec::new(),
@@ -322,7 +322,7 @@ fn a_failure_of_the_backend_that_is_not_an_unreadable_record_passes_through_find
     let dir = create(&fx, Some("foo")).make_ownerless(&mut || Ok(())).unwrap();
     let machine = MachineRecord {
         process: cosca::identity::ProcessId::current().to_record().unwrap(),
-        qmp: String::new(),
+        control: String::new(),
         ssh: Vec::new(),
         serial_log: PathBuf::new(),
         leftovers: Vec::new(),

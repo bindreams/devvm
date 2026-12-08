@@ -38,7 +38,7 @@ fn world(dir: &Path) -> World {
     std::fs::write(&marker, b"x").unwrap();
     let record = MachineRecord {
         process: vm.record().unwrap(),
-        qmp: sock.endpoint.path().display().to_string(),
+        control: sock.endpoint.path().display().to_string(),
         ssh: Vec::new(),
         serial_log: dir.join("serial.log"),
         leftovers: vec![marker.clone(), sock.endpoint.lock_path(), sock.endpoint.hold_path()],

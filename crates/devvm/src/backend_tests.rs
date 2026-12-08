@@ -23,7 +23,7 @@ fn sample() -> MachineRecord {
             pid_ns: None,
             token_kind: None,
         },
-        qmp: "/run/user/1000/devvm-ab.sock".to_owned(),
+        control: "/run/user/1000/devvm-ab.sock".to_owned(),
         ssh: vec![
             SshEndpoint {
                 endpoint: Endpoint::Normal,

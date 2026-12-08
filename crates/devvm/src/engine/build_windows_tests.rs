@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use super::build_tests::{
-    Fixture, assert_a_failed_phase_commits_nothing, chained_recipe, fixture, keys_of, no_instance_or_build_is_left,
-    ran, recipe, recipe_in,
+    Fixture, assert_a_failed_phase_commits_nothing, chained_recipe, fixture, fixture_for, keys_of,
+    no_instance_or_build_is_left, ran, recipe, recipe_in,
 };
 use crate::backend::fake::FakeBackend;
 use crate::copy::copy_tests::{add_all, new_repo, put};
@@ -737,6 +737,27 @@ steps:
         &home.join("r.devvm.yaml"),
     )
     .unwrap()
+}
+
+#[skuld::test]
+fn a_build_runs_and_commits_its_steps_through_the_backend_of_the_recipes_guest_kind(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    for kind in [GuestKind::Linux, GuestKind::Windows] {
+        let home = &home.join(kind.as_str());
+        std::fs::create_dir_all(home).unwrap();
+        let fx = fixture_for(home, kind);
+        let steps = ["run: echo one"];
+        let of_kind = match kind {
+            GuestKind::Windows => windows_recipe(home, &steps),
+            _ => recipe(home, &steps),
+        };
+
+        fx.engine.build(&of_kind, &BuildOptions::default()).unwrap();
+
+        assert_eq!(fx.fake.launches(), 1, "{}", kind.as_str());
+        no_instance_or_build_is_left(&fx);
+    }
 }
 
 #[skuld::test]

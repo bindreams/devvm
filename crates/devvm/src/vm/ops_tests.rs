@@ -10,6 +10,7 @@ use secrecy::ExposeSecret;
 
 use crate::access::VmExit;
 use crate::backend::MachineRecord;
+use crate::backend::table::table_tests::as_qemu;
 use crate::engine::engine_tests::{
     EngineFixture, engine_fixture, engine_with_bound, instance_in, is_there, memory, record_machine, running_machine,
     stub_fixture, watch_with, watched, write_conf,
@@ -517,7 +518,7 @@ pub(crate) fn short_bound_instance(fx: &EngineFixture, home: &Path) -> Instance 
     let engine = engine_with_bound(
         fx.env.dirs.clone(),
         &TestHost,
-        Some(fx.fake.clone()),
+        as_qemu(fx.fake.clone()),
         fx.guests.clone(),
         memory(),
         Duration::from_millis(300),
