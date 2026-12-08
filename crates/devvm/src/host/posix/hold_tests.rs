@@ -3,7 +3,7 @@ use std::path::Path;
 
 use super::link_error;
 
-/// The host says the error is its file system lacking hard links (`FileModes::lacks_hard_links`).
+/// The host says the error is its file system lacking hard links (`UnixOs::lacks_hard_links`).
 #[skuld::test]
 fn a_link_the_host_says_the_file_system_lacks_names_the_directory_hard_links_and_xdg_runtime_dir() {
     let dir = Path::new("some").join("run");

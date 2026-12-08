@@ -137,6 +137,18 @@ impl Host for TestHost {
         host::current().free_space(dir)
     }
 
+    fn dir_ignores_case(&self, dir: &Path) -> std::io::Result<bool> {
+        host::current().dir_ignores_case(dir)
+    }
+
+    fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        host::current().clone_file(from, to)
+    }
+
+    fn macos_version(&self) -> Option<(u32, u32)> {
+        host::current().macos_version()
+    }
+
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {
         host::current().create_runtime_dir(dir)
     }
@@ -307,6 +319,18 @@ impl Host for NoAccelHost {
         TestHost.free_space(dir)
     }
 
+    fn dir_ignores_case(&self, dir: &Path) -> std::io::Result<bool> {
+        TestHost.dir_ignores_case(dir)
+    }
+
+    fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        TestHost.clone_file(from, to)
+    }
+
+    fn macos_version(&self) -> Option<(u32, u32)> {
+        TestHost.macos_version()
+    }
+
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {
         TestHost.create_runtime_dir(dir)
     }
@@ -381,6 +405,8 @@ pub struct RecordingHost {
     fail_sync_dir_of: Mutex<Option<PathBuf>>,
     /// What `free_space` answers for a directory; the real host answers for any other.
     free_space: Mutex<HashMap<PathBuf, std::result::Result<u64, String>>>,
+    /// What `dir_ignores_case` answers for a directory; the real host answers for any other.
+    ignores_case: Mutex<HashMap<PathBuf, bool>>,
 }
 
 /// What [`RecordingHost`] saw done to directories, in order.
@@ -487,6 +513,11 @@ impl RecordingHost {
             .lock()
             .unwrap()
             .insert(dir.to_owned(), answer.map_err(str::to_owned));
+    }
+
+    /// Makes `dir_ignores_case` of exactly `dir` answer `ignores`.
+    pub fn tell_ignores_case(&self, dir: &Path, ignores: bool) {
+        self.ignores_case.lock().unwrap().insert(dir.to_owned(), ignores);
     }
 
     /// The paths given to `write_private`, in call order, failed calls included.
@@ -661,6 +692,21 @@ impl Host for RecordingHost {
             Some(Err(why)) => Err(std::io::Error::other(why.clone())),
             None => TestHost.free_space(dir),
         }
+    }
+
+    fn dir_ignores_case(&self, dir: &Path) -> std::io::Result<bool> {
+        match self.ignores_case.lock().unwrap().get(dir) {
+            Some(ignores) => Ok(*ignores),
+            None => TestHost.dir_ignores_case(dir),
+        }
+    }
+
+    fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        TestHost.clone_file(from, to)
+    }
+
+    fn macos_version(&self) -> Option<(u32, u32)> {
+        TestHost.macos_version()
     }
 
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {
@@ -848,6 +894,18 @@ impl Host for NoGuestReset {
 
     fn free_space(&self, dir: &Path) -> std::io::Result<u64> {
         host::current().free_space(dir)
+    }
+
+    fn dir_ignores_case(&self, dir: &Path) -> std::io::Result<bool> {
+        host::current().dir_ignores_case(dir)
+    }
+
+    fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        host::current().clone_file(from, to)
+    }
+
+    fn macos_version(&self) -> Option<(u32, u32)> {
+        host::current().macos_version()
     }
 
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {

@@ -1,6 +1,6 @@
 //! What differs between host operating systems, behind one trait. The implementation is chosen here and only here, by
-//! the `cfg`s on the module declarations, on [`Current`] and on [`set_modified`] below; no code under `host/` selects
-//! one.
+//! the `cfg`s on the module declarations, on [`Current`], on `unix_os` and on [`set_modified`] below; no code under
+//! `host/` selects one.
 //! (`backend/qemu/uds.rs` only names the AF_UNIX stream type each OS has.)
 
 use std::ffi::{OsStr, OsString};
@@ -31,9 +31,18 @@ pub(crate) mod names;
     )
 )]
 mod other;
+mod posix;
 #[cfg(unix)]
 mod unix;
-mod unsupported;
+// What a Unix host does in its own way: macOS, or Linux and the other Unix systems.
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(all(unix, not(target_os = "macos")))]
+use linux as unix_os;
+#[cfg(target_os = "macos")]
+use macos as unix_os;
 pub(crate) mod watch;
 #[cfg(windows)]
 pub(crate) mod windows;
@@ -185,8 +194,10 @@ pub(crate) trait Host: Send + Sync {
     /// The ANSI code page of this process (`GetACP`); `None` off Windows.
     fn ansi_code_page(&self) -> Option<u32>;
 
-    /// Starts `cmd` without a console, so no console control event reaches the VM. It never breaks the process away
-    /// from an enclosing job: whatever the outer process installed is not devvm's business.
+    /// Starts the contained `cmd` apart from devvm's terminal, so no console control event or terminal signal reaches
+    /// the VM: Windows gives it no console, macOS a session of its own (`setsid`, through cosca's `Session`
+    /// containment, which keeps it contained). It never breaks the process away from an enclosing job: whatever the
+    /// outer process installed is not devvm's business.
     fn detach(&self, cmd: &mut cosca::Command) -> Result<()>;
 
     /// How many bits of a guest exit code this host's processes can pass on.
@@ -361,6 +372,22 @@ pub(crate) trait Host: Send + Sync {
     /// failed look at an ancestor is the error, never "no space"; so is a file there, which no directory can be made
     /// below (`NotADirectory`). A host that cannot tell fails `Unsupported`.
     fn free_space(&self, dir: &Path) -> std::io::Result<u64>;
+
+    /// Whether the directory `dir`, or its nearest ancestor that exists when `dir` is not made yet (a new directory
+    /// takes after it), takes two names that differ only in case for one name. macOS asks the volume
+    /// (`_PC_CASE_SENSITIVE`); Windows the directory's case-sensitivity flag, which only a directory set up for WSL has.
+    /// A host that cannot tell fails with what the OS said.
+    fn dir_ignores_case(&self, dir: &Path) -> std::io::Result<bool>;
+
+    /// Makes `to`, which must not exist (`AlreadyExists`), a copy of the file `from` that shares its blocks until
+    /// either is written: APFS `clonefile`. A link at `from` is cloned as a link. A failure names both paths, and says
+    /// so when they are on two volumes (`CrossesDevices`) or the volume has no clones; every host but macOS fails
+    /// `Unsupported`.
+    fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()>;
+
+    /// The major and minor version of macOS this host runs (`kern.osproductversion`); `None` on other hosts, and on a
+    /// macOS that does not say.
+    fn macos_version(&self) -> Option<(u32, u32)>;
 
     /// Looks at `rel` (`/`-separated, a path git lists) below the directory `root`, by name, without following a link
     /// at the last name: its kind comes from `symlink_metadata`, and a regular file is opened for reading and

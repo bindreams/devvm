@@ -1,5 +1,5 @@
-//! What every host devvm 0.1.0 does not run VMs on (Linux, macOS) shares. A host type supplies only what differs, the
-//! file modes ([`FileModes`]), and is a [`Host`] through the blanket impl below.
+//! What every Unix host (macOS, Linux) shares. A host type supplies only what differs ([`UnixOs`]), and is a [`Host`]
+//! through the blanket impl below.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, File, Metadata, OpenOptions};
@@ -20,8 +20,24 @@ use crate::{Arch, Result};
 mod hold;
 mod watch;
 
-/// How a host that cannot run VMs treats file modes and symlinks.
-pub(super) trait FileModes: Send + Sync {
+/// What a Unix host does in its own way: file modes and symlinks, and the VM pieces that differ between macOS and the
+/// other Unix systems.
+pub(super) trait UnixOs: Send + Sync {
+    /// [`Host::accelerator`].
+    fn accelerator(&self, arch: Arch) -> std::result::Result<Accel, Unavailable>;
+
+    /// [`Host::detach`].
+    fn detach(&self, cmd: &mut cosca::Command);
+
+    /// [`Host::dir_ignores_case`] of `existing`, a directory that is there.
+    fn existing_dir_ignores_case(&self, existing: &Path) -> std::io::Result<bool>;
+
+    /// [`Host::clone_file`].
+    fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()>;
+
+    /// [`Host::macos_version`].
+    fn macos_version(&self) -> Option<(u32, u32)>;
+
     /// Options that create a file readable and writable by its owner only, from the first moment it exists.
     fn private_options(&self) -> OpenOptions;
 
@@ -79,6 +95,21 @@ pub(super) trait FileModes: Send + Sync {
     fn publish_dir(&self, from: &Path, to: &Path) -> std::io::Result<()>;
 }
 
+/// The accelerator of a Unix host that runs no VMs: none, naming the OS.
+pub(super) fn not_supported() -> Unavailable {
+    Unavailable {
+        missing: format!(
+            "{} hosts are not supported in this version of devvm",
+            std::env::consts::OS
+        ),
+    }
+}
+
+/// [`Host::clone_file`] of a host without file clones: every host but macOS.
+pub(super) fn cannot_clone() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Unsupported, "this host cannot clone files")
+}
+
 /// Claims `to` with `create_dir`, which fails for anything that exists, and renames `from` over the claim: a rename of
 /// a directory replaces an empty one. Of several that race for one name exactly one wins, but a kill between the two
 /// steps leaves `to` empty. For a host with no rename that refuses to replace.
@@ -91,7 +122,7 @@ pub(super) fn claim_then_rename(from: &Path, to: &Path) -> std::io::Result<()> {
 /// A directory at `dir` that is the user's and is no link: `AlreadyExists` for anything else that has the name, and
 /// `PermissionDenied` naming the owner for another account's directory. A failed look-up (a parent that cannot be
 /// searched) keeps its kind and names the directory.
-fn accept_existing(host: &dyn FileModes, dir: &Path) -> std::io::Result<()> {
+fn accept_existing(host: &dyn UnixOs, dir: &Path) -> std::io::Result<()> {
     let metadata = std::fs::symlink_metadata(dir).map_err(|e| look_failed(dir, e))?;
     if metadata.file_type().is_symlink() {
         return Err(std::io::Error::new(
@@ -114,11 +145,9 @@ fn accept_existing(host: &dyn FileModes, dir: &Path) -> std::io::Result<()> {
     }
 }
 
-impl<M: FileModes> Host for M {
-    fn accelerator(&self, _arch: Arch) -> std::result::Result<Accel, Unavailable> {
-        Err(Unavailable {
-            missing: format!("{} hosts are not supported in devvm 0.1.0", std::env::consts::OS),
-        })
+impl<M: UnixOs> Host for M {
+    fn accelerator(&self, arch: Arch) -> std::result::Result<Accel, Unavailable> {
+        UnixOs::accelerator(self, arch)
     }
 
     fn guest_reset(&self, _arch: Arch) -> std::result::Result<(), Unavailable> {
@@ -126,11 +155,11 @@ impl<M: FileModes> Host for M {
     }
 
     fn socket_path_max(&self) -> usize {
-        FileModes::socket_path_max(self)
+        UnixOs::socket_path_max(self)
     }
 
     fn run_dir_default(&self, var: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
-        Ok(unix_run_dir(var("TMPDIR"), FileModes::euid(self)))
+        Ok(unix_run_dir(var("TMPDIR"), UnixOs::euid(self)))
     }
 
     fn watch_process(&self, id: ProcessId) -> Result<Arc<dyn ProcessWatch>> {
@@ -141,8 +170,8 @@ impl<M: FileModes> Host for M {
         None
     }
 
-    /// A plain spawn already outlives its parent; the host is refused earlier by `accelerator`.
-    fn detach(&self, _cmd: &mut cosca::Command) -> Result<()> {
+    fn detach(&self, cmd: &mut cosca::Command) -> Result<()> {
+        UnixOs::detach(self, cmd);
         Ok(())
     }
 
@@ -167,19 +196,19 @@ impl<M: FileModes> Host for M {
     }
 
     fn make_private(&self, path: &Path) -> std::result::Result<MakePrivateOutcome, MakePrivateError> {
-        FileModes::make_private(self, path)
+        UnixOs::make_private(self, path)
     }
 
     fn unix_mode(&self, metadata: &Metadata) -> Option<u32> {
-        FileModes::unix_mode(self, metadata)
+        UnixOs::unix_mode(self, metadata)
     }
 
     fn create_new_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<File> {
-        FileModes::create_new_with_mode(self, path, mode)
+        UnixOs::create_new_with_mode(self, path, mode)
     }
 
     fn create_dir_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<()> {
-        FileModes::create_dir_with_mode(self, path, mode)
+        UnixOs::create_dir_with_mode(self, path, mode)
     }
 
     fn change_dir_mode(
@@ -187,7 +216,7 @@ impl<M: FileModes> Host for M {
         path: &Path,
         mode: &dyn Fn(u32) -> u32,
     ) -> std::result::Result<Option<u32>, ChangeDirModeError> {
-        FileModes::change_dir_mode(self, path, mode)
+        UnixOs::change_dir_mode(self, path, mode)
     }
 
     fn set_mtime(&self, path: &Path, seconds: u32) -> std::io::Result<()> {
@@ -207,15 +236,15 @@ impl<M: FileModes> Host for M {
     }
 
     fn publish_dir(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-        FileModes::publish_dir(self, from, to)
+        UnixOs::publish_dir(self, from, to)
     }
 
     fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
-        FileModes::sync_dir(self, dir)
+        UnixOs::sync_dir(self, dir)
     }
 
     fn read_link(&self, path: &Path) -> std::io::Result<String> {
-        FileModes::read_link(self, path)
+        UnixOs::read_link(self, path)
     }
 
     fn symlinks_have_kinds(&self) -> bool {
@@ -223,15 +252,27 @@ impl<M: FileModes> Host for M {
     }
 
     fn make_symlink(&self, target: &str, link: &Path, to_dir: bool) -> std::io::Result<()> {
-        FileModes::make_symlink(self, target, link, to_dir)
+        UnixOs::make_symlink(self, target, link, to_dir)
     }
 
     fn open_entry(&self, root: &Path, rel: &str) -> std::io::Result<Entry> {
-        FileModes::open_entry(self, root, rel)
+        UnixOs::open_entry(self, root, rel)
     }
 
     fn free_space(&self, dir: &Path) -> std::io::Result<u64> {
         self.free_bytes(nearest_existing_dir(dir)?)
+    }
+
+    fn dir_ignores_case(&self, dir: &Path) -> std::io::Result<bool> {
+        self.existing_dir_ignores_case(nearest_existing_dir(dir)?)
+    }
+
+    fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        UnixOs::clone_file(self, from, to)
+    }
+
+    fn macos_version(&self) -> Option<(u32, u32)> {
+        UnixOs::macos_version(self)
     }
 
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {

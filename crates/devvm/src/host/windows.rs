@@ -306,6 +306,18 @@ impl Host for WindowsHost {
         volume::free_bytes(super::nearest_existing_dir(dir)?)
     }
 
+    fn dir_ignores_case(&self, dir: &Path) -> std::io::Result<bool> {
+        volume::dir_ignores_case(super::nearest_existing_dir(dir)?)
+    }
+
+    fn clone_file(&self, _from: &Path, _to: &Path) -> std::io::Result<()> {
+        Err(super::posix::cannot_clone())
+    }
+
+    fn macos_version(&self) -> Option<(u32, u32)> {
+        None
+    }
+
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {
         runtime_dir::create(dir)
     }

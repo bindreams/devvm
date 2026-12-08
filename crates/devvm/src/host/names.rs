@@ -59,8 +59,8 @@ pub(crate) fn posix_problem(name: &str) -> Option<String> {
 }
 
 /// The rules of NTFS and Win32: no `\ : < > " | ? *`, no characters below U+0020, at most 255 UTF-16 units. Trailing
-/// dots and spaces, device names and names that differ only in case are not checked: `devvm cp` takes trees without
-/// them.
+/// dots and spaces and device names are not checked: `devvm cp` takes trees without them. Names that differ only in
+/// case are a rule of a directory, not of a name: the copy checks them.
 pub(crate) fn windows_problem(name: &str) -> Option<String> {
     if let Some(problem) = common_problem(name) {
         return Some(problem);

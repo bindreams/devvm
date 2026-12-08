@@ -23,8 +23,13 @@ fn unsupported_host_exit_width_is_low_byte() {
 #[skuld::test]
 fn unsupported_host_names_itself_in_unavailable() {
     let missing = OtherHost.accelerator(Arch::host()).unwrap_err().missing;
-    assert!(missing.contains(std::env::consts::OS), "{missing}");
-    assert!(missing.contains("0.1.0"), "{missing}");
+    assert_eq!(
+        missing,
+        format!(
+            "{} hosts are not supported in this version of devvm",
+            std::env::consts::OS
+        )
+    );
 }
 
 /// What the `console-window` helper says about its own console: whether it has a window, and whether it has a console

@@ -44,3 +44,7 @@ pub const WINDOWS_GUEST: skuld::Label;
 /// Selects the tests that run the Windows guest's wrapped commands in a real `pwsh`.
 #[skuld::label]
 pub const PWSH_WRAP: skuld::Label;
+
+/// Selects the test that reads this Mac's Hypervisor.framework support.
+#[skuld::label]
+pub const HVF: skuld::Label;

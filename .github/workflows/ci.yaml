@@ -30,6 +30,8 @@ env:
   # 1 puts the VM tests' per-process directories in C:\Users, which only the Windows runner can make; 0 uses the temp
   # dir. Their shared cache (QEMU, the guest images) is in ~/.cache either way.
   DEVVM_TEST_UNICODE_BASE: "0"
+  # A GitHub-hosted Mac has no Hypervisor.framework support for the HVF test to find.
+  DEVVM_TEST_HVF: "0"
 
 jobs:
   lint:
