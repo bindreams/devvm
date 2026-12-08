@@ -47,12 +47,15 @@ jobs:
       title: ${{ needs.qemu.outputs.title }}
       latest: false
       notes-file: notes.md
-      sha256sums: ${{ needs.qemu.outputs.zip_sha256 }}  ${{ needs.qemu.outputs.zip }}
+      sha256sums: ${{ needs.qemu.outputs.sha256sums }}
       attest: |
         ${{ needs.qemu.outputs.tag }}-*.zip
         ${{ needs.qemu.outputs.tag }}-build-scripts.tar.gz
       summary-file: qemu-manifest.toml
-      summary-intro: "After Publish Release (qemu) succeeds, commit this as crates/devvm/qemu-manifest.toml:"
+      summary-intro: >-
+        After Publish Release (qemu) succeeds, put these tables into crates/devvm/qemu-manifest.toml, replacing the
+        tables of the same targets, and commit it. These are the targets in qemu/pin.env QEMU_MANIFEST_TARGETS; the
+        other targets' tables keep the earlier release they name.
 
   verify:
     name: Verify
@@ -67,5 +70,5 @@ jobs:
       attested: |
         ${{ needs.qemu.outputs.tag }}-*.zip
         ${{ needs.qemu.outputs.tag }}-build-scripts.tar.gz
-      sha256sums: ${{ needs.qemu.outputs.zip_sha256 }}  ${{ needs.qemu.outputs.zip }}
+      sha256sums: ${{ needs.qemu.outputs.sha256sums }}
       check-script: qemu/verify-release.sh

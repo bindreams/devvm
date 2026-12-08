@@ -43,26 +43,9 @@ check_tarball() {
     fi
 }
 
-# Exactly one non-qapi zip, then assets.py check-urls.
+# One build zip per target, each passing assets.py check-urls.
 check_urls() {
-    local assets="$1" file zip="" names=()
-    for file in "${assets}/${TAG}-"*.zip; do
-        if [[ "$file" != "${assets}/${TAG}-qapi.zip" ]]; then
-            if [[ -n "$zip" ]]; then
-                echo "::error::more than one build zip: ${zip##*/}, ${file##*/}"
-                exit 1
-            fi
-            zip="$file"
-        fi
-    done
-    if [[ -z "$zip" ]]; then
-        echo "::error::no build zip ${TAG}-<triple>.zip in the release"
-        exit 1
-    fi
-    for file in "${assets}"/*; do
-        names+=("${file##*/}")
-    done
-    uv run --script "$here/assets.py" check-urls --zip "$zip" --tag "$TAG" --repo "$GITHUB_REPOSITORY" --assets "${names[@]}"
+    uv run --script "$here/assets.py" check-release "$1" --tag "$TAG" --repo "$GITHUB_REPOSITORY"
 }
 
 main "$@"

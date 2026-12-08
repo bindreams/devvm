@@ -1,0 +1,70 @@
+# shellcheck shell=bash
+# The aarch64 macOS part of build.sh, with build tools and libraries from Homebrew. Sourced by build.sh; defines the
+# functions that build-msys2.sh defines for Windows. The libraries are bundled afterwards by macho_deps.py, which also
+# signs the executables.
+
+# macOS ships bash 3.2; build.sh needs mapfile -d, new in 4.4.
+if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
+    echo "build.sh: needs bash 4.4 or newer (brew install bash), not ${BASH_VERSION}" >&2
+    exit 1
+fi
+
+EXE=""
+# An empty suffix puts the firmware and ROMs in share/, not share/qemu/, as on Windows. QEMU finds them relative to its
+# executable either way.
+PLATFORM_CONFIGURE_ARGS=(--enable-hvf --prefix=/qemu --with-suffix=)
+
+posix_path() {
+    echo "$1"
+}
+
+native_path() {
+    echo "$1"
+}
+
+sha256_hex() {
+    local sum
+    sum="$(shasum -a 256 <"$1")"
+    echo "${sum%% *}"
+}
+
+cpu_count() {
+    sysctl -n hw.ncpu
+}
+
+extract_tarball() {
+    : >"$WORK/symlinks.txt"
+    tar -xf "$WORK/$tarball" -C "$WORK/src"
+}
+
+prepare_source() {
+    :
+}
+
+# configure's mkvenv needs setuptools and wheel, which Homebrew's python lacks; downloads are disabled for configure.
+# QEMU finds libfdt by library name, not pkg-config, and Homebrew's lib directory is not on the compiler's path.
+prepare_build_tools() {
+    stage "e3: build tools"
+    local dtc
+    export MACOSX_DEPLOYMENT_TARGET="${DARWIN_MIN_MACOS:?}"
+    rm -rf "$WORK/python"
+    python3 -m venv "$WORK/python"
+    "$WORK/python/bin/python" -m pip install --quiet setuptools wheel
+    dtc="$(brew --prefix dtc)"
+    PLATFORM_CONFIGURE_ARGS+=(
+        --python="$WORK/python/bin/python"
+        --extra-cflags="-I${dtc}/include" --extra-ldflags="-L${dtc}/lib"
+    )
+}
+
+build_environment() {
+    echo "Build environment:"
+    sw_vers
+    clang --version
+    echo
+    echo "Homebrew packages of the build environment (brew list --versions):"
+    brew list --versions
+    echo
+    echo "Python packages of configure's python (pip freeze --all):"
+    "$WORK/python/bin/python" -m pip freeze --all
+}
