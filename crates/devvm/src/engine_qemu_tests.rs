@@ -48,7 +48,7 @@ impl QemuEngine {
         let engine = engine_with(
             dirs.clone(),
             &TestHost,
-            Backends::new(by_guest),
+            Backends::new(by_guest).unwrap(),
             guests,
             progress.clone(),
         );

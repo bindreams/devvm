@@ -162,7 +162,7 @@ pub(super) fn engine_reporting_to(
     engine_with_bound(
         dirs.clone(),
         host::current(),
-        Backends::new(parts.by_guest),
+        Backends::new(parts.by_guest).unwrap(),
         parts.guests,
         progress,
         DEFAULT_BOOT_BOUND,

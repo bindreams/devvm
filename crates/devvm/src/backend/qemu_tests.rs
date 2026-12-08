@@ -37,7 +37,7 @@ fn the_qemu_backend_has_the_one_qemu_check_and_downloads_nothing_for_it(#[fixtur
     let fetcher = Arc::new(Fetcher::new(dirs.downloads(), transport.clone(), progress.clone()));
     let parts = qemu_parts(&dirs, fetcher, &TestHost, progress);
 
-    let backends = Backends::new(parts.by_guest);
+    let backends = Backends::new(parts.by_guest).unwrap();
     let checks: Vec<_> = backends
         .all()
         .flat_map(|backend| backend.checks(Detail::Full))

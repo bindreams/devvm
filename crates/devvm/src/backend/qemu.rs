@@ -32,6 +32,11 @@ mod qemu_tests;
 /// The guests QEMU runs, on every host.
 pub(crate) const GUESTS: [GuestKind; 2] = [GuestKind::Linux, GuestKind::Windows];
 
+/// The table entries of QEMU: `backend` for each of [`GUESTS`].
+pub(crate) fn by_guest(backend: Arc<dyn Backend>) -> Vec<(GuestKind, Arc<dyn Backend>)> {
+    GUESTS.map(|kind| (kind, backend.clone())).to_vec()
+}
+
 /// The QEMU backend and the guests that go with it.
 pub(crate) struct QemuParts {
     /// The backend's entries in the engine's table: one for each of [`GUESTS`].
@@ -64,7 +69,7 @@ pub(crate) fn qemu_parts(
     ));
     let windows = Arc::new(WindowsBuilder::new(fetcher, backend.clone(), host, Bounds::default()));
     QemuParts {
-        by_guest: GUESTS.map(|kind| (kind, backend.clone() as Arc<dyn Backend>)).to_vec(),
+        by_guest: by_guest(backend.clone()),
         guests: Arc::new(QemuGuests::new(linux, windows)),
         install,
     }

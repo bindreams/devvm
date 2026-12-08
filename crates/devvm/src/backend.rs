@@ -375,7 +375,7 @@ pub(crate) struct SshEndpoint {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MachineRecord {
     pub process: ProcessIdRecord,
-    /// Where the machine's control channel listens. Serialized as `qmp`, the name records have always used.
+    /// Where the machine's control channel listens. `qmp` on disk, so records from released versions still read.
     #[serde(rename = "qmp")]
     pub control: String,
     pub ssh: Vec<SshEndpoint>,

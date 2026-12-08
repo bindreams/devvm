@@ -38,7 +38,7 @@ impl Engine {
         checks.push(ssh_check(self.host));
         checks.push(git_check(self.host, self.progress.as_ref()));
         checks.extend(iso_checks(&IsoMemo::new(&self.dirs), self.host, self.progress.as_ref()));
-        checks.extend(self.backend_checks(Detail::Full));
+        checks.extend(self.backends().checks(Detail::Full));
         checks
     }
 
@@ -50,26 +50,12 @@ impl Engine {
             .outcome
             .err()
             .or_else(|| {
-                self.backend_checks(Detail::Brief)
+                self.backends()
+                    .checks(Detail::Brief)
                     .into_iter()
                     .find_map(|check| check.outcome.err())
             })
             .map_or(Ok(()), |missing| Err(Unavailable { missing }))
-    }
-
-    /// The lines of each backend, or the one line that says there is none.
-    fn backend_checks(&self, detail: Detail) -> Vec<Check> {
-        let mut backends = self.backends().all().peekable();
-        if backends.peek().is_none() {
-            return vec![Check {
-                name: "backend".to_owned(),
-                outcome: Err(format!(
-                    "no guests can run on {} hosts in this build of devvm",
-                    std::env::consts::OS
-                )),
-            }];
-        }
-        backends.flat_map(|backend| backend.checks(detail)).collect()
     }
 }
 

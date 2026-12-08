@@ -214,7 +214,7 @@ fn record_json_is_stable(#[fixture(unicode_home)] home: &Path) {
     assert_eq!(read_valid(home), record(PathBuf::from("/work/project")));
 }
 
-/// Records written by released versions name the control socket `qmp`.
+/// Released versions wrote the control socket as `qmp`; those records must still read.
 #[skuld::test]
 fn a_record_written_with_qmp_reads_into_control(#[fixture(unicode_home)] home: &Path) {
     std::fs::write(home.join("record.json"), GOLDEN).unwrap();

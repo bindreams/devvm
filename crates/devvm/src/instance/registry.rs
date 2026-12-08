@@ -29,7 +29,8 @@ pub(crate) struct Registry {
     quarantine: PathBuf,
     locks: Arc<Locks>,
     progress: Arc<dyn Progress>,
-    /// How the reaper finds and kills the machines of dead owners.
+    /// The reaper's copy of the engine's backend table: how it finds and kills the machines of dead owners, and what it
+    /// sweeps.
     backends: Backends,
     host: &'static dyn Host,
 }
@@ -104,7 +105,7 @@ impl Registry {
         self.host
     }
 
-    pub(crate) fn backends(&self) -> &Backends {
+    pub(super) fn backends(&self) -> &Backends {
         &self.backends
     }
 

@@ -56,7 +56,7 @@ pub(crate) fn fixture(home: &Path) -> Fixture {
     fixture_with(home, as_qemu(Arc::new(FakeBackend::new(&TestHost))))
 }
 
-/// `fixture` whose registry reaches machines through `backend`.
+/// `fixture` whose registry reaches machines through `backends`.
 pub(crate) fn fixture_with(home: &Path, backends: Backends) -> Fixture {
     let env = env(home);
     let chain = build(&env, key(1), None);

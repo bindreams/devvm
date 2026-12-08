@@ -89,6 +89,7 @@ pub(crate) struct EngineParts {
 pub struct Engine {
     dirs: Dirs,
     host: &'static dyn Host,
+    backends: Backends,
     guests: Arc<dyn Guests>,
     clock: Arc<dyn Clock>,
     progress: Arc<dyn Progress>,
@@ -129,7 +130,7 @@ impl Engine {
         let engine = Engine::with_parts(EngineParts {
             dirs,
             host,
-            backends: Backends::new(by_guest),
+            backends: Backends::new(by_guest)?,
             guests,
             clock: Arc::new(SystemClock),
             progress,
@@ -148,10 +149,11 @@ impl Engine {
     }
 
     pub(crate) fn with_parts(parts: EngineParts) -> Arc<Engine> {
-        let registry = Registry::new(&parts.dirs, parts.progress.clone(), parts.backends, parts.host);
+        let registry = Registry::new(&parts.dirs, parts.progress.clone(), parts.backends.clone(), parts.host);
         Arc::new(Engine {
             dirs: parts.dirs,
             host: parts.host,
+            backends: parts.backends,
             guests: parts.guests,
             clock: parts.clock,
             progress: parts.progress,
@@ -356,9 +358,8 @@ impl Engine {
         &self.progress
     }
 
-    /// The VM backends of this host, by guest kind.
     pub(crate) fn backends(&self) -> &Backends {
-        self.registry.backends()
+        &self.backends
     }
 
     /// The layer store, opened on first use (opening creates its directories).
