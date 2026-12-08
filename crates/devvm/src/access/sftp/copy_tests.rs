@@ -230,6 +230,7 @@ fn a_link_loop_at_or_above_a_path_leaves_it_no_nearest_directory(
 fn a_path_below_a_directory_that_cannot_be_searched_has_no_nearest_directory(#[fixture(unicode_home)] home: &Path) {
     use std::os::unix::fs::PermissionsExt;
 
+    crate::test_support::root::refuse_root("directory modes do not bind root");
     let side = HostSide::new(&TestHost, Typed::none());
     let locked = home.join("locked");
     std::fs::create_dir(&locked).unwrap();

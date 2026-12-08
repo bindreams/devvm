@@ -2922,7 +2922,8 @@ fn a_guest_link_loop_at_or_above_a_path_leaves_it_no_nearest_directory(
     let side = guest_side(&env);
     for path in ["/loop", "/loop/new", "/loop/a/b"] {
         let error = copy::nearest_dir(&side, &env.g(path)).unwrap_err();
-        assert!(error.message().contains(&env.g("/loop")), "{path}: {error}");
+        let said = format!("the guest symlink {} leads", env.g("/loop"));
+        assert!(error.message().contains(&said), "{path}: {error}");
         assert!(error.message().contains("symbolic links"), "{path}: {error}");
     }
 }
