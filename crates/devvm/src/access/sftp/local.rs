@@ -12,7 +12,9 @@ use super::guest::GuestSide;
 use super::plan::{Beyond, Item, Kind, Mode, ModeChange, Present};
 use super::typed::Typed;
 use super::{local_error, partial_name};
-use crate::host::{ChangeDirModeError, Host, nearest_existing, remove_if_present, remove_symlink};
+use crate::host::{
+    ChangeDirModeError, Host, is_absent, look_failed, nearest_existing, remove_if_present, remove_symlink,
+};
 use crate::{Error, ErrorKind, Result};
 
 #[cfg(test)]
@@ -219,7 +221,7 @@ impl<'a> HostSide<'a> {
             return local_error(what, self.name(path), e);
         }
         let dir = match nearest_existing(path) {
-            Ok(dir) => dir.to_owned(),
+            Ok((dir, _)) => dir.to_owned(),
             // A relative path with nothing of it there is in the working directory.
             Err(look) if look.kind() == std::io::ErrorKind::NotFound => PathBuf::from("."),
             Err(look) => {
@@ -421,10 +423,23 @@ impl CopySide for HostSide<'_> {
     }
 
     fn nearest_dir(&self, path: &PathBuf) -> Result<PathBuf> {
-        let found = match nearest_existing(path) {
+        let looked_up = nearest_existing(path).and_then(|(existing, meta)| {
+            // A link is followed; one whose target is absent leads to no directory.
+            let is_dir = if meta.is_symlink() {
+                match std::fs::metadata(existing) {
+                    Ok(target) => target.is_dir(),
+                    Err(e) if is_absent(&e) => false,
+                    Err(e) => return Err(look_failed(existing, e)),
+                }
+            } else {
+                meta.is_dir()
+            };
+            Ok((existing, is_dir))
+        });
+        let found = match looked_up {
+            Ok((existing, true)) => existing,
             // A file, or a link that leads to no directory, is replaced by the copy or refused by it.
-            Ok(existing) if existing.is_dir() => existing,
-            Ok(existing) => existing.parent().unwrap_or(existing),
+            Ok((existing, false)) => existing.parent().unwrap_or(existing),
             // A relative path with nothing of it there is in the working directory.
             Err(look) if look.kind() == std::io::ErrorKind::NotFound && path.is_relative() => Path::new(""),
             Err(look) => return Err(local_error("cannot look up", self.name(path), look)),

@@ -459,3 +459,25 @@ fn a_look_that_fails_finds_no_nearest_directory(
         "{error}"
     );
 }
+
+/// A link whose target cannot be looked at is an error, never a link leading to no directory: only an absent target
+/// sends the copy to the link's directory.
+#[skuld::test]
+fn a_link_whose_target_cannot_be_looked_at_has_no_nearest_directory(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let side = HostSide::new(&TestHost, Typed::none());
+    let looped = home.join("loop");
+    symlink(&looped, &looped);
+
+    let error = side.nearest_dir(&looped).unwrap_err();
+    assert!(
+        error.message().starts_with(&format!(
+            "cannot look up {}: cannot look at {}: ",
+            looped.display(),
+            looped.display()
+        )),
+        "{error}"
+    );
+}
