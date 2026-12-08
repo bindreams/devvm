@@ -37,7 +37,7 @@ pub(crate) struct QemuParts {
     /// The backend's entries in the engine's table: one for each of [`GUESTS`].
     pub by_guest: Vec<(GuestKind, Arc<dyn Backend>)>,
     pub guests: Arc<QemuGuests>,
-    /// The install both of them resolve from.
+    /// The install the backend and the guests resolve from.
     pub install: Arc<LazyInstall>,
 }
 

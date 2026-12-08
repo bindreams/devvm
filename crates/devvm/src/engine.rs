@@ -103,7 +103,7 @@ pub struct Engine {
 
 impl Engine {
     /// The engine for this process: the real host, the directories and the configuration file from the environment,
-    /// the QEMU backend and the Linux guest. Downloads go through `transport`. Downloads nothing. Reaps the leftovers
+    /// the QEMU backend and its guests. Downloads go through `transport`. Downloads nothing. Reaps the leftovers
     /// of dead devvm processes (see [`Engine::reap`]), which warns on `progress` and never fails; then an unreadable
     /// `config.yaml` fails here, naming the file, so that no command can forget the check. `devvm doctor` is the one
     /// caller that must not fail on it, and goes through [`Engine::doctor_checks`].
