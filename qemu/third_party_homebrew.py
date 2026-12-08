@@ -40,13 +40,16 @@ LICENCE_NAME = re.compile(r"^(copying|licen[cs]e|copyright|notice|unlicense)([._
 TEXT_EXTENSIONS = {"txt", "md", "rst", "license", "licence", "lib", "lesser", "gpl", "lgpl", "mit", "bsd", "apache"}
 
 # The formula's patches and resources, as Homebrew's own Ruby API states them. A patch kept inline in the formula file
-# (DATA or a string) needs no file of its own: the formula file is mirrored.
+# (DATA or a string) needs no file of its own: the formula file is mirrored. A local patch's file is passed on relative
+# to the tap: Homebrew's API states it so, a tap clone may state it absolute.
 PARTS_RB = """
 require "json"
 out = ARGV.map do |name|
   stable = Formula[name].stable
   patches = stable.patches.map do |p|
-    if p.is_a?(LocalPatch) then { kind: "local", file: p.file.relative_path_from(Formula[name].tap.path).to_s }
+    if p.is_a?(LocalPatch)
+      tap = Formula[name].tap.path
+      { kind: "local", file: Pathname(p.file).expand_path(tap).relative_path_from(tap).to_s }
     elsif p.is_a?(ExternalPatch) then { kind: "external", url: p.url, sha256: p.resource.checksum&.hexdigest }
     else { kind: "inline" }
     end
