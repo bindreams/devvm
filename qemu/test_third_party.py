@@ -373,7 +373,7 @@ def test_the_third_party_text_names_the_firmware_licence_directory(tmp_path):
 
 # Homebrew -------------------------------------------------------------------------------------------------------------
 
-# (formula, licence as `brew info --json=v2` states it, class): the formulae the macOS bundle holds, 2026-12-08.
+# (formula, licence as `brew info --json=v2` states it, class): the formulae the macOS bundle holds.
 HOMEBREW = [
     ("glib", "LGPL-2.1-or-later", "copyleft"),
     ("gettext", "GPL-3.0-or-later AND LGPL-2.1-or-later", "copyleft"),
@@ -420,7 +420,16 @@ LICENCE_PATHS = [
     ("LICENSE.BSD-3-Clause", True),
     ("COPYING.RUNTIME", True),
     ("COPYING.m4", False),
-    # A two-letter extension of copying/licence/copyright is a language code: a translated text.
+    ("src/license.rs", False),
+    ("tools/copyright.py", False),
+    ("license.go", False),
+    ("web/license.js", False),
+    ("scripts/copyright.sh", False),
+    ("src/License.pm", False),
+    ("COPYING.in", False),
+    ("COPYING.am", False),
+    # Translated texts: the extension is a language code.
+    ("COPYING.de", True),
     ("COPYING.pl", True),
     ("LICENSE.cs", True),
 ]
