@@ -18,6 +18,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import accept_macos  # noqa: E402
 import assets  # noqa: E402
 import third_party  # noqa: E402
 import third_party_msys2 as msys2  # noqa: E402
@@ -332,17 +333,16 @@ def test_darwin_archive_holds_the_tools_and_firmware(tmp_path):
 
     root = tmp_path / "extracted"
     with zipfile.ZipFile(archive) as z:
-        modes = {info.filename: info.external_attr >> 16 for info in z.infolist()}
+        names = z.namelist()
         z.extractall(root)
-    for name, mode in modes.items():
-        (root / name).chmod(mode)
+        accept_macos.apply_modes(z, root)
     for tool in TOOLS:
-        assert modes[f"bin/{tool}"] == 0o755, modes
-    assert all(f"share/{f}" in modes for f in FIRMWARE), modes
-    assert sorted(n for n in modes if n.startswith("lib/")) == ["lib/libbase.dylib", "lib/libtop.dylib"]
+        assert (root / "bin" / tool).stat().st_mode & 0o777 == 0o755
+    assert all(f"share/{f}" in names for f in FIRMWARE), names
+    assert sorted(n for n in names if n.startswith("lib/")) == ["lib/libbase.dylib", "lib/libtop.dylib"]
 
     allowed = ("@rpath/", "@loader_path/", "/usr/lib/", "/System/")
-    for name in modes:
+    for name in names:
         if name.startswith(("bin/", "lib/")):
             linked = run("otool", "-L", root / name).splitlines()[1:]
             assert all(line.strip().startswith(allowed) for line in linked), f"{name}: {linked}"

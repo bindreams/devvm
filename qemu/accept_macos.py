@@ -25,24 +25,18 @@ def child_env() -> dict[str, str]:
 
 
 def apply_modes(archive, root: Path):
-    """Give each extracted file the permission bits devvm's extraction gives it (sidecar.rs `extract`)."""
+    """Give each extracted file the permission bits its entry records, as devvm's extraction (sidecar.rs `extract`)
+    does for the entries assets.py writes."""
     for info in archive.infolist():
         if not info.is_dir():
-            (root / info.filename).chmod(extracted_mode(info))
+            (root / info.filename).chmod(unix_mode(info))
 
 
-def extracted_mode(info) -> int:
-    """`unix_mode().map_or(0o644, |mode| mode & 0o777)` in sidecar.rs, with the zip crate's (9.6) `unix_mode`."""
-    attributes = info.external_attr
-    unix = attributes >> 16 & 0o777
-    if attributes == 0:
-        return 0o644
-    if info.create_system == 3:  # Unix
-        return unix
-    if info.create_system == 0:  # MS-DOS: a directory or a file, either read-only or not
-        mode = 0o775 if attributes & 0x10 else 0o664
-        return mode & ~0o222 if attributes & 0x01 else mode
-    return unix if attributes >> 16 else 0o644
+def unix_mode(info) -> int:
+    """The permission bits of a file entry, which assets.py records on every one as a Unix entry."""
+    mode = info.external_attr >> 16 & 0o777
+    assert info.create_system == 3 and mode, f"{info.filename} records no Unix mode (create_system {info.create_system})"
+    return mode
 
 
 FIRST_CHECKS = []

@@ -36,7 +36,6 @@ def acp_is_not_utf8(z):
     assert acp != "65001", "the ANSI code page is UTF-8, so the checks below would pass without the manifest"
 
 
-# Run before every shared check.
 FIRST_CHECKS = [acp_is_not_utf8]
 
 
