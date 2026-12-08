@@ -419,8 +419,10 @@ LICENCE_PATHS = [
     ("LICENSE.APACHE2", True),
     ("LICENSE.BSD-3-Clause", True),
     ("COPYING.RUNTIME", True),
-    ("Copyright.sh", False),
-    ("license.in", False),
+    ("COPYING.m4", False),
+    # A two-letter extension of copying/licence/copyright is a language code: a translated text.
+    ("COPYING.pl", True),
+    ("LICENSE.cs", True),
 ]
 
 

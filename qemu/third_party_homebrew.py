@@ -42,6 +42,8 @@ CODE_EXTENSIONS = {
     "py", "sh", "bash", "pl", "pm", "rb", "js", "ts", "lua", "tcl", "awk", "sed",
     "in", "am", "ac", "m4", "mk", "mak", "cmake", "build", "pc",
 }  # fmt: skip
+# A copying/licence/copyright text with a two-letter extension is a translation (`COPYING.pl`, `LICENSE.cs`), not code.
+TRANSLATED_LICENCE = re.compile(r"^(copying|licen[cs]e|copyright).*\.[a-z]{2}$", re.I)
 
 
 # The formula's patches and resources, as Homebrew's own Ruby API states them. A patch kept inline in the formula file
@@ -87,7 +89,8 @@ def is_licence_file(member: PurePosixPath) -> bool:
         return True
     name = member.name
     named = LICENCE_NAME.match(name) or (len(member.parts) == 1 and name.upper().startswith(COPYLEFT + PERMISSIVE))
-    return bool(named) and member.suffix.removeprefix(".").lower() not in CODE_EXTENSIONS
+    code = member.suffix.removeprefix(".").lower() in CODE_EXTENSIONS and not TRANSLATED_LICENCE.match(name)
+    return bool(named) and not code
 
 
 @dataclass
