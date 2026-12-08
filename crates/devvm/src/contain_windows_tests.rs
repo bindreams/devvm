@@ -1,32 +1,20 @@
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::process::Stdio;
 
 use cosca::identity::ProcessIdRecord;
 
 use crate::backend::fake::{ask_to_crash, ask_to_exit};
 use crate::contain::{Lifetime, VmProcess};
-use crate::test_support::fake_vm::{self, STARTED, await_port, connect_when_up, frozen};
+use crate::test_support::fake_vm::{self, STARTED, await_port, connect_when_up, first_record, frozen};
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::helper;
 use crate::{ErrorKind, host};
 
-/// Starts helper `name` (`contain-owner` or `release-owner`) with a fake VM; stdout and stdin are piped.
 fn owner(name: &str, home: &Path) -> std::process::Child {
-    helper::command(name, &[&home.display().to_string()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+    fake_vm::owner(name, home, &[])
         .spawn()
         .expect("the owner helper should start")
-}
-
-fn first_record(owner: &mut std::process::Child) -> ProcessIdRecord {
-    let mut line = String::new();
-    BufReader::new(owner.stdout.as_mut().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    serde_json::from_str(&line).unwrap_or_else(|e| panic!("the owner printed no identity record ({e}): {line:?}"))
 }
 
 #[skuld::test]
