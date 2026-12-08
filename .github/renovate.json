@@ -49,6 +49,13 @@
       "automerge": false
     },
     {
+      "description": "devvm-vz-helper's objc2 crates are pinned to one madsmtm/objc2 commit: they move together, and a human checks the bump on a Mac before it lands.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["block2", "dispatch2", "objc2", "objc2-foundation", "objc2-virtualization"],
+      "groupName": "objc2 (git)",
+      "automerge": false
+    },
+    {
       "description": "Group non-major prek hook and CI tool updates; neither the github-actions nor the cargo rule matches them.",
       "matchManagers": ["custom.regex"],
       "matchUpdateTypes": ["minor", "patch", "pin", "digest"],

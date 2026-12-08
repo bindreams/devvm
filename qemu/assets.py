@@ -13,7 +13,7 @@
     assets.py notes  --tag <tag> --repo <owner/repo> --min-macos <version>
     assets.py check-urls --zip <zip> --tag <tag> --repo <owner/repo> --assets <name>...
     assets.py check-release <assets dir> --tag <tag> --repo <owner/repo>
-    assets.py check-manifest <qemu-manifest.toml> --repo <owner/repo>
+    assets.py check-manifest <manifest> --repo <owner/repo> --track qemu|vz-helper
 """
 
 import argparse
@@ -28,6 +28,7 @@ import tomllib
 import urllib.request
 import zipfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from contextlib import AbstractContextManager as ContextManager
 from pathlib import Path
 from typing import BinaryIO
@@ -55,6 +56,25 @@ def required(triple: str) -> tuple[str, ...]:
 
 
 TAG = re.compile(r"^qemu-(\d+\.\d+\.\d+)-(\d+)$")
+
+
+@dataclass(frozen=True)
+class Track:
+    """A release track devvm downloads from by a manifest: a published release `<name>-...` holds a zip
+    `<tag>-<triple>.zip` per target, and a manifest table names one with the version `tag` matches (its group 1) under
+    `version_key`."""
+
+    name: str
+    tag: re.Pattern[str]
+    triples: tuple[str, ...]
+    version_key: str
+
+
+TRACKS = {
+    "qemu": Track("qemu", TAG, tuple(TRIPLES), "qemu_version"),
+    "vz-helper": Track("vz-helper", re.compile(r"^vz-helper-(\d+\.\d+\.\d+)$"), ("aarch64-apple-darwin",), "version"),
+}
+
 VERIFY = (
     "gh attestation verify <file> -R {repo}"
     " --signer-workflow {repo}/.github/workflows/reusable-draft-release.yaml"
@@ -273,9 +293,10 @@ def cmd_check_release(args: argparse.Namespace) -> int:
     return failed
 
 
-def published_qemu_releases(repo: str) -> dict[str, list[str]]:
-    """The published (not draft) `qemu-*` releases of `repo`: each tag with its asset names."""
-    jq = '.[] | select((.draft | not) and (.tag_name | startswith("qemu-"))) | [.tag_name, [.assets[].name]] | tojson'
+def published_releases(repo: str, track: Track) -> dict[str, list[str]]:
+    """The published (not draft) releases of `track` in `repo`: each tag with its asset names."""
+    prefix = json.dumps(f"{track.name}-")
+    jq = f".[] | select((.draft | not) and (.tag_name | startswith({prefix}))) | [.tag_name, [.assets[].name]] | tojson"
     argv = ["gh", "api", "-X", "GET", "--paginate", f"repos/{repo}/releases", "--jq", jq]
     done = subprocess.run(argv, capture_output=True, text=True, check=False)
     if done.returncode != 0:
@@ -284,36 +305,43 @@ def published_qemu_releases(repo: str) -> dict[str, list[str]]:
 
 
 def cmd_check_manifest(args: argparse.Namespace) -> int:
-    return check_manifest(args.manifest, args.repo, published_qemu_releases(args.repo), urllib.request.urlopen)
+    track = TRACKS[args.track]
+    releases = published_releases(args.repo, track)
+    return check_manifest(args.manifest, args.repo, releases, urllib.request.urlopen, track=track)
 
 
 def check_manifest(
-    manifest: Path, repo: str, releases: dict[str, list[str]], open_url: Callable[[str], ContextManager[BinaryIO]]
+    manifest: Path,
+    repo: str,
+    releases: dict[str, list[str]],
+    open_url: Callable[[str], ContextManager[BinaryIO]],
+    *,
+    track: Track,
 ) -> int:
-    """Fail unless `manifest` has a table for every target of TRIPLES with a build zip in one of the published
-    `releases` of `repo`, and for no other target, and each table names its target's zip in one of those releases: its
-    release url, the release's QEMU version, and the sha256 `open_url` downloads."""
+    """Fail unless `manifest` has a table for every target of `track` with a build zip in one of the published
+    `releases` of `repo`, and for no other target, and each table names its target's zip in one of those releases of
+    `track`: its release url, the release's version, and the sha256 `open_url` downloads."""
     if not manifest.exists():
         if releases:
             print(f"FAIL: {manifest} does not exist, but {', '.join(releases)} is published; commit the manifest")
             return 1
-        print(f"notice: {manifest} does not exist yet and no qemu release is published; nothing to check")
+        print(f"notice: {manifest} does not exist yet and no {track.name} release is published; nothing to check")
         return 0
     targets = manifest_targets(manifest)
     if not targets:
         print(f"FAIL: {manifest} has no [targets.*] table")
         return 1
     failed = False
-    for triple in TRIPLES:
+    for triple in track.triples:
         if triple not in targets and any(f"{tag}-{triple}.zip" in names for tag, names in releases.items()):
             print(f"FAIL: {triple}: no table in {manifest}, though a published release has its zip")
             failed = True
     for triple, entry in targets.items():
-        if triple not in TRIPLES:
-            print(f"FAIL: {triple}: not a target of {', '.join(TRIPLES)}")
+        if triple not in track.triples:
+            print(f"FAIL: {triple}: not a target of {', '.join(track.triples)}")
             failed = True
             continue
-        missing = [key for key in ("url", "qemu_version", "sha256") if key not in entry]
+        missing = [key for key in ("url", track.version_key, "sha256") if key not in entry]
         if missing:
             print(f"FAIL: {triple}: missing {', '.join(missing)}")
             failed = True
@@ -322,16 +350,18 @@ def check_manifest(
         tags = [
             tag
             for tag, names in releases.items()
-            if f"{tag}-{triple}.zip" in names and url == release_url(repo, tag, f"{tag}-{triple}.zip")
+            if track.tag.match(tag)
+            and f"{tag}-{triple}.zip" in names
+            and url == release_url(repo, tag, f"{tag}-{triple}.zip")
         ]
         if not tags:
-            print(f"FAIL: {triple}: url {url} is not the {triple} zip of a published qemu release of {repo}")
+            print(f"FAIL: {triple}: url {url} is not the {triple} zip of a published {track.name} release of {repo}")
             failed = True
             continue
         (tag,) = tags
-        match = TAG.match(tag)
-        if match is None or match.group(1) != entry["qemu_version"]:
-            print(f"FAIL: {triple}: qemu_version {entry['qemu_version']}, but the url is a zip of the release {tag}")
+        version = entry[track.version_key]
+        if track.tag.match(tag).group(1) != version:
+            print(f"FAIL: {triple}: {track.version_key} {version}, but the url is a zip of the release {tag}")
             failed = True
             continue
         digest = hashlib.sha256()
@@ -402,6 +432,7 @@ def main() -> int:
     manifest = sub.add_parser("check-manifest", help="download each url in the manifest and compare sha256")
     manifest.add_argument("manifest", type=Path)
     manifest.add_argument("--repo", required=True)
+    manifest.add_argument("--track", choices=TRACKS, required=True, help="the release track the manifest points into")
     manifest.set_defaults(func=cmd_check_manifest)
 
     args = parser.parse_args()

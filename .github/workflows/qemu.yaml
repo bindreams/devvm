@@ -420,4 +420,4 @@ jobs:
       - name: Check
         env:
           GH_TOKEN: ${{ github.token }}
-        run: uv run --script qemu/assets.py check-manifest crates/devvm/qemu-manifest.toml --repo "$GITHUB_REPOSITORY"
+        run: uv run --script qemu/assets.py check-manifest crates/devvm/qemu-manifest.toml --track qemu --repo "$GITHUB_REPOSITORY"

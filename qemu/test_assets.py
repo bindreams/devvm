@@ -50,7 +50,7 @@ def zip_bytes(tag: str, triple: str) -> bytes:
 
 
 def released(*zips: tuple[str, str]) -> dict[str, list[str]]:
-    """Published releases holding a build zip per (tag, triple), as `published_qemu_releases` returns them."""
+    """Published releases holding a build zip per (tag, triple), as `published_releases` returns them."""
     releases: dict[str, list[str]] = {}
     for tag, triple in zips:
         releases.setdefault(tag, []).extend([f"{tag}-{triple}.zip", f"{tag}-qapi.zip"])
@@ -63,13 +63,18 @@ def served(*zips: tuple[str, str]):
     return lambda url: io.BytesIO(bodies[url])
 
 
-def write_manifest(path: Path, tables: dict[str, tuple[str, str]], qemu_versions: dict[str, str] | None = None) -> Path:
-    """A manifest with a `[targets.<key>]` table per key of `tables`, naming REPO's build zip of (tag, triple) with its
-    sha256, and the tag's QEMU version unless `qemu_versions` names another for the key."""
+def write_manifest(
+    path: Path,
+    tables: dict[str, tuple[str, str]],
+    versions: dict[str, str] | None = None,
+    track: assets.Track = assets.TRACKS["qemu"],
+) -> Path:
+    """A manifest of `track` with a `[targets.<key>]` table per key of `tables`, naming REPO's build zip of (tag, triple)
+    with its sha256, and the tag's version unless `versions` names another for the key."""
     path.write_text(
         "".join(
             f"[targets.{key}]\n"
-            f'qemu_version = "{(qemu_versions or {}).get(key, assets.tag_version(tag))}"\n'
+            f'{track.version_key} = "{(versions or {}).get(key) or track.tag.match(tag).group(1)}"\n'
             f'url = "{assets.release_url(REPO, tag, f"{tag}-{triple}.zip")}"\n'
             f'sha256 = "{hashlib.sha256(zip_bytes(tag, triple)).hexdigest()}"\n'
             for key, (tag, triple) in tables.items()
@@ -78,8 +83,10 @@ def write_manifest(path: Path, tables: dict[str, tuple[str, str]], qemu_versions
     return path
 
 
-def check_manifest(manifest: Path, releases: dict[str, list[str]], *zips: tuple[str, str]) -> int:
-    return assets.check_manifest(manifest, REPO, releases, served(*zips))
+def check_manifest(
+    manifest: Path, releases: dict[str, list[str]], *zips: tuple[str, str], track: str = "qemu"
+) -> int:
+    return assets.check_manifest(manifest, REPO, releases, served(*zips), track=assets.TRACKS[track])
 
 
 def test_a_missing_manifest_passes_while_no_qemu_release_is_published(tmp_path):
@@ -138,7 +145,7 @@ def test_a_table_whose_url_is_not_a_published_zip_of_its_target_fails(tmp_path, 
 
 
 def test_a_table_whose_qemu_version_is_not_its_releases_fails(tmp_path, capsys):
-    manifest = write_manifest(tmp_path / "m.toml", {WINDOWS: WINDOWS_4}, qemu_versions={WINDOWS: "11.0.0"})
+    manifest = write_manifest(tmp_path / "m.toml", {WINDOWS: WINDOWS_4}, versions={WINDOWS: "11.0.0"})
     assert check_manifest(manifest, released(WINDOWS_4), WINDOWS_4) == 1
     assert f"FAIL: {WINDOWS}: qemu_version 11.0.0" in capsys.readouterr().out
 
@@ -146,7 +153,8 @@ def test_a_table_whose_qemu_version_is_not_its_releases_fails(tmp_path, capsys):
 
 def test_a_table_whose_url_serves_other_bytes_fails(tmp_path, capsys):
     manifest = write_manifest(tmp_path / "m.toml", {WINDOWS: WINDOWS_4})
-    assert assets.check_manifest(manifest, REPO, released(WINDOWS_4), lambda url: io.BytesIO(b"other")) == 1
+    other = lambda url: io.BytesIO(b"other")  # noqa: E731
+    assert assets.check_manifest(manifest, REPO, released(WINDOWS_4), other, track=assets.TRACKS["qemu"]) == 1
     out = capsys.readouterr().out
     assert f"FAIL: {WINDOWS}: " in out and f"has sha256 {hashlib.sha256(b'other').hexdigest()}" in out, out
 
@@ -156,7 +164,7 @@ def test_a_table_whose_url_cannot_be_downloaded_fails(tmp_path, capsys):
         raise OSError("connection refused")
 
     manifest = write_manifest(tmp_path / "m.toml", {WINDOWS: WINDOWS_4})
-    assert assets.check_manifest(manifest, REPO, released(WINDOWS_4), unreachable) == 1
+    assert assets.check_manifest(manifest, REPO, released(WINDOWS_4), unreachable, track=assets.TRACKS["qemu"]) == 1
     assert f"FAIL: {WINDOWS}: cannot download" in capsys.readouterr().out
 
 
@@ -165,6 +173,43 @@ def test_a_table_without_sha256_fails(tmp_path, capsys):
     manifest.write_text("".join(line for line in manifest.read_text().splitlines(keepends=True) if "sha256" not in line))
     assert check_manifest(manifest, released(WINDOWS_4), WINDOWS_4) == 1
     assert f"FAIL: {WINDOWS}: missing sha256" in capsys.readouterr().out
+
+# check-manifest, vz-helper track --------------------------------------------------------------------------------------
+
+VZ = assets.TRACKS["vz-helper"]
+VZ_1 = ("vz-helper-0.1.0", DARWIN)
+VZ_2 = ("vz-helper-0.2.0", DARWIN)
+
+
+def test_a_vz_helper_manifest_naming_its_published_zip_passes(tmp_path, capsys):
+    manifest = write_manifest(tmp_path / "m.toml", {DARWIN: VZ_2}, track=VZ)
+    assert check_manifest(manifest, released(VZ_1, VZ_2), VZ_1, VZ_2, track="vz-helper") == 0, capsys.readouterr().out
+
+
+def test_a_missing_vz_helper_manifest_fails_once_a_vz_helper_release_is_published(tmp_path, capsys):
+    assert check_manifest(tmp_path / "vz-helper-manifest.toml", released(VZ_1), track="vz-helper") == 1
+    assert VZ_1[0] in capsys.readouterr().out
+
+
+def test_a_vz_helper_table_of_a_target_the_helper_is_not_built_for_fails(tmp_path, capsys):
+    vz_windows = (VZ_1[0], WINDOWS)
+    manifest = write_manifest(tmp_path / "m.toml", {DARWIN: VZ_1, WINDOWS: vz_windows}, track=VZ)
+    assert check_manifest(manifest, released(VZ_1, vz_windows), VZ_1, vz_windows, track="vz-helper") == 1
+    assert f"FAIL: {WINDOWS}: not a target" in capsys.readouterr().out
+
+
+def test_a_vz_helper_table_whose_version_is_not_its_releases_fails(tmp_path, capsys):
+    manifest = write_manifest(tmp_path / "m.toml", {DARWIN: VZ_1}, {DARWIN: "0.2.0"}, track=VZ)
+    assert check_manifest(manifest, released(VZ_1), VZ_1, track="vz-helper") == 1
+    assert f"FAIL: {DARWIN}: version 0.2.0" in capsys.readouterr().out
+
+
+def test_a_vz_helper_table_naming_a_qemu_zip_fails(tmp_path, capsys):
+    """The qemu zip is published and its bytes match; it is not a release of the helper."""
+    manifest = write_manifest(tmp_path / "m.toml", {DARWIN: DARWIN_5}, {DARWIN: "0.1.0"}, track=VZ)
+    assert check_manifest(manifest, released(VZ_1, DARWIN_5), VZ_1, DARWIN_5, track="vz-helper") == 1
+    assert f"FAIL: {DARWIN}: url" in capsys.readouterr().out
+
 
 # check-urls -----------------------------------------------------------------------------------------------------------
 

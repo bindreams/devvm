@@ -50,7 +50,7 @@ jobs:
       notes-file: notes.md
       sha256sums: ${{ needs.vz-helper.outputs.sha256sums }}
       attest: |
-        devvm-vz-helper-*.zip
+        vz-helper-*.zip
       summary-file: vz-helper-manifest.toml
       summary-intro: >-
         After Publish Release (vz-helper) succeeds, put this table into crates/devvm/vz-helper-manifest.toml, replacing
@@ -66,6 +66,6 @@ jobs:
       tag: ${{ needs.vz-helper.outputs.tag }}
       require-draft: true
       attested: |
-        devvm-vz-helper-*.zip
+        vz-helper-*.zip
       sha256sums: ${{ needs.vz-helper.outputs.sha256sums }}
       check-script: crates/devvm-vz-helper/release/verify-release.sh

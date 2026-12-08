@@ -46,7 +46,7 @@ jobs:
       tag: ${{ inputs.tag }}
       require-draft: false
       attested: |
-        devvm-vz-helper-*.zip
+        vz-helper-*.zip
       check-script: crates/devvm-vz-helper/release/verify-release.sh
 
   publish:

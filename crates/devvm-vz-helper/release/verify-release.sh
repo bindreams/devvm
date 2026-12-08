@@ -19,7 +19,7 @@ main() {
         exit 1
     fi
 
-    local zip="devvm-vz-helper-${version}-aarch64-apple-darwin.zip"
+    local zip="${TAG}-aarch64-apple-darwin.zip"
     local manifest="${assets}/vz-helper-manifest.toml"
     if [[ ! -f "${assets}/${zip}" || ! -f "$manifest" ]]; then
         echo "::error::the release lacks ${zip} or vz-helper-manifest.toml"

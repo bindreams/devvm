@@ -9,6 +9,8 @@ on:
   pull_request:
     paths:
       - "crates/devvm-vz-helper/**"
+      - "crates/devvm/vz-helper-manifest.toml"
+      - "qemu/assets.py"
       - ".github/workflows/vz-helper.yaml"
       - "Cargo.lock"
   workflow_call:
@@ -89,7 +91,7 @@ jobs:
           mkdir -p "${stage}/bin" "${RUNNER_TEMP}/zip"
           cp "target/${TRIPLE}/release/devvm-vz-helper" "${stage}/bin/"
           cp LICENSE.md "${RUNNER_TEMP}/THIRD-PARTY.txt" "$stage/"
-          zip="devvm-vz-helper-${VERSION}-${TRIPLE}.zip"
+          zip="vz-helper-${VERSION}-${TRIPLE}.zip"
           (cd "$stage" && zip -X -r "${RUNNER_TEMP}/zip/${zip}" bin LICENSE.md THIRD-PARTY.txt)
           sha256="$(shasum -a 256 < "${RUNNER_TEMP}/zip/${zip}")"
           echo "zip=${zip}" >> "$GITHUB_OUTPUT"
@@ -182,8 +184,8 @@ jobs:
           path: ${{ runner.temp }}/manifest
           if-no-files-found: error
 
-  # The committed vz-helper-manifest.toml names a release and a hash; each must be real. It may be absent only while no
-  # vz-helper release is published.
+  # The committed vz-helper-manifest.toml names a vz-helper release and a hash per target; each must be real. It may be
+  # absent only while no vz-helper release is published.
   manifest:
     name: Manifest matches its release
     runs-on: ubuntu-latest
@@ -192,8 +194,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
       - name: Check
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: bash crates/devvm-vz-helper/release/check-manifest.sh crates/devvm/vz-helper-manifest.toml
+        run: >-
+          uv run --script qemu/assets.py check-manifest crates/devvm/vz-helper-manifest.toml --track vz-helper
+          --repo "$GITHUB_REPOSITORY"
