@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256 as Sha2};
+use zip::System;
+use zip::write::SimpleFileOptions;
 
 use super::{LazyInstall, ManifestEntry, QemuInstall, Source, Verify, configured, manifest_entry, run_version};
 use crate::backend::qemu::args::ArchFiles;
@@ -39,11 +41,14 @@ fn files() -> Vec<(String, Vec<u8>)> {
 }
 
 fn zip_of(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    zip_with(files, |_| SimpleFileOptions::default())
+}
+
+/// A zip of `files`, each entry written with the options `options` gives for its name.
+fn zip_with(files: &[(String, Vec<u8>)], options: impl Fn(&str) -> SimpleFileOptions) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (name, bytes) in files {
-        writer
-            .start_file(name.as_str(), zip::write::SimpleFileOptions::default())
-            .unwrap();
+        writer.start_file(name.as_str(), options(name)).unwrap();
         writer.write_all(bytes).unwrap();
     }
     writer.finish().unwrap().into_inner()
@@ -466,14 +471,11 @@ fn a_dot_dot_entry_is_refused_naming_the_entry(#[fixture(unicode_home)] home: &P
 
 #[skuld::test]
 fn an_extracted_file_has_the_execute_bits_the_zip_records(#[fixture(unicode_home)] home: &Path) {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, bytes) in files() {
+    let zip = zip_with(&files(), |name| {
         let mode = if name.starts_with("bin/") { 0o755 } else { 0o644 };
-        let options = zip::write::SimpleFileOptions::default().unix_permissions(mode);
-        writer.start_file(name.as_str(), options).unwrap();
-        writer.write_all(&bytes).unwrap();
-    }
-    let world = world(home, writer.finish().unwrap().into_inner());
+        SimpleFileOptions::default().unix_permissions(mode)
+    });
+    let world = world(home, zip);
 
     let install = world.source.resolve().unwrap();
 
@@ -491,17 +493,76 @@ fn an_extracted_file_has_the_execute_bits_the_zip_records(#[fixture(unicode_home
     );
 }
 
+/// The permission bits of `path` as the host reports them, or `None` where files have none (Windows).
+fn permission_bits(path: &Path) -> Option<u32> {
+    host::current()
+        .unix_mode(&std::fs::metadata(path).unwrap())
+        .map(|mode| mode & 0o7777)
+}
+
+#[skuld::test]
+fn a_file_whose_entry_records_no_mode_is_0644_less_the_umask(#[fixture(unicode_home)] home: &Path) {
+    let zip = zip_with(&files(), |_| SimpleFileOptions::default().external_attributes(0));
+    let world = world(home, zip);
+
+    let install = world.source.resolve().unwrap();
+
+    // A file the host creates asking for 0644, so the umask applies to it as to the extraction.
+    let probe = home.join("probe");
+    host::current().create_new_with_mode(&probe, 0o644).unwrap();
+    let expected = permission_bits(&probe);
+    assert_eq!(permission_bits(&install.tool("qemu-img")), expected);
+    assert_eq!(permission_bits(&install.share.join("edk2-x86_64-code.fd")), expected);
+}
+
+#[skuld::test]
+fn a_setuid_entry_extracts_without_the_setuid_bit(#[fixture(unicode_home)] home: &Path) {
+    let zip = zip_with(&files(), |name| {
+        let mode = if name.starts_with("bin/") { 0o104_755 } else { 0o100_644 };
+        SimpleFileOptions::default()
+            .system(System::Unix)
+            .external_attributes(mode << 16)
+    });
+    let world = world(home, zip);
+
+    let install = world.source.resolve().unwrap();
+
+    let mode = permission_bits(&install.tool("qemu-img"));
+    assert_eq!(mode.map(|mode| mode & 0o7000), mode.map(|_| 0), "{mode:?}");
+    assert_eq!(mode.map(|mode| mode & 0o100), mode.map(|_| 0o100), "{mode:?}");
+}
+
+#[skuld::test]
+fn an_archive_with_two_entries_of_one_name_is_refused(#[fixture(unicode_home)] home: &Path) {
+    // The zip writer refuses a second entry of one name, so the second is written under a name of the same length and
+    // renamed in the bytes.
+    let mut files = files();
+    files.push(("share/edk2-arm-vars.fX".to_owned(), b"second".to_vec()));
+    let mut zip = zip_of(&files);
+    let (written, renamed) = (b"share/edk2-arm-vars.fX", b"share/edk2-arm-vars.fd");
+    let mut at = 0;
+    while let Some(found) = zip[at..].windows(written.len()).position(|window| window == written) {
+        at += found;
+        zip[at..at + written.len()].copy_from_slice(renamed);
+    }
+    let world = world(home, zip);
+
+    let error = world.source.resolve().unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Store, "{error}");
+    assert!(error.message().contains("two entries of one name"), "{error}");
+    assert!(visible(&world.dirs.qemu()).is_empty());
+}
+
 #[skuld::test]
 fn a_symbolic_link_in_the_zip_is_refused(#[fixture(unicode_home)] home: &Path) {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (name, bytes) in files() {
-        writer
-            .start_file(name.as_str(), zip::write::SimpleFileOptions::default())
-            .unwrap();
+        writer.start_file(name.as_str(), SimpleFileOptions::default()).unwrap();
         writer.write_all(&bytes).unwrap();
     }
     writer
-        .add_symlink("share/link", "../outside", zip::write::SimpleFileOptions::default())
+        .add_symlink("share/link", "../outside", SimpleFileOptions::default())
         .unwrap();
     let world = world(home, writer.finish().unwrap().into_inner());
 
