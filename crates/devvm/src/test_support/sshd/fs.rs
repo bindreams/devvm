@@ -165,7 +165,7 @@ impl SftpFs {
 
     /// The real entry `path` names. In a directory declared with [`super::TestSshd::fold_names_in`], it is the entry
     /// whose name has the declared folding's key of `path`'s last name, or `None` where none has; elsewhere it is
-    /// [`SftpFs::real`].
+    /// [`SftpFs::real`]. Two real entries with that key are a test that set the directory up wrong: a panic.
     fn real_entry(&self, path: &str) -> Result<Option<PathBuf>, StatusReply> {
         let dir = parent(path);
         let folding = self.state.foldings.lock().unwrap().get(&dir).copied();
@@ -173,13 +173,21 @@ impl SftpFs {
             return Ok(Some(self.real(path)));
         };
         let wanted = folding.key(&path[path.rfind('/').expect("a normalized path starts with /") + 1..]);
+        let mut found: Option<PathBuf> = None;
         for entry in std::fs::read_dir(self.real(&dir)).map_err(from_io)? {
             let entry = entry.map_err(from_io)?;
             if folding.key(&entry.file_name().to_string_lossy()) == wanted {
-                return Ok(Some(entry.path()));
+                if let Some(first) = &found {
+                    panic!(
+                        "the folded directory {dir} holds {} and {}, which {folding:?} takes for one name",
+                        first.display(),
+                        entry.path().display()
+                    );
+                }
+                found = Some(entry.path());
             }
         }
-        Ok(None)
+        Ok(found)
     }
 
     /// [`SftpFs::real_entry`], "no such file" where there is none.
