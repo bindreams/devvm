@@ -9,21 +9,22 @@ package with two spaces; an entry is `spdx:<expression>` or `<component>:spdx:<e
 import os
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import third_party  # noqa: E402
+import third_party_homebrew as homebrew  # noqa: E402
+import third_party_msys2 as msys2  # noqa: E402
+from third_party_msys2 import TEXTS, licence_files, msys_prefix  # noqa: E402
 from third_party import (  # noqa: E402
     Failure,
     Package,
     FIRMWARE_LICENCES,
     classify,
     copy_firmware_licences,
-    licence_files,
-    msys_prefix,
     share_inventory,
     spdx_ids,
     write_source_offer,
@@ -151,6 +152,7 @@ def test_a_package_without_licence_files_yields_none():
     assert licence_files("pkg /ucrt64/bin/\npkg /ucrt64/bin/x.dll\n", "/ucrt64") == []
 
 
+@pytest.mark.msys2
 def test_the_prefix_is_posix_even_when_the_environment_holds_a_windows_path(monkeypatch):
     # An MSYS2 shell hands a native Windows program (the UCRT64 python) MSYSTEM_PREFIX as `D:/a/_temp/msys64/ucrt64`,
     # while `pacman -Ql` prints `/ucrt64/...`. /usr exists in every MSYS2 and Git for Windows tree.
@@ -166,41 +168,42 @@ def test_the_prefix_is_posix_even_when_the_environment_holds_a_windows_path(monk
 
 
 def package(version: str, klass: str = "copyleft") -> Package:
-    return Package("mingw-w64-ucrt-x86_64-foo", version, "spdx:LGPL-2.1-or-later", klass, "mingw-w64-foo", ["foo.dll"])
+    licence = "spdx:LGPL-2.1-or-later"
+    return msys2.package("mingw-w64-ucrt-x86_64-foo", version, licence, klass, "mingw-w64-foo", ["foo.dll"])
 
 
 def test_the_mirrored_name_replaces_characters_github_may_rewrite():
     # MSYS2 writes the epoch of "1:2.0-1" as "1~2.0-1"; GitHub rewrites "~" in asset names. The mirror name is
     # deterministic and uses only [A-Za-z0-9._-].
-    assert package("1:2.0-1").source_asset == "mingw-w64-foo-1~2.0-1.src.tar.zst"
+    assert package("1:2.0-1").origin_asset == "mingw-w64-foo-1~2.0-1.src.tar.zst"
     assert package("1:2.0-1").mirror_asset == "mingw-w64-foo-1_2.0-1.src.tar.zst"
     assert package("2.0+r3-1").mirror_asset == "mingw-w64-foo-2.0_r3-1.src.tar.zst"
-    assert package("2.0-1").mirror_asset == package("2.0-1").source_asset
+    assert package("2.0-1").mirror_asset == package("2.0-1").origin_asset
 
 
 def test_the_third_party_text_names_the_mirror_and_the_msys2_file_name_when_they_differ(tmp_path):
-    write_third_party(tmp_path, [package("1:2.0-1")], "qemu-1.2.3-1", "o/r", ["  share/x: y"])
+    write_third_party(tmp_path, [package("1:2.0-1")], "qemu-1.2.3-1", "o/r", ["  share/x: y"], TEXTS)
     text = (tmp_path / "THIRD-PARTY.txt").read_text(encoding="utf-8")
     assert "/releases/download/qemu-1.2.3-1/mingw-w64-foo-1_2.0-1.src.tar.zst" in text
     assert "MSYS2 file name: mingw-w64-foo-1~2.0-1.src.tar.zst" in text
 
-    write_third_party(tmp_path, [package("2.0-1")], "qemu-1.2.3-1", "o/r", [])
+    write_third_party(tmp_path, [package("2.0-1")], "qemu-1.2.3-1", "o/r", [], TEXTS)
     assert "MSYS2 file name" not in (tmp_path / "THIRD-PARTY.txt").read_text(encoding="utf-8")
 
 
 def test_the_source_offer_lists_the_mirror_names(tmp_path):
-    write_source_offer(tmp_path, [package("1:2.0-1")], "qemu-1.2.3-1", "o/r")
+    write_source_offer(tmp_path, [package("1:2.0-1")], "qemu-1.2.3-1", "o/r", TEXTS)
     assert "mingw-w64-foo-1_2.0-1.src.tar.zst" in (tmp_path / "SOURCE.txt").read_text(encoding="utf-8")
 
 
 def test_the_source_offer_names_the_patches_applied_to_the_tarball(tmp_path):
-    write_source_offer(tmp_path, [], "qemu-1.2.3-1", "o/r")
+    write_source_offer(tmp_path, [], "qemu-1.2.3-1", "o/r", TEXTS)
     assert "qemu/patches/*.patch" in (tmp_path / "SOURCE.txt").read_text(encoding="utf-8")
 
 
 def test_the_released_texts_send_readers_to_the_patch_line_build_sh_writes(tmp_path):
-    write_third_party(tmp_path, [], "qemu-1.2.3-1", "o/r", [])
-    write_source_offer(tmp_path, [], "qemu-1.2.3-1", "o/r")
+    write_third_party(tmp_path, [], "qemu-1.2.3-1", "o/r", [], TEXTS)
+    write_source_offer(tmp_path, [], "qemu-1.2.3-1", "o/r", TEXTS)
     build_sh = (Path(third_party.__file__).parent / "build.sh").read_text(encoding="utf-8")
     assert f'echo "{third_party.PATCHES_LABEL} ' in build_sh
     for name in ("THIRD-PARTY.txt", "SOURCE.txt"):
@@ -208,7 +211,7 @@ def test_the_released_texts_send_readers_to_the_patch_line_build_sh_writes(tmp_p
 
 
 def test_third_party_names_the_tarball_and_the_file_that_lists_its_patches(tmp_path):
-    write_third_party(tmp_path, [], "qemu-1.2.3-1", "o/r", [])
+    write_third_party(tmp_path, [], "qemu-1.2.3-1", "o/r", [], TEXTS)
     lines = (tmp_path / "THIRD-PARTY.txt").read_text(encoding="utf-8").splitlines()
     start = next(i for i, line in enumerate(lines) if line.startswith("  Source:"))
     line = " ".join(lines[start : start + 2])
@@ -218,15 +221,15 @@ def test_third_party_names_the_tarball_and_the_file_that_lists_its_patches(tmp_p
 
 
 def test_the_source_offer_describes_the_build_scripts_as_carrying_the_patches(tmp_path):
-    write_source_offer(tmp_path, [], "qemu-1.2.3-1", "o/r")
+    write_source_offer(tmp_path, [], "qemu-1.2.3-1", "o/r", TEXTS)
     text = (tmp_path / "SOURCE.txt").read_text(encoding="utf-8")
     (bullet,) = [b for b in text.split("\n  - ") if b.startswith("qemu-1.2.3-1-build-scripts.tar.gz")]
     assert "the patches" in bullet
 
 
 def test_qemu_is_gpl_2_as_a_whole_not_or_later(tmp_path):
-    write_third_party(tmp_path, [], "qemu-1.2.3-1", "o/r", [])
-    write_source_offer(tmp_path, [], "qemu-1.2.3-1", "o/r")
+    write_third_party(tmp_path, [], "qemu-1.2.3-1", "o/r", [], TEXTS)
+    write_source_offer(tmp_path, [], "qemu-1.2.3-1", "o/r", TEXTS)
     for name in ("THIRD-PARTY.txt", "SOURCE.txt"):
         text = (tmp_path / name).read_text(encoding="utf-8")
         assert "GPL-2.0 as a whole" in text
@@ -325,7 +328,7 @@ def test_a_star_in_a_blob_pattern_does_not_cross_a_directory_boundary(tmp_path):
 
 
 def test_the_third_party_text_says_each_source_directory_holds_its_own_recipe(tmp_path):
-    write_third_party(tmp_path, [], "qemu-1.2.3-1", "o/r", [])
+    write_third_party(tmp_path, [], "qemu-1.2.3-1", "o/r", [], TEXTS)
     text = (tmp_path / "THIRD-PARTY.txt").read_text(encoding="utf-8")
     assert "roms/Makefile" in text and "roms/edk2-build.config" in text
     assert "pc-bios/optionrom/Makefile" in text
@@ -361,8 +364,63 @@ def test_a_missing_firmware_licence_file_fails_and_names_it(tmp_path):
 
 
 def test_the_third_party_text_names_the_firmware_licence_directory(tmp_path):
-    write_third_party(tmp_path, [], "qemu-1.2.3-1", "o/r", [])
+    write_third_party(tmp_path, [], "qemu-1.2.3-1", "o/r", [], TEXTS)
     text = (tmp_path / "THIRD-PARTY.txt").read_text(encoding="utf-8")
     assert "licenses/qemu-firmware/<project>/" in text
     for project in FIRMWARE_LICENCES:
         assert project in text
+
+
+# Homebrew -------------------------------------------------------------------------------------------------------------
+
+# (formula, licence as `brew info --json=v2` states it, class): the formulae the macOS bundle holds, 2026-12-08.
+HOMEBREW = [
+    ("glib", "LGPL-2.1-or-later", "copyleft"),
+    ("gettext", "GPL-3.0-or-later AND LGPL-2.1-or-later", "copyleft"),
+    ("pcre2", "BSD-3-Clause", "permissive"),
+    ("pixman", "MIT", "permissive"),
+    ("libslirp", "BSD-3-Clause", "permissive"),
+    ("dtc", "GPL-2.0-or-later OR BSD-2-Clause", "copyleft"),
+]
+
+
+@pytest.mark.parametrize(("formula", "licence", "klass"), HOMEBREW)
+def test_class_of_a_homebrew_licence(formula, licence, klass):
+    assert classify(licence, formula) == klass
+
+
+# Paths below the top directory of the upstream archives of HOMEBREW, and whether each is a licence text.
+LICENCE_PATHS = [
+    ("COPYING", True),  # glib, pixman
+    ("LICENSES/LGPL-2.1-or-later.txt", True),  # glib
+    ("subprojects/gvdb/LICENSES/LGPL-2.1-or-later.txt", True),
+    ("gettext-runtime/intl/COPYING.LIB", True),  # gettext: libintl's own LGPL text
+    ("LICENCE.md", True),  # pcre2
+    ("COPYRIGHT", True),  # libslirp
+    ("GPL", True),  # dtc
+    ("BSD-2-Clause", True),  # dtc
+    ("README.license", True),  # dtc
+    ("Makefile", False),
+    ("README.md", False),
+    ("libfdt/fdt.c", False),
+    ("tests/gpl-test.c", False),
+]
+
+
+@pytest.mark.parametrize(("path", "expected"), LICENCE_PATHS)
+def test_a_licence_text_in_an_upstream_archive_is_found_by_its_name(path, expected):
+    assert homebrew.is_licence_file(PurePosixPath(path)) is expected
+
+
+def test_the_keg_version_carries_the_revision_when_there_is_one():
+    assert homebrew.pkg_version({"versions": {"stable": "2.90.2"}, "revision": 0}) == "2.90.2"
+    assert homebrew.pkg_version({"versions": {"stable": "2.90.2"}, "revision": 1}) == "2.90.2_1"
+
+
+def test_the_homebrew_source_offer_names_lib_and_the_patches_and_no_windows_manifest(tmp_path):
+    write_source_offer(tmp_path, [], "qemu-1.2.3-1", "o/r", homebrew.TEXTS)
+    text = (tmp_path / "SOURCE.txt").read_text(encoding="utf-8")
+    assert "qemu/patches/*.patch" in text
+    assert third_party.PATCHES_LABEL in text
+    assert "lib/" in text
+    assert "devvm.manifest" not in text

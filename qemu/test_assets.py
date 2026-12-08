@@ -5,14 +5,19 @@ Run: uv run --with pytest pytest qemu/test_assets.py
 
 import argparse
 import random
+import shutil
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import assets  # noqa: E402
 import third_party  # noqa: E402
+import third_party_msys2 as msys2  # noqa: E402
 
 
 def zipped_size(tmp_path: Path, level: int) -> int:
@@ -55,9 +60,10 @@ def release_zip(tmp_path: Path, extra_source_text: str = "") -> Path:
     """A zip holding the THIRD-PARTY.txt and SOURCE.txt that the build writes."""
     stage = tmp_path / "stage"
     stage.mkdir()
-    foo = third_party.Package("mingw-w64-ucrt-x86_64-foo", "1:2.0-1", "spdx:LGPL-2.1-or-later", "copyleft", "mingw-w64-foo")
-    third_party.write_third_party(stage, [foo], TAG, REPO, [])
-    third_party.write_source_offer(stage, [foo], TAG, REPO)
+    licence = "spdx:LGPL-2.1-or-later"
+    foo = msys2.package("mingw-w64-ucrt-x86_64-foo", "1:2.0-1", licence, "copyleft", "mingw-w64-foo", [])
+    third_party.write_third_party(stage, [foo], TAG, REPO, [], msys2.TEXTS)
+    third_party.write_source_offer(stage, [foo], TAG, REPO, msys2.TEXTS)
     with (stage / "SOURCE.txt").open("a", encoding="utf-8", newline="\n") as f:
         f.write(extra_source_text)
     out = tmp_path / f"{TAG}-x86_64-pc-windows-msvc.zip"
@@ -125,3 +131,72 @@ def test_the_notes_call_the_tarball_unpatched_and_the_build_scripts_the_home_of_
     assert "unpatched" in notes_bullet(notes, f"`qemu-{third_party.QEMU_VERSION}.tar.xz`")
     assert "qemu/patches/" in notes_bullet(notes, "`" + TAG + "-build-scripts.tar.gz`")
     assert "exact upstream source the build was made from" not in notes
+
+
+# The darwin archive ---------------------------------------------------------------------------------------------------
+
+HERE = Path(__file__).resolve().parent
+DARWIN = "aarch64-apple-darwin"
+FIRMWARE = ("edk2-x86_64-code.fd", "edk2-i386-vars.fd", "edk2-aarch64-code.fd", "edk2-arm-vars.fd")
+TOOLS = ("qemu-img", "qemu-system-x86_64", "qemu-system-aarch64")
+
+
+def run(*argv) -> str:
+    done = subprocess.run([str(a) for a in argv], capture_output=True, text=True)
+    assert done.returncode == 0, f"{argv} exited {done.returncode}: {done.stdout}{done.stderr}"
+    return done.stdout
+
+
+def darwin_stage(tmp_path: Path) -> Path:
+    """A stage whose tools load a library from outside it, the way a Homebrew build's do, through another library."""
+    outside = tmp_path / "homebrew" / "lib"
+    outside.mkdir(parents=True)
+    (tmp_path / "base.c").write_text("int base(void) { return 40; }\n")
+    (tmp_path / "top.c").write_text("int base(void);\nint top(void) { return base() + 2; }\n")
+    (tmp_path / "tool.c").write_text("int top(void);\nint main(void) { return top(); }\n")
+    run("clang", "-dynamiclib", "-o", outside / "libbase.dylib", "-install_name", outside / "libbase.dylib",
+        tmp_path / "base.c")  # fmt: skip
+    run("clang", "-dynamiclib", "-o", outside / "libtop.dylib", "-install_name", outside / "libtop.dylib",
+        tmp_path / "top.c", outside / "libbase.dylib")  # fmt: skip
+
+    stage = tmp_path / "stage"
+    (stage / "bin").mkdir(parents=True)
+    for tool in TOOLS:
+        run("clang", "-o", stage / "bin" / tool, tmp_path / "tool.c", outside / "libtop.dylib")
+    texts = ("licenses/qemu/COPYING", "BUILD-INFO.txt", "THIRD-PARTY.txt", "SOURCE.txt")
+    for name in (*(f"share/{f}" for f in FIRMWARE), *texts):
+        (stage / name).parent.mkdir(parents=True, exist_ok=True)
+        (stage / name).write_text(name)
+    return stage
+
+
+@pytest.mark.macos
+def test_darwin_archive_holds_the_tools_and_firmware(tmp_path):
+    stage = darwin_stage(tmp_path)
+    uv = ["uv", "run", "--script"]
+    run(*uv, HERE / "macho_deps.py", "bundle", "--stage", stage, "--entitlements", HERE / "hypervisor.entitlements")
+    archive = tmp_path / f"qemu-{VERSION}-1-{DARWIN}.zip"
+    run(*uv, HERE / "assets.py", "zip", "--stage", stage, "--triple", DARWIN, "--out", archive)
+    shutil.rmtree(tmp_path / "homebrew")
+
+    root = tmp_path / "extracted"
+    with zipfile.ZipFile(archive) as z:
+        modes = {info.filename: info.external_attr >> 16 for info in z.infolist()}
+        z.extractall(root)
+    for name, mode in modes.items():
+        (root / name).chmod(mode)
+    for tool in TOOLS:
+        assert modes[f"bin/{tool}"] == 0o755, modes
+    assert all(f"share/{f}" in modes for f in FIRMWARE), modes
+    assert sorted(n for n in modes if n.startswith("lib/")) == ["lib/libbase.dylib", "lib/libtop.dylib"]
+
+    allowed = ("@rpath/", "@loader_path/", "/usr/lib/", "/System/")
+    for name in modes:
+        if name.startswith(("bin/", "lib/")):
+            linked = run("otool", "-L", root / name).splitlines()[1:]
+            assert all(line.strip().startswith(allowed) for line in linked), f"{name}: {linked}"
+    assert subprocess.run([root / "bin" / "qemu-img"]).returncode == 42, "the tool did not load the bundled libraries"
+    for system in ("qemu-system-x86_64", "qemu-system-aarch64"):
+        shown = run("codesign", "-d", "--entitlements", "-", "--xml", root / "bin" / system)
+        assert "com.apple.security.hypervisor" in shown
+    run(*uv, HERE / "macho_deps.py", "check", root)

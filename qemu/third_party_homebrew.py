@@ -1,0 +1,218 @@
+"""The Homebrew libraries bundled with the macOS QEMU (`lib/*.dylib`): their formulae, licence texts and source
+archives. Runs after `macho_deps.py bundle`; see third_party.py.
+
+Homebrew installs no licence metadata to read the texts from, so they come from the formula's upstream source archive:
+every file named like a licence (LICENCE_NAME), every file in a LICENSES directory, and every top-level file named for
+a licence family (`GPL`, `BSD-2-Clause`). For a copyleft formula the release mirrors one archive holding what its
+bottle was built from: the upstream source, the formula file at the homebrew-core commit Homebrew installed it from,
+and the formula's patches and resources.
+"""
+
+import hashlib
+import io
+import json
+import re
+import subprocess
+import tarfile
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+from third_party import COPYLEFT, PERMISSIVE, Failure, Package, Texts, asset_name, classify, fetch
+
+CORE = "https://github.com/Homebrew/homebrew-core"
+RAW_CORE = "https://raw.githubusercontent.com/Homebrew/homebrew-core"
+
+TEXTS = Texts(
+    libraries="Libraries from Homebrew (lib/*.dylib), each built by the Homebrew formula named below.",
+    recipe="Homebrew formula",
+    origin="upstream file name",
+    qemu_changes="The build\n    applies qemu/patches/*.patch to this tarball in name order",
+    archives="exactly the versions in lib/; each holds the\n"
+    "    upstream source, the Homebrew formula that built it, and the formula's patches and resources",
+    replace="The libraries are separate dylibs in lib/. A modified build of the same source can replace a dylib\n"
+    "in lib/ once signed (an ad-hoc signature will do: codesign -s - -f <dylib>)",
+)
+
+LICENCE_NAME = re.compile(r"^(copying|licen[cs]e|copyright|notice|unlicense)([._-].*)?$|^readme\.licen[cs]e$", re.I)
+
+# The formula's patches and resources, as Homebrew's own Ruby API states them. A patch kept inline in the formula file
+# (DATA or a string) needs no file of its own: the formula file is mirrored.
+PARTS_RB = """
+require "json"
+out = ARGV.map do |name|
+  stable = Formula[name].stable
+  patches = stable.patches.map do |p|
+    if p.is_a?(LocalPatch) then { kind: "local", file: p.file.to_s }
+    elsif p.is_a?(ExternalPatch) then { kind: "external", url: p.url, sha256: p.resource.checksum&.hexdigest }
+    else { kind: "inline" }
+    end
+  end
+  resources = stable.resources.values.map { |r| { url: r.url, sha256: r.checksum&.hexdigest } }
+  { name: name, patches: patches, resources: resources }
+end
+puts JSON.generate(out)
+"""
+
+
+@dataclass
+class Formula:
+    """What a bundled formula's licence texts and source archive are made from."""
+
+    package: Package
+    url: str  # the upstream source archive
+    sha256: str
+    commit: str  # the homebrew-core commit of the formula file
+    path: str  # the formula file in homebrew-core
+    patches: list[dict]
+    resources: list[dict]
+
+
+def is_licence_file(member: PurePosixPath) -> bool:
+    """Whether `member`, a path inside a source archive below its top directory, is a licence text."""
+    name = member.name
+    if LICENCE_NAME.match(name) or (len(member.parts) > 1 and member.parts[-2].upper() == "LICENSES"):
+        return True
+    return len(member.parts) == 1 and name.upper().startswith(COPYLEFT + PERMISSIVE)
+
+
+def pkg_version(info: dict) -> str:
+    """The keg version of a `brew info --json=v2` formula: the stable version, and `_<revision>` when not 0."""
+    version = info["versions"]["stable"]
+    return f"{version}_{info['revision']}" if info["revision"] else version
+
+
+# Everything that touches the system is below --------------------------------------------------------------------------
+
+
+def run(*argv: str) -> str:
+    done = subprocess.run(list(argv), capture_output=True, text=True)
+    if done.returncode != 0:
+        raise Failure(f"{' '.join(argv)} failed: {done.stderr.strip()}")
+    return done.stdout
+
+
+def owners(stage: Path) -> dict[str, list[str]]:
+    """The formula and keg version owning each `<stage>/lib/*.dylib`, found by name in Homebrew's `opt` links."""
+    prefix = Path(run("brew", "--prefix").strip())
+    cellar = Path(run("brew", "--cellar").strip())
+    owned: dict[str, list[str]] = {}
+    for dylib in sorted((stage / "lib").glob("*.dylib")):
+        real = {path.resolve() for path in prefix.glob(f"opt/*/lib/{dylib.name}")}
+        if len(real) != 1:
+            raise Failure(f"{dylib.name} is in {len(real)} Homebrew kegs, not one: {sorted(map(str, real))}")
+        (path,) = real
+        formula, version = path.relative_to(cellar).parts[:2]
+        owned.setdefault(f"{formula} {version}", []).append(dylib.name)
+    return owned
+
+
+def formulae(owned: dict[str, list[str]]) -> list[Formula]:
+    names = [key.split(" ")[0] for key in owned]
+    infos = {info["name"]: info for info in json.loads(run("brew", "info", "--json=v2", *names))["formulae"]}
+    with tempfile.NamedTemporaryFile("w", suffix=".rb", delete=False) as script:
+        script.write(PARTS_RB)
+    parts = {part["name"]: part for part in json.loads(run("brew", "ruby", script.name, *names))}
+    Path(script.name).unlink()
+
+    found = []
+    for key, files in owned.items():
+        name, version = key.split(" ")
+        info = infos[name]
+        if pkg_version(info) != version:
+            raise Failure(f"{name}: the installed keg is {version}, but Homebrew's formula is {pkg_version(info)}")
+        if not info.get("tap_git_head") or info.get("tap") != "homebrew/core":
+            raise Failure(f"{name}: not from a known homebrew/core commit (tap {info.get('tap')})")
+        stable = info["urls"]["stable"]
+        if stable.get("using") or not stable.get("checksum"):
+            raise Failure(f"{name}: the source is not a checksummed archive download ({stable})")
+        licenses = info.get("license") or ""
+        mirror = asset_name(f"homebrew-{name}-{version}.src.tar.gz")
+        package = Package(
+            name=name,
+            version=version,
+            licenses=licenses,
+            klass=classify(licenses, name),
+            recipe=f"{CORE}/blob/{info['tap_git_head']}/{info['ruby_source_path']}",
+            mirror_asset=mirror,
+            origin_asset=mirror,
+            files=files,
+        )
+        found.append(
+            Formula(
+                package, stable["url"], stable["checksum"], info["tap_git_head"], info["ruby_source_path"],
+                parts[name]["patches"], parts[name]["resources"],
+            )  # fmt: skip
+        )
+    return found
+
+
+def download(url: str, sha256: str | None, dest: Path) -> Path:
+    if not sha256:
+        raise Failure(f"{url} has no checksum in its formula")
+    fetch(url, dest)
+    actual = hashlib.sha256(dest.read_bytes()).hexdigest()
+    if actual != sha256:
+        raise Failure(f"{url} has sha256 {actual}, its formula says {sha256}")
+    return dest
+
+
+def copy_licences(stage: Path, formula: Formula, archive: Path) -> None:
+    target = stage / "licenses" / formula.package.name
+    copied = 0
+    with tarfile.open(archive) as source:
+        for member in source:
+            inner = PurePosixPath(*PurePosixPath(member.name).parts[1:])
+            if member.isfile() and inner.parts and is_licence_file(inner):
+                path = target.joinpath(*inner.parts)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(source.extractfile(member).read())
+                copied += 1
+    if copied == 0:
+        raise Failure(f"{formula.package.name}: {formula.url} holds no licence file")
+
+
+def mirror(sources: Path, formula: Formula, archive: Path, work: Path) -> None:
+    """Write the formula's source archive: upstream source, formula file, patches and resources."""
+    root = PurePosixPath(formula.package.mirror_asset.removesuffix(".src.tar.gz"))
+    members = {root / PurePosixPath(formula.url).name: archive}
+
+    recipe = work / "formula.rb"
+    fetch(f"{RAW_CORE}/{formula.commit}/{formula.path}", recipe)
+    text = recipe.read_text(encoding="utf-8")
+    if formula.url not in text or formula.sha256 not in text:
+        raise Failure(f"{formula.path} at {formula.commit} does not name {formula.url} with sha256 {formula.sha256}")
+    members[root / PurePosixPath(formula.path).name] = recipe
+
+    for index, patch in enumerate(formula.patches):
+        if patch["kind"] == "local":
+            local = work / f"patch-{index}"
+            fetch(f"{RAW_CORE}/{formula.commit}/{patch['file']}", local)
+            members[root / patch["file"]] = local
+        elif patch["kind"] == "external":
+            name = PurePosixPath(patch["url"]).name
+            members[root / "patches" / name] = download(patch["url"], patch["sha256"], work / f"patch-{index}")
+    for index, resource in enumerate(formula.resources):
+        name = PurePosixPath(resource["url"]).name
+        members[root / "resources" / name] = download(resource["url"], resource["sha256"], work / f"resource-{index}")
+
+    sources.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(sources / formula.package.mirror_asset, "w:gz") as bundle:
+        for name, path in sorted(members.items()):
+            info = tarfile.TarInfo(name.as_posix())
+            data = path.read_bytes()
+            info.size = len(data)
+            info.mode = 0o644
+            bundle.addfile(info, io.BytesIO(data))
+
+
+def document(stage: Path, sources: Path) -> list[Package]:
+    found = formulae(owners(stage))
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        for formula in found:
+            archive = download(formula.url, formula.sha256, work / f"{formula.package.name}-source")
+            copy_licences(stage, formula, archive)
+            if formula.package.klass == "copyleft":
+                mirror(sources, formula, archive, work)
+    return [formula.package for formula in found]

@@ -3,11 +3,12 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Acceptance checks for the QEMU release zip: `accept.py <zip> <work-dir>`.
+"""Acceptance checks for the QEMU release zip: `accept.py <zip> <work-dir>`, on Windows or macOS.
 
 Extracts the zip into `<work-dir>/unicode-é Ж 世 😀/qemu zip` (spaces, non-ASCII characters and a surrogate pair in
-every path) and runs every check with QEMU children on a reduced PATH (System32 and the Windows directory only). Prints
-one `ok:` or `FAIL:` line per check and exits non-zero if any failed. Meant for a runner whose ANSI code page is not
+every path), with the permission bits its entries record, and runs every check with QEMU children on a reduced PATH
+(accept_windows.py: System32 and the Windows directory; accept_macos.py: the system directories). Prints one `ok:` or
+`FAIL:` line per check and exits non-zero if any failed. On Windows, meant for a runner whose ANSI code page is not
 UTF-8: the first check fails on 65001, since the rest would then prove nothing.
 """
 
@@ -19,9 +20,13 @@ import shutil
 import subprocess
 import sys
 import threading
-import winreg
 import zipfile
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePath
+
+if sys.platform == "win32":
+    import accept_windows as platform
+else:
+    import accept_macos as platform
 
 HERE = Path(__file__).resolve().parent
 PIN = dict(line.split("=", 1) for line in (HERE / "pin.env").read_text().splitlines() if "=" in line)
@@ -32,7 +37,6 @@ CHECKS = []
 # Failure bounds on external processes that might hang; expiry fails the check, it never proves state.
 RUN_BOUND = 120  # seconds for one QEMU tool invocation
 QEMU_BOUND = 180  # seconds for one QEMU system emulator session
-ERROR_PIPE_BUSY = 231
 
 # Spelled with escapes so no editor can normalise it; same name as the lib's `UNICODE_DIR`.
 UNICODE_DIR = "unicode-\u00e9 \u0416 \u4e16 \U0001f600"
@@ -54,11 +58,14 @@ class Zip:
         self.root.mkdir(parents=True)
         with zipfile.ZipFile(archive) as z:
             z.extractall(self.root)
-        system_root = os.environ["SystemRoot"]
-        self.env = {**os.environ, "PATH": f"{system_root}\\System32;{system_root}"}
+            platform.apply_modes(z, self.root)
+        self.env = platform.child_env()
         self.original_env = dict(os.environ)
         self.bin = self.root / "bin"
         self.share = self.root / "share"
+
+    def tool(self, name: str) -> Path:
+        return self.bin / f"{name}{platform.EXE}"
 
     def run(self, argv, **kwargs) -> subprocess.CompletedProcess:
         """Run a QEMU tool; fail with its output if it exits non-zero."""
@@ -73,33 +80,24 @@ class Zip:
         return subprocess.CompletedProcess(done.args, 0, stdout, stderr)
 
 
-def registry_acp() -> str:
-    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Nls\CodePage") as key:
-        return winreg.QueryValueEx(key, "ACP")[0]
-
-
-@check
-def acp_is_not_utf8(z: Zip):
-    acp = registry_acp()
-    print(f"info: system ANSI code page (ACP) is {acp}")
-    assert acp != "65001", "the ANSI code page is UTF-8, so the checks below would pass without the manifest"
+CHECKS.extend(platform.FIRST_CHECKS)
 
 
 @check
 def version_and_accel(z: Zip):
     for system in ("qemu-system-x86_64", "qemu-system-aarch64"):
-        out = z.run([z.bin / f"{system}.exe", "--version"]).stdout
+        out = z.run([z.tool(system), "--version"]).stdout
         pattern = rf"QEMU emulator version {re.escape(VERSION)}(?:\s|$)"
         assert re.match(pattern, out), f"{system} --version printed: {out!r}"
-    accels = z.run([z.bin / "qemu-system-x86_64.exe", "-accel", "help"]).stdout.split()
-    assert "whpx" in accels, f"-accel help lists {accels}"
+    accels = z.run([z.tool(platform.NATIVE), "-accel", "help"]).stdout.split()
+    assert platform.ACCEL in accels, f"-accel help lists {accels}"
 
 
 @check
 def data_dir_is_the_zips_share(z: Zip):
     # No -L anywhere in these checks: QEMU must find the zip's share/ (ROMs, keymaps) relative to its own executable.
     for system in ("qemu-system-x86_64", "qemu-system-aarch64"):
-        out = z.run([z.bin / f"{system}.exe", "-L", "help"]).stdout
+        out = z.run([z.tool(system), "-L", "help"]).stdout
         searched = [os.path.normcase(os.path.normpath(line)) for line in out.splitlines() if line]
         expected = os.path.normcase(os.path.normpath(z.root / "share"))
         assert expected in searched, f"{system} -L help lists {out!r}, not {expected}"
@@ -107,23 +105,22 @@ def data_dir_is_the_zips_share(z: Zip):
 
 @check
 def qemu_img_backing_chain_at_unicode_path(z: Zip):
-    qemu_img = z.bin / "qemu-img.exe"
+    qemu_img = z.tool("qemu-img")
     base = z.user_dir / "base image.qcow2"
     overlay = z.user_dir / "overlay image.qcow2"
     z.run([qemu_img, "create", "-f", "qcow2", base, "1M"])
     z.run([qemu_img, "create", "-f", "qcow2", "-b", base, "-F", "qcow2", overlay])
     chain = json.loads(z.run([qemu_img, "info", "--backing-chain", "--output=json", overlay]).stdout)
-    names = [PureWindowsPath(image["filename"]) for image in chain]
-    assert names == [PureWindowsPath(overlay), PureWindowsPath(base)], f"backing chain is {names}"
+    names = [PurePath(image["filename"]) for image in chain]
+    assert names == [PurePath(overlay), PurePath(base)], f"backing chain is {names}"
 
 
 class Qmp:
-    """A synchronous QMP session over a named pipe, the transport devvm itself uses.
+    """A synchronous QMP session over the transport devvm itself uses on the platform (`platform.Endpoint`).
 
-    QEMU's `-chardev pipe` creates the pipe in the Windows pipe namespace and blocks its own start-up in
-    ConnectNamedPipe until a client opens it, so `__init__` connects as soon as the pipe exists. QEMU is an external
-    process that may hang, so a watchdog kills it after `QEMU_BOUND` seconds: every blocked read then ends, and the
-    check fails instead of the job.
+    QEMU blocks its own start-up until a client connects, so `__init__` connects as soon as the endpoint exists. QEMU is
+    an external process that may hang, so a watchdog kills it after `QEMU_BOUND` seconds: every blocked read then ends,
+    and the check fails instead of the job.
     """
 
     ids = itertools.count()
@@ -131,11 +128,10 @@ class Qmp:
     def __init__(self, argv, env, log_path: Path):
         self.log_path = log_path
         self.log = open(log_path, "wb")
-        name = f"devvm-accept-{os.getpid()}-{next(self.ids)}"
-        self.pipe_path = rf"\\.\pipe\{name}"
+        self.endpoint = platform.Endpoint(f"devvm-accept-{os.getpid()}-{next(self.ids)}")
         self.expired = False
         self.proc = subprocess.Popen(
-            [*(str(a) for a in argv), "-chardev", f"pipe,id=qmp,path={name}", "-mon", "chardev=qmp,mode=control"],
+            [*(str(a) for a in argv), "-chardev", self.endpoint.chardev(), "-mon", "chardev=qmp,mode=control"],
             stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT, env=env,
         )  # fmt: skip
         self.watchdog = threading.Timer(QEMU_BOUND, self.expire)
@@ -164,19 +160,19 @@ class Qmp:
         return AssertionError(f"QEMU exited {code} before it could {what}; output: {self.log_text()}")
 
     def connect(self):
-        # Repeats while QEMU is alive and has not created the pipe yet; the watchdog bounds a QEMU that never does.
+        # Repeats while QEMU is alive and has not created the endpoint yet; the watchdog bounds a QEMU that never does.
         while True:
             try:
-                return open(self.pipe_path, "r+b", buffering=0)
+                return self.endpoint.open()
             except OSError as error:
-                if not (isinstance(error, FileNotFoundError) or error.winerror == ERROR_PIPE_BUSY):
+                if not self.endpoint.not_yet(error):
                     raise
                 last = error
             try:
                 self.proc.wait(timeout=0.02)
             except subprocess.TimeoutExpired:
                 continue
-            raise self.explain("open the QMP pipe") from last
+            raise self.explain("open the QMP endpoint") from last
 
     def receive(self) -> dict:
         cause = None
@@ -185,7 +181,7 @@ class Qmp:
         except OSError as error:
             line, cause = b"", error  # a broken pipe is EOF
         if not line:
-            raise self.explain("answer on the QMP pipe") from cause
+            raise self.explain("answer on the QMP endpoint") from cause
         return json.loads(line)
 
     def command(self, name: str) -> dict:
@@ -215,6 +211,7 @@ class Qmp:
         finally:
             self.watchdog.cancel()
             self.log.close()
+            self.endpoint.close()
         return code
 
 
@@ -224,9 +221,9 @@ def firmware_and_drive_open(z: Zip, system: str, machine: list, code: str, vars_
     shutil.copyfile(z.share / vars_template, vars_copy)
     overlay = z.user_dir / "overlay image.qcow2"
     if not overlay.exists():
-        z.run([z.bin / "qemu-img.exe", "create", "-f", "qcow2", overlay, "1M"])
+        z.run([z.tool("qemu-img"), "create", "-f", "qcow2", overlay, "1M"])
     argv = [
-        z.bin / f"{system}.exe", *machine, "-accel", "tcg", "-m", "256", "-S",
+        z.tool(system), *machine, "-accel", "tcg", "-m", "256", "-S",
         "-display", "none", "-monitor", "none", "-parallel", "none",
         "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={z.share / code}",
         "-drive", f"if=pflash,format=raw,unit=1,file={vars_copy}",
@@ -272,14 +269,14 @@ def dependencies_and_manifest(z: Zip):
     assert uv is not None, "uv is not on PATH"
     try:
         done = subprocess.run(
-            [uv, "run", "--script", str(HERE / "pe_deps.py"), "check", str(z.root)],
+            [uv, "run", "--script", str(HERE / platform.DEPS_SCRIPT), "check", str(z.root)],
             env=z.original_env, capture_output=True, timeout=RUN_BOUND,
         )  # fmt: skip
     except subprocess.TimeoutExpired:
-        raise AssertionError(f"pe_deps.py check did not finish within {RUN_BOUND}s and was killed") from None
+        raise AssertionError(f"{platform.DEPS_SCRIPT} check did not finish within {RUN_BOUND}s and was killed") from None
     output = done.stdout.decode("utf-8", errors="replace") + done.stderr.decode("utf-8", errors="replace")
     print(output.rstrip())
-    assert done.returncode == 0, "pe_deps.py check failed"
+    assert done.returncode == 0, f"{platform.DEPS_SCRIPT} check failed"
 
 
 def main() -> int:
