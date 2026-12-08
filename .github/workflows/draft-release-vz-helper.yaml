@@ -1,0 +1,71 @@
+name: Draft Release (vz-helper)
+
+# Step 1 of the vz-helper track: build and test devvm-vz-helper at the version in crates/devvm-vz-helper/Cargo.toml,
+# create a draft release from the tested bytes, and verify the draft's assets. Then dispatch
+# publish-release-vz-helper.yaml.
+
+on:
+  workflow_dispatch:
+
+# Not keyed on the tag, which only the build knows. One draft at a time.
+concurrency:
+  group: draft-release-vz-helper
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # A dispatch accepts any ref; refuse before the build.
+  main-only:
+    name: Dispatched from main
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the ref
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::Releases are drafted from main only, not ${GITHUB_REF}"
+            exit 1
+          fi
+
+  vz-helper:
+    name: VZ helper
+    needs: main-only
+    uses: ./.github/workflows/vz-helper.yaml
+
+  draft:
+    name: Draft
+    needs: vz-helper
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/reusable-draft-release.yaml
+    with:
+      track: vz-helper
+      tag: ${{ needs.vz-helper.outputs.tag }}
+      title: ${{ needs.vz-helper.outputs.title }}
+      latest: false
+      notes-file: notes.md
+      sha256sums: ${{ needs.vz-helper.outputs.sha256sums }}
+      attest: |
+        devvm-vz-helper-*.zip
+      summary-file: vz-helper-manifest.toml
+      summary-intro: >-
+        After Publish Release (vz-helper) succeeds, put this table into crates/devvm/vz-helper-manifest.toml, replacing
+        the table of the same target, and commit it.
+
+  verify:
+    name: Verify
+    needs: [vz-helper, draft]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/reusable-verify-release.yaml
+    with:
+      tag: ${{ needs.vz-helper.outputs.tag }}
+      require-draft: true
+      attested: |
+        devvm-vz-helper-*.zip
+      sha256sums: ${{ needs.vz-helper.outputs.sha256sums }}
+      check-script: crates/devvm-vz-helper/release/verify-release.sh

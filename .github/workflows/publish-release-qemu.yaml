@@ -66,3 +66,4 @@ jobs:
       latest: false
       non-latest-tag-patterns: |
         qemu-*
+        vz-helper-*

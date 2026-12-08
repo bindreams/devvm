@@ -31,7 +31,7 @@ on:
       non-latest-tag-patterns:
         description: >-
           Shell globs, one per line, matching the tags of every `latest: false` track in the repository (qemu:
-          `qemu-*`). A release matching none of them counts as a `latest: true` track's.
+          `qemu-*`; vz-helper: `vz-helper-*`). A release matching none of them counts as a `latest: true` track's.
         required: true
         type: string
 
