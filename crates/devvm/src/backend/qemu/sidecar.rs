@@ -169,6 +169,7 @@ fn run_version(host: &dyn Host, install: &QemuInstall, name: &str) -> Result<Str
 /// Where an install comes from: the configuration, or the manifest's pinned build. The configuration is read by the
 /// first use that needs it.
 pub(crate) struct Source {
+    host: &'static dyn Host,
     dirs: Dirs,
     config: Lazy<Config>,
     fetcher: Arc<Fetcher>,
@@ -179,6 +180,7 @@ pub(crate) struct Source {
 
 impl Source {
     pub(crate) fn new(
+        host: &'static dyn Host,
         dirs: Dirs,
         fetcher: Arc<Fetcher>,
         progress: Arc<dyn Progress>,
@@ -186,6 +188,7 @@ impl Source {
         verify: Verify,
     ) -> Source {
         Source {
+            host,
             dirs,
             config: Lazy::new(),
             fetcher,
@@ -262,7 +265,7 @@ impl Source {
                     e,
                 )
             })?;
-        extract(&zip, staging.path())?;
+        extract(self.host, &zip, staging.path())?;
         let install = self.install_at(staging.path(), entry);
         require_tools(&install.bin, ARCHIVE_TOOLS, ErrorKind::Store)?;
         require_firmware(&install.share, ARCHIVE_FIRMWARE, ErrorKind::Store)?;
@@ -392,8 +395,9 @@ fn remove_stale_extractions(qemu: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Unpacks `zip` into `dest`. An entry that would land outside `dest`, and a symbolic link, are refused.
-fn extract(zip: &Path, dest: &Path) -> Result<()> {
+/// Unpacks `zip` into `dest`, each file with the permission bits its entry records (`0644` when it records none) less the
+/// umask. An entry that would land outside `dest`, and a symbolic link, are refused; a second entry of one name fails.
+fn extract(host: &dyn Host, zip: &Path, dest: &Path) -> Result<()> {
     let store = |what: String, source: &dyn std::fmt::Display| {
         Error::new(
             ErrorKind::Store,
@@ -434,7 +438,9 @@ fn extract(zip: &Path, dest: &Path) -> Result<()> {
             std::fs::create_dir_all(parent)
                 .map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", parent.display()), e))?;
         }
-        let mut out = std::fs::File::create(&target)
+        let mode = entry.unix_mode().map_or(0o644, |mode| mode & 0o777);
+        let mut out = host
+            .create_new_with_mode(&target, mode)
             .map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", target.display()), e))?;
         std::io::copy(&mut entry, &mut out).map_err(|e| {
             Error::io(
@@ -463,6 +469,7 @@ impl LazyInstall {
         host: &'static dyn Host,
     ) -> LazyInstall {
         LazyInstall::from_source(Source::new(
+            host,
             dirs,
             fetcher,
             progress,

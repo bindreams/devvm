@@ -128,6 +128,7 @@ fn world_with(home: &Path, served: Vec<u8>, pinned: Sha256, asked: Arc<Mutex<Vec
         sha256: pinned,
     };
     let source = Source::new(
+        host::current(),
         dirs.clone(),
         fetcher.clone(),
         progress.clone(),
@@ -150,6 +151,7 @@ impl World {
     fn source_with(&self, config: Config, verify: Verify) -> Source {
         write_config(&self.dirs, &config);
         Source::new(
+            host::current(),
             self.dirs.clone(),
             self.fetcher.clone(),
             self.progress.clone(),
@@ -206,6 +208,7 @@ fn a_manifest_entry_that_failed_is_told_whole_each_time(#[fixture(unicode_home)]
         .with_source(std::io::Error::other("the cause"))
         .with_serial_log("serial.log");
     let source = Source::new(
+        host::current(),
         world.dirs.clone(),
         world.fetcher.clone(),
         world.progress.clone(),
@@ -462,6 +465,33 @@ fn a_dot_dot_entry_is_refused_naming_the_entry(#[fixture(unicode_home)] home: &P
 }
 
 #[skuld::test]
+fn an_extracted_file_has_the_execute_bits_the_zip_records(#[fixture(unicode_home)] home: &Path) {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in files() {
+        let mode = if name.starts_with("bin/") { 0o755 } else { 0o644 };
+        let options = zip::write::SimpleFileOptions::default().unix_permissions(mode);
+        writer.start_file(name.as_str(), options).unwrap();
+        writer.write_all(&bytes).unwrap();
+    }
+    let world = world(home, writer.finish().unwrap().into_inner());
+
+    let install = world.source.resolve().unwrap();
+
+    // Windows files have no permission bits: there, the host reports no mode at all.
+    let host = host::current();
+    let unix = host.unix_mode(&std::fs::metadata(&install.bin).unwrap()).is_some();
+    let owner_execute = |path: PathBuf| {
+        host.unix_mode(&std::fs::metadata(path).unwrap())
+            .map(|mode| mode & 0o100 != 0)
+    };
+    assert_eq!(owner_execute(install.tool("qemu-img")), unix.then_some(true));
+    assert_eq!(
+        owner_execute(install.share.join("edk2-x86_64-code.fd")),
+        unix.then_some(false)
+    );
+}
+
+#[skuld::test]
 fn a_symbolic_link_in_the_zip_is_refused(#[fixture(unicode_home)] home: &Path) {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (name, bytes) in files() {
@@ -576,7 +606,7 @@ pub(crate) fn extract_and_wait(args: &[String]) {
         let _ = std::io::stdin().read_to_end(&mut sink);
         Ok(format!("QEMU emulator version {VERSION}"))
     });
-    Source::new(dirs, fetcher, progress, Ok(entry), verify)
+    Source::new(host::current(), dirs, fetcher, progress, Ok(entry), verify)
         .resolve()
         .unwrap();
 }
@@ -832,6 +862,7 @@ fn a_failed_get_is_not_cached(#[fixture(unicode_home)] home: &Path) {
 fn an_unknown_triple_fails_at_get_naming_it_and_downloads_nothing(#[fixture(unicode_home)] home: &Path) {
     let world = world(home, zip_of(&files()));
     let source = Source::new(
+        host::current(),
         world.dirs.clone(),
         world.fetcher.clone(),
         world.progress.clone(),
