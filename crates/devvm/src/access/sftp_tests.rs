@@ -2773,6 +2773,65 @@ fn cp_out_refuses_a_guest_name_a_windows_host_cannot_hold(#[fixture(unicode_home
     }
 }
 
+/// A Mac's and a Windows host's volumes take `README` and `Readme` for one name: copying both would write one over the
+/// other.
+#[skuld::test]
+fn copy_from_guest_refuses_two_names_differing_only_by_case_on_a_case_insensitive_volume(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let env = Env::new(home);
+    std::fs::create_dir(env.root().join("t")).unwrap();
+    env.guest_named_file("/t/README", 3);
+    env.guest_named_file("/t/Readme", 3);
+    env.guest_named_file("/t/other", 3);
+    let out = env.local.join("out");
+    env.host.tell_ignores_case(&out, true);
+
+    let error = env.copy_out("/t", &out).unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    for named in [env.g("/t/README"), env.g("/t/Readme"), out.display().to_string()] {
+        assert!(error.message().contains(&named), "{named}: {error}");
+    }
+    assert!(!out.exists(), "refused before anything was created");
+}
+
+/// Only a host whose volume tells case apart can hold the two names; a Mac's and a Windows host's cannot.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn copy_into_a_windows_guest_refuses_two_host_names_differing_only_by_case(#[fixture(unicode_home)] home: &Path) {
+    let mut env = Env::new(home);
+    env.guest = env.os(GuestKind::Windows);
+    env.host_file("t/sub/README", b"a");
+    env.host_file("t/sub/Readme", b"b");
+
+    let error = env.copy_in(&env.local.join("t"), "/d").unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    let (upper, mixed) = (env.local.join("t/sub/README"), env.local.join("t/sub/Readme"));
+    for named in [
+        upper.display().to_string(),
+        mixed.display().to_string(),
+        env.g("/d/sub"),
+    ] {
+        assert!(error.message().contains(&named), "{named}: {error}");
+    }
+    assert!(tree(env.root()).is_empty(), "nothing was created");
+}
+
+/// A Linux guest tells `README` and `Readme` apart, so both go in.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn copy_into_a_linux_guest_carries_two_host_names_differing_only_by_case(#[fixture(unicode_home)] home: &Path) {
+    let env = Env::new(home);
+    env.host_file("t/README", b"a");
+    env.host_file("t/Readme", b"b");
+
+    env.copy_in(&env.local.join("t"), "/d").unwrap();
+
+    assert_eq!(tree(&env.root().join("d")), ["README", "Readme"]);
+}
+
 #[skuld::test]
 fn cp_out_into_a_directory_checks_the_name_it_takes_from_the_guest_path(#[fixture(unicode_home)] home: &Path) {
     let mut env = Env::new(home);

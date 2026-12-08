@@ -1,6 +1,7 @@
 use super::{
-    Beyond, Conflict, Item, Kind, Mode, ModeChange, Place, Present, Rules, Source, after_filling, base_name,
-    check_destination, check_listing, check_names, normalize_user, parent_of, place, time_notes, while_filling,
+    Beyond, CaseTwins, Conflict, Item, Kind, Mode, ModeChange, Place, Present, Rules, Source, after_filling, base_name,
+    case_refusal, case_twins, check_destination, check_listing, check_names, normalize_user, parent_of, place,
+    time_notes, while_filling,
 };
 use std::collections::HashSet;
 
@@ -468,4 +469,86 @@ fn a_made_parent_gets_the_owner_write_and_search_bits_the_umask_took() {
     ] {
         assert_eq!(ModeChange::ForParent.apply(had), kept, "had {had:o}");
     }
+}
+
+// Names that differ only in case ======================================================================================
+
+/// `case_twins` of `paths`, as the directory and the entries of each set, `/`-joined.
+fn twins_of(paths: &[&str]) -> Vec<(String, Vec<String>)> {
+    case_twins(&items(paths))
+        .into_iter()
+        .map(|CaseTwins { dir, entries }| (dir.join("/"), entries.iter().map(|entry| entry.join("/")).collect()))
+        .collect()
+}
+
+#[skuld::test]
+fn names_of_one_directory_that_differ_only_in_case_are_twins() {
+    let found = twins_of(&["README", "Readme", "readme.md", "src", "src/a"]);
+    assert_eq!(found, [(String::new(), vec!["README".to_owned(), "Readme".to_owned()])]);
+}
+
+#[skuld::test]
+fn names_in_two_directories_are_never_twins() {
+    assert!(twins_of(&["a", "a/x", "b", "b/X"]).is_empty());
+}
+
+#[skuld::test]
+fn every_set_of_twins_is_found_in_walk_order_with_all_its_names() {
+    let found = twins_of(&["d", "d/x", "d/X", "e", "E", "d/Y", "d/y", "ε", "Ε"]);
+    let want = [
+        ("d", vec!["d/x", "d/X"]),
+        ("", vec!["e", "E"]),
+        ("d", vec!["d/Y", "d/y"]),
+        ("", vec!["ε", "Ε"]),
+    ];
+    let want: Vec<(String, Vec<String>)> = want
+        .iter()
+        .map(|(dir, entries)| ((*dir).to_owned(), entries.iter().map(|e| (*e).to_owned()).collect()))
+        .collect();
+    assert_eq!(found, want);
+    let three = twins_of(&["ab", "AB", "aB"]);
+    assert_eq!(three[0].1, ["ab", "AB", "aB"]);
+}
+
+/// Pairs that Windows (the uppercase of each UTF-16 unit) or APFS (Unicode case folding) takes for one name.
+#[skuld::test]
+fn names_that_a_case_insensitive_host_takes_for_one_are_twins() {
+    for (a, b) in [
+        ("readme", "README"),
+        // Final and medial sigma share an uppercase.
+        ("σας", "σασ"),
+        // The sharp s and its capital fold to `ss` on APFS.
+        ("ß", "ẞ"),
+        ("ǅ", "ǆ"),
+        ("ǅ", "Ǆ"),
+    ] {
+        assert_eq!(twins_of(&[a, b]).len(), 1, "{a} and {b}");
+    }
+    for (a, b) in [("a", "b"), ("i", "İ"), ("e", "é")] {
+        assert!(twins_of(&[a, b]).is_empty(), "{a} and {b}");
+    }
+}
+
+#[skuld::test]
+fn the_case_refusal_names_every_source_path_and_the_destination_directory() {
+    let rules = Rules {
+        from: "guest",
+        to: "this host",
+        problem: &names::posix_problem,
+        times: "",
+    };
+    let two = case_refusal(&rules, &["/s/README".to_owned(), "/s/Readme".to_owned()], r"C:\out");
+    assert_eq!(two.kind(), ErrorKind::Io);
+    assert_eq!(
+        two.message(),
+        r"cannot copy the guest paths /s/README and /s/Readme to this host: their names differ only in case, which C:\out takes for one name"
+    );
+    let three = case_refusal(&rules, &["/a".to_owned(), "/A".to_owned(), "/aB".to_owned()], "/out");
+    assert!(
+        three
+            .message()
+            .starts_with("cannot copy the guest paths /a, /A and /aB to this host"),
+        "{}",
+        three.message()
+    );
 }

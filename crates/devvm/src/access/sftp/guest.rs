@@ -83,6 +83,11 @@ impl CopySide for GuestSide<'_> {
         self.guest.file_name_problem(name)
     }
 
+    /// What the guest's OS uses, whatever the directory.
+    fn ignores_case(&self, _dir: &String) -> Result<bool> {
+        Ok(self.guest.ignores_case())
+    }
+
     fn inspect(&self, path: &String, follow: bool) -> Result<Kind> {
         let inspect = |path: &String| {
             self.sftp

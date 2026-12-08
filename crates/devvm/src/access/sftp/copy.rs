@@ -71,6 +71,9 @@ pub(super) trait CopySide {
     /// Whether symlinks can be made where a copy to `dest` would: `None` when they can, else what was said. The probe
     /// is a link made and removed in the nearest directory that exists.
     fn probe_links(&self, dest: &Self::Path) -> Result<Option<String>>;
+    /// Whether the directory `dir`, or the nearest one above it that exists, takes two names that differ only in case
+    /// for one name.
+    fn ignores_case(&self, dir: &Self::Path) -> Result<bool>;
 
     /// `rel` below `base`.
     fn join_all(&self, base: &Self::Path, rel: &[String]) -> Self::Path {
@@ -390,8 +393,11 @@ where
 /// Copies the file, symlink or directory `from` of `src` (a symlink is followed when `follow`) to the destination
 /// `dest` of `dst`, written with a trailing `/` when `slash`. `dest` has no trailing `/` and no `.` or `..` segment.
 ///
-/// Contract: a copied tree has no two names that differ only in case, no name ending in a dot or a space and no Windows
-/// device name. Nothing checks this, and a tree that breaks it may be copied wrongly.
+/// Two names of one source directory that differ only in case are refused where the destination directory takes them
+/// for one name.
+///
+/// Contract: a copied tree has no name ending in a dot or a space and no Windows device name. Nothing checks this, and
+/// a tree that breaks it may be copied wrongly.
 pub(super) fn copy<S, D>(
     src: &S,
     from: &S::Path,
@@ -459,6 +465,15 @@ where
         &mut |rel| dst.present(&dest_path(rel), false),
         &|rel| (source_path(rel), dst.show(&dest_path(rel))),
     )?;
+    if single.is_none() {
+        for twins in plan::case_twins(&items) {
+            let dir = dest_path(twins.dir);
+            if dst.ignores_case(&dir)? {
+                let sources: Vec<String> = twins.entries.iter().map(|rel| source_path(rel)).collect();
+                return Err(plan::case_refusal(&rules, &sources, &dst.show(&dir)));
+            }
+        }
+    }
     // Last: the probe makes a link, which no failing check may leave behind.
     if let Some(link) = plan::first_link(&top, &items, &source_path)
         && let Some(cause) = dst.probe_links(dest)?

@@ -1,7 +1,7 @@
 //! The decisions of a copy that do not depend on which side is the host: where the source lands, and which names the
 //! target cannot store. Both directions share them, so the rules are written once.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::guest::GuestOs;
 use crate::{Error, ErrorKind, Result};
@@ -381,6 +381,62 @@ pub(super) fn check_names(items: &[Item], rules: &Rules) -> Result<()> {
         .iter()
         .flat_map(|item| &item.rel)
         .try_for_each(|part| check_name(part, rules))
+}
+
+/// Entries of one directory of a tree whose names differ only in case.
+#[derive(Debug)]
+pub(super) struct CaseTwins<'a> {
+    /// The directory, relative to the tree's root.
+    pub dir: &'a [String],
+    /// The entries, relative to the root, in walk order.
+    pub entries: Vec<&'a [String]>,
+}
+
+/// Every set of entries of `items` that share a directory and whose names differ only in case, in the walk order of
+/// each set's first entry. Entries of two directories are never compared, even when the directories are twins: those
+/// are refused first.
+pub(super) fn case_twins(items: &[Item]) -> Vec<CaseTwins<'_>> {
+    let mut sets: Vec<CaseTwins> = Vec::new();
+    // Where each directory's name, case folded, is in `sets`.
+    let mut index: HashMap<(&[String], String), usize> = HashMap::new();
+    for item in items {
+        let (name, dir) = item.rel.split_last().expect("a tree entry has a name");
+        let set = *index.entry((dir, case_folded(name))).or_insert_with(|| {
+            sets.push(CaseTwins {
+                dir,
+                entries: Vec::new(),
+            });
+            sets.len() - 1
+        });
+        sets[set].entries.push(&item.rel);
+    }
+    sets.retain(|set| set.entries.len() > 1);
+    sets
+}
+
+/// `name` lowercased, then uppercased: two names one of them gives one key are one name on Windows, which compares the
+/// uppercase of each UTF-16 unit, and on APFS, which folds case (`ß` and `ẞ`). It joins a few names neither host does
+/// (`ß` and `ss`), which costs no more than a refusal.
+fn case_folded(name: &str) -> String {
+    name.chars()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+/// The error for the source entries at `sources` (their paths, in the words of their side), which would land in the
+/// destination directory `dir` that takes their names, which differ only in case, for one.
+pub(super) fn case_refusal(rules: &Rules, sources: &[String], dir: &str) -> Error {
+    let (last, rest) = sources.split_last().expect("twins are at least two");
+    Error::new(
+        ErrorKind::Io,
+        format!(
+            "cannot copy the {} paths {} and {last} to {}: their names differ only in case, which {dir} takes for one name",
+            rules.from,
+            rest.join(", "),
+            rules.to
+        ),
+    )
 }
 
 /// Refuses a listing of `dir` whose names cannot be told apart. The library decodes names lossily, so the bytes

@@ -416,6 +416,19 @@ impl CopySide for HostSide<'_> {
         remove_symlink(path).map_err(|e| local_error("cannot replace the symlink", self.name(path), e))
     }
 
+    fn ignores_case(&self, dir: &PathBuf) -> Result<bool> {
+        self.host.dir_ignores_case(dir).map_err(|e| {
+            Error::io(
+                ErrorKind::Io,
+                format!(
+                    "cannot tell whether the host directory {} tells names apart by case",
+                    self.name(dir)
+                ),
+                e,
+            )
+        })
+    }
+
     fn probe_links(&self, dest: &PathBuf) -> Result<Option<String>> {
         let dir = dest
             .ancestors()
