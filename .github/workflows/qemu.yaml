@@ -311,7 +311,7 @@ jobs:
             --min-macos "$DARWIN_MIN_MACOS" > "${out}/notes.md"
           uv run --script qemu/assets.py stanza --zip "${RUNNER_TEMP}/zip/"*.zip --tag "$TAG" \
             --repo "$GITHUB_REPOSITORY" --targets "$QEMU_MANIFEST_TARGETS" \
-            --manifest crates/devvm/qemu-manifest.toml > "${out}/qemu-manifest.toml"
+            --manifest crates/devvm/qemu-manifest.toml --track qemu > "${out}/qemu-manifest.toml"
           {
             echo "sha256sums<<SHA256SUMS_EOF"
             echo "$SUMS"

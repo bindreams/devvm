@@ -116,7 +116,7 @@ def test_a_target_no_published_release_has_a_zip_for_needs_no_table(tmp_path, ca
 
 def test_a_manifest_without_target_tables_fails(tmp_path, capsys):
     manifest = tmp_path / "m.toml"
-    manifest.write_text(assets.MANIFEST_HEADER + "\n")
+    manifest.write_text(assets.TRACKS["qemu"].header + "\n")
     assert check_manifest(manifest, {}) == 1
     assert "no [targets.*] table" in capsys.readouterr().out
 
@@ -307,8 +307,9 @@ def built_zips(tmp_path: Path) -> list[Path]:
     return zips
 
 
-def stanza(zips: list[Path], targets: str, manifest: Path) -> int:
-    return assets.cmd_stanza(argparse.Namespace(zip=zips, tag=TAG, repo=REPO, targets=targets, manifest=manifest))
+def stanza(zips: list[Path], targets: str, manifest: Path, track: str = "qemu", tag: str = TAG) -> int:
+    args = argparse.Namespace(zip=zips, tag=tag, repo=REPO, targets=targets, manifest=manifest, track=track)
+    return assets.cmd_stanza(args)
 
 
 def test_the_stanza_holds_only_the_targets_the_release_moves(tmp_path, capsys):
@@ -347,6 +348,58 @@ def test_a_stanza_that_leaves_a_table_of_another_qemu_version_fails(tmp_path):
 def test_a_stanza_that_leaves_a_target_without_a_table_fails(tmp_path):
     with pytest.raises(SystemExit, match="x86_64-pc-windows-msvc"):
         stanza(built_zips(tmp_path), "aarch64-apple-darwin", tmp_path / "absent.toml")
+
+
+def test_a_vz_helper_stanza_names_its_zip_with_the_helpers_version(tmp_path, capsys):
+    zip_path = tmp_path / f"{VZ_1[0]}-{DARWIN}.zip"
+    zip_path.write_bytes(b"helper")
+    assert stanza([zip_path], DARWIN, tmp_path / "absent.toml", track="vz-helper", tag=VZ_1[0]) == 0
+    assert tomllib.loads(capsys.readouterr().out) == {
+        "targets": {
+            DARWIN: {
+                "version": "0.1.0",
+                "url": assets.release_url(REPO, VZ_1[0], zip_path.name),
+                "sha256": hashlib.sha256(b"helper").hexdigest(),
+            }
+        }
+    }
+
+
+# check-release-manifest -----------------------------------------------------------------------------------------------
+
+
+def vz_release(tmp_path: Path, zip_body: bytes, tables: dict[str, tuple[str, str]] | None) -> Path:
+    """The downloaded assets of the release VZ_1: its zip holding `zip_body`, and its manifest with `tables`."""
+    folder = tmp_path / "assets"
+    folder.mkdir()
+    (folder / f"{VZ_1[0]}-{DARWIN}.zip").write_bytes(zip_body)
+    if tables is not None:
+        write_manifest(folder / "vz-helper-manifest.toml", tables, track=VZ)
+    return folder
+
+
+def check_release_manifest(folder: Path) -> int:
+    args = argparse.Namespace(dir=folder, tag=VZ_1[0], repo=REPO, track="vz-helper")
+    return assets.cmd_check_release_manifest(args)
+
+
+def test_a_release_whose_manifest_names_its_zip_passes(tmp_path, capsys):
+    folder = vz_release(tmp_path, zip_bytes(*VZ_1), {DARWIN: VZ_1})
+    assert check_release_manifest(folder) == 0, capsys.readouterr().out
+
+
+def test_a_release_without_its_manifest_fails(tmp_path):
+    assert check_release_manifest(vz_release(tmp_path, zip_bytes(*VZ_1), None)) == 1
+
+
+def test_a_release_whose_manifest_has_another_hash_fails(tmp_path, capsys):
+    assert check_release_manifest(vz_release(tmp_path, b"other bytes", {DARWIN: VZ_1})) == 1
+    assert f"FAIL: {DARWIN}:" in capsys.readouterr().out
+
+
+def test_a_release_whose_manifest_names_another_release_fails(tmp_path, capsys):
+    assert check_release_manifest(vz_release(tmp_path, zip_bytes(*VZ_1), {DARWIN: VZ_2})) == 1
+    assert f"FAIL: {DARWIN}: url" in capsys.readouterr().out
 
 
 # The darwin archive ---------------------------------------------------------------------------------------------------

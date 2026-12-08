@@ -118,6 +118,12 @@ jobs:
       EXPECTED_SHA256: ${{ needs.build.outputs.zip_sha256 }}
       TAG: ${{ needs.build.outputs.tag }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
       - name: Download the zip
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -164,12 +170,9 @@ jobs:
           out="${RUNNER_TEMP}/manifest"
           mkdir -p "$out"
           version="${TAG#vz-helper-}"
-          {
-            echo "[targets.${TRIPLE}]"
-            echo "version = \"${version}\""
-            echo "url = \"https://github.com/${REPO}/releases/download/${TAG}/${ZIP}\""
-            echo "sha256 = \"${EXPECTED_SHA256}\""
-          } > "${out}/vz-helper-manifest.toml"
+          uv run --script qemu/assets.py stanza --zip "${RUNNER_TEMP}/zip/${ZIP}" --tag "$TAG" --repo "$REPO" \
+            --targets "$TRIPLE" --manifest crates/devvm/vz-helper-manifest.toml --track vz-helper \
+            > "${out}/vz-helper-manifest.toml"
           {
             echo "devvm-vz-helper ${version}: runs macOS VMs for devvm under Virtualization.framework on Apple-silicon Macs."
             echo

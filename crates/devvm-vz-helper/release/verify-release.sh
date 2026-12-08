@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The vz-helper track's own checks on a release's downloaded assets (see reusable-verify-release.yaml): the tag is the
-# helper's version at the tagged commit, and the manifest table the release carries names its zip and the zip's sha256.
+# helper's version at the tagged commit, and the manifest the release carries names its zip and the zip's sha256.
 #
 # Usage: verify-release.sh <assets dir>
 # Input env: TAG  the release tag (vz-helper-<version>); GITHUB_REPOSITORY  owner/repo
@@ -19,21 +19,8 @@ main() {
         exit 1
     fi
 
-    local zip="${TAG}-aarch64-apple-darwin.zip"
-    local manifest="${assets}/vz-helper-manifest.toml"
-    if [[ ! -f "${assets}/${zip}" || ! -f "$manifest" ]]; then
-        echo "::error::the release lacks ${zip} or vz-helper-manifest.toml"
-        exit 1
-    fi
-
-    local actual expected_url
-    actual="$(sha256sum < "${assets}/${zip}")"
-    expected_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${zip}"
-    if ! grep -qx "sha256 = \"${actual%% *}\"" "$manifest" || ! grep -qx "url = \"${expected_url}\"" "$manifest"; then
-        echo "::error::vz-helper-manifest.toml does not name ${expected_url} with sha256 ${actual%% *}"
-        cat "$manifest"
-        exit 1
-    fi
+    uv run --script qemu/assets.py check-release-manifest "$assets" --tag "$TAG" --repo "$GITHUB_REPOSITORY" \
+        --track vz-helper
 }
 
 main "$@"
