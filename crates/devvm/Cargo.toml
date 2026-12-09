@@ -54,8 +54,10 @@ hadris-storage = { version = "=3.0.0-rc.3", features = ["std"] }
 hadris-iso = "=3.0.0-rc.3"
 # The one XML crate: the image list of `install.wim` (`iso/wim.rs`) and the escaping of `Autounattend.xml`.
 quick-xml = "0.42"
-# Which names a directory that ignores Unicode normalization takes for one (`host/names.rs`).
+# Which names some directory may take for one (`host/names.rs`): the decompositions,
 unicode-normalization = "0.1.26"
+# and the default-ignorable code points.
+icu_properties = "2.4.0"
 
 [dev-dependencies]
 skuld = { workspace = true }

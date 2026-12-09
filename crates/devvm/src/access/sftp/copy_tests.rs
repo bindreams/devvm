@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use super::{Filled, byte_total, finish, name_folding, nearest_dir, total, with_removal};
+use super::{Filled, byte_total, finish, nearest_dir, taken_for_one, total};
 use crate::access::sftp::local::HostSide;
-use crate::access::sftp::plan::{Item, Kind, Mode};
+use crate::access::sftp::plan::plan_tests::items;
+use crate::access::sftp::plan::{self, Item, Kind, Mode};
 use crate::access::sftp::sftp_tests::tree;
 use crate::access::sftp::typed::Typed;
 use crate::test_groups::{Group, symlinks};
@@ -10,9 +11,8 @@ use crate::test_groups::{Group, symlinks};
 use crate::test_support::exfat::exfat_dir;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::{RecordingHost, TestHost};
-use crate::test_support::name_folding::measured_folding;
+use crate::test_support::name_folding::measured_one_name;
 use crate::test_support::symlink::symlink;
-use crate::{Error, ErrorKind};
 
 fn file(size: u64) -> Item {
     Item {
@@ -100,31 +100,45 @@ fn finishing_a_directory_on_a_side_without_permission_bits_says_nothing(#[fixtur
     assert!(progress.warnings().is_empty(), "{:?}", progress.warnings());
 }
 
-/// The probe answers what the host's file system does in a directory, for that directory and for one not made yet below
-/// it, and leaves nothing behind.
+/// Which two of `names`, entries of one source directory, the host directory `dir` takes for one.
+fn host_taken_for_one(dir: &Path, names: &[&str]) -> crate::Result<Option<[String; 2]>> {
+    let side = HostSide::new(&TestHost, Typed::none());
+    let entries = items(names);
+    let sets = plan::twins(&entries);
+    let found = taken_for_one(&side, &dir.to_owned(), &sets.iter().collect::<Vec<_>>())?;
+    Ok(found.map(|pair| pair.map(|rel| rel.join("/"))))
+}
+
+/// The host's file system answers which names a directory takes for one, for that directory and for one not made yet
+/// below it, and the probe leaves nothing behind.
 #[skuld::test]
 fn a_host_directory_answers_which_names_it_takes_for_one_as_its_file_system_finds_them(
     #[fixture(unicode_home)] home: &Path,
 ) {
-    let side = HostSide::new(&TestHost, Typed::none());
-    let measured = measured_folding(home);
-
-    assert_eq!(name_folding(&side, &home.to_owned()).unwrap(), measured);
-    assert_eq!(name_folding(&side, &home.join("not").join("made")).unwrap(), measured);
+    for [a, b] in [
+        ["README", "Readme"],
+        ["cafe\u{301}", "caf\u{e9}"],
+        ["\u{3c3}", "\u{3c2}"],
+    ] {
+        let want = measured_one_name(home, a, b).then(|| [a.to_owned(), b.to_owned()]);
+        for dir in [home.to_owned(), home.join("not").join("made")] {
+            assert_eq!(host_taken_for_one(&dir, &[a, b]).unwrap(), want, "{}", dir.display());
+        }
+    }
     assert!(tree(home).is_empty(), "the probes are gone: {:?}", tree(home));
 }
 
-/// exFAT has no per-directory case flag, and finds a name by its other case: the probe says what the volume does.
+/// exFAT has no per-directory case flag, and finds a name by its other case.
 #[cfg(windows)]
 #[skuld::test]
-fn an_exfat_directory_answers_that_it_ignores_case(#[fixture(exfat_dir)] volume: &Path) {
+fn an_exfat_directory_takes_names_differing_in_case_for_one(#[fixture(exfat_dir)] volume: &Path) {
     let dir = volume.join("names");
     std::fs::create_dir(&dir).unwrap();
-    let side = HostSide::new(&TestHost, Typed::none());
-    let measured = measured_folding(&dir);
 
-    assert!(measured.case, "exFAT finds a name by its other case");
-    assert_eq!(name_folding(&side, &dir).unwrap(), measured);
+    let found = host_taken_for_one(&dir, &["README", "Readme"]).unwrap();
+
+    assert_eq!(found, Some(["README".to_owned(), "Readme".to_owned()]));
+    assert!(tree(&dir).is_empty(), "the probe is gone: {:?}", tree(&dir));
 }
 
 /// A probe that fails names the directory it was for.
@@ -133,12 +147,11 @@ fn a_failed_probe_names_the_directory_it_was_for(
     #[fixture(unicode_home)] home: &Path,
     #[fixture(symlinks)] _group: &Group,
 ) {
-    let side = HostSide::new(&TestHost, Typed::none());
     let looped = home.join("loop");
     symlink(&looped, &looped);
     let dir = looped.join("x");
 
-    let error = name_folding(&side, &dir).unwrap_err();
+    let error = host_taken_for_one(&dir, &["a", "A"]).unwrap_err();
     assert!(
         error.message().starts_with(&format!(
             "cannot test which names the host directory {} takes for one: cannot inspect {}: ",
@@ -146,30 +159,6 @@ fn a_failed_probe_names_the_directory_it_was_for(
             dir.display()
         )),
         "{error}"
-    );
-}
-
-/// A step done in a test directory fails with its own error; a failed removal of the directory after it is the error
-/// where the step succeeded, and is named after the step's where both failed.
-#[skuld::test]
-fn a_failed_removal_of_a_test_directory_is_reported_with_any_failure_before_it() {
-    let step = || Error::new(ErrorKind::Io, "cannot inspect x");
-    let removal = || Error::new(ErrorKind::Io, "cannot remove y");
-
-    assert_eq!(with_removal(Ok(7), Ok(())).unwrap(), 7);
-    assert_eq!(
-        with_removal(Err::<u8, _>(step()), Ok(())).unwrap_err().message(),
-        "cannot inspect x"
-    );
-    assert_eq!(
-        with_removal(Ok(7), Err(removal())).unwrap_err().message(),
-        "cannot remove y"
-    );
-    assert_eq!(
-        with_removal(Err::<u8, _>(step()), Err(removal()))
-            .unwrap_err()
-            .message(),
-        "cannot inspect x; removing the test directory failed as well (io: cannot remove y)"
     );
 }
 

@@ -382,18 +382,30 @@ impl Remote {
         }
     }
 
+    /// The names the directory `dir` lists, with what the listing says of each, unsorted.
+    async fn listing(&self, dir: &str) -> Result<Vec<(String, FileAttributes)>> {
+        let awaiting = format!("cannot list the guest directory {dir}", dir = self.shown(dir));
+        let listing = self.session.read_dir(dir).await.map_err(|e| self.error(&awaiting, e))?;
+        Ok(listing.map(|entry| (entry.file_name(), entry.metadata())).collect())
+    }
+
+    /// The names the directory `dir` lists, less those with U+FFFD: the library decodes names lossily
+    /// ([`check_listing`]).
+    pub(super) async fn names(self, dir: String) -> Result<Vec<String>> {
+        let listing = self.listing(&dir).await?;
+        Ok(listing
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| !name.contains('\u{fffd}'))
+            .collect())
+    }
+
     /// The guest tree below `dir`, parents before children, symlinks as links.
     pub(super) async fn walk(self, dir: String, reading: Reading) -> Result<Vec<Item>> {
         let mut items = Vec::new();
         let mut pending = vec![(dir, Vec::<String>::new())];
         while let Some((path, rel)) = pending.pop() {
-            let awaiting = format!("cannot list the guest directory {path}", path = self.shown(&path));
-            let listing = self
-                .session
-                .read_dir(path.as_str())
-                .await
-                .map_err(|e| self.error(&awaiting, e))?;
-            let mut entries: Vec<_> = listing.map(|entry| (entry.file_name(), entry.metadata())).collect();
+            let mut entries = self.listing(&path).await?;
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             let names: Vec<String> = entries.iter().map(|entry| entry.0.clone()).collect();
             check_listing(&self.shown(&path), &names)?;

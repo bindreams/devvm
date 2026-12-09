@@ -1,7 +1,7 @@
 //! The host side of a copy: reading a source tree, and writing a destination. It runs on the calling thread; every
 //! platform difference goes through [`Host`].
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -214,6 +214,15 @@ impl<'a> HostSide<'a> {
         self.typed.name(path.display().to_string())
     }
 
+    /// The names the directory `dir` lists, unsorted.
+    fn listing(&self, dir: &Path) -> Result<Vec<OsString>> {
+        let failed = |e| local_error("cannot list", self.name(dir), e);
+        std::fs::read_dir(dir)
+            .map_err(failed)?
+            .map(|entry| entry.map(|entry| entry.file_name()).map_err(failed))
+            .collect()
+    }
+
     /// The failure `e` to make `path`, which `what` says: a refusal says that the nearest directory above `path` that
     /// exists ([`nearest_dir`]) is not writable to the user. Where that directory cannot be looked up, `e` is said as it
     /// is.
@@ -307,11 +316,7 @@ impl CopySide for HostSide<'_> {
         let mut items = Vec::new();
         let mut pending = vec![(dir.to_owned(), Vec::<String>::new())];
         while let Some((path, rel)) = pending.pop() {
-            let mut names = Vec::new();
-            for entry in std::fs::read_dir(&path).map_err(|e| local_error("cannot list", self.name(&path), e))? {
-                let entry = entry.map_err(|e| local_error("cannot list", self.name(&path), e))?;
-                names.push(entry.file_name());
-            }
+            let mut names = self.listing(&path)?;
             names.sort();
             let mut dirs = Vec::new();
             for name in names {
@@ -356,6 +361,15 @@ impl CopySide for HostSide<'_> {
             Some(metadata) if metadata.is_dir() => Present::Dir,
             Some(_) => Present::File,
         })
+    }
+
+    /// A name that is not valid Unicode is left out: no source name is one.
+    fn names(&self, dir: &PathBuf) -> Result<Vec<String>> {
+        Ok(self
+            .listing(dir)?
+            .into_iter()
+            .filter_map(|name| name.into_string().ok())
+            .collect())
     }
 
     fn make_dir(&self, path: &PathBuf, mode: Option<Mode>) -> Result<MakeDirOutcome> {

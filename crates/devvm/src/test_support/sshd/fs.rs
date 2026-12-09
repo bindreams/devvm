@@ -163,24 +163,26 @@ impl SftpFs {
             .fold(self.state.root.clone(), |dir, part| dir.join(part))
     }
 
-    /// The real entry `path` names. In a directory declared with [`super::TestSshd::fold_names_in`], it is the entry
-    /// whose name has the declared folding's key of `path`'s last name, or `None` where none has; elsewhere it is
-    /// [`SftpFs::real`]. Two real entries with that key are a test that set the directory up wrong: a failure, recorded
+    /// The real entry `path` names. In a directory declared with [`super::TestSshd::fold_names_in`], or below one, it is
+    /// the entry whose name is `path`'s last name or another of its declared set, or `None` where none is; elsewhere it
+    /// is [`SftpFs::real`]. Two real entries of one set are a test that set the directory up wrong: a failure, recorded
     /// for [`super::TestSshd`] to fail the test with.
     fn real_entry(&self, path: &str) -> Result<Option<PathBuf>, StatusReply> {
         let dir = parent(path);
-        let folding = self.state.foldings.lock().unwrap().get(&dir).copied();
-        let Some(folding) = folding.filter(|_| path != "/") else {
+        let sets = self.declared_sets(&dir);
+        let Some(sets) = sets.filter(|_| path != "/") else {
             return Ok(Some(self.real(path)));
         };
-        let wanted = folding.key(&path[path.rfind('/').expect("a normalized path starts with /") + 1..]);
+        let wanted = &path[path.rfind('/').expect("a normalized path starts with /") + 1..];
+        let set = sets.iter().find(|set| set.iter().any(|name| name == wanted));
+        let one_name = |name: &str| set.map_or(name == wanted, |set| set.iter().any(|other| other == name));
         let mut found: Option<PathBuf> = None;
         for entry in std::fs::read_dir(self.real(&dir)).map_err(from_io)? {
             let entry = entry.map_err(from_io)?;
-            if folding.key(&entry.file_name().to_string_lossy()) == wanted {
+            if one_name(&entry.file_name().to_string_lossy()) {
                 if let Some(first) = &found {
                     let error = format!(
-                        "the folded directory {dir} holds {} and {}, which {folding:?} takes for one name",
+                        "the folded directory {dir} holds {} and {}, which it takes for one name",
                         first.display(),
                         entry.path().display()
                     );
@@ -191,6 +193,21 @@ impl SftpFs {
             }
         }
         Ok(found)
+    }
+
+    /// The sets of names declared for the directory `dir`, or for the nearest directory above it that has some.
+    fn declared_sets(&self, dir: &str) -> Option<Vec<Vec<String>>> {
+        let foldings = self.state.foldings.lock().unwrap();
+        let mut here = dir.to_owned();
+        loop {
+            if let Some(sets) = foldings.get(&here) {
+                return Some(sets.clone());
+            }
+            if here == "/" {
+                return None;
+            }
+            here = parent(&here);
+        }
     }
 
     /// [`SftpFs::real_entry`], "no such file" where there is none.

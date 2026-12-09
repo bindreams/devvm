@@ -52,7 +52,6 @@ use crate::Error;
 use crate::access::keys::InstanceKeys;
 use crate::access::runtime;
 use crate::access::{BootBound, Keepalive, SshSession, SshTarget, VmExit};
-use crate::host::names::NameFolding;
 use crate::progress::NullProgress;
 use crate::test_groups::openssh_sftp;
 
@@ -173,8 +172,9 @@ pub(crate) struct State {
     pub(crate) links: Mutex<HashMap<String, String>>,
     pub(crate) modes: Mutex<HashMap<String, u32>>,
     pub(crate) read_only_dirs: Mutex<HashSet<String>>,
-    /// The directories whose entries are looked up by name as declared, whatever the host's file system does.
-    pub(crate) foldings: Mutex<HashMap<String, NameFolding>>,
+    /// The directories whose entries, and those of the directories below them, are looked up by name as declared,
+    /// whatever the host's file system does: each with the sets of names it takes for one.
+    pub(crate) foldings: Mutex<HashMap<String, Vec<Vec<String>>>>,
     /// What the server found the test set up wrong; [`TestSshd`] fails the test with it when dropped.
     pub(crate) setup_errors: Mutex<Vec<String>>,
     pub(crate) failing_data: Mutex<HashSet<String>>,
@@ -461,11 +461,15 @@ impl TestSshd {
         self.state.read_only_dirs.lock().unwrap().insert(dir.to_owned());
     }
 
-    /// An entry of the directory `dir` that is looked at, opened, listed or removed by a name is the one whose name
-    /// `folding` takes for that name, and only that, whatever the host's file system does; one made by a name that no
-    /// entry has is made by that name.
-    pub fn fold_names_in(&self, dir: &str, folding: NameFolding) {
-        self.state.foldings.lock().unwrap().insert(dir.to_owned(), folding);
+    /// The directory `dir` and every directory below it take the names of each of `sets` for one, and tell every other
+    /// two names apart, whatever the host's file system does: an entry looked at, opened, listed or removed by a name is
+    /// the one with that name or another of its set; one made by a name that no entry has is made by that name.
+    pub fn fold_names_in(&self, dir: &str, sets: &[&[&str]]) {
+        let sets = sets
+            .iter()
+            .map(|set| set.iter().map(|&name| name.to_owned()).collect())
+            .collect();
+        self.state.foldings.lock().unwrap().insert(dir.to_owned(), sets);
     }
 
     /// A directory listing names `path`, which cannot be inspected: how a file whose name is not valid UTF-8 looks to

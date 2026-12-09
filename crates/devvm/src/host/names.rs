@@ -4,8 +4,11 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use icu_properties::CodePointSetData;
+use icu_properties::props::DefaultIgnorableCodePoint;
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 #[cfg(test)]
 #[path = "names_tests.rs"]
@@ -41,57 +44,22 @@ pub(crate) fn is_device_name(name: &str) -> bool {
     numbered("COM") || numbered("LPT")
 }
 
-/// Which differences between two names a directory ignores, taking the two for one name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct NameFolding {
-    /// `README` and `Readme` are one name: Windows, and APFS and HFS+ as macOS formats them.
-    pub case: bool,
-    /// `café` composed (NFC) and decomposed (NFD) are one name: APFS and HFS+, whatever their case rule.
-    pub normalization: bool,
-}
-
-impl NameFolding {
-    /// Ignores every difference any directory ignores.
-    pub(crate) const ALL: NameFolding = NameFolding {
-        case: true,
-        normalization: true,
-    };
-
-    /// What two names that this folding takes for one share. With both, it is Unicode's canonical caseless match
-    /// (NFD, case fold, NFD), the case fold being the lowercase's uppercase: Windows compares the uppercase of each
-    /// UTF-16 unit, APFS folds case (`ß` and `ẞ`). It joins a few names neither does (`ß` and `ss`), which costs no
-    /// more than a refusal.
-    pub(crate) fn key(self, name: &str) -> String {
-        let decomposed = |text: &str| -> String {
-            match self.normalization {
-                true => text.nfd().collect(),
-                false => text.to_owned(),
-            }
-        };
-        let name = decomposed(name);
-        match self.case {
-            true => decomposed(
-                &name
-                    .chars()
-                    .flat_map(char::to_lowercase)
-                    .flat_map(char::to_uppercase)
-                    .collect::<String>(),
-            ),
-            false => name,
-        }
-    }
-
-    /// The differences it ignores, as a person reads them: `case`, `Unicode normalization` or both.
-    pub(crate) fn ignored(self) -> String {
-        [
-            self.case.then_some("case"),
-            self.normalization.then_some("Unicode normalization"),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" and ")
-    }
+/// What two names share where some directory may take them for one name. The key only picks the names to ask a
+/// directory about, so it joins more than any file system does (`e` and `é`): without trailing dots and spaces (Win32
+/// drops them), the compatibility decomposition of each character's lowercase's uppercase (a per-character uppercase
+/// table joins `ı` and `i`), less combining marks and default-ignorable code points.
+pub(crate) fn candidate_key(name: &str) -> String {
+    let ignorable = CodePointSetData::new::<DefaultIgnorableCodePoint>();
+    let cased: String = name
+        .trim_end_matches(['.', ' '])
+        .nfkd()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .collect();
+    cased
+        .nfkd()
+        .filter(|&c| !is_combining_mark(c) && !ignorable.contains(c))
+        .collect()
 }
 
 /// The longest a file name can be: in bytes of UTF-8 on Unix, in UTF-16 units on NTFS.

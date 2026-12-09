@@ -253,6 +253,27 @@ fn a_copy_into_a_host_directory_not_writable_to_you_fails_naming_it(#[fixture(un
     assert!(tree(&ro).is_empty());
 }
 
+/// A merge into a host directory that already holds each of the names as an entry of its own writes nothing beside them:
+/// it needs no right to, and a listing shows the directory tells the names apart.
+#[skuld::test]
+fn copy_into_host_directories_already_there_needs_no_right_to_write_beside_them(#[fixture(unicode_home)] home: &Path) {
+    refuse_root("directory modes do not bind root");
+    let env = Env::new(home);
+    env.guest_file("t/i/a", b"a");
+    env.guest_file("t/\u{131}/b", b"b");
+    let ro = env.local.join("ro");
+    for name in ["i", "\u{131}"] {
+        std::fs::create_dir_all(ro.join(name)).unwrap();
+    }
+    file_mode::set_mode(&ro, 0o555);
+
+    let copied = env.copy_out("/t", &ro);
+    file_mode::set_mode(&ro, 0o755);
+
+    copied.unwrap();
+    assert_eq!(tree(&ro), ["i/", "i/a", "\u{131}/", "\u{131}/b"]);
+}
+
 /// A directory the copy makes on the host is opened to change its mode where it needs a change: to add the owner's write
 /// bit the umask took while it is filled, or to take one the source lacks after. A umask that takes the owner's read bit
 /// prevents the open: the copy fails naming it.

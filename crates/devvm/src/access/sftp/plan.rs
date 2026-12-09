@@ -4,12 +4,12 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::guest::GuestOs;
-use crate::host::names::NameFolding;
+use crate::host::names::candidate_key;
 use crate::{Error, ErrorKind, Result};
 
 #[cfg(test)]
 #[path = "plan_tests.rs"]
-mod plan_tests;
+pub(super) mod plan_tests;
 
 /// The permission bits a copy carries: read, write and execute for the owner, the group and others. Setuid, setgid
 /// and sticky are not carried.
@@ -390,7 +390,7 @@ pub(super) fn check_names(items: &[Item], rules: &Rules) -> Result<()> {
         .try_for_each(|part| check_name(part, rules))
 }
 
-/// Entries of one directory of a tree whose names some directory takes for one ([`NameFolding::ALL`]).
+/// Entries of one directory of a tree whose names some directory may take for one: they share a [`candidate_key`].
 #[derive(Debug)]
 pub(super) struct Twins<'a> {
     /// The directory, relative to the tree's root.
@@ -399,32 +399,16 @@ pub(super) struct Twins<'a> {
     pub entries: Vec<&'a [String]>,
 }
 
-impl<'a> Twins<'a> {
-    /// The first entries, in walk order, whose names a directory that ignores what `folding` says takes for one: at
-    /// least two, or `None`.
-    pub(super) fn one_name_in(&self, folding: NameFolding) -> Option<Vec<&'a [String]>> {
-        let mut groups: Vec<(String, Vec<&'a [String]>)> = Vec::new();
-        for entry in &self.entries {
-            let key = folding.key(entry.last().expect("a tree entry has a name"));
-            match groups.iter_mut().find(|(seen, _)| *seen == key) {
-                Some((_, group)) => group.push(entry),
-                None => groups.push((key, vec![entry])),
-            }
-        }
-        groups.into_iter().map(|(_, group)| group).find(|group| group.len() > 1)
-    }
-}
-
-/// Every set of entries of `items` that share a directory and whose names some directory takes for one, in the walk
-/// order of each set's first entry. Entries of two directories are never compared, even when the directories are
-/// twins: those are refused first.
+/// Every set of entries of `items` that share a directory and a [`candidate_key`], in the walk order of each set's
+/// first entry. Entries of two directories are never compared, even when the directories are twins: those are refused
+/// first.
 pub(super) fn twins(items: &[Item]) -> Vec<Twins<'_>> {
     let mut sets: Vec<Twins> = Vec::new();
-    // Where each directory's name, folded, is in `sets`.
+    // Where each directory's key is in `sets`.
     let mut index: HashMap<(&[String], String), usize> = HashMap::new();
     for item in items {
         let (name, dir) = item.rel.split_last().expect("a tree entry has a name");
-        let set = *index.entry((dir, NameFolding::ALL.key(name))).or_insert_with(|| {
+        let set = *index.entry((dir, candidate_key(name))).or_insert_with(|| {
             sets.push(Twins {
                 dir,
                 entries: Vec::new(),
@@ -437,18 +421,14 @@ pub(super) fn twins(items: &[Item]) -> Vec<Twins<'_>> {
     sets
 }
 
-/// The error for the source entries at `sources` (their paths, in the words of their side), which would land in the
-/// destination directory `dir` that takes their names for one, as it ignores what `folding` says.
-pub(super) fn twins_refusal(rules: &Rules, sources: &[String], dir: &str, folding: NameFolding) -> Error {
-    let (last, rest) = sources.split_last().expect("twins are at least two");
+/// The error for the source entries at `a` and `b` (their paths, in the words of their side), which would land in the
+/// destination directory `dir` that takes their names for one.
+pub(super) fn twins_refusal(rules: &Rules, [a, b]: [&str; 2], dir: &str) -> Error {
     Error::new(
         ErrorKind::Io,
         format!(
-            "cannot copy the {} paths {} and {last} to {}: {dir} takes their names for one, as it ignores {}",
-            rules.from,
-            rest.join(", "),
-            rules.to,
-            folding.ignored()
+            "cannot copy the {} paths {a} and {b} to {}: {dir} takes their names for one",
+            rules.from, rules.to
         ),
     )
 }

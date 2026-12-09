@@ -37,6 +37,8 @@ mod socket_path;
 mod socket_path;
 use home::{Home, stdout_lines};
 use socket_path::SOCKET_PATH_MAX;
+#[path = "../../devvm/src/test_support/name_folding.rs"]
+mod name_folding;
 #[path = "../../devvm/src/test_support/roots.rs"]
 mod roots;
 use roots::XdgRoots;
@@ -462,6 +464,83 @@ fn read_tree(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
     out
 }
 
+/// Names some directory takes for one, as a listing sorts them.
+const TWIN_NAMES: [&str; 4] = ["README", "Readme", "cafe\u{301}", "caf\u{e9}"];
+
+/// Whether the guest's home directory takes `a` and `b` for one name: a file made by `a` is found by `b`.
+fn guest_one_name(instance: &Instance, a: &str, b: &str) -> bool {
+    let script =
+        r#"d=$(mktemp -d ./.measure-XXXXXX) && touch "$d/$1" && test -e "$d/$2"; found=$?; rm -r "$d"; echo $found"#;
+    instance.ssh_ok(&["sh", "-c", script, "sh", a, b]).trim() == "0"
+}
+
+/// Whether a directory with the file names `names` takes two of them for one, as `one_name` measures it.
+fn holds_one_name(names: &[&str], one_name: impl Fn(&str, &str) -> bool) -> bool {
+    names
+        .iter()
+        .enumerate()
+        .any(|(i, a)| names[i + 1..].iter().any(|b| one_name(a, b)))
+}
+
+/// A tree of [`TWIN_NAMES`] copied into the guest and out of it is refused where the destination takes two of its names
+/// for one and carried whole where it does not; neither leaves a probe behind. The source holds what its own file system
+/// keeps of the names.
+fn cp_names_the_destination_takes_for_one(instance: &Instance, cli: &Cli) {
+    let name = instance.name.as_str();
+    let cp = |from: &str, to: &str| cli.devvm(&["cp", from, to]);
+
+    // Into the guest.
+    let src = cli.scratch("twins-in");
+    std::fs::create_dir(&src).unwrap();
+    for twin in TWIN_NAMES {
+        std::fs::write(src.join(twin), twin).unwrap();
+    }
+    let held: Vec<String> = read_tree(&src).into_keys().collect();
+    let held: Vec<&str> = held.iter().map(String::as_str).collect();
+    let copied = cp(src.to_str().unwrap(), &format!("{name}:~/twins-in"));
+    let listed = instance.ssh_ok(&["sh", "-c", "ls -A1 twins-in 2>/dev/null | LC_ALL=C sort"]);
+    if holds_one_name(&held, |a, b| guest_one_name(instance, a, b)) {
+        assert!(!copied.status.success(), "{held:?} into the guest");
+        let said = String::from_utf8_lossy(&copied.stderr);
+        assert!(said.contains("takes their names for one"), "{said}");
+        assert_eq!(listed, "", "nothing was copied");
+    } else {
+        assert!(copied.status.success(), "{}", String::from_utf8_lossy(&copied.stderr));
+        assert_eq!(listed.lines().collect::<Vec<_>>(), held);
+    }
+    let probes = instance.ssh_ok(&["sh", "-c", "ls -A1 | grep -F .devvm- || true"]);
+    assert_eq!(probes, "", "no probe is left in the guest");
+
+    // Out of the guest.
+    let script =
+        r#"mkdir twins-out && cd twins-out && for n in "$@"; do printf %s "$n" > "$n"; done && ls -A1 | LC_ALL=C sort"#;
+    let mut argv = vec!["sh", "-c", script, "sh"];
+    argv.extend(TWIN_NAMES);
+    let made = instance.ssh_ok(&argv);
+    let made: Vec<&str> = made.lines().collect();
+    let back = cli.scratch("twins-back");
+    let copied = cp(&format!("{name}:~/twins-out"), back.to_str().unwrap());
+    if holds_one_name(&made, |a, b| name_folding::measured_one_name(&cli.scratch, a, b)) {
+        assert!(!copied.status.success(), "{made:?} out of the guest");
+        let said = String::from_utf8_lossy(&copied.stderr);
+        assert!(said.contains("takes their names for one"), "{said}");
+        assert!(!back.exists(), "nothing was copied");
+    } else {
+        assert!(copied.status.success(), "{}", String::from_utf8_lossy(&copied.stderr));
+        let want: BTreeMap<String, Option<Vec<u8>>> = made
+            .iter()
+            .map(|&twin| (twin.to_owned(), Some(twin.as_bytes().to_vec())))
+            .collect();
+        assert_eq!(read_tree(&back), want);
+    }
+    let probes: Vec<String> = std::fs::read_dir(&cli.scratch)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|entry| entry.contains(".devvm-"))
+        .collect();
+    assert!(probes.is_empty(), "no probe is left on the host: {probes:?}");
+}
+
 #[skuld::test]
 fn up_ssh_true_cp_both_ways_stop_start_rm(#[fixture(cli_guests)] cli: &Cli) {
     let instance = Instance::up(cli, "cli-life", &["--cpus", "1", "--memory", "1GiB"]).unwrap();
@@ -487,6 +566,7 @@ fn up_ssh_true_cp_both_ways_stop_start_rm(#[fixture(cli_guests)] cli: &Cli) {
     out_of("~/tree", &cli.scratch("tree-back"));
     assert_eq!(std::fs::read(cli.scratch("file-back.txt")).unwrap(), b"a file");
     assert_eq!(read_tree(&cli.scratch("tree-back")), read_tree(&tree));
+    cp_names_the_destination_takes_for_one(&instance, cli);
 
     // The disk is kept across a stop.
     instance.devvm_ok(&["stop", "cli-life"]);

@@ -124,6 +124,14 @@ impl CopySide for GuestSide<'_> {
             })
     }
 
+    fn names(&self, dir: &String) -> Result<Vec<String>> {
+        self.sftp
+            .call(&format!("listing the guest directory {}", self.show(dir)), {
+                let dir = dir.clone();
+                move |remote| remote.names(dir)
+            })
+    }
+
     /// A guest that keeps no permission bits is sent none, and makes the directory as it makes one by default.
     fn make_dir(&self, dir: &String, mode: Option<Mode>) -> Result<MakeDirOutcome> {
         let mode = mode.filter(|_| self.guest.keeps_permission_bits()).map(Mode::bits);

@@ -6,11 +6,8 @@
 //! the source or the destination meanwhile. Such an account can have the copy read, replace or change the mode and time
 //! of anything the user could.
 
-use std::collections::HashMap;
-
 use super::partial_name;
-use super::plan::{self, Beyond, Conflict, Item, Kind, Mode, ModeChange, Place, Present, Rules, Source};
-use crate::host::names::NameFolding;
+use super::plan::{self, Beyond, Conflict, Item, Kind, Mode, ModeChange, Place, Present, Rules, Source, Twins};
 use crate::progress::{Progress, Total, human_bytes};
 use crate::{Error, ErrorKind, Result};
 
@@ -57,6 +54,8 @@ pub(super) trait CopySide {
     /// it leads (and fails when that cannot be told); without it, every link is `Link(Beyond::NotDir)`, for a link that
     /// the copy replaces whatever is behind it.
     fn present(&self, path: &Self::Path, follow: bool) -> Result<Present>;
+    /// The names the directory `dir` lists, less any this side cannot tell from another.
+    fn names(&self, dir: &Self::Path) -> Result<Vec<String>>;
     /// Makes the one directory `path`, whose parent must exist, with the permission bits `mode` less the side's umask
     /// where the side keeps them; without a `mode`, with what the side gives a directory by default. A directory there
     /// already, however it came to be (a link to one counts), is [`MakeDirOutcome::Existed`]; something else there is
@@ -251,12 +250,17 @@ pub(super) fn nearest_dir<D: CopySide>(dst: &D, path: &D::Path) -> Result<D::Pat
     }
 }
 
-/// Which names the directory `dir` of `dst`, or the nearest one above it that exists, takes for one: a new directory
-/// takes after the one it is made in. The probe is a directory made there and removed, which needs no more right than
-/// the copy needs to write there. Its name has letters and a composed `é`: the directory ignores case where its name in
-/// upper case finds it, and normalization where its decomposed name does. A failure names `dir`.
-pub(super) fn name_folding<D: CopySide>(dst: &D, dir: &D::Path) -> Result<NameFolding> {
-    probe_folding(dst, dir).map_err(|error| {
+/// The first two entries of `sets` (sets of [`plan::twins`] of one source directory) whose names the destination
+/// directory `dir` takes for one; `None` when it tells every two apart. A set whose names `dir` lists, each as an entry
+/// of its own, is told apart. The others are asked of a fresh directory made where `dir` is, or would be made (a new
+/// directory takes after the one it is made in): each name is made there in turn, looked for by the later names, and
+/// removed. A failure names `dir`.
+pub(super) fn taken_for_one<'a, D: CopySide>(
+    dst: &D,
+    dir: &D::Path,
+    sets: &[&Twins<'a>],
+) -> Result<Option<[&'a [String]; 2]>> {
+    ask_names(dst, dir, sets).map_err(|error| {
         let kind = error.kind();
         error.with_context(
             kind,
@@ -269,41 +273,89 @@ pub(super) fn name_folding<D: CopySide>(dst: &D, dir: &D::Path) -> Result<NameFo
     })
 }
 
-/// [`name_folding`], its failure as the step that failed said it.
-fn probe_folding<D: CopySide>(dst: &D, dir: &D::Path) -> Result<NameFolding> {
-    let dir = nearest_dir(dst, dir)?;
-    let stem = partial_name();
-    let probe = dst.join(&dir, &format!("{stem}-\u{e9}"));
-    match dst.make_dir(&probe, None)? {
-        MakeDirOutcome::Made => {}
-        MakeDirOutcome::Refused(error) => return Err(error),
-        MakeDirOutcome::Existed => {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!("the {} test directory {} is there already", D::NAME, dst.show(&probe)),
-            ));
+/// [`taken_for_one`], its failure as the step that failed said it.
+fn ask_names<'a, D: CopySide>(dst: &D, dir: &D::Path, sets: &[&Twins<'a>]) -> Result<Option<[&'a [String]; 2]>> {
+    let listed = match dst.present(dir, true)? {
+        Present::Dir | Present::Link(Beyond::Dir) => dst.names(dir)?,
+        Present::Nothing | Present::File | Present::Link(Beyond::NotDir) => Vec::new(),
+    };
+    let unlisted: Vec<&Twins> = sets
+        .iter()
+        .copied()
+        .filter(|set| {
+            !set.entries
+                .iter()
+                .all(|entry| listed.iter().any(|name| name == name_of(entry)))
+        })
+        .collect();
+    if unlisted.is_empty() {
+        return Ok(None);
+    }
+    let probe = dst.join(&nearest_dir(dst, dir)?, &partial_name());
+    make_new_dir(dst, &probe)?;
+    let mut found = Ok(None);
+    for set in unlisted {
+        found = first_taken_for_one(dst, &probe, set);
+        if !matches!(found, Ok(None)) {
+            break;
         }
     }
-    let finds = |name: String| -> Result<bool> { Ok(dst.present(&dst.join(&dir, &name), false)? == Present::Dir) };
-    let looked = finds(format!("{}-\u{e9}", stem.to_ascii_uppercase())).and_then(|case| {
-        Ok(NameFolding {
-            case,
-            normalization: finds(format!("{stem}-e\u{301}"))?,
-        })
-    });
-    with_removal(looked, dst.remove_dir(&probe))
+    removing(dst, &probe, found)
 }
 
-/// What a step done in a test directory came to, given how the directory's removal after it went: the step's failure
-/// stays the error, with a failed removal named after it.
-fn with_removal<T>(done: Result<T>, removed: Result<()>) -> Result<T> {
+/// The first two entries of `set` whose names the empty directory `probe` takes for one.
+fn first_taken_for_one<'a, D: CopySide>(
+    dst: &D,
+    probe: &D::Path,
+    set: &Twins<'a>,
+) -> Result<Option<[&'a [String]; 2]>> {
+    for (i, entry) in set.entries.iter().enumerate() {
+        let made = dst.join(probe, name_of(entry));
+        make_new_dir(dst, &made)?;
+        let found = (|| {
+            for later in &set.entries[i + 1..] {
+                if dst.present(&dst.join(probe, name_of(later)), false)? != Present::Nothing {
+                    return Ok(Some(*later));
+                }
+            }
+            Ok(None)
+        })();
+        if let Some(later) = removing(dst, &made, found)? {
+            return Ok(Some([entry, later]));
+        }
+    }
+    Ok(None)
+}
+
+/// `done`, a step taken in the test directory `made`, once `made` is removed: a failed removal is the error where the
+/// step succeeded, and is named after the step's failure.
+fn removing<T, D: CopySide>(dst: &D, made: &D::Path, done: Result<T>) -> Result<T> {
+    let removed = dst.remove_dir(made);
     match (done, removed) {
         (Ok(value), Ok(())) => Ok(value),
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(error), Err(also)) => Err(error.with_step_naming(&also, |also| {
-            format!("removing the test directory failed as well ({also})")
-        })),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), removed) => Err(error.after_cleanup(
+            &format!("the {} directory {}", D::NAME, dst.show(made)),
+            removed.map_err(|e| e.message().to_owned()),
+        )),
     }
+}
+
+/// Makes the directory `path`, which must not be there.
+fn make_new_dir<D: CopySide>(dst: &D, path: &D::Path) -> Result<()> {
+    match dst.make_dir(path, None)? {
+        MakeDirOutcome::Made => Ok(()),
+        MakeDirOutcome::Refused(error) => Err(error),
+        MakeDirOutcome::Existed => Err(Error::new(
+            ErrorKind::Io,
+            format!("the {} directory {} is there already", D::NAME, dst.show(path)),
+        )),
+    }
+}
+
+/// The name of the tree entry `rel`.
+fn name_of(rel: &[String]) -> &str {
+    rel.last().expect("a tree entry has a name")
 }
 
 /// The bytes a copy of `top` and `items` moves: the sum of the file sizes, `u64::MAX` where the sum is past it.
@@ -475,8 +527,8 @@ where
 /// Copies the file, symlink or directory `from` of `src` (a symlink is followed when `follow`) to the destination
 /// `dest` of `dst`, written with a trailing `/` when `slash`. `dest` has no trailing `/` and no `.` or `..` segment.
 ///
-/// Names of one source directory that the destination directory takes for one (they differ only in case, or in Unicode
-/// normalization) are refused.
+/// Names of one source directory that the destination directory takes for one are refused, as that directory answers
+/// ([`taken_for_one`]).
 ///
 /// Contract: a copied tree has no name ending in a dot or a space and no Windows device name. Nothing checks this, and
 /// a tree that breaks it may be copied wrongly.
@@ -545,21 +597,23 @@ where
         &|rel| (source_path(rel), dst.show(&dest_path(rel))),
     )?;
     if single.is_none() {
-        // Each directory is probed once.
-        let mut foldings: HashMap<&[String], NameFolding> = HashMap::new();
-        for twins in plan::twins(&items) {
-            let dir = dest_path(twins.dir);
-            let folding = match foldings.get(twins.dir) {
-                Some(folding) => *folding,
-                None => {
-                    let folding = name_folding(dst, &dir)?;
-                    foldings.insert(twins.dir, folding);
-                    folding
-                }
-            };
-            if let Some(entries) = twins.one_name_in(folding) {
-                let sources: Vec<String> = entries.iter().map(|rel| source_path(rel)).collect();
-                return Err(plan::twins_refusal(&rules, &sources, &dst.show(&dir), folding));
+        let sets = plan::twins(&items);
+        // The sets of each directory, in the order of their first.
+        let mut by_dir: Vec<(&[String], Vec<&Twins>)> = Vec::new();
+        for set in &sets {
+            match by_dir.iter_mut().find(|(dir, _)| *dir == set.dir) {
+                Some((_, of_dir)) => of_dir.push(set),
+                None => by_dir.push((set.dir, vec![set])),
+            }
+        }
+        for (rel, of_dir) in by_dir {
+            let dir = dest_path(rel);
+            if let Some([a, b]) = taken_for_one(dst, &dir, &of_dir)? {
+                return Err(plan::twins_refusal(
+                    &rules,
+                    [&source_path(a), &source_path(b)],
+                    &dst.show(&dir),
+                ));
             }
         }
     }
