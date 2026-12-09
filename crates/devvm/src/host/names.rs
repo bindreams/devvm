@@ -4,7 +4,11 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use icu_properties::CodePointSetData;
+use icu_properties::props::DefaultIgnorableCodePoint;
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 #[cfg(test)]
 #[path = "names_tests.rs"]
@@ -40,6 +44,24 @@ pub(crate) fn is_device_name(name: &str) -> bool {
     numbered("COM") || numbered("LPT")
 }
 
+/// What two names share where some directory may take them for one name. The key only picks the names to ask a
+/// directory about, so it joins more than any file system does (`e` and `é`): without trailing dots and spaces (Win32
+/// drops them), the compatibility decomposition of each character's lowercase's uppercase (a per-character uppercase
+/// table joins `ı` and `i`), less combining marks and default-ignorable code points.
+pub(crate) fn candidate_key(name: &str) -> String {
+    let ignorable = CodePointSetData::new::<DefaultIgnorableCodePoint>();
+    let cased: String = name
+        .trim_end_matches(['.', ' '])
+        .nfkd()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .collect();
+    cased
+        .nfkd()
+        .filter(|&c| !is_combining_mark(c) && !ignorable.contains(c))
+        .collect()
+}
+
 /// The longest a file name can be: in bytes of UTF-8 on Unix, in UTF-16 units on NTFS.
 const NAME_MAX: usize = 255;
 
@@ -59,8 +81,8 @@ pub(crate) fn posix_problem(name: &str) -> Option<String> {
 }
 
 /// The rules of NTFS and Win32: no `\ : < > " | ? *`, no characters below U+0020, at most 255 UTF-16 units. Trailing
-/// dots and spaces, device names and names that differ only in case are not checked: `devvm cp` takes trees without
-/// them.
+/// dots and spaces and device names are not checked: `devvm cp` takes trees without them. Names that differ only in
+/// case are a rule of a directory, not of a name: the copy checks them.
 pub(crate) fn windows_problem(name: &str) -> Option<String> {
     if let Some(problem) = common_problem(name) {
         return Some(problem);

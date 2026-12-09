@@ -6,7 +6,8 @@
 //! the source or the destination meanwhile. Such an account can have the copy read, replace or change the mode and time
 //! of anything the user could.
 
-use super::plan::{self, Beyond, Conflict, Item, Kind, Mode, ModeChange, Place, Present, Rules, Source};
+use super::partial_name;
+use super::plan::{self, Beyond, Conflict, Item, Kind, Mode, ModeChange, Place, Present, Rules, Source, Twins};
 use crate::progress::{Progress, Total, human_bytes};
 use crate::{Error, ErrorKind, Result};
 
@@ -53,6 +54,9 @@ pub(super) trait CopySide {
     /// it leads (and fails when that cannot be told); without it, every link is `Link(Beyond::NotDir)`, for a link that
     /// the copy replaces whatever is behind it.
     fn present(&self, path: &Self::Path, follow: bool) -> Result<Present>;
+    /// The names the directory `dir` lists, less any this side cannot tell from another; `None` where the user may
+    /// not list `dir`.
+    fn names(&self, dir: &Self::Path) -> Result<Option<Vec<String>>>;
     /// Makes the one directory `path`, whose parent must exist, with the permission bits `mode` less the side's umask
     /// where the side keeps them; without a `mode`, with what the side gives a directory by default. A directory there
     /// already, however it came to be (a link to one counts), is [`MakeDirOutcome::Existed`]; something else there is
@@ -68,9 +72,11 @@ pub(super) trait CopySide {
     fn put_link(&self, text: &str, to_dir: bool, path: &Self::Path, what: &str) -> Result<()>;
     /// Sets the modification time of the directory `path`, once its contents are written.
     fn set_dir_time(&self, path: &Self::Path, seconds: u32) -> Result<()>;
-    /// Whether symlinks can be made where a copy to `dest` would: `None` when they can, else what was said. The probe
-    /// is a link made and removed in the nearest directory that exists.
-    fn probe_links(&self, dest: &Self::Path) -> Result<Option<String>>;
+    /// Removes the empty directory `path`.
+    fn remove_dir(&self, path: &Self::Path) -> Result<()>;
+    /// Whether symlinks can be made in the directory `dir`: `None` when they can, else what was said. The probe is a
+    /// link made there and removed.
+    fn probe_links(&self, dir: &Self::Path) -> Result<Option<String>>;
 
     /// `rel` below `base`.
     fn join_all(&self, base: &Self::Path, rel: &[String]) -> Self::Path {
@@ -186,7 +192,7 @@ pub(super) fn create_dir<D: CopySide>(dst: &D, path: &D::Path, mode: Option<Mode
             MakeDirOutcome::Existed => break false,
             MakeDirOutcome::Refused(error) => {
                 let Some(parent) = dst.parent(&here) else {
-                    // A root or `.` that is missing: there is no parent left to try.
+                    // A root, `.` or a path ending in `..` that is missing: there is no parent left to try.
                     return Err(first_refusal.unwrap_or(error));
                 };
                 first_refusal.get_or_insert(error);
@@ -219,6 +225,138 @@ fn lend_parent<D: CopySide>(dst: &D, dir: &D::Path) -> Result<()> {
         ChangeDirModeOutcome::Done { .. } | ChangeDirModeOutcome::NoBits | ChangeDirModeOutcome::NotShown => Ok(()),
         ChangeDirModeOutcome::Kept(cause) => Err(cause.with_step(OWNER_BITS_TAKEN)),
     }
+}
+
+/// `path`, or the nearest directory above it that is there (a link to one counts): where what is missing of `path` is
+/// made. A file, or a link that leads to no directory, is in a directory, which is the answer; the copy replaces or
+/// refuses what is in the way. A look that fails is the error, never a part found absent.
+pub(super) fn nearest_dir<D: CopySide>(dst: &D, path: &D::Path) -> Result<D::Path> {
+    let mut here = path.clone();
+    loop {
+        let in_the_way = match dst.present(&here, true)? {
+            Present::Dir | Present::Link(Beyond::Dir) => return Ok(here),
+            Present::File | Present::Link(Beyond::NotDir) => true,
+            Present::Nothing => false,
+        };
+        let Some(parent) = dst.parent(&here) else {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                format!("the {} has no directory at or above {}", D::NAME, dst.show(path)),
+            ));
+        };
+        if in_the_way {
+            return Ok(parent);
+        }
+        here = parent;
+    }
+}
+
+/// The first two entries of `sets` (sets of [`plan::twins`] of one source directory) whose names the destination
+/// directory `dir` takes for one; `None` when it tells every two apart. A set whose names `dir` lists, each as an entry
+/// of its own, is told apart; a `dir` the user may not list lists none. The others are asked of a fresh directory made
+/// where `dir` is, or would be made (a new directory takes after the one it is made in): each name is made there in
+/// turn, looked for by the later names, and removed. A failure names `dir`.
+pub(super) fn taken_for_one<'a, D: CopySide>(
+    dst: &D,
+    dir: &D::Path,
+    sets: &[&Twins<'a>],
+) -> Result<Option<[&'a [String]; 2]>> {
+    ask_names(dst, dir, sets).map_err(|error| {
+        let kind = error.kind();
+        error.with_context(
+            kind,
+            format_args!(
+                "cannot test which names the {} directory {} takes for one",
+                D::NAME,
+                dst.show(dir)
+            ),
+        )
+    })
+}
+
+/// [`taken_for_one`], its failure as the step that failed said it.
+fn ask_names<'a, D: CopySide>(dst: &D, dir: &D::Path, sets: &[&Twins<'a>]) -> Result<Option<[&'a [String]; 2]>> {
+    let listed = match dst.present(dir, true)? {
+        Present::Dir | Present::Link(Beyond::Dir) => dst.names(dir)?.unwrap_or_default(),
+        Present::Nothing | Present::File | Present::Link(Beyond::NotDir) => Vec::new(),
+    };
+    let unlisted: Vec<&Twins> = sets
+        .iter()
+        .copied()
+        .filter(|set| {
+            !set.entries
+                .iter()
+                .all(|entry| listed.iter().any(|name| name == name_of(entry)))
+        })
+        .collect();
+    if unlisted.is_empty() {
+        return Ok(None);
+    }
+    let probe = dst.join(&nearest_dir(dst, dir)?, &partial_name());
+    make_new_dir(dst, &probe)?;
+    let mut found = Ok(None);
+    for set in unlisted {
+        found = first_taken_for_one(dst, &probe, set);
+        if !matches!(found, Ok(None)) {
+            break;
+        }
+    }
+    removing(dst, &probe, found)
+}
+
+/// The first two entries of `set` whose names the empty directory `probe` takes for one.
+fn first_taken_for_one<'a, D: CopySide>(
+    dst: &D,
+    probe: &D::Path,
+    set: &Twins<'a>,
+) -> Result<Option<[&'a [String]; 2]>> {
+    for (i, entry) in set.entries.iter().enumerate() {
+        let made = dst.join(probe, name_of(entry));
+        make_new_dir(dst, &made)?;
+        let found = (|| {
+            for later in &set.entries[i + 1..] {
+                if dst.present(&dst.join(probe, name_of(later)), false)? != Present::Nothing {
+                    return Ok(Some(*later));
+                }
+            }
+            Ok(None)
+        })();
+        if let Some(later) = removing(dst, &made, found)? {
+            return Ok(Some([entry, later]));
+        }
+    }
+    Ok(None)
+}
+
+/// `done`, a step taken in the test directory `made`, once `made` is removed: a failed removal is the error where the
+/// step succeeded, and is named after the step's failure.
+fn removing<T, D: CopySide>(dst: &D, made: &D::Path, done: Result<T>) -> Result<T> {
+    let removed = dst.remove_dir(made);
+    match (done, removed) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), removed) => Err(error.after_cleanup(
+            &format!("the {} directory {}", D::NAME, dst.show(made)),
+            removed.map_err(|e| e.message().to_owned()),
+        )),
+    }
+}
+
+/// Makes the directory `path`, which must not be there.
+fn make_new_dir<D: CopySide>(dst: &D, path: &D::Path) -> Result<()> {
+    match dst.make_dir(path, None)? {
+        MakeDirOutcome::Made => Ok(()),
+        MakeDirOutcome::Refused(error) => Err(error),
+        MakeDirOutcome::Existed => Err(Error::new(
+            ErrorKind::Io,
+            format!("the {} directory {} is there already", D::NAME, dst.show(path)),
+        )),
+    }
+}
+
+/// The name of the tree entry `rel`.
+fn name_of(rel: &[String]) -> &str {
+    rel.last().expect("a tree entry has a name")
 }
 
 /// The bytes a copy of `top` and `items` moves: the sum of the file sizes, `u64::MAX` where the sum is past it.
@@ -390,8 +528,11 @@ where
 /// Copies the file, symlink or directory `from` of `src` (a symlink is followed when `follow`) to the destination
 /// `dest` of `dst`, written with a trailing `/` when `slash`. `dest` has no trailing `/` and no `.` or `..` segment.
 ///
-/// Contract: a copied tree has no two names that differ only in case, no name ending in a dot or a space and no Windows
-/// device name. Nothing checks this, and a tree that breaks it may be copied wrongly.
+/// Names of one source directory that the destination directory takes for one are refused, as that directory answers
+/// ([`taken_for_one`]).
+///
+/// Contract: a copied tree has no name ending in a dot or a space and no Windows device name. Nothing checks this, and
+/// a tree that breaks it may be copied wrongly.
 pub(super) fn copy<S, D>(
     src: &S,
     from: &S::Path,
@@ -418,12 +559,9 @@ where
         times: S::SOURCE_TIMES,
     };
     plan::check_names(&items, &rules)?;
-    plan::check_destination(
-        &dst.chain(dest),
-        &rules,
-        &mut |path| dst.present(path, false),
-        &|path| dst.show(path),
-    )?;
+    plan::check_destination(&dst.chain(dest), &rules, &mut |path| dst.present(path, true), &|path| {
+        dst.show(path)
+    })?;
     let present = dst.present(dest, true)?;
     let what = format!("the {} {} {}", S::NAME, top.noun(), src.show(from));
     let source = match &top {
@@ -459,9 +597,30 @@ where
         &mut |rel| dst.present(&dest_path(rel), false),
         &|rel| (source_path(rel), dst.show(&dest_path(rel))),
     )?;
+    if single.is_none() {
+        let sets = plan::twins(&items);
+        // The sets of each directory, in the order of their first.
+        let mut by_dir: Vec<(&[String], Vec<&Twins>)> = Vec::new();
+        for set in &sets {
+            match by_dir.iter_mut().find(|(dir, _)| *dir == set.dir) {
+                Some((_, of_dir)) => of_dir.push(set),
+                None => by_dir.push((set.dir, vec![set])),
+            }
+        }
+        for (rel, of_dir) in by_dir {
+            let dir = dest_path(rel);
+            if let Some([a, b]) = taken_for_one(dst, &dir, &of_dir)? {
+                return Err(plan::twins_refusal(
+                    &rules,
+                    [&source_path(a), &source_path(b)],
+                    &dst.show(&dir),
+                ));
+            }
+        }
+    }
     // Last: the probe makes a link, which no failing check may leave behind.
     if let Some(link) = plan::first_link(&top, &items, &source_path)
-        && let Some(cause) = dst.probe_links(dest)?
+        && let Some(cause) = dst.probe_links(&nearest_dir(dst, dest)?)?
     {
         return Err(plan::link_refusal(&rules, &link, &cause));
     }

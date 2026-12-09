@@ -61,9 +61,10 @@ impl CopySide for GuestSide<'_> {
         plan::join(base, name)
     }
 
-    /// `None` for a root or `.`, which is its own parent.
+    /// `None` for `/`, `.` and a path that ends in `..`, whose names do not tell what holds it.
     fn parent(&self, path: &String) -> Option<String> {
-        Some(plan::parent_of(path)).filter(|parent| parent != path)
+        plan::base_name(path).filter(|name| !matches!(*name, "." | ".."))?;
+        Some(plan::parent_of(path))
     }
 
     fn file_name(&self, path: &String) -> Result<String> {
@@ -123,6 +124,14 @@ impl CopySide for GuestSide<'_> {
             })
     }
 
+    fn names(&self, dir: &String) -> Result<Option<Vec<String>>> {
+        self.sftp
+            .call(&format!("listing the guest directory {}", self.show(dir)), {
+                let dir = dir.clone();
+                move |remote| remote.names(dir)
+            })
+    }
+
     /// A guest that keeps no permission bits is sent none, and makes the directory as it makes one by default.
     fn make_dir(&self, dir: &String, mode: Option<Mode>) -> Result<MakeDirOutcome> {
         let mode = mode.filter(|_| self.guest.keeps_permission_bits()).map(Mode::bits);
@@ -172,12 +181,22 @@ impl CopySide for GuestSide<'_> {
         )
     }
 
-    fn probe_links(&self, dest: &String) -> Result<Option<String>> {
+    fn remove_dir(&self, path: &String) -> Result<()> {
         self.sftp
-            .call(&format!("testing symlinks in the guest path {}", self.show(dest)), {
-                let dest = dest.clone();
-                move |remote| remote.probe_links(dest)
+            .call(&format!("removing the guest directory {}", self.show(path)), {
+                let path = path.clone();
+                move |remote| remote.remove_dir(path)
             })
+    }
+
+    fn probe_links(&self, dir: &String) -> Result<Option<String>> {
+        self.sftp.call(
+            &format!("testing symlinks in the guest directory {}", self.show(dir)),
+            {
+                let dir = dir.clone();
+                move |remote| remote.probe_links(dir)
+            },
+        )
     }
 }
 

@@ -203,12 +203,37 @@ pub fn contain_owner(args: &[String]) {
     std::io::stdin().read_to_end(&mut sink).unwrap();
 }
 
-/// Helper `release-owner <state-dir>`: starts an `OutlivesOwner` fake VM, releases it, prints its identity and
-/// exits.
+/// Helper `release-owner <state-dir> [park]`: starts an `OutlivesOwner` fake VM, releases it, prints its identity and
+/// exits; with `park`, parks until its stdin closes instead.
 pub fn release_owner(args: &[String]) {
     let mut vm = spawn_and_report(args, Lifetime::OutlivesOwner);
     vm.release().expect("the fake VM should release");
     print_record(&vm);
+    if args.get(1).is_some_and(|arg| arg == "park") {
+        let mut sink = Vec::new();
+        std::io::stdin().read_to_end(&mut sink).unwrap();
+    }
+}
+
+/// Helper `name` (`contain-owner` or `release-owner`) with a fake VM whose state is in `home`, given `rest` after it;
+/// stdout and stdin are piped.
+pub fn owner(name: &str, home: &Path, rest: &[&str]) -> std::process::Command {
+    let home = home.display().to_string();
+    let args: Vec<&str> = std::iter::once(home.as_str()).chain(rest.iter().copied()).collect();
+    let mut command = helper::command(name, &args);
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    command
+}
+
+/// The identity record an owner helper prints first.
+pub fn first_record(owner: &mut std::process::Child) -> cosca::identity::ProcessIdRecord {
+    let mut line = String::new();
+    BufReader::new(owner.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    serde_json::from_str(&line).unwrap_or_else(|e| panic!("the owner printed no identity record ({e}): {line:?}"))
 }
 
 /// Helper `pipe-owner <state-dir>`: spawns a frozen fake VM while holding the write end of an inheritable pipe, closes

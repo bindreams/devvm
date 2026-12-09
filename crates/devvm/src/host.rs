@@ -1,6 +1,6 @@
 //! What differs between host operating systems, behind one trait. The implementation is chosen here and only here, by
-//! the `cfg`s on the module declarations, on [`Current`] and on [`set_modified`] below; no code under `host/` selects
-//! one.
+//! the `cfg`s on the module declarations, on [`Current`], on `platform` and on [`set_modified`] below; no code under
+//! `host/` selects one.
 //! (`backend/qemu/uds.rs` only names the AF_UNIX stream type each OS has.)
 
 use std::ffi::{OsStr, OsString};
@@ -22,6 +22,10 @@ mod host_tests;
 mod entry;
 mod file_id;
 mod hold;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 pub(crate) mod names;
 #[cfg_attr(
     any(unix, windows),
@@ -31,15 +35,19 @@ pub(crate) mod names;
     )
 )]
 mod other;
+mod posix;
 #[cfg(unix)]
 mod unix;
-mod unsupported;
+#[cfg(all(unix, not(target_os = "macos")))]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
 pub(crate) mod watch;
 #[cfg(windows)]
 pub(crate) mod windows;
 
 pub(crate) use entry::{
-    Entry, failed, is_a_link, is_absent, look_failed, nearest_existing, nearest_existing_dir, refused_as_link,
+    Entry, failed, is_a_link, is_absent, look_failed, nearest_existing_dir, refused_as_link,
     symlink_metadata_if_present,
 };
 pub(crate) use file_id::{Comparison, FileId};
@@ -185,9 +193,14 @@ pub(crate) trait Host: Send + Sync {
     /// The ANSI code page of this process (`GetACP`); `None` off Windows.
     fn ansi_code_page(&self) -> Option<u32>;
 
-    /// Starts `cmd` without a console, so no console control event reaches the VM. It never breaks the process away
-    /// from an enclosing job: whatever the outer process installed is not devvm's business.
-    fn detach(&self, cmd: &mut cosca::Command) -> Result<()>;
+    /// Starts the contained `cmd` apart from devvm's terminal, so no console control event or terminal signal reaches
+    /// the VM: Windows gives it no console, macOS a session of its own (`setsid`, through cosca's `Session`
+    /// containment). It never breaks the process away from an enclosing job: whatever the outer process installed is
+    /// not devvm's business.
+    ///
+    /// Returns the containment the spawned process must report, where detaching can leave it weaker than `cmd` asked;
+    /// [`check_containment`](crate::contain::check_containment) refuses a VM contained more weakly.
+    fn detach(&self, cmd: &mut cosca::Command) -> Result<Option<cosca::Containment>>;
 
     /// How many bits of a guest exit code this host's processes can pass on.
     fn exit_width(&self) -> ExitWidth;
@@ -362,12 +375,27 @@ pub(crate) trait Host: Send + Sync {
     /// below (`NotADirectory`). A host that cannot tell fails `Unsupported`.
     fn free_space(&self, dir: &Path) -> std::io::Result<u64>;
 
+    /// Makes `to`, which must not exist (`AlreadyExists`), a copy of the file `from` that shares its blocks until
+    /// either is written: APFS `clonefile`. A link at `from` is cloned as a link. A failure names both paths, and says
+    /// so when they are on two volumes (`CrossesDevices`) or the volume has no clones; every host but macOS fails
+    /// `Unsupported`.
+    fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()>;
+
+    /// The major and minor version of macOS this host runs (`kern.osproductversion`); `None` on other hosts. A failed
+    /// read, or text that is no version, is an error naming it.
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>>;
+
     /// Looks at `rel` (`/`-separated, a path git lists) below the directory `root`, by name, without following a link
     /// at the last name: its kind comes from `symlink_metadata`, and a regular file is opened for reading and
     /// confirmed to be one from the open handle. A path that is gone, or is below a file, or has a name the host
     /// cannot hold, is [`Entry::Absent`]. A link above the last name is not looked for; the caller checks the
     /// directories. Fails with `Unsupported` where a host has no such look.
     fn open_entry(&self, root: &Path, rel: &str) -> std::io::Result<Entry>;
+}
+
+/// [`Host::clone_file`] of a host without file clones: every host but macOS.
+fn cannot_clone() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Unsupported, "this host cannot clone files")
 }
 
 /// Creates `path` with `options` and writes `bytes`, which are on disk when it returns; the file is returned, open for

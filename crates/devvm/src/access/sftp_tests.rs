@@ -6,9 +6,10 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{Status, StatusCode};
 
 use crate::access::SshSession;
-use crate::access::sftp::copy::{self, ChangeDirModeOutcome};
+use crate::access::sftp::copy::{self, ChangeDirModeOutcome, CopySide};
 use crate::access::sftp::guest::GuestSide;
-use crate::access::sftp::plan::ModeChange;
+use crate::access::sftp::plan::plan_tests::items;
+use crate::access::sftp::plan::{self, ModeChange};
 use crate::access::sftp::{CHUNK, Failed, Sftp, pump};
 use crate::guest::GuestOs;
 use crate::guest::Guests;
@@ -18,6 +19,7 @@ use crate::test_groups::{Group, openssh_sftp, symlinks};
 use crate::test_harness::SFTP;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::RecordingHost;
+use crate::test_support::name_folding::measured_one_name;
 use crate::test_support::sshd::{Rig, SshdOptions};
 use crate::test_support::symlink::symlink;
 use crate::test_support::{file_mode, unix_files};
@@ -1909,6 +1911,51 @@ fn a_destination_below_a_file_is_not_a_directory_in_plain_words(#[fixture(unicod
     }
 }
 
+/// A destination below a file, or below a link that leads to one, is refused before the copy announces anything; below
+/// a link to a directory, the copy goes through the link.
+#[skuld::test]
+fn a_destination_below_what_is_not_a_directory_is_refused_before_the_copy_starts(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let env = Env::new(home);
+    let proj = project(&env);
+    env.guest_file("in.txt", b"f");
+    env.guest_file("d/keep", b"k");
+    env.guest_link("/to-file", "/in.txt");
+    env.guest_link("/to-dir", "/d");
+    guest_project(&env);
+    let file = env.host_file("out.txt", b"x");
+    let dir = env.local.join("d");
+    std::fs::create_dir(&dir).unwrap();
+    symlink(&file, &env.local.join("to-file"));
+    symlink(&dir, &env.local.join("to-dir"));
+
+    for typed in ["out.txt/sub", "to-file/sub", "to-file/a/b"] {
+        let error = env.copy_out("/proj", &env.local.join(typed)).unwrap_err();
+        assert!(
+            error.message().contains("exists and is not a directory"),
+            "{typed}: {error}"
+        );
+        assert_eq!(env.progress.events(), [], "{typed}: nothing was announced");
+    }
+    for typed in ["/in.txt/sub", "/to-file/sub", "/to-file/a/b"] {
+        let error = env.copy_in(&proj, typed).unwrap_err();
+        assert!(
+            error.message().contains("exists and is not a directory"),
+            "{typed}: {error}"
+        );
+        assert_eq!(env.progress.events(), [], "{typed}: nothing was announced");
+    }
+    env.copy_in(&proj, "/to-dir/new").unwrap();
+    assert_eq!(
+        env.guest_tree("/d"),
+        ["keep", "new/", "new/a.txt", "new/sub/", "new/sub/b.txt"]
+    );
+    env.copy_out("/proj", &env.local.join("to-dir").join("new")).unwrap();
+    assert_eq!(tree(&dir), ["new/", "new/a.txt", "new/sub/", "new/sub/b.txt"]);
+}
+
 /// The same with a guest whose server is rooted elsewhere (OpenSSH's, in CI): the root is not the user's.
 #[skuld::test]
 fn errors_do_not_name_the_directory_the_server_is_rooted_at(#[fixture(unicode_home)] home: &Path) {
@@ -2770,6 +2817,298 @@ fn cp_out_refuses_a_guest_name_a_windows_host_cannot_hold(#[fixture(unicode_home
         assert_eq!(error.kind(), ErrorKind::Io, "{name}: {error}");
         assert!(error.message().contains(&format!("{name:?}")), "{name}: {error}");
         assert!(!out.exists(), "{name}: refused before anything was created");
+    }
+}
+
+// Names a directory takes for one -------------------------------------------------------------------------------------
+
+/// The guest makes up names that a host directory may take for one, and a copy into a host directory refuses those it
+/// takes for one, as measured there, and carries the others: a Mac's joins `ı`'s neighbours apart but `ß` and `ẞ`
+/// together, NTFS the reverse for final and medial sigma. Names of 250 bytes are asked as they are.
+#[skuld::test(requires = [scripted_server])]
+fn copy_from_guest_refuses_the_names_the_host_directory_takes_for_one(#[fixture(unicode_home)] home: &Path) {
+    let env = Env::new(home);
+    let (long_upper, long_lower) = ("X".repeat(250), "x".repeat(250));
+    // Each pair as a listing sorts it.
+    for (dir, [a, b]) in [
+        ("sigma", ["\u{3c3}\u{3b1}\u{3c2}", "\u{3c3}\u{3b1}\u{3c3}"]),
+        ("sharp", ["\u{df}", "\u{1e9e}"]),
+        ("dotless", ["i", "\u{131}"]),
+        ("case", ["README", "Readme"]),
+        ("normalization", ["cafe\u{301}", "caf\u{e9}"]),
+        ("long", [long_upper.as_str(), long_lower.as_str()]),
+    ] {
+        let one_name = measured_one_name(&env.local, a, b);
+        std::fs::create_dir(env.at(&format!("/{dir}"))).unwrap();
+        env.guest_named_file(&format!("/{dir}/{a}"), 3);
+        env.guest_named_file(&format!("/{dir}/{b}"), 3);
+        let out = env.local.join(dir);
+
+        let copied = env.copy_out(&format!("/{dir}"), &out);
+
+        if one_name {
+            let error = copied.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+            assert_eq!(
+                error.message(),
+                format!(
+                    "cannot copy the guest paths /{dir}/{a} and /{dir}/{b} to this host: {} takes their names for one",
+                    out.display(),
+                )
+            );
+            assert!(!out.exists(), "{dir}: refused before anything was created");
+        } else {
+            copied.unwrap();
+            assert_eq!(tree(&out), [a, b], "{dir}");
+        }
+    }
+    let probes: Vec<String> = tree(&env.local)
+        .into_iter()
+        .filter(|entry| entry.contains(".devvm-"))
+        .collect();
+    assert!(probes.is_empty(), "the probes are gone: {probes:?}");
+}
+
+/// Of three names the destination directory is asked about, two it takes for one are refused though the first is not
+/// one of them.
+#[skuld::test(requires = [scripted_server])]
+fn copy_from_guest_refuses_two_of_three_names_the_host_directory_takes_for_one(#[fixture(unicode_home)] home: &Path) {
+    let env = Env::new(home);
+    // As a listing sorts them: `e`, then `é` decomposed and composed.
+    let names = ["e", "e\u{301}", "\u{e9}"];
+    assert!(
+        !measured_one_name(&env.local, names[0], names[2]),
+        "no file system takes `e` and `é` for one"
+    );
+    std::fs::create_dir(env.at("/t")).unwrap();
+    for name in names {
+        env.guest_named_file(&format!("/t/{name}"), 3);
+    }
+    let out = env.local.join("t");
+
+    let copied = env.copy_out("/t", &out);
+
+    if measured_one_name(&env.local, names[1], names[2]) {
+        assert_eq!(
+            copied.unwrap_err().message(),
+            format!(
+                "cannot copy the guest paths /t/{} and /t/{} to this host: {} takes their names for one",
+                names[1],
+                names[2],
+                out.display()
+            )
+        );
+    } else {
+        copied.unwrap();
+        assert_eq!(tree(&out), names);
+    }
+}
+
+/// A merge into a directory that already holds each of the names as an entry of its own writes nothing beside them:
+/// it needs no right to, and a listing shows the directory tells the names apart.
+#[skuld::test]
+fn copy_into_guest_directories_already_there_needs_no_right_to_write_beside_them(#[fixture(unicode_home)] home: &Path) {
+    let env = Env::new(home);
+    for name in ["i", "\u{131}"] {
+        std::fs::create_dir_all(env.at(&format!("/d/{name}"))).unwrap();
+    }
+    env.make_guest_dir_read_only("/d");
+    env.host_file("t/i/a", b"a");
+    env.host_file("t/\u{131}/b", b"b");
+
+    let copied = env.copy_in(&env.local.join("t"), &env.g("/d"));
+    env.set_guest_mode("/d", 0o755);
+
+    copied.unwrap();
+    assert_eq!(tree(&env.at("/d")), ["i/", "i/a", "\u{131}/", "\u{131}/b"]);
+}
+
+fn guest_side(env: &Env) -> GuestSide<'_> {
+    GuestSide {
+        sftp: &env.sftp,
+        guest: &*env.guest,
+        link_kinds: false,
+    }
+}
+
+/// The server of a guest directory answers which names the directory takes for one as it finds them, for that directory
+/// and for one not made yet below it, and the probe leaves nothing behind.
+#[skuld::test]
+fn a_guest_directory_answers_which_names_it_takes_for_one_as_its_server_finds_them(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let env = Env::new(home);
+    std::fs::create_dir(env.root().join("d")).unwrap();
+    let side = guest_side(&env);
+    for [a, b] in [["README", "Readme"], ["cafe\u{301}", "caf\u{e9}"]] {
+        let entries = items(&[a, b]);
+        let sets = plan::twins(&entries);
+        let want = measured_one_name(&env.at("/d"), a, b).then_some([a, b]);
+        for dir in ["/d", "/d/not/made"] {
+            let found = copy::taken_for_one(&side, &env.g(dir), &sets.iter().collect::<Vec<_>>()).unwrap();
+            assert_eq!(found.map(|pair| pair.map(|rel| rel[0].as_str())), want, "{dir}");
+        }
+    }
+    assert_eq!(tree(env.root()), ["d/"], "the probes are gone");
+}
+
+/// A guest path that ends in a name is in the directory before it, a relative name in `.`; a root, `.` and a path that
+/// ends in `..` have no parent their names tell.
+#[skuld::test(requires = [scripted_server])]
+fn the_guest_parent_of_a_path_is_what_its_names_tell(#[fixture(unicode_home)] home: &Path) {
+    let env = Env::new(home);
+    let side = guest_side(&env);
+    for (path, parent) in [
+        ("/a/b", Some("/a")),
+        ("/a", Some("/")),
+        ("a", Some(".")),
+        ("../a", Some("..")),
+        ("/", None),
+        (".", None),
+        ("..", None),
+        ("../..", None),
+        ("a/..", None),
+    ] {
+        assert_eq!(side.parent(&path.to_owned()).as_deref(), parent, "{path}");
+    }
+}
+
+/// A guest path at or below a link loop has no nearest directory: the loop is the error, never a part found absent.
+#[skuld::test]
+fn a_guest_link_loop_at_or_above_a_path_leaves_it_no_nearest_directory(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let env = Env::new(home);
+    env.guest_link("/loop", "/loop");
+    let side = guest_side(&env);
+    for path in ["/loop", "/loop/new", "/loop/a/b"] {
+        let error = copy::nearest_dir(&side, &env.g(path)).unwrap_err();
+        let said = format!("the guest symlink {} leads", env.g("/loop"));
+        assert!(error.message().contains(&said), "{path}: {error}");
+        assert!(error.message().contains("symbolic links"), "{path}: {error}");
+    }
+}
+
+/// A directory to be made where a guest link leads nowhere, or loops, fails naming what is there; it is not a missing
+/// parent to make.
+#[skuld::test]
+fn a_guest_directory_to_be_made_at_a_link_that_leads_to_no_directory_fails_naming_it(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let env = Env::new(home);
+    env.guest_link("/dangling", "/nowhere");
+    env.guest_link("/loop", "/loop");
+    let side = guest_side(&env);
+
+    let error = side.make_dir(&env.g("/dangling"), None).unwrap_err();
+    assert!(
+        error.message().contains(&format!(
+            "the guest path {} exists and is not a directory",
+            env.g("/dangling")
+        )),
+        "{error}"
+    );
+    let error = side.make_dir(&env.g("/loop"), None).unwrap_err();
+    assert!(error.message().contains("symbolic links"), "{error}");
+}
+
+/// A guest directory is asked about each name against the later ones: of three names that share a candidate key, the
+/// two it takes for one are refused, whatever the key says of the rest.
+#[skuld::test(requires = [scripted_server])]
+fn copy_into_a_guest_directory_refuses_two_of_three_names_it_takes_for_one(#[fixture(unicode_home)] home: &Path) {
+    let env = Env::new(home);
+    std::fs::create_dir(env.at("/d")).unwrap();
+    env.rig.sshd.fold_names_in("/d", &[&["\u{e9}", "\u{eb}"]]);
+    // As a listing sorts them.
+    let names = ["e", "\u{e9}", "\u{eb}"];
+    for name in names {
+        env.host_file(&format!("t/{name}"), b"x");
+    }
+    let t = env.local.join("t");
+
+    let error = env.copy_in(&t, "/d/t").unwrap_err();
+
+    assert_eq!(
+        error.message(),
+        format!(
+            "cannot copy the host paths {} and {} to the guest: /d/t takes their names for one",
+            t.join(names[1]).display(),
+            t.join(names[2]).display()
+        )
+    );
+    assert_eq!(tree(env.root()), ["d/"], "nothing was made, and the probe is gone");
+}
+
+/// Names that share a candidate key, in a guest directory that tells them apart, are all copied.
+#[skuld::test(requires = [scripted_server])]
+fn copy_into_a_guest_directory_that_tells_names_apart_carries_names_that_share_a_candidate_key(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let env = Env::new(home);
+    std::fs::create_dir(env.at("/d")).unwrap();
+    env.rig.sshd.fold_names_in("/d", &[]);
+    let names = ["e", "\u{e9}", "\u{eb}"];
+    for name in names {
+        env.host_file(&format!("t/{name}"), b"x");
+    }
+
+    env.copy_in(&env.local.join("t"), "/d/t").unwrap();
+
+    assert_eq!(tree(&env.at("/d/t")), names);
+}
+
+/// A guest directory that ignores case (a Windows guest's, as NTFS comes) cannot hold `README` and `Readme`. Only a
+/// host that tells case apart can hold the two names to copy.
+#[cfg(target_os = "linux")]
+#[skuld::test(requires = [scripted_server])]
+fn copy_into_a_guest_directory_that_ignores_case_refuses_two_names_differing_only_by_case(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let mut env = Env::new(home);
+    env.guest = env.os(GuestKind::Windows);
+    env.rig.sshd.fold_names_in("/", &[&["README", "Readme"]]);
+    env.host_file("t/sub/README", b"a");
+    env.host_file("t/sub/Readme", b"b");
+
+    let error = env.copy_in(&env.local.join("t"), "/d").unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    let (upper, mixed) = (env.local.join("t/sub/README"), env.local.join("t/sub/Readme"));
+    assert_eq!(
+        error.message(),
+        format!(
+            "cannot copy the host paths {} and {} to the guest: /d/sub takes their names for one",
+            upper.display(),
+            mixed.display()
+        )
+    );
+    assert!(
+        tree(env.root()).is_empty(),
+        "nothing was created, and the probe is gone"
+    );
+}
+
+/// A guest directory that tells case apart (a Windows one set up for WSL; a Linux one) takes both names.
+#[cfg(target_os = "linux")]
+#[skuld::test(requires = [scripted_server])]
+fn copy_into_a_guest_directory_that_tells_case_apart_carries_two_names_differing_only_by_case(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    for kind in [GuestKind::Windows, GuestKind::Linux] {
+        let home = home.join(format!("{kind:?}"));
+        std::fs::create_dir(&home).unwrap();
+        let mut env = Env::new(&home);
+        env.guest = env.os(kind);
+        std::fs::create_dir(env.at("/d")).unwrap();
+        env.rig.sshd.fold_names_in("/d", &[]);
+        env.host_file("t/README", b"a");
+        env.host_file("t/Readme", b"b");
+
+        env.copy_in(&env.local.join("t"), "/d/t").unwrap();
+
+        assert_eq!(tree(&env.at("/d/t")), ["README", "Readme"], "{kind:?}");
     }
 }
 

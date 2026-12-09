@@ -1,14 +1,15 @@
 //! The decisions of a copy that do not depend on which side is the host: where the source lands, and which names the
 //! target cannot store. Both directions share them, so the rules are written once.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::guest::GuestOs;
+use crate::host::names::candidate_key;
 use crate::{Error, ErrorKind, Result};
 
 #[cfg(test)]
 #[path = "plan_tests.rs"]
-mod plan_tests;
+pub(super) mod plan_tests;
 
 /// The permission bits a copy carries: read, write and execute for the owner, the group and others. Setuid, setgid
 /// and sticky are not carried.
@@ -150,7 +151,8 @@ pub(super) enum Present {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Beyond {
     Dir,
-    /// A file, a dangling link, a loop: anything that is not a directory.
+    /// Looked at with `follow` ([`super::copy::CopySide::present`]), a link to a file or to nothing; a loop fails that
+    /// look instead. Without `follow`, every link.
     NotDir,
 }
 
@@ -324,8 +326,9 @@ pub(super) struct Rules<'a> {
 /// holds the destination's names from the outermost, each with the path that ends in it (`None` for a part that is no
 /// name: a root, `.`, `..`). Names are looked up from the innermost, and the first that exists ends the check: the
 /// target stores what it holds. A name that cannot be looked up is refusing to be, and says so less plainly; the names
-/// above it are checked first, as one of them may be why, and its refusal is the plain one. A lookup that failed below
-/// a file is failing because of it: the file is what is told, as `show` writes its path.
+/// above it are checked first, as one of them may be why, and its refusal is the plain one. Above a missing or
+/// unreadable name, the first part that is not a directory (a file, or a link to none per `present` with `follow`) is
+/// the refusal, named as `show` writes it.
 pub(super) fn check_destination<P>(
     chain: &[(Option<String>, P)],
     rules: &Rules,
@@ -333,11 +336,14 @@ pub(super) fn check_destination<P>(
     show: &dyn Fn(&P) -> String,
 ) -> Result<()> {
     let mut lookup_failed = None;
+    let mut below = false;
     for (name, path) in chain.iter().rev() {
         let Some(name) = name else { continue };
         let found = present(path);
-        if matches!(found, Ok(found) if found != Present::Nothing) {
-            if matches!(found, Ok(Present::File)) && lookup_failed.is_some() {
+        if let Ok(there) = &found
+            && *there != Present::Nothing
+        {
+            if below && matches!(there, Present::File | Present::Link(Beyond::NotDir)) {
                 return Err(Error::new(
                     ErrorKind::Io,
                     format!("the destination path {} exists and is not a directory", show(path)),
@@ -345,6 +351,7 @@ pub(super) fn check_destination<P>(
             }
             break;
         }
+        below = true;
         if let Some(problem) = (rules.problem)(name) {
             return Err(Error::new(
                 ErrorKind::Io,
@@ -381,6 +388,49 @@ pub(super) fn check_names(items: &[Item], rules: &Rules) -> Result<()> {
         .iter()
         .flat_map(|item| &item.rel)
         .try_for_each(|part| check_name(part, rules))
+}
+
+/// Entries of one directory of a tree whose names some directory may take for one: they share a [`candidate_key`].
+#[derive(Debug)]
+pub(super) struct Twins<'a> {
+    /// The directory, relative to the tree's root.
+    pub dir: &'a [String],
+    /// The entries, relative to the root, in walk order.
+    pub entries: Vec<&'a [String]>,
+}
+
+/// Every set of entries of `items` that share a directory and a [`candidate_key`], in the walk order of each set's
+/// first entry. Entries of two directories are never compared, even when the directories are twins: those are refused
+/// first.
+pub(super) fn twins(items: &[Item]) -> Vec<Twins<'_>> {
+    let mut sets: Vec<Twins> = Vec::new();
+    // Where each directory's key is in `sets`.
+    let mut index: HashMap<(&[String], String), usize> = HashMap::new();
+    for item in items {
+        let (name, dir) = item.rel.split_last().expect("a tree entry has a name");
+        let set = *index.entry((dir, candidate_key(name))).or_insert_with(|| {
+            sets.push(Twins {
+                dir,
+                entries: Vec::new(),
+            });
+            sets.len() - 1
+        });
+        sets[set].entries.push(&item.rel);
+    }
+    sets.retain(|set| set.entries.len() > 1);
+    sets
+}
+
+/// The error for the source entries at `a` and `b` (their paths, in the words of their side), which would land in the
+/// destination directory `dir` that takes their names for one.
+pub(super) fn twins_refusal(rules: &Rules, [a, b]: [&str; 2], dir: &str) -> Error {
+    Error::new(
+        ErrorKind::Io,
+        format!(
+            "cannot copy the {} paths {a} and {b} to {}: {dir} takes their names for one",
+            rules.from, rules.to
+        ),
+    )
 }
 
 /// Refuses a listing of `dir` whose names cannot be told apart. The library decodes names lossily, so the bytes

@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::host::names::{
-    is_device_name, posix_problem, unix_run_dir, windows_colon_path, windows_problem, windows_run_dir,
+    candidate_key, is_device_name, posix_problem, unix_run_dir, windows_colon_path, windows_problem, windows_run_dir,
 };
 use crate::random;
 use crate::test_groups::{Group, ntfs_names};
@@ -322,4 +322,85 @@ fn two_sids_give_two_names_and_one_sid_gives_one() {
 fn the_run_dir_name_of_a_sid_does_not_change() {
     let dir = windows_run_dir(Path::new(r"C:\ProgramData"), "S-1-5-18");
     assert_eq!(dir.file_name().unwrap(), "devvm-run-593347bdfcc9bfa7");
+}
+
+// Names a directory may take for one ==================================================================================
+
+/// Pairs a file system was measured taking for one name (a file made by the first name is found by the second), and
+/// where: NTFS on Windows 11; APFS on macOS 27, as it comes and case-sensitive; HFS+, exFAT and FAT32 images on that Mac.
+const MEASURED_ONE_NAME: &[(&str, &str, &str)] = &[
+    ("README", "Readme", "NTFS, APFS, HFS+, exFAT, FAT32"),
+    ("\u{e4}", "\u{c4}", "NTFS, APFS, HFS+, exFAT, FAT32"),
+    ("caf\u{e9}", "CAF\u{c9}", "NTFS, APFS, HFS+, exFAT, FAT32"),
+    ("caf\u{e9}", "cafe\u{301}", "APFS (both), HFS+ (both), exFAT, FAT32"),
+    ("caf\u{e9}", "CAFE\u{301}", "APFS, HFS+, exFAT, FAT32"),
+    (
+        "\u{d55c}",
+        "\u{1112}\u{1161}\u{11ab}",
+        "APFS (both), HFS+ (both), exFAT, FAT32",
+    ),
+    ("\u{3ac}", "\u{1f71}", "APFS (both), HFS+ (both), exFAT"),
+    ("\u{3a9}", "\u{2126}", "APFS (both), exFAT"),
+    ("\u{c5}", "\u{212b}", "APFS (both)"),
+    ("K", "\u{212a}", "APFS (both), exFAT"),
+    ("k", "\u{212a}", "APFS, exFAT"),
+    ("\u{3c3}", "\u{3a3}", "NTFS, APFS, HFS+, exFAT"),
+    ("\u{3c2}", "\u{3c3}", "APFS, exFAT"),
+    ("\u{3c3}\u{3b1}\u{3c2}", "\u{3c3}\u{3b1}\u{3c3}", "APFS, exFAT"),
+    ("\u{1c6}", "\u{1c4}", "NTFS, APFS, HFS+, exFAT"),
+    ("\u{1c5}", "\u{1c6}", "APFS, HFS+, exFAT"),
+    ("\u{1c5}", "\u{1c4}", "APFS, HFS+, exFAT"),
+    ("\u{2160}", "\u{2170}", "NTFS, APFS, HFS+, exFAT"),
+    ("\u{ff21}", "\u{ff41}", "NTFS, APFS, HFS+, exFAT"),
+    ("\u{24b6}", "\u{24d0}", "NTFS, APFS, exFAT"),
+    ("i\u{307}", "\u{130}", "APFS, HFS+, exFAT"),
+    ("\u{df}", "\u{1e9e}", "APFS, exFAT"),
+    ("\u{df}", "ss", "APFS"),
+    ("\u{1e9e}", "SS", "APFS"),
+    ("\u{17f}", "s", "APFS"),
+    ("\u{fb01}", "fi", "APFS"),
+    ("\u{b5}", "\u{3bc}", "APFS"),
+    ("\u{149}", "\u{2bc}N", "APFS"),
+    ("x\u{345}", "x\u{3b9}", "APFS"),
+    ("\u{10400}", "\u{10428}", "APFS, exFAT"),
+    ("\u{13a0}", "\u{ab70}", "APFS, exFAT"),
+    ("\u{1c90}", "\u{10d0}", "APFS, exFAT"),
+    ("a\u{200d}b", "ab", "HFS+"),
+    ("foo.", "foo", "NTFS"),
+    ("foo ", "foo", "NTFS"),
+];
+
+#[skuld::test]
+fn names_a_file_system_takes_for_one_share_a_candidate_key() {
+    for (a, b, on) in MEASURED_ONE_NAME {
+        assert_eq!(candidate_key(a), candidate_key(b), "{a:?} and {b:?}, one name on {on}");
+    }
+}
+
+/// A case mapping can change a mark's combining class (U+0345 maps to U+0399), so the marks of two names that a
+/// per-character uppercase table joins may sort apart.
+#[skuld::test]
+fn names_whose_marks_a_case_mapping_reorders_share_a_candidate_key() {
+    assert_eq!(candidate_key("x\u{345}\u{301}"), candidate_key("x\u{399}\u{301}"));
+}
+
+/// A per-character uppercase table maps the dotless `ı` to `I`, though Unicode's case folding keeps it apart.
+#[skuld::test]
+fn the_dotless_i_shares_a_candidate_key_with_i() {
+    for other in ["i", "I"] {
+        assert_eq!(candidate_key("\u{131}"), candidate_key(other), "{other}");
+    }
+}
+
+#[skuld::test]
+fn names_that_differ_in_more_than_case_marks_and_form_have_their_own_candidate_keys() {
+    for (a, b) in [
+        ("a", "b"),
+        ("readme", "readme.md"),
+        ("ab", "a.b"),
+        ("ab", "a b"),
+        (".x", "x"),
+    ] {
+        assert_ne!(candidate_key(a), candidate_key(b), "{a:?} and {b:?}");
+    }
 }
