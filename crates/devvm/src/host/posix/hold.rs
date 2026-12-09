@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use cosca::identity::ProcessId;
 
-use super::FileModes;
+use super::UnixOs;
 use crate::host::{
     FileId, Hold, HoldOutcome, after_failed_write, is_a_link, is_absent, new_name, refused_as_link,
     symlink_metadata_if_present,
@@ -20,7 +20,7 @@ struct FlockHold {
 }
 
 impl FlockHold {
-    fn of(file: File, path: &Path, host: &dyn FileModes) -> std::io::Result<FlockHold> {
+    fn of(file: File, path: &Path, host: &dyn UnixOs) -> std::io::Result<FlockHold> {
         let id = host.identity(&file.metadata()?);
         Ok(FlockHold {
             file,
@@ -51,7 +51,7 @@ fn link_error(error: std::io::Error, path: &Path, lacks_hard_links: bool) -> std
 /// Creates and holds `path` (see `Host::hold_new`): made and locked as `<path>.new`, then hard-linked to `path`. A file
 /// at either name is `AlreadyExists`, and the caller then draws another name: a `.new` that could not be removed is a
 /// dead launch's leftover, which the sweep reclaims. Any other failure names the file it could not remove.
-pub(super) fn new(host: &dyn FileModes, path: &Path) -> std::io::Result<Box<dyn Hold>> {
+pub(super) fn new(host: &dyn UnixOs, path: &Path) -> std::io::Result<Box<dyn Hold>> {
     let private = new_name(path);
     let file = host
         .private_options()
@@ -86,9 +86,9 @@ pub(super) fn new(host: &dyn FileModes, path: &Path) -> std::io::Result<Box<dyn 
     }
 }
 
-/// Opens the file at `path` for reading and writing with `FileModes::hold_options`, making it if `create`. A link at
+/// Opens the file at `path` for reading and writing with `UnixOs::hold_options`, making it if `create`. A link at
 /// the name is `InvalidInput`, "is a link".
-pub(super) fn open_refusing_links(host: &dyn FileModes, path: &Path, create: bool) -> std::io::Result<File> {
+pub(super) fn open_refusing_links(host: &dyn UnixOs, path: &Path, create: bool) -> std::io::Result<File> {
     // Looked at first for a host whose options cannot refuse a link.
     if symlink_metadata_if_present(path)?.is_some_and(|meta| meta.is_symlink()) {
         return Err(is_a_link(path));
@@ -101,7 +101,7 @@ pub(super) fn open_refusing_links(host: &dyn FileModes, path: &Path, create: boo
 }
 
 /// Holds the file at `path` if nobody else does, through [`open_refusing_links`].
-pub(super) fn existing(host: &dyn FileModes, path: &Path) -> std::io::Result<HoldOutcome> {
+pub(super) fn existing(host: &dyn UnixOs, path: &Path) -> std::io::Result<HoldOutcome> {
     let file = match open_refusing_links(host, path, false) {
         Ok(file) => file,
         Err(e) if is_absent(&e) => return Ok(HoldOutcome::Absent),

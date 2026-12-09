@@ -24,6 +24,9 @@ test_group!(
     precondition = host_runs_pwsh_outside_session_0
 );
 
+// A Mac with Hypervisor.framework support (`kern.hv_support`); a GitHub-hosted Mac is a VM without it.
+test_group!(HVF => hvf, env = "DEVVM_TEST_HVF");
+
 fn host_has_code_page_1252(opt_out: &str) -> Result<(), String> {
     let code_page = host::current().ansi_code_page();
     if code_page == Some(1252) {

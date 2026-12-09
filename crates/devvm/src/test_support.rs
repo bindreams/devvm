@@ -3,6 +3,10 @@
 pub mod alloc;
 pub mod callers;
 pub mod claimed;
+#[cfg(target_os = "macos")]
+pub mod disk_image;
+#[cfg(windows)]
+pub mod exfat;
 pub mod fake_vm;
 pub mod file_mode;
 #[cfg(windows)]
@@ -13,6 +17,7 @@ pub mod host;
 pub mod http;
 pub mod manual_exit;
 pub mod name_change;
+pub mod name_folding;
 pub mod other_account;
 #[cfg(windows)]
 pub mod private_files;

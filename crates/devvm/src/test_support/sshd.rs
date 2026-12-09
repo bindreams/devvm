@@ -172,6 +172,11 @@ pub(crate) struct State {
     pub(crate) links: Mutex<HashMap<String, String>>,
     pub(crate) modes: Mutex<HashMap<String, u32>>,
     pub(crate) read_only_dirs: Mutex<HashSet<String>>,
+    /// The directories whose entries, and those of the directories below them, are looked up by name as declared,
+    /// whatever the host's file system does: each with the sets of names it takes for one.
+    pub(crate) foldings: Mutex<HashMap<String, Vec<Vec<String>>>>,
+    /// What the server found the test set up wrong; [`TestSshd`] fails the test with it when dropped.
+    pub(crate) setup_errors: Mutex<Vec<String>>,
     pub(crate) failing_data: Mutex<HashSet<String>>,
     /// How many handles are open on each file path, while [`SshdOptions::windows_open_files`] is set.
     pub(crate) open_files: Mutex<HashMap<String, usize>>,
@@ -254,6 +259,8 @@ impl TestSshd {
             links: Mutex::default(),
             modes: Mutex::default(),
             read_only_dirs: Mutex::default(),
+            foldings: Mutex::default(),
+            setup_errors: Mutex::default(),
             failing_data: Mutex::default(),
             open_files: Mutex::default(),
             phantoms: Mutex::default(),
@@ -454,6 +461,17 @@ impl TestSshd {
         self.state.read_only_dirs.lock().unwrap().insert(dir.to_owned());
     }
 
+    /// The directory `dir` and every directory below it take the names of each of `sets` for one, and tell every other
+    /// two names apart, whatever the host's file system does: an entry looked at, opened, listed or removed by a name is
+    /// the one with that name or another of its set; one made by a name that no entry has is made by that name.
+    pub fn fold_names_in(&self, dir: &str, sets: &[&[&str]]) {
+        let sets = sets
+            .iter()
+            .map(|set| set.iter().map(|&name| name.to_owned()).collect())
+            .collect();
+        self.state.foldings.lock().unwrap().insert(dir.to_owned(), sets);
+    }
+
     /// A directory listing names `path`, which cannot be inspected: how a file whose name is not valid UTF-8 looks to
     /// a client that decodes names lossily.
     pub fn list_phantom(&self, path: &str) {
@@ -526,6 +544,16 @@ impl Drop for TestSshd {
         self.accept.abort();
         // Wakes every connection, which then ends.
         self.state.kill.notify_waiters();
+        let setup_errors = std::mem::take(&mut *self.state.setup_errors.lock().unwrap());
+        if !setup_errors.is_empty() {
+            let message = format!("the test set the sshd up wrong: {}", setup_errors.join("; "));
+            // A second panic while the test is already failing would abort the run.
+            if std::thread::panicking() {
+                eprintln!("{message}");
+            } else {
+                panic!("{message}");
+            }
+        }
     }
 }
 

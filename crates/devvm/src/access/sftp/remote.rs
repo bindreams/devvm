@@ -382,18 +382,42 @@ impl Remote {
         }
     }
 
+    /// The names the directory `dir` lists, with what the listing says of each, unsorted.
+    async fn listing(&self, dir: &str) -> std::result::Result<Vec<(String, FileAttributes)>, SftpError> {
+        let listing = self.session.read_dir(dir).await?;
+        Ok(listing.map(|entry| (entry.file_name(), entry.metadata())).collect())
+    }
+
+    /// The failure `e` to list the guest directory `dir`.
+    fn listing_error(&self, dir: &str, e: SftpError) -> Error {
+        self.error(
+            &format!("cannot list the guest directory {dir}", dir = self.shown(dir)),
+            e,
+        )
+    }
+
+    /// The names the directory `dir` lists, less those with U+FFFD: the library decodes names lossily
+    /// ([`check_listing`]); `None` where the user may not list `dir`.
+    pub(super) async fn names(self, dir: String) -> Result<Option<Vec<String>>> {
+        let listing = match self.listing(&dir).await {
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::PermissionDenied => return Ok(None),
+            listed => listed.map_err(|e| self.listing_error(&dir, e))?,
+        };
+        Ok(Some(
+            listing
+                .into_iter()
+                .map(|(name, _)| name)
+                .filter(|name| !name.contains('\u{fffd}'))
+                .collect(),
+        ))
+    }
+
     /// The guest tree below `dir`, parents before children, symlinks as links.
     pub(super) async fn walk(self, dir: String, reading: Reading) -> Result<Vec<Item>> {
         let mut items = Vec::new();
         let mut pending = vec![(dir, Vec::<String>::new())];
         while let Some((path, rel)) = pending.pop() {
-            let awaiting = format!("cannot list the guest directory {path}", path = self.shown(&path));
-            let listing = self
-                .session
-                .read_dir(path.as_str())
-                .await
-                .map_err(|e| self.error(&awaiting, e))?;
-            let mut entries: Vec<_> = listing.map(|entry| (entry.file_name(), entry.metadata())).collect();
+            let mut entries = self.listing(&path).await.map_err(|e| self.listing_error(&path, e))?;
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             let names: Vec<String> = entries.iter().map(|entry| entry.0.clone()).collect();
             check_listing(&self.shown(&path), &names)?;
@@ -443,16 +467,16 @@ impl Remote {
         let Err(refused) = self.raw.mkdir(path, attrs).await else {
             return Ok(MakeDirOutcome::Made);
         };
-        match self.stat(path).await? {
-            Some(attrs) if attrs.file_type().is_dir() => Ok(MakeDirOutcome::Existed),
-            Some(_) => Err(Error::new(
+        match self.clone().present(path.to_owned(), true).await? {
+            Present::Dir | Present::Link(Beyond::Dir) => Ok(MakeDirOutcome::Existed),
+            Present::File | Present::Link(Beyond::NotDir) => Err(Error::new(
                 ErrorKind::Io,
                 format!(
                     "the guest path {path} exists and is not a directory",
                     path = self.shown(path)
                 ),
             )),
-            None => Ok(MakeDirOutcome::Refused(self.create_error(
+            Present::Nothing => Ok(MakeDirOutcome::Refused(self.create_error(
                 path,
                 &format!("cannot create the guest directory {path}", path = self.shown(path)),
                 refused,
@@ -510,6 +534,16 @@ impl Remote {
             Packet::Status(status) => Err(SftpError::Status(status)),
             _ => Err(SftpError::UnexpectedPacket),
         }
+    }
+
+    /// Removes the empty directory `path`.
+    pub(super) async fn remove_dir(self, path: String) -> Result<()> {
+        self.session.remove_dir(path.as_str()).await.map_err(|e| {
+            self.error(
+                &format!("cannot remove the guest directory {path}", path = self.shown(&path)),
+                e,
+            )
+        })
     }
 
     /// Removes the symlink `path`.
@@ -640,28 +674,9 @@ impl Remote {
         .await
     }
 
-    /// Whether the guest can make symlinks where a copy to `dest` would: `None` when it can, else what it said. The
-    /// probe is a link made and removed beside where the copy writes.
-    pub(super) async fn probe_links(self, dest: String) -> Result<Option<String>> {
-        let mut dir = dest;
-        loop {
-            match self.stat(&dir).await? {
-                Some(attrs) if attrs.file_type().is_dir() => break,
-                _ => {
-                    let parent = parent_of(&dir);
-                    if parent == dir {
-                        return Err(Error::new(
-                            ErrorKind::Io,
-                            format!(
-                                "the guest has no existing directory above {dir}",
-                                dir = self.shown(&dir)
-                            ),
-                        ));
-                    }
-                    dir = parent;
-                }
-            }
-        }
+    /// Whether the guest can make symlinks in the directory `dir`: `None` when it can, else what it said. The probe is
+    /// a link made there and removed.
+    pub(super) async fn probe_links(self, dir: String) -> Result<Option<String>> {
         let probe = join(&dir, &partial_name());
         match self.session.symlink(".", probe.as_str()).await {
             Ok(()) => {}

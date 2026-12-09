@@ -144,10 +144,11 @@ impl Host for WindowsHost {
         Some(unsafe { GetACP() })
     }
 
-    /// `DETACHED_PROCESS`: the VM has no console, so no console control event can reach it.
-    fn detach(&self, cmd: &mut cosca::Command) -> Result<()> {
+    /// `DETACHED_PROCESS`: the VM has no console, so no console control event can reach it. Its containment is
+    /// whatever `cmd` asked for.
+    fn detach(&self, cmd: &mut cosca::Command) -> Result<Option<cosca::Containment>> {
         cmd.detached();
-        Ok(())
+        Ok(None)
     }
 
     fn exit_width(&self) -> ExitWidth {
@@ -304,6 +305,14 @@ impl Host for WindowsHost {
 
     fn free_space(&self, dir: &Path) -> std::io::Result<u64> {
         volume::free_bytes(super::nearest_existing_dir(dir)?)
+    }
+
+    fn clone_file(&self, _from: &Path, _to: &Path) -> std::io::Result<()> {
+        Err(super::cannot_clone())
+    }
+
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
+        Ok(None)
     }
 
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {

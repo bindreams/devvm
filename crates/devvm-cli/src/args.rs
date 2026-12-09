@@ -143,8 +143,12 @@ A guest path is INSTANCE:PATH. A path of one letter, a colon and a slash (c:\\di
 path, as in scp. An instance named with one letter is still addressable as c:path: without a slash directly after \
 the colon, `c:path` names the file `path` in the instance `c`.
 
-The copied trees must not hold names that differ only in case, names ending in a dot or a space, or Windows device \
-names (`nul`, `con`). devvm does not check.
+Two names that differ only in case, or in a way such as composed and decomposed accents, are refused where the \
+destination directory takes them for one. Where the destination path is within about 28 bytes of the path-length \
+limit, devvm cannot test them and refuses the copy.
+
+The copied trees must not hold names ending in a dot or a space, or Windows device names (`nul`, `con`). devvm does \
+not check.
 
 A file time outside 1970 to 2106 is not kept, and `cp` says so; for a file in the guest the range is 1970 to 2038, \
 because SFTP version 3 carries 32 bits.

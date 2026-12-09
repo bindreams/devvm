@@ -47,8 +47,12 @@ pub trait Guest {
     fn reboot(&self) -> Result<()>;
     /// Copies the host file, symlink or directory `src` to the guest path `dest`.
     ///
-    /// Contract: a copied tree has no two names that differ only in case, no name ending in a dot or a space and no
-    /// Windows device name. Nothing checks this, and a tree that breaks it may be copied wrongly.
+    /// Names of one source directory that the destination directory takes for one are refused: names that differ only
+    /// in case where it ignores case (Windows and macOS as they come), or only in Unicode normalization where it ignores
+    /// that (every macOS volume).
+    ///
+    /// Contract: a copied tree has no name ending in a dot or a space and no Windows device name. Nothing checks this,
+    /// and a tree that breaks it may be copied wrongly.
     fn copy_in(&self, src: &Path, dest: &str) -> Result<()>;
     /// Copies the guest file, symlink or directory `src` to the host path `dest`. Same contract as [`Guest::copy_in`].
     fn copy_out(&self, src: &str, dest: &Path) -> Result<()>;
@@ -120,7 +124,7 @@ impl Instance {
     ///
     /// Returns once the guest has finished booting and answers over SSH, the instance record names the machine and the
     /// machine has been released from this process. A guest that does not answer fails the start and is killed.
-    /// Frozen spawn needs Windows in 0.1.0, so elsewhere this is `not-supported`.
+    /// VMs start only on Windows hosts; elsewhere this is `not-supported`.
     pub fn start(&self) -> Result<()> {
         let dir = self.dir();
         let op = dir.op_exclusive()?;

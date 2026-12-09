@@ -156,6 +156,12 @@ test_group!(
     env = "DEVVM_TEST_EXFAT_VOLUME",
     consent = "attaches a virtual disk to the host with diskpart and formats it exFAT"
 );
+// macOS only uses it: the tests attach an HFS+ disk image with hdiutil, mounted in a temporary directory.
+test_group!(
+    DISK_IMAGE => disk_image,
+    env = "DEVVM_TEST_DISK_IMAGE",
+    consent = "attaches a disk image to the host with hdiutil"
+);
 test_group!(PYYAML => pyyaml, env = "DEVVM_TEST_PYYAML");
 test_group!(OPENSSH_SFTP => openssh_sftp, env = "DEVVM_TEST_OPENSSH_SFTP");
 test_group!(NTFS_NAMES => ntfs_names, env = "DEVVM_TEST_NTFS_NAMES");
