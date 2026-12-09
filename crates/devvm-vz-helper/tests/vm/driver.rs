@@ -4,14 +4,24 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use devvm_vz_helper::protocol::{Event, Request};
 
 /// The pause between two checks of a condition that has no event to wait on. It paces a wait; it never ends one.
 pub const PACE: Duration = Duration::from_millis(200);
+
+/// Names the helper binary the tests run, such as a release's; unset, they run the one this test run built.
+const HELPER_VAR: &str = "DEVVM_VZ_HELPER";
+
+/// The helper binary the tests run.
+pub fn binary() -> PathBuf {
+    std::env::var_os(HELPER_VAR)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_devvm-vz-helper")))
+}
 
 /// A VM's directory, as devvm makes one: the files the helper reads, the control socket and the serial log.
 pub struct Bundle {
@@ -35,23 +45,18 @@ impl Bundle {
 /// A running helper and its control connection. Dropping it kills the helper.
 pub struct Helper {
     child: Child,
-    /// Its entry in `HELPER_SPANS`.
-    span: usize,
-    events: EventReader,
-    writer: UnixStream,
+    stream: UnixStream,
+    /// The connection's events, read from the first [`Helper::next`] on.
+    events: Option<EventReader>,
+    /// Dropped after the helper is killed.
+    _span: SpanGuard,
 }
 
 impl Helper {
-    /// Starts the helper `binary` on `bundle` with 4 CPUs and 8 GiB, and `extra` arguments, and connects to it.
-    pub fn spawn(binary: &Path, bundle: &Bundle, extra: &[&str]) -> Helper {
-        let span = {
-            let mut spans = HELPER_SPANS.lock().unwrap();
-            spans.push(Span {
-                after: newest_process_id(),
-                before: None,
-            });
-            spans.len() - 1
-        };
+    /// Starts the helper `binary` on `bundle` with 4 CPUs and 8 GiB in `mode` (`install ...` or `run ...`), and
+    /// connects to it.
+    pub fn spawn(binary: &Path, bundle: &Bundle, mode: &[&str]) -> Helper {
+        let span = SpanGuard::open();
         let mut child = Command::new(binary)
             .arg("--control")
             .arg(bundle.control())
@@ -60,7 +65,7 @@ impl Helper {
             .args(["--cpus", "4", "--memory", "8192"])
             .arg("--serial-log")
             .arg(bundle.serial_log())
-            .args(extra)
+            .args(mode)
             .stdin(Stdio::null())
             .spawn()
             .expect("the helper starts");
@@ -81,9 +86,9 @@ impl Helper {
         };
         Helper {
             child,
-            span,
-            events: EventReader::new(stream.try_clone().unwrap()),
-            writer: stream,
+            stream,
+            events: None,
+            _span: span,
         }
     }
 
@@ -92,24 +97,31 @@ impl Helper {
     }
 
     pub fn send(&mut self, request: &Request) {
-        self.try_send(request, 1).unwrap();
+        self.send_bytes(&lines(&[request])).unwrap();
+    }
+
+    /// Sends `requests` in one write.
+    pub fn send_all(&mut self, requests: &[&Request]) {
+        self.send_bytes(&lines(requests)).unwrap();
     }
 
     /// Sends `request` `times` times in one write; fails once the helper has closed the connection.
     pub fn try_send(&mut self, request: &Request, times: usize) -> std::io::Result<()> {
-        let mut line = serde_json::to_string(request).unwrap();
-        line.push('\n');
-        self.send_bytes(line.repeat(times).as_bytes())
+        self.send_bytes(&lines(&[request]).repeat(times))
     }
 
     /// Sends `bytes` as they are, in one write; fails once the helper has closed the connection.
     pub fn send_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.writer.write_all(bytes)
+        self.stream.write_all(bytes)
     }
 
     /// The next event. `bound` is the failure bound of the external event awaited, named by `awaiting`.
     pub fn next(&mut self, bound: Duration, awaiting: &str) -> Event {
-        self.events.next(bound, awaiting).unwrap_or_else(|| {
+        let stream = &self.stream;
+        let events = self
+            .events
+            .get_or_insert_with(|| EventReader::new(stream.try_clone().unwrap()));
+        events.next(bound, awaiting).unwrap_or_else(|| {
             let status = self.child.wait().unwrap();
             panic!("the helper ended ({status}) while {awaiting}")
         })
@@ -128,13 +140,22 @@ impl Helper {
 }
 
 impl Drop for Helper {
-    /// Kills the helper and closes its span. Its VM, in a process of the framework's, may outlive it: the next test
-    /// waits for that process to end.
+    /// Kills the helper. Its VM, in a process of the framework's, may outlive it: the next test waits for that process to
+    /// end.
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        HELPER_SPANS.lock().unwrap()[self.span].before = Some(newest_process_id());
     }
+}
+
+/// `requests` as protocol lines.
+fn lines(requests: &[&Request]) -> Vec<u8> {
+    let mut lines = Vec::new();
+    for request in requests {
+        serde_json::to_writer(&mut lines, request).unwrap();
+        lines.push(b'\n');
+    }
+    lines
 }
 
 /// The processes made while one of this suite's helpers ran, as a span of the kernel's process ids (`p_uniqueid`, given
@@ -148,13 +169,41 @@ struct Span {
 
 static HELPER_SPANS: Mutex<Vec<Span>> = Mutex::new(Vec::new());
 
+fn spans() -> MutexGuard<'static, Vec<Span>> {
+    HELPER_SPANS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A helper's span, opened before the helper starts and closed when dropped, on every way a test ends.
+struct SpanGuard(usize);
+
+impl SpanGuard {
+    fn open() -> SpanGuard {
+        let after = newest_process_id().unwrap();
+        let mut spans = spans();
+        spans.push(Span { after, before: None });
+        SpanGuard(spans.len() - 1)
+    }
+}
+
+impl Drop for SpanGuard {
+    fn drop(&mut self) {
+        match newest_process_id() {
+            Ok(before) => spans()[self.0].before = Some(before),
+            Err(e) => eprintln!("a helper's span stays open: {e}"),
+        }
+    }
+}
+
 /// The kernel's id of a process made now.
-fn newest_process_id() -> u64 {
-    let mut marker = Command::new("cat").stdin(Stdio::piped()).spawn().expect("cat starts");
-    let id = process_id(marker.id()).expect("the id of a process of ours that runs");
+fn newest_process_id() -> Result<u64, String> {
+    let mut marker = Command::new("cat")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start cat: {e}"))?;
+    let id = process_id(marker.id());
     drop(marker.stdin.take());
-    marker.wait().unwrap();
-    id
+    marker.wait().map_err(|e| format!("cannot wait for cat: {e}"))?;
+    id.ok_or_else(|| "cannot read the id of a running cat".to_owned())
 }
 
 /// The kernel's id (`p_uniqueid`) of process `pid`, unique for the host's uptime; `None` once it has exited.
@@ -179,17 +228,29 @@ fn process_id(pid: u32) -> Option<u64> {
     (written == size).then(|| unsafe { info.assume_init() }.unique_id)
 }
 
-/// Whether one of this suite's helpers made process `pid`: it was made while the helper ran. Another program's VM made
-/// in such a span is taken for the suite's, and waited for.
-fn made_by_a_helper(pid: u32) -> bool {
-    let Some(id) = process_id(pid) else {
-        return false;
-    };
-    HELPER_SPANS
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|span| span.after < id && span.before.is_none_or(|before| id < before))
+/// Who made a process.
+#[derive(PartialEq, Eq)]
+enum Maker {
+    /// One of this suite's helpers: it was made while the helper ran. Another program's process made in such a span is
+    /// taken for the suite's.
+    Suite,
+    Other,
+    /// The process has exited.
+    Gone,
+}
+
+fn maker(pid: u32) -> Maker {
+    match process_id(pid) {
+        Some(id) => {
+            let ours = spans()
+                .iter()
+                .any(|span| span.after < id && span.before.is_none_or(|before| id < before));
+            if ours { Maker::Suite } else { Maker::Other }
+        }
+        // Another user's process, whose id this user cannot read.
+        None if runs(pid) => Maker::Other,
+        None => Maker::Gone,
+    }
 }
 
 /// The events of a control connection, read on a thread of their own. A timed read would need a read timeout, and
@@ -224,14 +285,21 @@ impl EventReader {
 /// The failure bound of a VM's end once its helper has gone.
 pub const VM_END_BOUND: Duration = Duration::from_secs(5 * 60);
 
-/// A copy of the helper as built for the tests, signed as a release is (`release/sign.sh`): Virtualization.framework
-/// runs VMs only for a process with its entitlement.
+/// The helper the VM tests run, signed: Virtualization.framework runs VMs only for a process with its entitlement. One
+/// named by `DEVVM_VZ_HELPER` runs as it is; the one this test run built is copied and signed as a release is
+/// (`release/sign.sh`).
 pub struct Signed {
-    _dir: tempfile::TempDir,
+    _dir: Option<tempfile::TempDir>,
     pub binary: PathBuf,
 }
 
 pub fn sign() -> Result<Signed, String> {
+    if let Some(binary) = std::env::var_os(HELPER_VAR) {
+        return Ok(Signed {
+            _dir: None,
+            binary: binary.into(),
+        });
+    }
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let binary = dir.path().join("devvm-vz-helper");
     std::fs::copy(env!("CARGO_BIN_EXE_devvm-vz-helper"), &binary).map_err(|e| e.to_string())?;
@@ -243,7 +311,10 @@ pub fn sign() -> Result<Signed, String> {
     if !status.success() {
         return Err(format!("sign.sh {}: {status}", binary.display()));
     }
-    Ok(Signed { _dir: dir, binary })
+    Ok(Signed {
+        _dir: Some(dir),
+        binary,
+    })
 }
 
 /// The processes Virtualization.framework runs the host's macOS VMs in, as `<pid> <command>` lines. Every VM, of any
@@ -259,9 +330,9 @@ pub fn macos_vm_processes() -> Vec<String> {
         .unwrap()
         .lines()
         .filter(|line| {
-            let pid = line.split_once(' ').map_or(*line, |(pid, _)| pid);
+            let pid = pid_of(line);
             let files = Command::new("lsof")
-                .args(["-a", "-p", pid, "-Fn"])
+                .args(["-a", "-p", &pid.to_string(), "-Fn"])
                 .output()
                 .expect("lsof runs");
             let files = String::from_utf8_lossy(&files.stdout);
@@ -276,10 +347,15 @@ pub fn macos_vm_processes() -> Vec<String> {
         .collect()
 }
 
+/// The pid of a `<pid> <command>` line.
+fn pid_of(line: &str) -> u32 {
+    line.split_once(' ').map_or(line, |(pid, _)| pid).parse().unwrap()
+}
+
 /// Whether process `pid` exists, whoever's it is.
-pub fn runs(pid: &str) -> bool {
+pub fn runs(pid: u32) -> bool {
     Command::new("ps")
-        .args(["-p", pid])
+        .args(["-p", &pid.to_string()])
         .stdout(Stdio::null())
         .status()
         .expect("ps runs")
@@ -291,10 +367,14 @@ pub fn runs(pid: &str) -> bool {
 pub fn wait_for_our_macos_vms() -> Result<(), String> {
     let mut said = false;
     loop {
-        let (ours, theirs): (Vec<String>, Vec<String>) = macos_vm_processes().into_iter().partition(|line| {
-            let pid = line.split_once(' ').map_or(line.as_str(), |(pid, _)| pid);
-            made_by_a_helper(pid.parse().unwrap())
-        });
+        let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+        for line in macos_vm_processes() {
+            match maker(pid_of(&line)) {
+                Maker::Suite => ours.push(line),
+                Maker::Other => theirs.push(line),
+                Maker::Gone => {}
+            }
+        }
         if !theirs.is_empty() {
             return Err(format!(
                 "macOS VMs that are not this suite's are running on the host; stop them first: {}",
@@ -315,6 +395,25 @@ pub fn wait_for_our_macos_vms() -> Result<(), String> {
     }
 }
 
+/// The macOS VM processes this suite's helpers made that hold `file` open.
+pub fn our_macos_vms_holding(file: &Path) -> Vec<u32> {
+    let holding = holders(file);
+    macos_vm_processes()
+        .iter()
+        .map(|line| pid_of(line))
+        .filter(|pid| holding.contains(pid) && maker(*pid) == Maker::Suite)
+        .collect()
+}
+
+/// Kills process `pid` (SIGKILL); one that has already exited is not an error.
+pub fn kill(pid: u32) {
+    // SAFETY: a plain signal to a pid.
+    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) } != 0 {
+        let error = std::io::Error::last_os_error();
+        assert_eq!(error.raw_os_error(), Some(libc::ESRCH), "kill {pid}: {error}");
+    }
+}
+
 /// The processes that hold `file` open.
 pub fn holders(file: &Path) -> Vec<u32> {
     let output = Command::new("lsof").arg("-t").arg(file).output().expect("lsof runs");
@@ -325,56 +424,23 @@ pub fn holders(file: &Path) -> Vec<u32> {
         .collect()
 }
 
+/// Waits, re-checking with no bound, until no process holds `file` open: the VM that last used it has let it go.
+pub fn wait_until_released(file: &Path) {
+    let mut said = false;
+    while !holders(file).is_empty() {
+        if !said {
+            eprintln!("waiting for {} to be let go", file.display());
+            said = true;
+        }
+        std::thread::sleep(PACE);
+    }
+}
+
 /// Waits until `done` holds; `bound` is the failure bound of the external event awaited, named by `awaiting`.
 pub fn wait_for(bound: Duration, awaiting: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
         assert!(start.elapsed() < bound, "not done within {bound:?}: {awaiting}");
-        std::thread::sleep(PACE);
-    }
-}
-
-/// The output of `command` run in the guest over SSH through the relay on `port`, as `user` with `password`, once the
-/// guest answers. `bound` is the failure bound of the guest's boot.
-pub fn ssh_when_up(port: u16, password: &str, command: &str, bound: Duration) -> String {
-    let askpass = tempfile::Builder::new().suffix(".sh").tempfile().unwrap();
-    std::fs::write(askpass.path(), format!("#!/bin/sh\necho '{password}'\n")).unwrap();
-    std::fs::set_permissions(askpass.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let askpass = askpass.into_temp_path();
-    let start = Instant::now();
-    loop {
-        let output = Command::new("ssh")
-            .args(["-p", &port.to_string()])
-            .args([
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-o",
-                "LogLevel=ERROR",
-            ])
-            .args([
-                "-o",
-                "PreferredAuthentications=password",
-                "-o",
-                "PubkeyAuthentication=no",
-            ])
-            .args(["-o", "NumberOfPasswordPrompts=1", "-o", "ConnectTimeout=10"])
-            .arg("user@127.0.0.1")
-            .arg(command)
-            .env("SSH_ASKPASS", &*askpass)
-            .env("SSH_ASKPASS_REQUIRE", "force")
-            .stdin(Stdio::null())
-            .output()
-            .expect("ssh runs");
-        if output.status.success() {
-            return String::from_utf8(output.stdout).unwrap();
-        }
-        assert!(
-            start.elapsed() < bound,
-            "the guest did not answer SSH on port {port} within {bound:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
         std::thread::sleep(PACE);
     }
 }
