@@ -2,11 +2,14 @@
 
 use std::path::Path;
 
-use super::{Env, MTIME, mtime, scripted_server, set_mtime, tree};
+use super::{Env, MTIME, guest_side, mtime, scripted_server, set_mtime, tree};
 use crate::GuestKind;
+use crate::access::sftp::copy;
+use crate::access::sftp::plan::{self, plan_tests::items};
 use crate::test_groups::{Group, openssh_sftp};
 use crate::test_support::file_mode;
 use crate::test_support::fixtures::unicode_home;
+use crate::test_support::name_folding::measured_one_name;
 use crate::test_support::root::refuse_root;
 
 /// The process umask is `mask` while this lives; the old one comes back when it is dropped. The umask belongs to the
@@ -610,4 +613,23 @@ fn missing_parents_on_the_host_get_the_default_mode_with_the_owner_write_and_sea
         copied.unwrap();
         assert_eq!(got, Some(private_modes(umask)), "umask {umask:03o}");
     }
+}
+
+/// A guest directory the user may write in but not list is asked about every set.
+#[skuld::test]
+fn a_guest_directory_that_cannot_be_listed_answers_which_names_it_takes_for_one(#[fixture(unicode_home)] home: &Path) {
+    refuse_root("directory modes do not bind root");
+    let env = Env::new(home);
+    let want = measured_one_name(env.root(), "README", "Readme").then_some("README");
+    std::fs::create_dir(env.at("/drop")).unwrap();
+    // To its owner, what `0733` is to everyone else.
+    file_mode::set_mode(&env.at("/drop"), 0o333);
+    let entries = items(&["README", "Readme"]);
+    let sets = plan::twins(&entries);
+
+    let found = copy::taken_for_one(&guest_side(&env), &env.g("/drop"), &sets.iter().collect::<Vec<_>>());
+    file_mode::set_mode(&env.at("/drop"), 0o755);
+
+    assert_eq!(found.unwrap().map(|pair| pair[0][0].as_str()), want);
+    assert_eq!(tree(env.root()), ["drop/"], "the probe is gone");
 }

@@ -124,7 +124,7 @@ impl CopySide for GuestSide<'_> {
             })
     }
 
-    fn names(&self, dir: &String) -> Result<Vec<String>> {
+    fn names(&self, dir: &String) -> Result<Option<Vec<String>>> {
         self.sftp
             .call(&format!("listing the guest directory {}", self.show(dir)), {
                 let dir = dir.clone();

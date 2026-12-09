@@ -141,6 +141,26 @@ fn a_host_directory_answers_which_names_it_takes_for_one_as_its_file_system_find
     assert!(tree(home).is_empty(), "the probes are gone: {:?}", tree(home));
 }
 
+/// A host directory the user may write in but not list is asked about every set.
+#[cfg(unix)]
+#[skuld::test]
+fn a_host_directory_that_cannot_be_listed_answers_which_names_it_takes_for_one(#[fixture(unicode_home)] home: &Path) {
+    use crate::test_support::file_mode::set_mode;
+
+    crate::test_support::root::refuse_root("directory modes do not bind root");
+    let want = measured_one_name(home, "README", "Readme").then(|| ["README".to_owned(), "Readme".to_owned()]);
+    let dir = home.join("drop");
+    std::fs::create_dir(&dir).unwrap();
+    // To its owner, what `0733` is to everyone else.
+    set_mode(&dir, 0o333);
+
+    let found = host_taken_for_one(&dir, &["README", "Readme"]);
+    set_mode(&dir, 0o755);
+
+    assert_eq!(found.unwrap(), want);
+    assert!(tree(&dir).is_empty(), "the probe is gone: {:?}", tree(&dir));
+}
+
 /// exFAT has no per-directory case flag, and finds a name by its other case.
 #[cfg(windows)]
 #[skuld::test]

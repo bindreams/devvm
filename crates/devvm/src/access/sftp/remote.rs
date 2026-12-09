@@ -383,21 +383,33 @@ impl Remote {
     }
 
     /// The names the directory `dir` lists, with what the listing says of each, unsorted.
-    async fn listing(&self, dir: &str) -> Result<Vec<(String, FileAttributes)>> {
-        let awaiting = format!("cannot list the guest directory {dir}", dir = self.shown(dir));
-        let listing = self.session.read_dir(dir).await.map_err(|e| self.error(&awaiting, e))?;
+    async fn listing(&self, dir: &str) -> std::result::Result<Vec<(String, FileAttributes)>, SftpError> {
+        let listing = self.session.read_dir(dir).await?;
         Ok(listing.map(|entry| (entry.file_name(), entry.metadata())).collect())
     }
 
+    /// The failure `e` to list the guest directory `dir`.
+    fn listing_error(&self, dir: &str, e: SftpError) -> Error {
+        self.error(
+            &format!("cannot list the guest directory {dir}", dir = self.shown(dir)),
+            e,
+        )
+    }
+
     /// The names the directory `dir` lists, less those with U+FFFD: the library decodes names lossily
-    /// ([`check_listing`]).
-    pub(super) async fn names(self, dir: String) -> Result<Vec<String>> {
-        let listing = self.listing(&dir).await?;
-        Ok(listing
-            .into_iter()
-            .map(|(name, _)| name)
-            .filter(|name| !name.contains('\u{fffd}'))
-            .collect())
+    /// ([`check_listing`]); `None` where the user may not list `dir`.
+    pub(super) async fn names(self, dir: String) -> Result<Option<Vec<String>>> {
+        let listing = match self.listing(&dir).await {
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::PermissionDenied => return Ok(None),
+            listed => listed.map_err(|e| self.listing_error(&dir, e))?,
+        };
+        Ok(Some(
+            listing
+                .into_iter()
+                .map(|(name, _)| name)
+                .filter(|name| !name.contains('\u{fffd}'))
+                .collect(),
+        ))
     }
 
     /// The guest tree below `dir`, parents before children, symlinks as links.
@@ -405,7 +417,7 @@ impl Remote {
         let mut items = Vec::new();
         let mut pending = vec![(dir, Vec::<String>::new())];
         while let Some((path, rel)) = pending.pop() {
-            let mut entries = self.listing(&path).await?;
+            let mut entries = self.listing(&path).await.map_err(|e| self.listing_error(&path, e))?;
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             let names: Vec<String> = entries.iter().map(|entry| entry.0.clone()).collect();
             check_listing(&self.shown(&path), &names)?;

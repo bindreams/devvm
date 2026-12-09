@@ -54,8 +54,9 @@ pub(super) trait CopySide {
     /// it leads (and fails when that cannot be told); without it, every link is `Link(Beyond::NotDir)`, for a link that
     /// the copy replaces whatever is behind it.
     fn present(&self, path: &Self::Path, follow: bool) -> Result<Present>;
-    /// The names the directory `dir` lists, less any this side cannot tell from another.
-    fn names(&self, dir: &Self::Path) -> Result<Vec<String>>;
+    /// The names the directory `dir` lists, less any this side cannot tell from another; `None` where the user may
+    /// not list `dir`.
+    fn names(&self, dir: &Self::Path) -> Result<Option<Vec<String>>>;
     /// Makes the one directory `path`, whose parent must exist, with the permission bits `mode` less the side's umask
     /// where the side keeps them; without a `mode`, with what the side gives a directory by default. A directory there
     /// already, however it came to be (a link to one counts), is [`MakeDirOutcome::Existed`]; something else there is
@@ -252,9 +253,9 @@ pub(super) fn nearest_dir<D: CopySide>(dst: &D, path: &D::Path) -> Result<D::Pat
 
 /// The first two entries of `sets` (sets of [`plan::twins`] of one source directory) whose names the destination
 /// directory `dir` takes for one; `None` when it tells every two apart. A set whose names `dir` lists, each as an entry
-/// of its own, is told apart. The others are asked of a fresh directory made where `dir` is, or would be made (a new
-/// directory takes after the one it is made in): each name is made there in turn, looked for by the later names, and
-/// removed. A failure names `dir`.
+/// of its own, is told apart; a `dir` the user may not list lists none. The others are asked of a fresh directory made
+/// where `dir` is, or would be made (a new directory takes after the one it is made in): each name is made there in
+/// turn, looked for by the later names, and removed. A failure names `dir`.
 pub(super) fn taken_for_one<'a, D: CopySide>(
     dst: &D,
     dir: &D::Path,
@@ -276,7 +277,7 @@ pub(super) fn taken_for_one<'a, D: CopySide>(
 /// [`taken_for_one`], its failure as the step that failed said it.
 fn ask_names<'a, D: CopySide>(dst: &D, dir: &D::Path, sets: &[&Twins<'a>]) -> Result<Option<[&'a [String]; 2]>> {
     let listed = match dst.present(dir, true)? {
-        Present::Dir | Present::Link(Beyond::Dir) => dst.names(dir)?,
+        Present::Dir | Present::Link(Beyond::Dir) => dst.names(dir)?.unwrap_or_default(),
         Present::Nothing | Present::File | Present::Link(Beyond::NotDir) => Vec::new(),
     };
     let unlisted: Vec<&Twins> = sets

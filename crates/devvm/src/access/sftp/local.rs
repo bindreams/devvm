@@ -92,6 +92,13 @@ pub(super) fn joined(base: &Path, part: &OsStr) -> PathBuf {
     PathBuf::from(text)
 }
 
+/// The names the directory `dir` lists, unsorted.
+fn listing(dir: &Path) -> std::io::Result<Vec<OsString>> {
+    std::fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect()
+}
+
 /// Seconds since 1970 as SFTP carries them; `None` for a time before 1970 or after 2106, which is then not kept.
 fn sftp_seconds(time: std::io::Result<SystemTime>) -> Option<u32> {
     let since = time.ok()?.duration_since(UNIX_EPOCH).ok()?;
@@ -214,13 +221,9 @@ impl<'a> HostSide<'a> {
         self.typed.name(path.display().to_string())
     }
 
-    /// The names the directory `dir` lists, unsorted.
-    fn listing(&self, dir: &Path) -> Result<Vec<OsString>> {
-        let failed = |e| local_error("cannot list", self.name(dir), e);
-        std::fs::read_dir(dir)
-            .map_err(failed)?
-            .map(|entry| entry.map(|entry| entry.file_name()).map_err(failed))
-            .collect()
+    /// The failure `e` to list the directory `dir`.
+    fn listing_error(&self, dir: &Path, e: std::io::Error) -> Error {
+        local_error("cannot list", self.name(dir), e)
     }
 
     /// The failure `e` to make `path`, which `what` says: a refusal says that the nearest directory above `path` that
@@ -316,7 +319,7 @@ impl CopySide for HostSide<'_> {
         let mut items = Vec::new();
         let mut pending = vec![(dir.to_owned(), Vec::<String>::new())];
         while let Some((path, rel)) = pending.pop() {
-            let mut names = self.listing(&path)?;
+            let mut names = listing(&path).map_err(|e| self.listing_error(&path, e))?;
             names.sort();
             let mut dirs = Vec::new();
             for name in names {
@@ -364,12 +367,14 @@ impl CopySide for HostSide<'_> {
     }
 
     /// A name that is not valid Unicode is left out: no source name is one.
-    fn names(&self, dir: &PathBuf) -> Result<Vec<String>> {
-        Ok(self
-            .listing(dir)?
-            .into_iter()
-            .filter_map(|name| name.into_string().ok())
-            .collect())
+    fn names(&self, dir: &PathBuf) -> Result<Option<Vec<String>>> {
+        let names = match listing(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+            listed => listed.map_err(|e| self.listing_error(dir, e))?,
+        };
+        Ok(Some(
+            names.into_iter().filter_map(|name| name.into_string().ok()).collect(),
+        ))
     }
 
     fn make_dir(&self, path: &PathBuf, mode: Option<Mode>) -> Result<MakeDirOutcome> {
