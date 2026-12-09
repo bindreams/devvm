@@ -1,13 +1,15 @@
 //! An install: the restore image is read, the bundle gets the hardware model, machine identifier and auxiliary
 //! storage of the image's most featureful configuration, and Virtualization.framework installs macOS onto `disk.img`,
-//! reporting its progress. The process ends when the install does; an install that fails or ends on a `kill` request
-//! removes the files it made.
+//! reporting its progress. The process ends when the install does; an install that fails or is killed by a `kill`
+//! request removes the files it made.
 
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::PathBuf;
 
 use block2::RcBlock;
-use devvm_vz_helper::protocol::{Event, Fraction, Provision, VmState};
+use devvm_vz_helper::args::{self, Vm};
+use devvm_vz_helper::protocol::{Event, Fraction, Provision, Request, VmState};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
@@ -18,15 +20,32 @@ use objc2_foundation::{
 };
 use objc2_virtualization::{VZMacHardwareModel, VZMacOSInstaller, VZMacOSRestoreImage, VZVirtualMachine};
 
-use super::bundle::file_url;
+use super::bundle::{Bundle, file_url};
 use super::configuration::{Hardware, configuration};
 use super::control::{ConnectionId, Events, finish};
 use super::failure::Failure;
-use super::machine::Machine;
 use super::{Shared, sendable};
 
-/// What a running install keeps alive.
-pub(super) struct Running {
+pub(super) struct Install {
+    spec: Vm,
+    bundle: Bundle,
+    ipsw: PathBuf,
+    events: Events,
+    state: Cell<State>,
+    /// The files the install has made in the bundle, removed if it does not finish.
+    made: RefCell<Vec<PathBuf>>,
+    running: RefCell<Option<Running>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Created,
+    Installing,
+}
+
+/// What a running install keeps alive until it ends.
+struct Running {
+    _vm: Retained<VZVirtualMachine>,
     _installer: Retained<VZMacOSInstaller>,
     _observer: Retained<ProgressObserver>,
 }
@@ -38,29 +57,65 @@ struct Requirements {
     memory: u64,
 }
 
+impl Install {
+    pub(super) fn new(spec: Vm, install: args::Install, events: Events) -> Install {
+        Install {
+            bundle: Bundle::new(spec.bundle.clone()),
+            spec,
+            ipsw: install.ipsw,
+            events,
+            state: Cell::new(State::Created),
+            made: RefCell::new(Vec::new()),
+            running: RefCell::new(None),
+        }
+    }
+
+    /// Ends the install at once, and the process with it.
+    fn kill(&self) {
+        match self.state.get() {
+            State::Created => finish(&self.events, &Event::Stopped, 0),
+            State::Installing => fail(self, Failure::Helper("install killed".to_owned())),
+        }
+    }
+}
+
+/// Carries out `request`, which came on connection `from`.
+pub(super) fn handle(shared: &Shared<Install>, request: Request, from: ConnectionId, mtm: MainThreadMarker) {
+    let this = shared.get(mtm);
+    match request {
+        Request::Start { provision } => start(shared, provision, from, mtm),
+        Request::Kill => this.kill(),
+        Request::State => this.events.answer(
+            from,
+            &Event::State {
+                state: match this.state.get() {
+                    State::Created => VmState::Created,
+                    State::Installing => VmState::Installing,
+                },
+                relay: None,
+            },
+        ),
+        Request::Stop | Request::AttachUsb { .. } => this.events.refuse(from, "the VM is not running"),
+    }
+}
+
 /// Starts the install that the request from connection `from` asked for.
-pub(super) fn start(
-    shared: &Shared,
-    ipsw: PathBuf,
-    provision: Option<Provision>,
-    from: ConnectionId,
-    mtm: MainThreadMarker,
-) {
-    let machine = shared.get(mtm);
+fn start(shared: &Shared<Install>, provision: Option<Provision>, from: ConnectionId, mtm: MainThreadMarker) {
+    let this = shared.get(mtm);
     if provision.is_some() {
-        return machine.refuse(
+        return this.events.refuse(
             from,
             "an install is not provisioned; provision the first start of the installed bundle",
         );
     }
-    if machine.state.get() != VmState::Created {
-        return machine.refuse(from, "the install has already been started");
+    if this.state.get() != State::Created {
+        return this.events.refuse(from, "the install has already been started");
     }
-    let url = match file_url(&ipsw) {
+    let url = match file_url(&this.ipsw) {
         Ok(url) => url,
-        Err(failure) => return machine.events.answer(from, &failure.event()),
+        Err(failure) => return this.events.answer(from, &failure.event()),
     };
-    machine.state.set(VmState::Installing);
+    this.state.set(State::Installing);
     let shared = shared.clone();
     let loaded = RcBlock::new(sendable(move |image: *mut VZMacOSRestoreImage, error: *mut NSError| {
         // SAFETY: the framework passes a valid image or a valid error, the other nil.
@@ -99,30 +154,27 @@ unsafe fn requirements(image: Option<&VZMacOSRestoreImage>, error: Option<&NSErr
     }
 }
 
-fn install(shared: &Shared, requirements: Requirements, mtm: MainThreadMarker) {
-    let machine = shared.get(mtm);
-    let args = &machine.args;
-    if (args.cpus as usize) < requirements.cpus || args.memory_bytes() < requirements.memory {
+fn install(shared: &Shared<Install>, requirements: Requirements, mtm: MainThreadMarker) {
+    let this = shared.get(mtm);
+    if (this.spec.cpus as usize) < requirements.cpus || this.spec.memory_bytes() < requirements.memory {
         let failure = Failure::Helper(format!(
             "the restore image needs at least {} CPUs and {} MiB of memory",
             requirements.cpus,
             requirements.memory >> 20
         ));
-        fail(machine, failure);
+        fail(this, failure);
     }
-    let ipsw = args.install.as_ref().expect("an install has a restore image");
-    let prepared = prepare(machine, &requirements).and_then(|config| Ok((config, file_url(ipsw)?)));
+    let prepared = prepare(this, &requirements).and_then(|config| Ok((config, file_url(&this.ipsw)?)));
     let (config, url) = match prepared {
         Ok(prepared) => prepared,
-        Err(failure) => fail(machine, failure),
+        Err(failure) => fail(this, failure),
     };
     // SAFETY: on the main thread, with a validated configuration; the VM then operates on the main queue.
     let vm = unsafe { VZVirtualMachine::initWithConfiguration(VZVirtualMachine::alloc(), &config) };
     // SAFETY: on the VM's queue, with a file URL.
     let installer =
         unsafe { VZMacOSInstaller::initWithVirtualMachine_restoreImageURL(VZMacOSInstaller::alloc(), &vm, &url) };
-    machine.adopt(vm);
-    let observer = ProgressObserver::new(machine.events.clone());
+    let observer = ProgressObserver::new(this.events.clone());
     // SAFETY: the observer outlives the installer's progress: both live until the process ends.
     unsafe {
         installer.progress().addObserver_forKeyPath_options_context(
@@ -134,41 +186,37 @@ fn install(shared: &Shared, requirements: Requirements, mtm: MainThreadMarker) {
     }
     let shared = shared.clone();
     let done = RcBlock::new(sendable(move |error: *mut NSError| {
-        let machine = shared.get(MainThreadMarker::new().expect("the VM's completions run on its queue, the main one"));
+        let this = shared.get(MainThreadMarker::new().expect("the VM's completions run on its queue, the main one"));
         // SAFETY: the framework passes nil or a valid error.
         match unsafe { error.as_ref() } {
-            Some(error) => fail(machine, Failure::ns(error)),
-            None => finish(&machine.events, &Event::Installed, 0),
+            Some(error) => fail(this, Failure::ns(error)),
+            None => finish(&this.events, &Event::Installed, 0),
         }
     }));
     // SAFETY: on the VM's queue, once.
     unsafe { installer.installWithCompletionHandler(&done) };
-    *machine.install.borrow_mut() = Some(Running {
+    *this.running.borrow_mut() = Some(Running {
+        _vm: vm,
         _installer: installer,
         _observer: observer,
     });
 }
 
-/// Ends an install that is running, as killed.
-pub(super) fn abort(machine: &Machine) -> ! {
-    fail(machine, Failure::Helper("install killed".to_owned()))
-}
-
 /// Ends the install with `failure`, once the files it made are removed. One that cannot be removed is named in the
 /// error.
-fn fail(machine: &Machine, mut failure: Failure) -> ! {
-    for path in machine.install_made.borrow().iter() {
+fn fail(install: &Install, mut failure: Failure) -> ! {
+    for path in install.made.borrow().iter() {
         if let Err(e) = std::fs::remove_file(path) {
             failure = failure.noted(&format!("cannot remove {}: {e}", path.display()));
         }
     }
-    finish(&machine.events, &failure.event(), 1)
+    finish(&install.events, &failure.event(), 1)
 }
 
 /// Gives the bundle the image's hardware model, a new machine identifier and new auxiliary storage, and configures
 /// the VM over them.
 fn prepare(
-    machine: &Machine,
+    install: &Install,
     requirements: &Requirements,
 ) -> Result<Retained<objc2_virtualization::VZVirtualMachineConfiguration>, Failure> {
     // SAFETY: the data came from the framework's own hardware model.
@@ -179,16 +227,17 @@ fn prepare(
         )
     }
     .expect("the restore image's own hardware model");
-    let bundle = &machine.bundle;
-    let made = |path: PathBuf| machine.install_made.borrow_mut().push(path);
+    let bundle = &install.bundle;
+    let made = |path: PathBuf| install.made.borrow_mut().push(path);
     bundle.create_hardware(&model)?;
     made(bundle.hardware_file());
     let id = bundle.create_machine_id()?;
     made(bundle.machine_id_file());
     let aux = bundle.create_auxiliary_storage(&model, || made(bundle.aux()))?;
     configuration(
-        &machine.args,
-        &machine.bundle,
+        &install.spec,
+        &[],
+        bundle,
         &Hardware {
             model: &model,
             machine: &id,
@@ -216,11 +265,13 @@ define_class!(
             _change: Option<&NSDictionary<NSString, AnyObject>>,
             _context: *mut c_void,
         ) {
-            let Some(progress) = object.and_then(|object| object.downcast_ref::<NSProgress>()) else {
-                return;
-            };
-            if let Some(fraction) = Fraction::new(progress.fractionCompleted()) {
-                self.events().progress(fraction);
+            let progress = object
+                .and_then(|object| object.downcast_ref::<NSProgress>())
+                .expect("the observer is registered on the installer's progress only");
+            let fraction = progress.fractionCompleted();
+            match Fraction::new(fraction) {
+                Some(fraction) => self.events().progress(fraction),
+                None => eprintln!("devvm-vz-helper: install progress out of range: {fraction}"),
             }
         }
     }

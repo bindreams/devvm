@@ -10,7 +10,7 @@ mod file_tests;
 /// Why [`create_new`] failed.
 #[derive(Debug)]
 pub enum CreateError {
-    /// Nothing is left at the path, nor beside it.
+    /// Nothing this call made is left; a file already at the path is untouched.
     Io(std::io::Error),
     /// The file was in place when making it durable failed, and removing it failed too: it is left at the path.
     Left {

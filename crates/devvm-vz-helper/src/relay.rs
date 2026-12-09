@@ -39,7 +39,13 @@ impl Relay {
             .parent()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the lease file has no directory"))?;
         let on_change = lease.clone();
-        let mut watcher = notify::recommended_watcher(move |_| on_change.change()).map_err(io::Error::other)?;
+        let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+            if let Err(e) = result {
+                eprintln!("relay: watching the lease file failed: {e}");
+            }
+            on_change.change();
+        })
+        .map_err(io::Error::other)?;
         watcher
             .watch(directory, RecursiveMode::NonRecursive)
             .map_err(io::Error::other)?;
@@ -47,13 +53,23 @@ impl Relay {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = listener.local_addr()?;
         std::thread::spawn(move || {
-            for client in listener.incoming() {
-                match client {
-                    Ok(client) => {
+            let closes = Arc::new(Closes::default());
+            loop {
+                match listener.accept() {
+                    Ok((client, _)) => {
                         let lease = lease.clone();
-                        std::thread::spawn(move || serve(client, &lease, guest_port));
+                        let closing = Closing(closes.clone());
+                        std::thread::spawn(move || {
+                            serve(client, &lease, guest_port);
+                            drop(closing);
+                        });
                     }
-                    Err(e) => eprintln!("relay: accept failed: {e}"),
+                    Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => {}
+                    Err(e) => {
+                        // Persistent, such as out of descriptors: retried once a connection closes.
+                        eprintln!("relay: accept failed: {e}");
+                        closes.wait_for_next();
+                    }
                 }
             }
         });
@@ -81,7 +97,8 @@ fn serve(client: TcpStream, lease: &LeaseWatch, guest_port: u16) {
     };
     let guest = match TcpStream::connect((address, guest_port)) {
         Ok(guest) => guest,
-        Err(_) => return,
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return,
+        Err(e) => return eprintln!("relay: cannot connect to {address}:{guest_port}: {e}"),
     };
     let (Ok(client_reader), Ok(guest_reader)) = (client.try_clone(), guest.try_clone()) else {
         return eprintln!("relay: cannot share a connection between its two directions");
@@ -93,8 +110,42 @@ fn serve(client: TcpStream, lease: &LeaseWatch, guest_port: u16) {
 
 /// Copies `from` to `to` until `from` ends, then ends `to`'s writing half.
 fn pipe(mut from: TcpStream, mut to: TcpStream) {
-    let _ = io::copy(&mut from, &mut to);
-    let _ = to.shutdown(Shutdown::Write);
+    if let Err(e) = io::copy(&mut from, &mut to)
+        .map(drop)
+        .and_then(|()| to.shutdown(Shutdown::Write))
+        && !matches!(
+            e.kind(),
+            io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
+        )
+    {
+        eprintln!("relay: {e}");
+    }
+}
+
+/// The number of the relay's connections that have closed.
+#[derive(Default)]
+struct Closes {
+    count: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl Closes {
+    /// Waits until another connection closes.
+    fn wait_for_next(&self) {
+        let count = self.count.lock().unwrap();
+        let seen = *count;
+        let _closed = self.changed.wait_while(count, |count| *count == seen).unwrap();
+    }
+}
+
+/// Counts its connection as closed when dropped.
+struct Closing(Arc<Closes>);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        *self.0.count.lock().unwrap() += 1;
+        self.0.changed.notify_all();
+    }
 }
 
 /// The lease file and the guest's MAC, with the end of the guest's lease as the file held it before its VM started: a

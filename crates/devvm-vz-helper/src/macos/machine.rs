@@ -1,12 +1,11 @@
-//! The VM and the requests that drive it. Everything here runs on the main queue.
+//! The VM of a bundle and the requests that drive it. Everything here runs on the main queue.
 
 use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use block2::RcBlock;
-use devvm_vz_helper::args::Args;
+use devvm_vz_helper::args::{Run, Vm};
 use devvm_vz_helper::leases::LEASES;
-use devvm_vz_helper::mac::MacAddress;
 use devvm_vz_helper::protocol::{Event, Provision, Request, VmState};
 use devvm_vz_helper::relay::{LeaseBaseline, Relay, SSH_PORT};
 use objc2::rc::Retained;
@@ -14,132 +13,120 @@ use objc2::runtime::{AnyClass, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_foundation::{NSError, NSString};
 use objc2_virtualization::{
-    VZDiskImageStorageDeviceAttachment, VZMacGuestProvisioningOptions, VZMacOSVirtualMachineStartOptions,
+    VZDiskImageStorageDeviceAttachment, VZErrorCode, VZMacGuestProvisioningOptions, VZMacOSVirtualMachineStartOptions,
     VZUSBMassStorageDevice, VZUSBMassStorageDeviceConfiguration, VZVirtualMachine, VZVirtualMachineDelegate,
+    VZVirtualMachineState,
 };
 
 use super::bundle::{Bundle, file_url};
 use super::configuration::{Hardware, configuration};
 use super::control::{ConnectionId, Events, finish};
-use super::failure::Failure;
-use super::install;
+use super::failure::{Failure, is_vz_error};
 use super::{Shared, sendable};
 
 pub(super) struct Machine {
-    pub(super) args: Args,
-    pub(super) bundle: Bundle,
-    pub(super) events: Events,
-    pub(super) state: Cell<VmState>,
-    vm: RefCell<Option<Retained<VZVirtualMachine>>>,
-    /// The guest's MAC, for the relay. An install has none: it runs no relay.
-    mac: Cell<Option<MacAddress>>,
-    /// The guest's lease before its VM started, read in `start` for the relay that `started` starts.
-    lease_baseline: RefCell<Option<LeaseBaseline>>,
-    relay: RefCell<Option<Relay>>,
+    events: Events,
+    vm: Retained<VZVirtualMachine>,
+    state: Cell<State>,
+    relay: RefCell<SshRelay>,
     /// A `kill` is in flight: its completion ends the process.
     killing: Cell<bool>,
-    delegate: Retained<Delegate>,
-    /// What an install keeps alive until it ends.
-    pub(super) install: RefCell<Option<install::Running>>,
-    /// The files the install has made in the bundle, removed if it does not finish.
-    pub(super) install_made: RefCell<Vec<PathBuf>>,
+    /// The VM's delegate, which it does not retain.
+    _delegate: Retained<Delegate>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Created,
+    Starting,
+    Running,
+    Stopping,
+}
+
+impl State {
+    fn wire(self) -> VmState {
+        match self {
+            State::Created => VmState::Created,
+            State::Starting => VmState::Starting,
+            State::Running => VmState::Running,
+            State::Stopping => VmState::Stopping,
+        }
+    }
+}
+
+enum SshRelay {
+    /// Not asked for.
+    Off,
+    /// Asked for, and started once the VM runs: the guest's lease before its VM started.
+    Pending(LeaseBaseline),
+    Running(Relay),
 }
 
 impl Machine {
-    /// A machine in the state `created`. One that runs a bundle has its VM made now, so a bundle or configuration that
-    /// cannot run fails before the control socket answers; an install makes its VM once the restore image is read.
-    pub(super) fn new(args: Args, events: Events, mtm: MainThreadMarker) -> Result<Machine, Failure> {
-        let machine = Machine {
-            bundle: Bundle::new(args.bundle.clone()),
-            delegate: Delegate::new(events.clone(), mtm),
-            args,
-            events,
-            state: Cell::new(VmState::Created),
-            vm: RefCell::new(None),
-            mac: Cell::new(None),
-            lease_baseline: RefCell::new(None),
-            relay: RefCell::new(None),
-            killing: Cell::new(false),
-            install: RefCell::new(None),
-            install_made: RefCell::new(Vec::new()),
+    /// The bundle's VM, made now, so a bundle or configuration that cannot run fails before the control socket answers.
+    pub(super) fn new(spec: Vm, run: Run, events: Events, mtm: MainThreadMarker) -> Result<Machine, Failure> {
+        let bundle = Bundle::new(spec.bundle.clone());
+        let model = bundle.hardware()?;
+        let id = bundle.machine_id()?;
+        let aux = bundle.auxiliary_storage()?;
+        let hardware = Hardware {
+            model: &model,
+            machine: &id,
+            aux: &aux,
         };
-        if machine.args.install.is_none() {
-            let model = machine.bundle.hardware()?;
-            let id = machine.bundle.machine_id()?;
-            let aux = machine.bundle.auxiliary_storage()?;
-            let hardware = Hardware {
-                model: &model,
-                machine: &id,
-                aux: &aux,
-            };
-            let config = configuration(&machine.args, &machine.bundle, &hardware)?;
-            // SAFETY: on the main thread, with a validated configuration; the VM then operates on the main queue.
-            let vm = unsafe { VZVirtualMachine::initWithConfiguration(VZVirtualMachine::alloc(), &config) };
-            // SAFETY: the delegate lives as long as the machine, which holds it. An install sets none: its
-            // installer's completion is what ends it.
-            unsafe { vm.setDelegate(Some(ProtocolObject::from_ref(&*machine.delegate))) };
-            machine.adopt(vm);
-            machine.mac.set(Some(id.mac));
-        }
-        Ok(machine)
-    }
-
-    pub(super) fn adopt(&self, vm: Retained<VZVirtualMachine>) {
-        *self.vm.borrow_mut() = Some(vm);
-    }
-
-    fn vm(&self) -> Retained<VZVirtualMachine> {
-        self.vm.borrow().clone().expect("a machine past `created` has its VM")
-    }
-
-    /// Answers the request from connection `to` with an error.
-    pub(super) fn refuse(&self, to: ConnectionId, message: &str) {
-        self.events.answer(
-            to,
-            &Event::Error {
-                vz_code: None,
-                message: message.to_owned(),
-            },
-        );
+        let config = configuration(&spec, &run.disks, &bundle, &hardware)?;
+        let relay = match run.relay {
+            false => SshRelay::Off,
+            true => SshRelay::Pending(
+                LeaseBaseline::read(Path::new(LEASES), id.mac)
+                    .map_err(|e| Failure::Helper(format!("cannot read {LEASES}: {e}")))?,
+            ),
+        };
+        // SAFETY: on the main thread, with a validated configuration; the VM then operates on the main queue.
+        let vm = unsafe { VZVirtualMachine::initWithConfiguration(VZVirtualMachine::alloc(), &config) };
+        let delegate = Delegate::new(events.clone(), mtm);
+        // SAFETY: the delegate lives as long as the machine, which holds it.
+        unsafe { vm.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+        Ok(Machine {
+            events,
+            vm,
+            state: Cell::new(State::Created),
+            relay: RefCell::new(relay),
+            killing: Cell::new(false),
+            _delegate: delegate,
+        })
     }
 
     /// Carries out `request`, which came on connection `from`.
-    pub(super) fn handle(shared: &Shared, request: Request, from: ConnectionId, mtm: MainThreadMarker) {
+    pub(super) fn handle(shared: &Shared<Machine>, request: Request, from: ConnectionId, mtm: MainThreadMarker) {
         let this = shared.get(mtm);
         match request {
-            Request::Start { provision } => match this.args.install.clone() {
-                Some(ipsw) => install::start(shared, ipsw, provision, from, mtm),
-                None => this.start(shared, provision, from),
-            },
+            Request::Start { provision } => this.start(shared, provision, from),
             Request::Stop => this.stop(from),
-            Request::Kill => this.kill(),
+            Request::Kill => this.kill(shared),
             Request::State => this.events.answer(
                 from,
                 &Event::State {
-                    state: this.state.get(),
-                    relay: this.relay.borrow().as_ref().map(Relay::port),
+                    state: this.state.get().wire(),
+                    relay: match &*this.relay.borrow() {
+                        SshRelay::Running(relay) => Some(relay.port()),
+                        SshRelay::Off | SshRelay::Pending(_) => None,
+                    },
                 },
             ),
             Request::AttachUsb { disk } => this.attach_usb(&disk, from),
         }
     }
 
-    fn start(&self, shared: &Shared, provision: Option<Provision>, from: ConnectionId) {
-        if self.state.get() != VmState::Created {
-            return self.refuse(from, "the VM has already been started");
+    fn start(&self, shared: &Shared<Machine>, provision: Option<Provision>, from: ConnectionId) {
+        if self.state.get() != State::Created {
+            return self.events.refuse(from, "the VM has already been started");
         }
         let options = match start_options(provision) {
             Ok(options) => options,
             Err(failure) => return self.events.answer(from, &failure.event()),
         };
-        if self.args.relay {
-            let mac = self.mac.get().expect("a VM that runs a bundle has its MAC");
-            match LeaseBaseline::read(Path::new(LEASES), mac) {
-                Ok(baseline) => *self.lease_baseline.borrow_mut() = Some(baseline),
-                Err(e) => return self.refuse(from, &format!("cannot read {LEASES}: {e}")),
-            }
-        }
-        self.state.set(VmState::Starting);
+        self.state.set(State::Starting);
         let shared = shared.clone();
         let done = RcBlock::new(sendable(move |error: *mut NSError| {
             let mtm = MainThreadMarker::new().expect("the VM's completions run on its queue, the main one");
@@ -147,73 +134,93 @@ impl Machine {
             shared.get(mtm).started(unsafe { error.as_ref() }, from);
         }));
         // SAFETY: on the VM's queue, from `created`.
-        unsafe { self.vm().startWithOptions_completionHandler(&options, &done) };
+        unsafe { self.vm.startWithOptions_completionHandler(&options, &done) };
     }
 
     fn started(&self, error: Option<&NSError>, from: ConnectionId) {
         if let Some(error) = error {
             finish(&self.events, &Failure::ns(error).event(), 1);
         }
-        if let Some(baseline) = self.lease_baseline.take() {
-            match Relay::start(baseline, SSH_PORT) {
-                Ok(relay) => {
-                    self.events.answer(from, &Event::Relay { port: relay.port() });
-                    *self.relay.borrow_mut() = Some(relay);
+        let mut relay = self.relay.borrow_mut();
+        match std::mem::replace(&mut *relay, SshRelay::Off) {
+            SshRelay::Pending(baseline) => match Relay::start(baseline, SSH_PORT) {
+                Ok(started) => {
+                    self.events.answer(from, &Event::Relay { port: started.port() });
+                    *relay = SshRelay::Running(started);
                 }
                 Err(e) => {
                     let failure = Failure::Helper(format!("cannot start the SSH relay: {e}"));
                     finish(&self.events, &failure.event(), 1);
                 }
-            }
+            },
+            unchanged => *relay = unchanged,
         }
-        self.state.set(VmState::Running);
+        drop(relay);
+        self.state.set(State::Running);
         self.events.answer(from, &Event::Running);
     }
 
     /// Asks the guest to shut down; the delegate ends the process when it has.
     fn stop(&self, from: ConnectionId) {
-        if self.state.get() != VmState::Running {
-            return self.refuse(from, "the VM is not running");
+        if self.state.get() != State::Running {
+            return self.events.refuse(from, "the VM is not running");
         }
         // SAFETY: on the VM's queue.
-        match unsafe { self.vm().requestStopWithError() } {
-            Ok(()) => self.state.set(VmState::Stopping),
+        match unsafe { self.vm.requestStopWithError() } {
+            Ok(()) => self.state.set(State::Stopping),
             Err(error) => self.events.answer(from, &Failure::ns(&error).event()),
         }
     }
 
-    /// Ends the VM at once, and the process with it.
-    fn kill(&self) {
+    /// Ends the VM at once, and the process with it. The process's exit ends a VM that is not stopped first.
+    fn kill(&self, shared: &Shared<Machine>) {
         match self.state.get() {
-            VmState::Created => finish(&self.events, &Event::Stopped, 0),
-            VmState::Installing => install::abort(self),
-            VmState::Starting | VmState::Running | VmState::Stopping => {
+            State::Created | State::Starting => finish(&self.events, &Event::Stopped, 0),
+            State::Running | State::Stopping => {
                 if self.killing.replace(true) {
                     return;
                 }
-                let events = self.events.clone();
-                // SAFETY: the framework passes nil or a valid error.
-                let done = RcBlock::new(sendable(move |error: *mut NSError| match unsafe { error.as_ref() } {
-                    Some(error) => finish(&events, &Failure::ns(error).event(), 1),
-                    None => finish(&events, &Event::Stopped, 0),
-                }));
                 // SAFETY: on the VM's queue.
-                unsafe { self.vm().stopWithCompletionHandler(&done) };
+                if !unsafe { self.vm.canStop() } {
+                    finish(&self.events, &Event::Stopped, 0);
+                }
+                let shared = shared.clone();
+                let done = RcBlock::new(sendable(move |error: *mut NSError| {
+                    let this = shared.get(MainThreadMarker::new().expect("the VM's completions run on the main queue"));
+                    // SAFETY: the framework passes nil or a valid error.
+                    match unsafe { error.as_ref() } {
+                        Some(error) if !this.stopped_anyway(error) => {
+                            finish(&this.events, &Failure::ns(error).event(), 1)
+                        }
+                        _ => finish(&this.events, &Event::Stopped, 0),
+                    }
+                }));
+                // SAFETY: on the VM's queue, which can stop the VM.
+                unsafe { self.vm.stopWithCompletionHandler(&done) };
             }
         }
     }
 
+    /// Whether a stop that failed with `error` found the VM ended: the guest stopped it first, or it failed.
+    fn stopped_anyway(&self, error: &NSError) -> bool {
+        // SAFETY: a property read on the VM's queue.
+        let state = unsafe { self.vm.state() };
+        state == VZVirtualMachineState::Stopped
+            || state == VZVirtualMachineState::Error
+            || is_vz_error(error, VZErrorCode::InvalidVirtualMachineStateTransition)
+    }
+
     /// Plugs the raw image `disk` into the VM as a USB mass storage device.
     fn attach_usb(&self, disk: &Path, from: ConnectionId) {
-        if self.state.get() != VmState::Running {
-            return self.refuse(from, "the VM is not running");
+        if self.state.get() != State::Running {
+            return self.events.refuse(from, "the VM is not running");
         }
         let device = match usb_device(disk) {
             Ok(device) => device,
             Err(failure) => return self.events.answer(from, &failure.event()),
         };
         // SAFETY: on the VM's queue.
-        let controller = unsafe { self.vm().usbControllers() }
+        let controller = unsafe { self.vm.usbControllers() }
             .firstObject()
             .expect("the configuration has a USB controller");
         let events = self.events.clone();

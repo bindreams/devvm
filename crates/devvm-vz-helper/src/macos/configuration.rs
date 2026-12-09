@@ -2,7 +2,7 @@
 //! NAT networking with the machine's MAC, the serial port to the log file, a USB controller for hot-plugged disks, and
 //! a Mac display that no window shows.
 
-use devvm_vz_helper::args::{Args, Disk};
+use devvm_vz_helper::args::{Disk, Vm};
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_foundation::{NSArray, NSString};
@@ -26,13 +26,14 @@ pub(super) struct Hardware<'a> {
     pub aux: &'a VZMacAuxiliaryStorage,
 }
 
-/// The validated configuration.
+/// The validated configuration, with `disks` attached after the bundle's.
 pub(super) fn configuration(
-    args: &Args,
+    spec: &Vm,
+    disks: &[Disk],
     bundle: &Bundle,
     hardware: &Hardware,
 ) -> Result<Retained<VZVirtualMachineConfiguration>, Failure> {
-    let log = file_url(&args.serial_log)?;
+    let log = file_url(&spec.serial_log)?;
     // SAFETY: every object below is new and owned here; the setters take values of the types the framework documents,
     // and `validateWithError:` checks the whole before a VM is made from it.
     unsafe {
@@ -44,8 +45,8 @@ pub(super) fn configuration(
         let config = VZVirtualMachineConfiguration::new();
         config.setPlatform(&platform);
         config.setBootLoader(Some(&VZMacOSBootLoader::init(VZMacOSBootLoader::alloc())));
-        config.setCPUCount(args.cpus as usize);
-        config.setMemorySize(args.memory_bytes());
+        config.setCPUCount(spec.cpus as usize);
+        config.setMemorySize(spec.memory_bytes());
 
         let display = VZMacGraphicsDisplayConfiguration::initWithWidthInPixels_heightInPixels_pixelsPerInch(
             VZMacGraphicsDisplayConfiguration::alloc(),
@@ -72,7 +73,7 @@ pub(super) fn configuration(
             read_only: false,
         };
         let disks = std::iter::once(&boot)
-            .chain(&args.disks)
+            .chain(disks)
             .map(block_device)
             .collect::<Result<Vec<_>, _>>()?;
         config.setStorageDevices(&NSArray::from_retained_slice(&disks));

@@ -16,13 +16,16 @@ fn a_connection_one_byte_short_of_the_bound_is_read() {
     assert!(!connection.dropped());
 }
 
+/// The client makes room by reading them.
 #[skuld::test]
-fn a_connection_that_holds_the_bound_in_events_is_dropped() {
+fn a_connection_whose_events_fill_the_bound_is_kept_and_read_again_once_they_are_written() {
     let mut connection = Connection::default();
     assert!(connection.queue(&line(CONNECTION_BOUND - 100)));
     assert!(connection.queue(&line(100)));
-    assert!(connection.dropped());
+    assert!(!connection.dropped());
     assert!(!connection.readable());
+    connection.sent(100);
+    assert!(connection.readable());
 }
 
 #[skuld::test]
@@ -38,7 +41,7 @@ fn an_event_past_the_bound_drops_the_connection() {
 fn a_partial_request_line_counts_against_the_bound() {
     let mut connection = Connection::default();
     connection.received(0, CONNECTION_BOUND - 100);
-    assert!(connection.queue(&line(100)));
+    assert!(connection.queue(&line(101)));
     assert!(connection.dropped());
 }
 
@@ -80,19 +83,10 @@ fn written_lines_make_room() {
     assert!(!connection.dropped());
 }
 
-/// Events queued while the serving thread read took the room it had seen.
-#[skuld::test]
-fn a_read_past_the_room_left_drops_the_connection() {
-    let mut connection = Connection::default();
-    assert!(connection.queue(&line(CONNECTION_BOUND - 100)));
-    connection.received(60, 41);
-    assert!(connection.dropped());
-}
-
 #[skuld::test]
 fn requests_of_a_dropped_connection_are_carried_out_without_it() {
     let mut connection = Connection::default();
-    assert!(connection.queue(&line(CONNECTION_BOUND)));
+    assert!(connection.queue(&line(CONNECTION_BOUND + 1)));
     assert!(connection.dropped());
     connection.received(50, 0);
     connection.carried_out(50);

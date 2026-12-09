@@ -19,11 +19,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use devvm_vz_helper::args::Args;
+use devvm_vz_helper::args::{self, Args};
+use devvm_vz_helper::protocol::Request;
 use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::MainThreadMarker;
 use objc2_foundation::NSRunLoop;
 
+use control::ConnectionId;
+use install::Install;
 use machine::Machine;
 
 pub fn main() -> ExitCode {
@@ -36,22 +39,25 @@ pub fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let machine = match Machine::new(args, events.clone(), mtm) {
-        Ok(machine) => machine,
-        Err(failure) => {
-            events.remove_socket();
-            eprintln!("devvm-vz-helper: {failure}");
-            return ExitCode::from(1);
-        }
+    let mode = match args.mode {
+        args::Mode::Install(install) => Mode::Install(share(Install::new(args.vm, install, events.clone()), mtm)),
+        args::Mode::Run(run) => match Machine::new(args.vm, run, events.clone(), mtm) {
+            Ok(machine) => Mode::Run(share(machine, mtm)),
+            Err(failure) => {
+                events.remove_socket();
+                eprintln!("devvm-vz-helper: {failure}");
+                return ExitCode::from(1);
+            }
+        },
     };
-    let machine: Shared = Arc::new(MainThreadBound::new(machine, mtm));
-    control::serve(listener, events, move |line, from, ticket| {
-        let machine = machine.clone();
+    control::serve(listener, events.clone(), move |line, from, ticket| {
+        let mode = mode.clone();
+        let events = events.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
             match line {
-                Ok(request) => Machine::handle(&machine, request, from, mtm),
-                Err(e) => machine.get(mtm).refuse(from, &format!("not a request: {e}")),
+                Ok(request) => mode.handle(request, from, mtm),
+                Err(e) => events.refuse(from, &format!("not a request: {e}")),
             }
             drop(ticket);
         });
@@ -63,8 +69,29 @@ pub fn main() -> ExitCode {
     unreachable!("the main run loop runs while the main queue has work to come")
 }
 
-/// A machine shared by the main queue's work items.
-type Shared = Arc<MainThreadBound<Machine>>;
+/// A value shared by the main queue's work items.
+type Shared<T> = Arc<MainThreadBound<T>>;
+
+fn share<T>(value: T, mtm: MainThreadMarker) -> Shared<T> {
+    Arc::new(MainThreadBound::new(value, mtm))
+}
+
+/// What the helper does: install macOS into the bundle, or run its VM.
+#[derive(Clone)]
+enum Mode {
+    Install(Shared<Install>),
+    Run(Shared<Machine>),
+}
+
+impl Mode {
+    /// Carries out `request`, which came on connection `from`.
+    fn handle(&self, request: Request, from: ConnectionId, mtm: MainThreadMarker) {
+        match self {
+            Mode::Install(install) => install::handle(install, request, from, mtm),
+            Mode::Run(machine) => Machine::handle(machine, request, from, mtm),
+        }
+    }
+}
 
 /// The closure of a block handed to Virtualization.framework, which may release the block on any thread: what it
 /// captures must be safe to drop there.

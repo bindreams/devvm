@@ -13,10 +13,19 @@ pub struct Args {
     /// The Unix socket to listen on for devvm's requests.
     #[arg(long)]
     pub control: PathBuf,
+    #[command(flatten)]
+    pub vm: Vm,
+    #[command(subcommand)]
+    pub mode: Mode,
+}
+
+/// The VM, in either mode.
+#[derive(Debug, clap::Args)]
+pub struct Vm {
     /// The VM's directory: `disk.img`, `aux.img`, `hw.json` and `machine-id.bin`.
     #[arg(long)]
     pub bundle: PathBuf,
-    /// The VM's CPU count
+    /// The VM's CPU count.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub cpus: u32,
     /// Memory in MiB.
@@ -25,12 +34,28 @@ pub struct Args {
     /// The file the VM's serial port writes to.
     #[arg(long)]
     pub serial_log: PathBuf,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum Mode {
+    /// Installs macOS into the bundle.
+    Install(Install),
+    /// Runs the bundle's VM.
+    Run(Run),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct Install {
+    /// The restore image to install from.
+    #[arg(long)]
+    pub ipsw: PathBuf,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct Run {
     /// An extra virtio disk attached at boot, after the bundle's; `<path>,ro` attaches it read-only.
     #[arg(long = "disk")]
     pub disks: Vec<Disk>,
-    /// Installs macOS from this restore image into the bundle instead of running it.
-    #[arg(long)]
-    pub install: Option<PathBuf>,
     /// Relays a loopback port to the guest's SSH port.
     #[arg(long)]
     pub relay: bool,
@@ -39,7 +64,7 @@ pub struct Args {
 /// The most MiB whose bytes a `u64` holds.
 const MAX_MEMORY_MIB: u64 = u64::MAX >> 20;
 
-impl Args {
+impl Vm {
     pub fn memory_bytes(&self) -> u64 {
         debug_assert!(self.memory <= MAX_MEMORY_MIB);
         self.memory << 20

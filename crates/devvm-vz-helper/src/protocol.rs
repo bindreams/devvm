@@ -8,13 +8,13 @@
 //! report their success once the VM has done what they ask.
 //!
 //! The helper holds at most [`CONNECTION_BOUND`] bytes for a connection, and reads from it only while it holds less. It
-//! closes the connection, possibly within a line, when an event does not fit, or when it holds the whole bound with no
-//! request in flight.
+//! closes the connection, possibly within a line, when an event does not fit, or when one request line fills the bound.
 //!
 //! The helper creates the socket at `--control`, which must not exist, and removes it before its last event. It exits
 //! once that event is written to the connection being served, or that connection has ended: a client that stops
-//! reading with its socket full holds the helper until then, so devvm reads each connection to its end. After a helper
-//! is killed by a signal, devvm removes the socket, and the files an install made in the bundle.
+//! reading with its socket full holds the helper until then, so devvm reads each connection to its end. The last event
+//! also goes to stderr when it is an `error` or no connection takes it. After a helper is killed by a signal, devvm
+//! removes the socket, and the files an install made in the bundle.
 
 use std::path::PathBuf;
 

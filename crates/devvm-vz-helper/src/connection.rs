@@ -1,6 +1,5 @@
-//! What the helper holds for the control connection it serves: the request line it is reading, the requests it has read
-//! and not yet carried out, and the events not yet sent. Together they stay within [`CONNECTION_BOUND`] bytes, and one
-//! measure, [`Connection::room`], decides both whether the helper reads from the connection and whether it drops it.
+//! What the helper holds for the control connection it serves, within [`CONNECTION_BOUND`]. One measure,
+//! [`Connection::room`], decides both whether the helper reads from the connection and whether it drops it.
 
 use std::collections::VecDeque;
 
@@ -57,15 +56,12 @@ impl Connection {
     }
 
     /// The serving thread read `lines` bytes of whole requests, which it hands on, and holds `partial` bytes of the next
-    /// line. It read at most the room it last saw, which events queued since may have taken: then the connection is
-    /// dropped.
+    /// line. It read at most the room the connection has.
     pub fn received(&mut self, lines: usize, partial: usize) {
         if self.dropped {
             return;
         }
-        if lines + partial > self.partial + self.room() {
-            return self.drop_now();
-        }
+        debug_assert!(lines + partial <= self.partial + self.room());
         self.in_flight += lines;
         self.partial = partial;
         self.settle();
@@ -93,11 +89,10 @@ impl Connection {
         self.dropped || self.out.is_empty()
     }
 
-    /// Drops a connection with no room and no request in flight: only the client could make room, by reading, and it
-    /// is the bound's to end that wait. With a request in flight, room comes when it is carried out, or its answer does
-    /// not fit and drops the connection.
+    /// Drops a connection that can make no progress: no room, and neither a request in flight nor an event to write,
+    /// either of which makes room or drops the connection when its answer does not fit.
     fn settle(&mut self) {
-        if !self.readable() && self.in_flight == 0 {
+        if !self.readable() && self.in_flight == 0 && self.out.is_empty() {
             self.drop_now();
         }
     }
