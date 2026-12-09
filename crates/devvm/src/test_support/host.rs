@@ -45,7 +45,7 @@ impl Host for TestHost {
         host::current().ansi_code_page()
     }
 
-    fn detach(&self, cmd: &mut cosca::Command) -> Result<()> {
+    fn detach(&self, cmd: &mut cosca::Command) -> Result<Option<cosca::Containment>> {
         host::current().detach(cmd)
     }
 
@@ -137,6 +137,14 @@ impl Host for TestHost {
         host::current().free_space(dir)
     }
 
+    fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        host::current().clone_file(from, to)
+    }
+
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
+        host::current().macos_version()
+    }
+
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {
         host::current().create_runtime_dir(dir)
     }
@@ -215,7 +223,7 @@ impl Host for NoAccelHost {
         TestHost.ansi_code_page()
     }
 
-    fn detach(&self, cmd: &mut cosca::Command) -> Result<()> {
+    fn detach(&self, cmd: &mut cosca::Command) -> Result<Option<cosca::Containment>> {
         TestHost.detach(cmd)
     }
 
@@ -307,6 +315,14 @@ impl Host for NoAccelHost {
         TestHost.free_space(dir)
     }
 
+    fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        TestHost.clone_file(from, to)
+    }
+
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
+        TestHost.macos_version()
+    }
+
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {
         TestHost.create_runtime_dir(dir)
     }
@@ -368,6 +384,8 @@ pub struct RecordingHost {
     fail_make_private: AtomicBool,
     /// What the next `change_dir_mode` answers.
     change_dir_mode_answer: Mutex<Option<std::result::Result<Option<u32>, ChangeDirModeError>>>,
+    /// What the next `create_dir_with_mode` answers.
+    create_dir_with_mode_answer: Mutex<Option<std::io::Result<()>>>,
     fail_set_mtime: AtomicBool,
     /// `create_runtime_dir` removes the directory it has just made, as a user or a cleaner may between two calls.
     remove_runtime_dirs: AtomicBool,
@@ -456,6 +474,11 @@ impl RecordingHost {
         *self.change_dir_mode_answer.lock().unwrap() = Some(answer);
     }
 
+    /// Makes the next `create_dir_with_mode` answer `answer`, without making anything.
+    pub fn answer_create_dir_with_mode(&self, answer: std::io::Result<()>) {
+        *self.create_dir_with_mode_answer.lock().unwrap() = Some(answer);
+    }
+
     /// Makes every `set_mtime` fail.
     pub fn fail_set_mtime(&self) {
         self.fail_set_mtime.store(true, Ordering::SeqCst);
@@ -525,7 +548,7 @@ impl Host for RecordingHost {
         TestHost.ansi_code_page()
     }
 
-    fn detach(&self, cmd: &mut cosca::Command) -> Result<()> {
+    fn detach(&self, cmd: &mut cosca::Command) -> Result<Option<cosca::Containment>> {
         TestHost.detach(cmd)
     }
 
@@ -575,6 +598,9 @@ impl Host for RecordingHost {
     }
 
     fn create_dir_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<()> {
+        if let Some(answer) = self.create_dir_with_mode_answer.lock().unwrap().take() {
+            return answer;
+        }
         TestHost.create_dir_with_mode(path, mode)
     }
 
@@ -661,6 +687,14 @@ impl Host for RecordingHost {
             Some(Err(why)) => Err(std::io::Error::other(why.clone())),
             None => TestHost.free_space(dir),
         }
+    }
+
+    fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        TestHost.clone_file(from, to)
+    }
+
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
+        TestHost.macos_version()
     }
 
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {
@@ -758,7 +792,7 @@ impl Host for NoGuestReset {
         host::current().ansi_code_page()
     }
 
-    fn detach(&self, cmd: &mut cosca::Command) -> Result<()> {
+    fn detach(&self, cmd: &mut cosca::Command) -> Result<Option<cosca::Containment>> {
         host::current().detach(cmd)
     }
 
@@ -848,6 +882,14 @@ impl Host for NoGuestReset {
 
     fn free_space(&self, dir: &Path) -> std::io::Result<u64> {
         host::current().free_space(dir)
+    }
+
+    fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        host::current().clone_file(from, to)
+    }
+
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
+        host::current().macos_version()
     }
 
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {

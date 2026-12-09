@@ -221,7 +221,15 @@ fn long_help(command: &str) -> String {
 #[skuld::test]
 fn help_states_the_copy_login_profile_snapshot_and_doctor_contracts() {
     let table = [
-        ("cp", vec!["differ only in case", "1970 to 2106", ".devvm-partial-"]),
+        (
+            "cp",
+            vec![
+                "takes them for one",
+                "about 28 bytes",
+                "1970 to 2106",
+                ".devvm-partial-",
+            ],
+        ),
         ("run", vec!["startup files", "mixed"]),
         ("ssh", vec!["startup files"]),
         ("up", vec!["mixed"]),

@@ -1,4 +1,4 @@
-//! A Unix host, one that devvm 0.1.0 does not run VMs on.
+//! A Unix host. What macOS does differently from Linux and the other Unix systems is in `platform`.
 
 use std::fs::{DirBuilder, File, FileType, Metadata, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -9,8 +9,12 @@ use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
 use rustix::io::Errno;
 
 use super::entry;
-use super::unsupported::{FileModes, claim_then_rename};
-use super::{ChangeDirModeError, Entry, FileId, MakePrivateError, MakePrivateOutcome, refused_as_link};
+use super::platform;
+use super::posix::{UnixOs, claim_then_rename};
+use super::{
+    Accel, ChangeDirModeError, Entry, FileId, MakePrivateError, MakePrivateOutcome, Unavailable, refused_as_link,
+};
+use crate::Arch;
 
 #[cfg(test)]
 #[path = "unix_tests.rs"]
@@ -18,7 +22,23 @@ mod unix_tests;
 
 pub(super) struct UnixHost;
 
-impl FileModes for UnixHost {
+impl UnixOs for UnixHost {
+    fn accelerator(&self, arch: Arch) -> Result<Accel, Unavailable> {
+        platform::accelerator(arch)
+    }
+
+    fn detach(&self, cmd: &mut cosca::Command) -> Option<cosca::Containment> {
+        platform::detach(cmd)
+    }
+
+    fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        platform::clone_file(from, to)
+    }
+
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
+        platform::macos_version()
+    }
+
     fn private_options(&self) -> OpenOptions {
         let mut options = OpenOptions::new();
         options.mode(0o600);

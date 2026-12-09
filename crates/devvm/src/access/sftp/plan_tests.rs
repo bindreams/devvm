@@ -1,6 +1,7 @@
 use super::{
-    Beyond, Conflict, Item, Kind, Mode, ModeChange, Place, Present, Rules, Source, after_filling, base_name,
-    check_destination, check_listing, check_names, normalize_user, parent_of, place, time_notes, while_filling,
+    Beyond, Conflict, Item, Kind, Mode, ModeChange, Place, Present, Rules, Source, Twins, after_filling, base_name,
+    check_destination, check_listing, check_names, normalize_user, parent_of, place, time_notes, twins, twins_refusal,
+    while_filling,
 };
 use std::collections::HashSet;
 
@@ -47,7 +48,8 @@ fn where_a_source_lands_depends_only_on_the_source_the_slash_and_the_destination
     }
 }
 
-fn items(paths: &[&str]) -> Vec<Item> {
+/// Directories at the `/`-separated `paths` of a tree.
+pub(crate) fn items(paths: &[&str]) -> Vec<Item> {
     paths
         .iter()
         .map(|path| Item {
@@ -147,6 +149,49 @@ fn a_failed_look_up_below_a_name_the_target_cannot_store_still_names_that_name()
         error.message().contains("<out> exists and is not a directory"),
         "{error}"
     );
+}
+
+/// A destination below what is not a directory is refused before the copy starts, whatever the look below it found:
+/// nothing there or a failed look. What the destination itself is decides nothing here.
+#[skuld::test]
+fn a_destination_below_what_is_not_a_directory_is_refused() {
+    use Present::{Dir, File, Link, Nothing};
+    let rules = Rules {
+        from: "guest",
+        to: "this host",
+        problem: &|_| None,
+        times: "",
+    };
+    let chain: Vec<_> = (0..3).map(|i| (Some(format!("n{i}")), i)).collect();
+    let failed = || Err(crate::Error::new(ErrorKind::Io, "cannot inspect"));
+    // (what each part of the destination is from the outermost, `None` for a failed look; whether it is refused)
+    type Row = ([Option<Present>; 3], bool);
+    let table: &[Row] = &[
+        ([Some(File), Some(Nothing), Some(Nothing)], true),
+        ([Some(Dir), Some(File), Some(Nothing)], true),
+        ([Some(Link(Beyond::NotDir)), Some(Nothing), Some(Nothing)], true),
+        ([Some(File), None, None], true),
+        ([Some(Dir), Some(Link(Beyond::Dir)), Some(Nothing)], false),
+        ([Some(Dir), Some(Dir), Some(File)], false),
+        ([Some(Dir), Some(Dir), Some(Link(Beyond::NotDir))], false),
+        ([Some(Dir), Some(Nothing), Some(Nothing)], false),
+    ];
+    for (found, refused) in table {
+        let result = check_destination(
+            &chain,
+            &rules,
+            &mut |i: &usize| found[*i].map_or_else(failed, Ok),
+            &|i: &usize| format!("<{i}>"),
+        );
+        match (result, refused) {
+            (Err(error), true) => assert!(
+                error.message().contains("exists and is not a directory"),
+                "{found:?}: {error}"
+            ),
+            (Ok(()), false) => {}
+            (result, _) => panic!("{found:?}: {result:?}"),
+        }
+    }
 }
 
 /// No real file system lists a name twice, so the fake server cannot be made to; the check is tested directly.
@@ -468,4 +513,72 @@ fn a_made_parent_gets_the_owner_write_and_search_bits_the_umask_took() {
     ] {
         assert_eq!(ModeChange::ForParent.apply(had), kept, "had {had:o}");
     }
+}
+
+// Names a directory may take for one ==================================================================================
+
+/// `twins` of `paths`, as the directory and the entries of each set, `/`-joined.
+fn twins_of(paths: &[&str]) -> Vec<(String, Vec<String>)> {
+    twins(&items(paths))
+        .into_iter()
+        .map(|Twins { dir, entries }| (dir.join("/"), entries.iter().map(|entry| entry.join("/")).collect()))
+        .collect()
+}
+
+#[skuld::test]
+fn names_of_one_directory_that_differ_only_in_case_are_twins() {
+    let found = twins_of(&["README", "Readme", "readme.md", "src", "src/a"]);
+    assert_eq!(found, [(String::new(), vec!["README".to_owned(), "Readme".to_owned()])]);
+}
+
+/// The key joins names that differ in marks, `e` and `é` too: the destination directory decides.
+#[skuld::test]
+fn names_of_one_directory_that_differ_only_in_marks_or_their_form_are_twins() {
+    let found = twins_of(&["caf\u{e9}", "cafe\u{301}", "cafe", "cafes"]);
+    assert_eq!(
+        found,
+        [(
+            String::new(),
+            vec!["caf\u{e9}".to_owned(), "cafe\u{301}".to_owned(), "cafe".to_owned()]
+        )]
+    );
+}
+
+#[skuld::test]
+fn names_in_two_directories_are_never_twins() {
+    assert!(twins_of(&["a", "a/x", "b", "b/X"]).is_empty());
+}
+
+#[skuld::test]
+fn every_set_of_twins_is_found_in_walk_order_with_all_its_names() {
+    let found = twins_of(&["d", "d/x", "d/X", "e", "E", "d/Y", "d/y", "\u{3b5}", "\u{395}"]);
+    let want = [
+        ("d", vec!["d/x", "d/X"]),
+        ("", vec!["e", "E"]),
+        ("d", vec!["d/Y", "d/y"]),
+        ("", vec!["\u{3b5}", "\u{395}"]),
+    ];
+    let want: Vec<(String, Vec<String>)> = want
+        .iter()
+        .map(|(dir, entries)| ((*dir).to_owned(), entries.iter().map(|e| (*e).to_owned()).collect()))
+        .collect();
+    assert_eq!(found, want);
+    let three = twins_of(&["ab", "AB", "aB"]);
+    assert_eq!(three[0].1, ["ab", "AB", "aB"]);
+}
+
+#[skuld::test]
+fn the_twins_refusal_names_both_source_paths_and_the_destination_directory() {
+    let rules = Rules {
+        from: "guest",
+        to: "this host",
+        problem: &names::posix_problem,
+        times: "",
+    };
+    let refusal = twins_refusal(&rules, ["/s/README", "/s/Readme"], r"C:\out");
+    assert_eq!(refusal.kind(), ErrorKind::Io);
+    assert_eq!(
+        refusal.message(),
+        r"cannot copy the guest paths /s/README and /s/Readme to this host: C:\out takes their names for one"
+    );
 }

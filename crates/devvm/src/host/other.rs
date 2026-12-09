@@ -1,12 +1,16 @@
-//! A host with no mode bits to set and no symlinks to make. It is the host on no supported platform; it exists so that
-//! the tests of what every unsupported host shares run everywhere.
+//! A host with no mode bits to set, no symlinks to make and no VMs to run. It is the host on no supported platform; it
+//! exists so that the tests of what every Unix host shares run everywhere.
 
 use std::fs::{DirBuilder, File, Metadata, OpenOptions};
 use std::path::Path;
 use std::time::SystemTime;
 
-use super::unsupported::{FileModes, claim_then_rename};
-use super::{ChangeDirModeError, Entry, FileId, MakePrivateError, MakePrivateOutcome, is_a_link};
+use super::posix::{UnixOs, claim_then_rename, not_supported};
+use super::{
+    Accel, ChangeDirModeError, Entry, FileId, MakePrivateError, MakePrivateOutcome, Unavailable, cannot_clone,
+    is_a_link,
+};
+use crate::Arch;
 
 pub(crate) struct OtherHost;
 
@@ -16,7 +20,24 @@ pub(crate) fn set_modified(path: &Path, time: SystemTime) -> std::io::Result<()>
     File::open(path)?.set_modified(time)
 }
 
-impl FileModes for OtherHost {
+impl UnixOs for OtherHost {
+    fn accelerator(&self, _arch: Arch) -> Result<Accel, Unavailable> {
+        Err(not_supported())
+    }
+
+    /// Nothing to detach from: the host is refused earlier by `accelerator`.
+    fn detach(&self, _cmd: &mut cosca::Command) -> Option<cosca::Containment> {
+        None
+    }
+
+    fn clone_file(&self, _from: &Path, _to: &Path) -> std::io::Result<()> {
+        Err(cannot_clone())
+    }
+
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
+        Ok(None)
+    }
+
     fn private_options(&self) -> OpenOptions {
         OpenOptions::new()
     }

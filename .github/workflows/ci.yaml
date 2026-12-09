@@ -24,12 +24,15 @@ env:
   DEVVM_TEST_NTFS_NAMES: "0"
   DEVVM_TEST_ACP_1252: "0"
   DEVVM_TEST_EXFAT_VOLUME: "0"
+  DEVVM_TEST_DISK_IMAGE: "0"
   # The Windows guest's tests build a base from an ISO and boot it; only the vm-windows job runs them. The vm job
   # selects `vm`, a label they carry, so it needs this off.
   DEVVM_TEST_WINDOWS_GUEST: "0"
   # 1 puts the VM tests' per-process directories in C:\Users, which only the Windows runner can make; 0 uses the temp
   # dir. Their shared cache (QEMU, the guest images) is in ~/.cache either way.
   DEVVM_TEST_UNICODE_BASE: "0"
+  # A GitHub-hosted Mac has no Hypervisor.framework support for the HVF test to find.
+  DEVVM_TEST_HVF: "0"
 
 jobs:
   lint:
@@ -100,6 +103,9 @@ jobs:
           # The test attaches an exFAT virtual disk; a hosted runner is a throwaway sandbox.
           DEVVM_TEST_EXFAT_VOLUME: ${{ runner.os == 'Windows' && '1' || '0' }}
           DEVVM_TEST_EXFAT_VOLUME_CONSENT: "1"
+          # The tests attach an HFS+ disk image; a hosted runner is a throwaway sandbox.
+          DEVVM_TEST_DISK_IMAGE: ${{ runner.os == 'macOS' && '1' || '0' }}
+          DEVVM_TEST_DISK_IMAGE_CONSENT: "1"
           # The test of the four XDG variables under the user's unicode root.
           DEVVM_TEST_UNICODE_BASE: ${{ runner.os == 'Windows' && '1' || '0' }}
 
