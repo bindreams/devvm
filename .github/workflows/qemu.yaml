@@ -124,7 +124,7 @@ jobs:
           source qemu/pin.env
           zip="qemu-${QEMU_VERSION}-${QEMU_REVISION}-${TRIPLE}.zip"
           mkdir -p "${RUNNER_TEMP}/zip"
-          uv run --script qemu/assets.py zip --stage "$STAGE" --triple "$TRIPLE" --out "${RUNNER_TEMP}/zip/${zip}"
+          uv run --script qemu/assets.py zip --track qemu --stage "$STAGE" --triple "$TRIPLE" --out "${RUNNER_TEMP}/zip/${zip}"
           sha256="$(uv run --script qemu/assets.py sha256 "${RUNNER_TEMP}/zip/${zip}")"
           echo "zip=${zip}" >> "$GITHUB_OUTPUT"
           echo "zip_sha256=${sha256}" >> "$GITHUB_OUTPUT"
@@ -252,7 +252,7 @@ jobs:
           source qemu/pin.env
           zip="qemu-${QEMU_VERSION}-${QEMU_REVISION}-${TRIPLE}.zip"
           mkdir -p "${RUNNER_TEMP}/zip"
-          uv run --script qemu/assets.py zip --stage "$STAGE" --triple "$TRIPLE" --out "${RUNNER_TEMP}/zip/${zip}"
+          uv run --script qemu/assets.py zip --track qemu --stage "$STAGE" --triple "$TRIPLE" --out "${RUNNER_TEMP}/zip/${zip}"
           sha256="$(uv run --script qemu/assets.py sha256 "${RUNNER_TEMP}/zip/${zip}")"
           echo "zip=${zip}" >> "$GITHUB_OUTPUT"
           echo "zip_sha256=${sha256}" >> "$GITHUB_OUTPUT"

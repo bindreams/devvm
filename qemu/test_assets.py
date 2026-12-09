@@ -301,7 +301,7 @@ def test_the_notes_state_the_lowest_macos_the_build_runs_on(capsys):
 
 
 def built_zips(tmp_path: Path) -> list[Path]:
-    zips = [tmp_path / f"{TAG}-{triple}.zip" for triple in assets.TRIPLES]
+    zips = [tmp_path / f"{TAG}-{triple}.zip" for triple in assets.QEMU.triples]
     for path in zips:
         path.write_bytes(path.name.encode())
     return zips
@@ -322,7 +322,7 @@ def test_the_stanza_holds_only_the_targets_the_release_moves(tmp_path, capsys):
 
 def test_the_stanza_holds_every_target_the_release_moves(tmp_path, capsys):
     assert stanza(built_zips(tmp_path), "x86_64-pc-windows-msvc,aarch64-apple-darwin", tmp_path / "absent.toml") == 0
-    assert sorted(tomllib.loads(capsys.readouterr().out)["targets"]) == sorted(assets.TRIPLES)
+    assert sorted(tomllib.loads(capsys.readouterr().out)["targets"]) == sorted(assets.QEMU.triples)
 
 
 @pytest.mark.parametrize("targets", ["riscv64-unknown-none", "aarch64-apple-darwin,", ""])
@@ -449,7 +449,7 @@ def test_darwin_archive_holds_the_tools_and_firmware(tmp_path):
     uv = ["uv", "run", "--script"]
     run(*uv, HERE / "macho_deps.py", "bundle", "--stage", stage, "--entitlements", HERE / "hypervisor.entitlements")
     archive = tmp_path / f"qemu-{VERSION}-1-{DARWIN}.zip"
-    run(*uv, HERE / "assets.py", "zip", "--stage", stage, "--triple", DARWIN, "--out", archive)
+    run(*uv, HERE / "assets.py", "zip", "--track", "qemu", "--stage", stage, "--triple", DARWIN, "--out", archive)
     shutil.rmtree(tmp_path / "homebrew")
 
     root = tmp_path / "extracted"

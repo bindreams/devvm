@@ -7,7 +7,7 @@ name: Draft Release (vz-helper)
 on:
   workflow_dispatch:
 
-# Not keyed on the tag, which only the build knows. One draft at a time.
+# Not keyed on the tag, which only the build knows.
 concurrency:
   group: draft-release-vz-helper
   cancel-in-progress: false
