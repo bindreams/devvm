@@ -61,7 +61,7 @@ impl CopySide for GuestSide<'_> {
         plan::join(base, name)
     }
 
-    /// `None` for a root, `.` and a path that ends in `..`, whose names do not tell what holds it.
+    /// `None` for `/`, `.` and a path that ends in `..`, whose names do not tell what holds it.
     fn parent(&self, path: &String) -> Option<String> {
         plan::base_name(path).filter(|name| !matches!(*name, "." | ".."))?;
         Some(plan::parent_of(path))

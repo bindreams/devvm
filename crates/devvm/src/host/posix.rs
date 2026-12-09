@@ -33,7 +33,7 @@ pub(super) trait UnixOs: Send + Sync {
     fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()>;
 
     /// [`Host::macos_version`].
-    fn macos_version(&self) -> Option<(u32, u32)>;
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>>;
 
     /// Options that create a file readable and writable by its owner only, from the first moment it exists.
     fn private_options(&self) -> OpenOptions;
@@ -100,11 +100,6 @@ pub(super) fn not_supported() -> Unavailable {
             std::env::consts::OS
         ),
     }
-}
-
-/// [`Host::clone_file`] of a host without file clones: every host but macOS.
-pub(super) fn cannot_clone() -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Unsupported, "this host cannot clone files")
 }
 
 /// Claims `to` with `create_dir`, which fails for anything that exists, and renames `from` over the claim: a rename of
@@ -263,7 +258,7 @@ impl<M: UnixOs> Host for M {
         UnixOs::clone_file(self, from, to)
     }
 
-    fn macos_version(&self) -> Option<(u32, u32)> {
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
         UnixOs::macos_version(self)
     }
 

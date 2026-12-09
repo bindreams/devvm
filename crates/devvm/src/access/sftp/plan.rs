@@ -326,9 +326,9 @@ pub(super) struct Rules<'a> {
 /// holds the destination's names from the outermost, each with the path that ends in it (`None` for a part that is no
 /// name: a root, `.`, `..`). Names are looked up from the innermost, and the first that exists ends the check: the
 /// target stores what it holds. A name that cannot be looked up is refusing to be, and says so less plainly; the names
-/// above it are checked first, as one of them may be why, and its refusal is the plain one. What exists above a name
-/// that is not there or cannot be looked up and is no directory (a file, a link that leads to none, as `present` tells
-/// with `follow`) is what is told, as `show` writes its path.
+/// above it are checked first, as one of them may be why, and its refusal is the plain one. Above a missing or
+/// unreadable name, the first part that is not a directory (a file, or a link to none per `present` with `follow`) is
+/// the refusal, named as `show` writes it.
 pub(super) fn check_destination<P>(
     chain: &[(Option<String>, P)],
     rules: &Rules,

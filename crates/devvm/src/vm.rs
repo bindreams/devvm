@@ -124,7 +124,7 @@ impl Instance {
     ///
     /// Returns once the guest has finished booting and answers over SSH, the instance record names the machine and the
     /// machine has been released from this process. A guest that does not answer fails the start and is killed.
-    /// VMs start on Windows hosts alone in this version, so elsewhere this is `not-supported`.
+    /// VMs start only on Windows hosts; elsewhere this is `not-supported`.
     pub fn start(&self) -> Result<()> {
         let dir = self.dir();
         let op = dir.op_exclusive()?;

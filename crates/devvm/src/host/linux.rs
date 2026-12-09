@@ -3,8 +3,8 @@
 
 use std::path::Path;
 
-use super::posix::{cannot_clone, not_supported};
-use super::{Accel, Unavailable};
+use super::posix::not_supported;
+use super::{Accel, Unavailable, cannot_clone};
 use crate::Arch;
 
 #[cfg(test)]
@@ -24,6 +24,6 @@ pub(super) fn clone_file(_from: &Path, _to: &Path) -> std::io::Result<()> {
     Err(cannot_clone())
 }
 
-pub(super) fn macos_version() -> Option<(u32, u32)> {
-    None
+pub(super) fn macos_version() -> std::io::Result<Option<(u32, u32)>> {
+    Ok(None)
 }

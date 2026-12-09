@@ -1,5 +1,5 @@
 //! What differs between host operating systems, behind one trait. The implementation is chosen here and only here, by
-//! the `cfg`s on the module declarations, on [`Current`], on `unix_os` and on [`set_modified`] below; no code under
+//! the `cfg`s on the module declarations, on [`Current`], on `platform` and on [`set_modified`] below; no code under
 //! `host/` selects one.
 //! (`backend/qemu/uds.rs` only names the AF_UNIX stream type each OS has.)
 
@@ -22,6 +22,10 @@ mod host_tests;
 mod entry;
 mod file_id;
 mod hold;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 pub(crate) mod names;
 #[cfg_attr(
     any(unix, windows),
@@ -34,15 +38,10 @@ mod other;
 mod posix;
 #[cfg(unix)]
 mod unix;
-// What a Unix host does in its own way: macOS, or Linux and the other Unix systems.
 #[cfg(all(unix, not(target_os = "macos")))]
-mod linux;
+use linux as platform;
 #[cfg(target_os = "macos")]
-mod macos;
-#[cfg(all(unix, not(target_os = "macos")))]
-use linux as unix_os;
-#[cfg(target_os = "macos")]
-use macos as unix_os;
+use macos as platform;
 pub(crate) mod watch;
 #[cfg(windows)]
 pub(crate) mod windows;
@@ -199,11 +198,8 @@ pub(crate) trait Host: Send + Sync {
     /// containment). It never breaks the process away from an enclosing job: whatever the outer process installed is
     /// not devvm's business.
     ///
-    /// Returns the containment the spawned process must report, where detaching can leave it weaker than `cmd` asked:
-    /// cosca contains a macOS session leader by its inherited-fd marker, and one whose marker it could not install by
-    /// the session alone, which the process can leave. Inside another contained process tree cosca makes no session
-    /// (`Delegated`), and [`check_containment`](crate::contain::check_containment) refuses such a VM where the marker
-    /// is required.
+    /// Returns the containment the spawned process must report, where detaching can leave it weaker than `cmd` asked;
+    /// [`check_containment`](crate::contain::check_containment) refuses a VM contained more weakly.
     fn detach(&self, cmd: &mut cosca::Command) -> Result<Option<cosca::Containment>>;
 
     /// How many bits of a guest exit code this host's processes can pass on.
@@ -385,9 +381,9 @@ pub(crate) trait Host: Send + Sync {
     /// `Unsupported`.
     fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()>;
 
-    /// The major and minor version of macOS this host runs (`kern.osproductversion`); `None` on other hosts, and on a
-    /// macOS that does not say.
-    fn macos_version(&self) -> Option<(u32, u32)>;
+    /// The major and minor version of macOS this host runs (`kern.osproductversion`); `None` on other hosts. A failed
+    /// read, or text that is no version, is an error naming it.
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>>;
 
     /// Looks at `rel` (`/`-separated, a path git lists) below the directory `root`, by name, without following a link
     /// at the last name: its kind comes from `symlink_metadata`, and a regular file is opened for reading and
@@ -395,6 +391,11 @@ pub(crate) trait Host: Send + Sync {
     /// cannot hold, is [`Entry::Absent`]. A link above the last name is not looked for; the caller checks the
     /// directories. Fails with `Unsupported` where a host has no such look.
     fn open_entry(&self, root: &Path, rel: &str) -> std::io::Result<Entry>;
+}
+
+/// [`Host::clone_file`] of a host without file clones: every host but macOS.
+fn cannot_clone() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Unsupported, "this host cannot clone files")
 }
 
 /// Creates `path` with `options` and writes `bytes`, which are on disk when it returns; the file is returned, open for

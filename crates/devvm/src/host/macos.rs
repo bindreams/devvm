@@ -52,10 +52,10 @@ fn hv_support() -> io::Result<bool> {
     Ok(value != 0)
 }
 
-/// cosca's `Session` containment `setsid`s the child (its default puts the child in a process group of its own inside
-/// devvm's session). cosca contains the session leader by the inherited-fd marker; one whose marker it could not
-/// install it contains by the session, which the process can leave, so the marker is required. Inside another cosca
-/// process's tree cosca neither `setsid`s nor marks the child (`Delegated`), and such a VM is refused.
+/// cosca's `Session` containment `setsid`s the child. cosca contains the session leader by the inherited-fd marker; one
+/// whose marker it could not install it contains by the session, which the process can leave, so the marker is
+/// required. Inside another cosca process's tree cosca neither `setsid`s nor marks the child (`Delegated`), and such a
+/// VM is refused.
 pub(super) fn detach(cmd: &mut cosca::Command) -> Option<cosca::Containment> {
     cmd.contain_with(cosca::ContainMode::Session);
     Some(cosca::Containment::FdMarker)
@@ -64,7 +64,6 @@ pub(super) fn detach(cmd: &mut cosca::Command) -> Option<cosca::Containment> {
 /// `<sys/clonefile.h>`; the `libc` crate does not have it.
 const CLONE_NOFOLLOW: u32 = 0x0001;
 
-/// `clonefile` with `CLONE_NOFOLLOW`.
 pub(super) fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
     let paths = c_path(from).and_then(|source| Ok((source, c_path(to)?)));
     let cloned = paths.and_then(|(source, target)| {
@@ -90,8 +89,19 @@ fn clone_error(from: &Path, to: &Path, e: io::Error) -> io::Error {
     )
 }
 
-pub(super) fn macos_version() -> Option<(u32, u32)> {
-    major_minor(&product_version().ok()?)
+pub(super) fn macos_version() -> io::Result<Option<(u32, u32)>> {
+    version_of(product_version()).map(Some)
+}
+
+/// The major and minor numbers of the product version `read`.
+fn version_of(read: io::Result<String>) -> io::Result<(u32, u32)> {
+    let version = read.map_err(|e| failed("cannot read kern.osproductversion", e))?;
+    major_minor(&version).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("kern.osproductversion is {version:?}, which is no version"),
+        )
+    })
 }
 
 /// `kern.osproductversion`, such as `27.2.1`.

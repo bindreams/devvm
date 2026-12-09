@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::{Filled, byte_total, finish, nearest_dir, taken_for_one, total};
+use super::{Filled, byte_total, create_dir, finish, nearest_dir, taken_for_one, total};
 use crate::access::sftp::local::HostSide;
 use crate::access::sftp::plan::plan_tests::items;
 use crate::access::sftp::plan::{self, Item, Kind, Mode};
@@ -98,6 +98,19 @@ fn finishing_a_directory_on_a_side_without_permission_bits_says_nothing(#[fixtur
     }];
     finish(&HostSide::new(&host, Typed::none()), dirs, true, Vec::new(), &progress).unwrap();
     assert!(progress.warnings().is_empty(), "{:?}", progress.warnings());
+}
+
+/// A host directory found there when the copy made it, and gone when it looked, is made again.
+#[skuld::test]
+fn a_host_directory_gone_after_it_was_found_there_is_made_again(#[fixture(unicode_home)] home: &Path) {
+    let host = RecordingHost::new();
+    host.answer_create_dir_with_mode(Err(std::io::ErrorKind::AlreadyExists.into()));
+    let dir = home.join("d");
+
+    let made = create_dir(&HostSide::new(&host, Typed::none()), &dir, Some(Mode::FIXED_DIR)).unwrap();
+
+    assert!(made);
+    assert!(dir.is_dir());
 }
 
 /// Which two of `names`, entries of one source directory, the host directory `dir` takes for one.

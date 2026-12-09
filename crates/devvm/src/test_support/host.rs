@@ -141,7 +141,7 @@ impl Host for TestHost {
         host::current().clone_file(from, to)
     }
 
-    fn macos_version(&self) -> Option<(u32, u32)> {
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
         host::current().macos_version()
     }
 
@@ -319,7 +319,7 @@ impl Host for NoAccelHost {
         TestHost.clone_file(from, to)
     }
 
-    fn macos_version(&self) -> Option<(u32, u32)> {
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
         TestHost.macos_version()
     }
 
@@ -384,6 +384,8 @@ pub struct RecordingHost {
     fail_make_private: AtomicBool,
     /// What the next `change_dir_mode` answers.
     change_dir_mode_answer: Mutex<Option<std::result::Result<Option<u32>, ChangeDirModeError>>>,
+    /// What the next `create_dir_with_mode` answers.
+    create_dir_with_mode_answer: Mutex<Option<std::io::Result<()>>>,
     fail_set_mtime: AtomicBool,
     /// `create_runtime_dir` removes the directory it has just made, as a user or a cleaner may between two calls.
     remove_runtime_dirs: AtomicBool,
@@ -470,6 +472,11 @@ impl RecordingHost {
     /// Makes the next `change_dir_mode` answer `answer`, without changing anything.
     pub fn answer_change_dir_mode(&self, answer: std::result::Result<Option<u32>, ChangeDirModeError>) {
         *self.change_dir_mode_answer.lock().unwrap() = Some(answer);
+    }
+
+    /// Makes the next `create_dir_with_mode` answer `answer`, without making anything.
+    pub fn answer_create_dir_with_mode(&self, answer: std::io::Result<()>) {
+        *self.create_dir_with_mode_answer.lock().unwrap() = Some(answer);
     }
 
     /// Makes every `set_mtime` fail.
@@ -591,6 +598,9 @@ impl Host for RecordingHost {
     }
 
     fn create_dir_with_mode(&self, path: &Path, mode: u32) -> std::io::Result<()> {
+        if let Some(answer) = self.create_dir_with_mode_answer.lock().unwrap().take() {
+            return answer;
+        }
         TestHost.create_dir_with_mode(path, mode)
     }
 
@@ -683,7 +693,7 @@ impl Host for RecordingHost {
         TestHost.clone_file(from, to)
     }
 
-    fn macos_version(&self) -> Option<(u32, u32)> {
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
         TestHost.macos_version()
     }
 
@@ -878,7 +888,7 @@ impl Host for NoGuestReset {
         host::current().clone_file(from, to)
     }
 
-    fn macos_version(&self) -> Option<(u32, u32)> {
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
         host::current().macos_version()
     }
 

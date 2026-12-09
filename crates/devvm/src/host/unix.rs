@@ -1,4 +1,4 @@
-//! A Unix host. What macOS does differently from Linux and the other Unix systems is in `unix_os`.
+//! A Unix host. What macOS does differently from Linux and the other Unix systems is in `platform`.
 
 use std::fs::{DirBuilder, File, FileType, Metadata, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -9,8 +9,8 @@ use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
 use rustix::io::Errno;
 
 use super::entry;
+use super::platform;
 use super::posix::{UnixOs, claim_then_rename};
-use super::unix_os;
 use super::{
     Accel, ChangeDirModeError, Entry, FileId, MakePrivateError, MakePrivateOutcome, Unavailable, refused_as_link,
 };
@@ -24,19 +24,19 @@ pub(super) struct UnixHost;
 
 impl UnixOs for UnixHost {
     fn accelerator(&self, arch: Arch) -> Result<Accel, Unavailable> {
-        unix_os::accelerator(arch)
+        platform::accelerator(arch)
     }
 
     fn detach(&self, cmd: &mut cosca::Command) -> Option<cosca::Containment> {
-        unix_os::detach(cmd)
+        platform::detach(cmd)
     }
 
     fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-        unix_os::clone_file(from, to)
+        platform::clone_file(from, to)
     }
 
-    fn macos_version(&self) -> Option<(u32, u32)> {
-        unix_os::macos_version()
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
+        platform::macos_version()
     }
 
     fn private_options(&self) -> OpenOptions {

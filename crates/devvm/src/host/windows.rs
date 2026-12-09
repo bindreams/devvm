@@ -308,11 +308,11 @@ impl Host for WindowsHost {
     }
 
     fn clone_file(&self, _from: &Path, _to: &Path) -> std::io::Result<()> {
-        Err(super::posix::cannot_clone())
+        Err(super::cannot_clone())
     }
 
-    fn macos_version(&self) -> Option<(u32, u32)> {
-        None
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
+        Ok(None)
     }
 
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {

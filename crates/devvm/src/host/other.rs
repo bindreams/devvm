@@ -5,8 +5,11 @@ use std::fs::{DirBuilder, File, Metadata, OpenOptions};
 use std::path::Path;
 use std::time::SystemTime;
 
-use super::posix::{UnixOs, cannot_clone, claim_then_rename, not_supported};
-use super::{Accel, ChangeDirModeError, Entry, FileId, MakePrivateError, MakePrivateOutcome, Unavailable, is_a_link};
+use super::posix::{UnixOs, claim_then_rename, not_supported};
+use super::{
+    Accel, ChangeDirModeError, Entry, FileId, MakePrivateError, MakePrivateOutcome, Unavailable, cannot_clone,
+    is_a_link,
+};
 use crate::Arch;
 
 pub(crate) struct OtherHost;
@@ -31,8 +34,8 @@ impl UnixOs for OtherHost {
         Err(cannot_clone())
     }
 
-    fn macos_version(&self) -> Option<(u32, u32)> {
-        None
+    fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
+        Ok(None)
     }
 
     fn private_options(&self) -> OpenOptions {

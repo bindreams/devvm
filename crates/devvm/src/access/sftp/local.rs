@@ -401,12 +401,12 @@ impl CopySide for HostSide<'_> {
                 ErrorKind::Io,
                 format!("the host path {} exists and is not a directory", self.name(path)),
             )),
-            Present::Nothing if parent_missing => Ok(MakeDirOutcome::Refused(self.create_error(
+            // The parent is missing, or what was at `path` is gone: the caller tries again.
+            Present::Nothing => Ok(MakeDirOutcome::Refused(self.create_error(
                 "cannot create the directory",
                 path,
                 e,
             ))),
-            Present::Nothing => Err(self.create_error("cannot create the directory", path, e)),
         }
     }
 

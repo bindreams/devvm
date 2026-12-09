@@ -191,7 +191,7 @@ pub(super) fn create_dir<D: CopySide>(dst: &D, path: &D::Path, mode: Option<Mode
             MakeDirOutcome::Existed => break false,
             MakeDirOutcome::Refused(error) => {
                 let Some(parent) = dst.parent(&here) else {
-                    // A root or `.` that is missing: there is no parent left to try.
+                    // A root, `.` or a path ending in `..` that is missing: there is no parent left to try.
                     return Err(first_refusal.unwrap_or(error));
                 };
                 first_refusal.get_or_insert(error);

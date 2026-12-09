@@ -6,7 +6,7 @@ use crate::host;
 use crate::test_groups::{Group, exfat_volume};
 use crate::test_harness::EXFAT_VOLUME;
 
-/// The drive letter of the volume. The facts spike used the same one on the runner.
+/// The drive letter of the volume.
 const LETTER: &str = "R";
 
 /// A virtual disk formatted exFAT and mounted at `R:`, detached when dropped.
@@ -16,39 +16,47 @@ pub struct ExfatVolume {
 }
 
 /// The exFAT volume, attached once per test process and detached when its tests end. An attach takes the drive letter,
-/// which a detach is not known to have given back by the time diskpart returns, so one run never attaches twice. CI
-/// only: it attaches a disk to the machine it runs on.
+/// which a detach is not known to have given back by the time diskpart returns, so one test process never attaches
+/// twice: a failed attach is kept, and every test that needs the volume fails naming it. CI only: it attaches a disk to
+/// the machine it runs on.
 #[skuld::fixture(scope = process, serial = EXFAT_VOLUME)]
-fn exfat_volume_attached(#[fixture(exfat_volume)] _group: &Group) -> Result<ExfatVolume, String> {
+fn exfat_volume_attached(#[fixture(exfat_volume)] _group: &Group) -> Result<Result<ExfatVolume, String>, String> {
     Ok(ExfatVolume::attach())
 }
 
 /// A new, empty directory on the exFAT volume for one test, removed after it. The tests that take one run one at a
 /// time (`serial` with the group's label).
 #[skuld::fixture(deref, serial = EXFAT_VOLUME)]
-pub fn exfat_dir(#[fixture(exfat_volume_attached)] volume: &ExfatVolume) -> Result<skuld::TempDir, String> {
+pub fn exfat_dir(
+    #[fixture(exfat_volume_attached)] attached: &Result<ExfatVolume, String>,
+) -> Result<skuld::TempDir, String> {
+    let volume = attached
+        .as_ref()
+        .map_err(|e| format!("the exFAT volume could not be attached in this test process: {e}"))?;
     skuld::TempDir::new_in(volume.root()).map_err(|e| format!("cannot create a directory on the exFAT volume: {e}"))
 }
 
-/// Runs the diskpart script `lines`, which fails the test unless diskpart succeeds.
-fn diskpart(script_dir: &Path, lines: &[String]) {
+/// Runs the diskpart script `lines`, which must succeed.
+fn diskpart(script_dir: &Path, lines: &[String]) -> Result<(), String> {
     let script = script_dir.join("script.txt");
-    std::fs::write(&script, lines.join("\r\n")).unwrap();
+    std::fs::write(&script, lines.join("\r\n")).map_err(|e| format!("cannot write {}: {e}", script.display()))?;
     let mut cmd = std::process::Command::new("diskpart");
     cmd.arg("/s").arg(&script);
     host::current().quiet(&mut cmd);
-    let output = cmd.output().unwrap();
-    assert!(
-        output.status.success(),
-        "diskpart {lines:?}: {}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output = cmd.output().map_err(|e| format!("cannot run diskpart: {e}"))?;
+    match output.status.success() {
+        true => Ok(()),
+        false => Err(format!(
+            "diskpart {lines:?}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )),
+    }
 }
 
 impl ExfatVolume {
-    fn attach() -> ExfatVolume {
-        let script_dir = tempfile::tempdir().unwrap();
+    fn attach() -> Result<ExfatVolume, String> {
+        let script_dir = tempfile::tempdir().map_err(|e| format!("cannot make a directory for diskpart: {e}"))?;
         let file = script_dir.path().join("exfat.vhd");
         // Made before the script runs, so a step failing after `attach vdisk` still detaches the disk; the detach of a
         // disk never attached fails, and is only said.
@@ -65,8 +73,8 @@ impl ExfatVolume {
                 "format fs=exfat quick label=devvm".to_owned(),
                 format!("assign letter={LETTER}"),
             ],
-        );
-        volume
+        )?;
+        Ok(volume)
     }
 
     pub fn root(&self) -> PathBuf {

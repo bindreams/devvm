@@ -3,6 +3,8 @@
 pub mod alloc;
 pub mod callers;
 pub mod claimed;
+#[cfg(target_os = "macos")]
+pub mod disk_image;
 #[cfg(windows)]
 pub mod exfat;
 pub mod fake_vm;
