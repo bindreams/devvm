@@ -70,7 +70,7 @@ pub struct Helper {
     /// The connection's events, read from the first [`Helper::next`] on.
     events: Option<EventReader>,
     /// Dropped after the helper is killed.
-    _span: SpanGuard,
+    span: SpanGuard,
 }
 
 impl Helper {
@@ -109,7 +109,7 @@ impl Helper {
             child,
             stream,
             events: None,
-            _span: span,
+            span,
         }
     }
 
@@ -153,6 +153,21 @@ impl Helper {
         self.child.wait().unwrap()
     }
 
+    /// The framework's VM processes, of any guest, made while this helper ran. A VM's process holds no `AVPLocks` file
+    /// until the VM is well into its start (measured), so none is left out for that.
+    pub fn vm_processes(&self) -> Vec<Process> {
+        let running: Vec<u32> = vm_processes().iter().map(|line| pid_of(line)).collect();
+        let spans = spans();
+        let span = &spans[self.span.0];
+        running
+            .into_iter()
+            .filter_map(|pid| {
+                let id = process_id(pid)?;
+                span.holds(id).then_some(Process { pid, id })
+            })
+            .collect()
+    }
+
     /// Kills the helper process (SIGKILL) and waits for its exit. Its VM is not asked to stop.
     pub fn kill_process(&mut self) -> ExitStatus {
         self.child.kill().unwrap();
@@ -186,6 +201,12 @@ struct Span {
     after: u64,
     /// The id of a process made just after the helper ended; `None` while it runs.
     before: Option<u64>,
+}
+
+impl Span {
+    fn holds(&self, id: u64) -> bool {
+        self.after < id && self.before.is_none_or(|before| id < before)
+    }
 }
 
 static HELPER_SPANS: Mutex<Vec<Span>> = Mutex::new(Vec::new());
@@ -249,6 +270,19 @@ fn process_id(pid: u32) -> Option<u64> {
     (written == size).then(|| unsafe { info.assume_init() }.unique_id)
 }
 
+/// A process, told apart from a later one given the same pid.
+pub struct Process {
+    pid: u32,
+    /// Its `p_uniqueid`.
+    id: u64,
+}
+
+impl Process {
+    pub fn ended(&self) -> bool {
+        process_id(self.pid) != Some(self.id)
+    }
+}
+
 /// Who made a process.
 #[derive(PartialEq, Eq)]
 enum Maker {
@@ -263,9 +297,7 @@ enum Maker {
 fn maker(pid: u32) -> Maker {
     match process_id(pid) {
         Some(id) => {
-            let ours = spans()
-                .iter()
-                .any(|span| span.after < id && span.before.is_none_or(|before| id < before));
+            let ours = spans().iter().any(|span| span.holds(id));
             if ours { Maker::Suite } else { Maker::Other }
         }
         // Another user's process, whose id this user cannot read.
@@ -343,13 +375,8 @@ pub fn sign() -> Result<Signed, String> {
 /// (Apple Virtual Platform, the macOS guests' machine). A process whose files cannot be listed is counted if it still
 /// runs (another user's), and not if it has exited.
 pub fn macos_vm_processes() -> Vec<String> {
-    let output = Command::new("pgrep")
-        .args(["-lf", "com.apple.Virtualization.VirtualMachine"])
-        .output()
-        .expect("pgrep runs");
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
+    vm_processes()
+        .into_iter()
         .filter(|line| {
             let pid = pid_of(line);
             let files = Command::new("lsof")
@@ -364,6 +391,18 @@ pub fn macos_vm_processes() -> Vec<String> {
                 .lines()
                 .any(|line| line.starts_with('n') && line.contains("/AVPLocks/"))
         })
+        .collect()
+}
+
+/// The processes Virtualization.framework runs the host's VMs in, of any guest, as `<pid> <command>` lines.
+fn vm_processes() -> Vec<String> {
+    let output = Command::new("pgrep")
+        .args(["-lf", "com.apple.Virtualization.VirtualMachine"])
+        .output()
+        .expect("pgrep runs");
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
         .map(str::to_owned)
         .collect()
 }

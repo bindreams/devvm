@@ -196,7 +196,9 @@ fn a_bundle_started_again_relays_ssh_again(
     assert!(helper.exit().success());
 }
 
-/// The kill comes before the start completes.
+/// The kill comes before the start completes. The framework makes the VM's process after `start` is called, and it
+/// opens no disk at first (measured), so the test waits on the process. It cannot assert that one was made: the kill
+/// may land before the framework makes it, and one made may have ended before the test looks.
 #[skuld::test]
 fn killing_a_vm_while_it_starts_reports_stopped_and_ends_it(
     #[fixture(vz_slot)] _slot: &Slot,
@@ -208,7 +210,10 @@ fn killing_a_vm_while_it_starts_reports_stopped_and_ends_it(
     helper.send_all(&[&Request::Start { provision: None }, &Request::Kill]);
     assert_eq!(helper.next(VM_BOUND, "killing the starting VM"), Event::Stopped);
     assert!(helper.exit().success());
-    assert_vm_ends(&bundle);
+    let vms = helper.vm_processes();
+    wait_for(VM_END_BOUND, "the killed helper's VM processes ending", || {
+        vms.iter().all(|vm| vm.ended())
+    });
 }
 
 #[skuld::test]
