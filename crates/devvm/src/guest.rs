@@ -27,6 +27,7 @@ pub(crate) mod linux;
     reason = "the guests table takes it with the Virtualization.framework backend"
 )]
 pub(crate) mod macos;
+pub(crate) mod posix;
 pub(crate) mod windows;
 
 /// Written next to the instance's other scratch files; its name is not part of any contract.
@@ -210,27 +211,6 @@ pub(crate) struct BuildCtx {
     /// The held ISO of an ISO root, which the build takes: it is read once, by the builder that installs from it, which
     /// keeps it held until the guest's disk has opened it. `None` for any other root, and once taken.
     pub iso: Mutex<Option<IsoRoot>>,
-}
-
-/// [`GuestOs::shell_argv`] for a guest with POSIX shells: `bash` by default, and `pwsh` where a step installed it.
-/// `cmd` is a `recipe` error naming the guest as `guest`.
-pub(crate) fn posix_shell_argv(guest: &str, shell: Option<Shell>, script: &str) -> Result<Vec<String>> {
-    let program: &[&str] = match shell {
-        None | Some(Shell::Bash) => &["bash", "-c"],
-        Some(Shell::Sh) => &["sh", "-c"],
-        Some(Shell::Pwsh) => &["pwsh", "-NoProfile", "-Command"],
-        Some(Shell::Cmd) => {
-            return Err(Error::new(
-                ErrorKind::Recipe,
-                format!("the shell `cmd` does not exist in a {guest} guest"),
-            ));
-        }
-    };
-    Ok(program
-        .iter()
-        .map(|part| (*part).to_owned())
-        .chain([script.to_owned()])
-        .collect())
 }
 
 /// The `recipe` error of a guest of `kind` that does not have `setting`.

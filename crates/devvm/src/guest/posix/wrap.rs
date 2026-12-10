@@ -22,7 +22,7 @@ mod wrap_tests;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LineLimit {
     pub(crate) bytes: usize,
-    /// What refuses a longer line, as the subject of "... over N bytes": "the guest's kernel refuses any single argument".
+    /// The clause before "over N bytes" in the error: "the guest's kernel refuses any single argument".
     pub(crate) refuser: &'static str,
 }
 

@@ -3,13 +3,11 @@
 use std::sync::Arc;
 
 use crate::access::SshSession;
-use crate::access::paths::expand_guest_path;
 use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, Video};
 use crate::guest::windows::WindowsGuest;
 use crate::guest::windows::builder::WindowsBuilder;
 use crate::guest::{
-    BaseBuilder, GuestOs, Guests, Readiness, SEED_IMAGE, SeedMedia, SeedSpec, missing, posix_shell_argv,
-    unknown_setting,
+    BaseBuilder, GuestOs, Guests, Readiness, SEED_IMAGE, SeedMedia, SeedSpec, missing, posix, unknown_setting,
 };
 use crate::host::{Host, names};
 use crate::media::write_cidata_image;
@@ -19,10 +17,9 @@ use crate::{Command, GuestKind, Result, RunAs};
 pub(crate) mod builder;
 mod ready;
 mod seed;
-pub(crate) mod wrap;
 
 pub(crate) use builder::LinuxBuilder;
-use wrap::LineLimit;
+use posix::LineLimit;
 
 #[cfg(test)]
 #[path = "linux_tests.rs"]
@@ -87,10 +84,6 @@ done < "${1:-/proc/mounts}" || status=1
 exit $status
 "#;
 
-/// The shell script of a `copy` step's one guest command. `$1` is the destination directory, `$2` the uploaded archive.
-/// The archive is removed whatever the extraction did, and the command ends with the extraction's status.
-const EXTRACT: &str = r#"mkdir -p -- "$1" && tar -xf "$2" -C "$1"; status=$?; rm -f -- "$2"; exit $status"#;
-
 impl GuestOs for LinuxGuest {
     fn instance_seed(&self, host: &dyn Host, spec: &SeedSpec) -> Result<SeedMedia> {
         let media = write_cidata_image(
@@ -123,22 +116,19 @@ impl GuestOs for LinuxGuest {
     /// The string sshd hands to the account's shell for `cmd`; `usage` for an empty argv or working directory, a NUL
     /// byte or a string over the single-argument size limit.
     fn wrap(&self, cmd: &Command) -> Result<String> {
-        wrap::wrap(cmd, LINE_LIMIT)
+        posix::wrap(cmd, LINE_LIMIT)
     }
 
-    /// Total. A `~user/...` path was refused where it entered (`check_guest_path`); here it passes unchanged.
     fn sftp_path(&self, guest_path: &str, home: &str) -> String {
-        expand_guest_path(guest_path, home)
+        posix::sftp_path(guest_path, home)
     }
 
-    /// The server's paths are the guest's own, so there is nothing to undo; a `~` the user wrote is already expanded.
     fn user_path(&self, sftp_path: &str) -> String {
-        sftp_path.to_owned()
+        posix::user_path(sftp_path)
     }
 
-    /// Bumped whenever `wrap`, `user:`, `cwd:` or elevation behavior changes.
     fn semantics_version(&self) -> u32 {
-        1
+        posix::SEMANTICS_VERSION
     }
 
     fn device_profile(&self) -> DeviceProfile {
@@ -155,7 +145,7 @@ impl GuestOs for LinuxGuest {
     }
 
     fn shell_argv(&self, shell: Option<Shell>, script: &str) -> Result<Vec<String>> {
-        posix_shell_argv("Linux", shell, script)
+        posix::shell_argv("Linux", shell, script)
     }
 
     fn setting_command(&self, setting: &Setting) -> Result<Command> {
@@ -166,17 +156,8 @@ impl GuestOs for LinuxGuest {
         names::posix_problem(name)
     }
 
-    /// The paths are arguments of the script, never text in it, so no quoting of theirs is written here: the guest's
-    /// own wrapping quotes them. The archive is outside `destination` and gone before the disk is committed, so no
-    /// later layer or instance carries it.
     fn extract_command(&self, destination: &str, archive: &str) -> Result<Command> {
-        let mut argv = self.shell_argv(Some(Shell::Sh), EXTRACT)?;
-        argv.extend(["devvm-copy".to_owned(), destination.to_owned(), archive.to_owned()]);
-        Ok(Command {
-            argv,
-            run_as: RunAs::User,
-            cwd: None,
-        })
+        Ok(posix::extract_command(destination, archive))
     }
 
     fn keeps_permission_bits(&self) -> bool {

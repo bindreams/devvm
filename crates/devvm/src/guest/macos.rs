@@ -1,11 +1,9 @@
-//! The macOS guest: commands run through the Linux guest's `bash` wrapper, and a boot daemon applies the per-instance
-//! seed.
+//! The macOS guest: a POSIX guest whose boot daemon applies the per-instance seed.
 
 use crate::access::SshSession;
 use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, Video};
-use crate::guest::linux::LinuxGuest;
-use crate::guest::linux::wrap::{self, LineLimit};
-use crate::guest::{GuestOs, Readiness, SEED_IMAGE, SeedMedia, SeedSpec, posix_shell_argv, unknown_setting};
+use crate::guest::posix::{self, LineLimit};
+use crate::guest::{GuestOs, Readiness, SEED_IMAGE, SeedMedia, SeedSpec, unknown_setting};
 use crate::host::{Host, names};
 use crate::media::write_cidata_image;
 use crate::recipe::{Setting, Shell};
@@ -97,20 +95,19 @@ impl GuestOs for MacosGuest {
     }
 
     fn wrap(&self, cmd: &Command) -> Result<String> {
-        wrap::wrap(cmd, LINE_LIMIT)
+        posix::wrap(cmd, LINE_LIMIT)
     }
 
     fn sftp_path(&self, guest_path: &str, home: &str) -> String {
-        LinuxGuest.sftp_path(guest_path, home)
+        posix::sftp_path(guest_path, home)
     }
 
     fn user_path(&self, sftp_path: &str) -> String {
-        LinuxGuest.user_path(sftp_path)
+        posix::user_path(sftp_path)
     }
 
-    /// Bumped whenever `wrap`, `user:`, `cwd:` or elevation behavior changes.
     fn semantics_version(&self) -> u32 {
-        1
+        posix::SEMANTICS_VERSION
     }
 
     fn device_profile(&self) -> DeviceProfile {
@@ -128,7 +125,7 @@ impl GuestOs for MacosGuest {
     }
 
     fn shell_argv(&self, shell: Option<Shell>, script: &str) -> Result<Vec<String>> {
-        posix_shell_argv("macOS", shell, script)
+        posix::shell_argv("macOS", shell, script)
     }
 
     fn setting_command(&self, setting: &Setting) -> Result<Command> {
@@ -143,9 +140,8 @@ impl GuestOs for MacosGuest {
         true
     }
 
-    /// The Linux guest's command: macOS has the same `sh`, `mkdir -p` and `tar -xf -C`.
     fn extract_command(&self, destination: &str, archive: &str) -> Result<Command> {
-        LinuxGuest.extract_command(destination, archive)
+        Ok(posix::extract_command(destination, archive))
     }
 
     fn copy_scratch_dir(&self) -> &'static str {

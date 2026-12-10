@@ -28,12 +28,8 @@ fn a_macos_guest_refuses_every_setting_naming_itself_and_the_setting() {
 }
 
 #[skuld::test]
-fn shell_argv_runs_bash_by_default_and_has_no_cmd() {
-    let argv = |shell, script| MacosGuest.shell_argv(shell, script).unwrap();
-    assert_eq!(argv(None, "echo hi"), ["bash", "-c", "echo hi"]);
-    assert_eq!(argv(Some(Shell::Sh), "echo hi"), ["sh", "-c", "echo hi"]);
+fn a_macos_guest_has_no_cmd_and_says_so() {
     let error = MacosGuest.shell_argv(Some(Shell::Cmd), "dir").unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Recipe);
     assert_eq!(error.message(), "the shell `cmd` does not exist in a macOS guest");
 }
 
