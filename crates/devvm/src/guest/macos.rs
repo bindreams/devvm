@@ -31,16 +31,40 @@ const LINE_LIMIT: LineLimit = LineLimit {
 /// sends `F_FULLFSYNC`; `sync` returns before write-back ends (XNU's sync(2) is `MNT_NOWAIT`). Each volume that fails is
 /// named on stderr and the script exits 1. The kernel drops a volume's write-back error and returns only the
 /// `F_FULLFSYNC` one.
-const FLUSH_VOLUMES: &str = r#"ObjC.import('stdlib');
+///
+/// Skipped, having nothing to write back: a volume Foundation calls read-only (a read-only FAT volume refuses the wait
+/// with `EACCES`, measured on macOS 27.2.1; Foundation calls the sealed system volume writable, and it syncs), and one
+/// whose sync failed and whose mount point is gone or no longer a volume's root, unmounted since `df` listed it.
+const FLUSH_VOLUMES: &str = r#"ObjC.import('Foundation');
+ObjC.import('stdlib');
 ObjC.bindFunction('sync_volume_np', ['int', ['char *', 'int']]);
 ObjC.bindFunction('strerror', ['char *', ['int']]);
 const SYNC_VOLUME_FULLSYNC = 1, SYNC_VOLUME_WAIT = 2;
+// The resource `key` of the file at `path` as { value } or { error }.
+function resource(path, key) {
+  const value = Ref(), error = $();
+  return $.NSURL.fileURLWithPath(path).getResourceValueForKeyError(value, key, error)
+    ? { value: ObjC.unwrap(value[0]) }
+    : { error: error };
+}
+function readOnly(point) {
+  return resource(point, $.NSURLVolumeIsReadOnlyKey).value === true;
+}
+// False only when `point` is known to hold no volume: it is gone, or an ordinary directory.
+function mounted(point) {
+  const root = resource(point, $.NSURLIsVolumeKey);
+  return 'value' in root ? root.value === true : root.error.code !== $.NSFileReadNoSuchFileError;
+}
 function run(argv) {
   let status = 0;
   for (const volume of JSON.parse(argv[0])['storage-system-information'].filesystem) {
-    const error = $.sync_volume_np(volume['mounted-on'], SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT);
-    if (error !== 0) {
-      console.log('cannot flush ' + volume['mounted-on'] + ': ' + $.strerror(error));
+    const point = volume['mounted-on'];
+    if (readOnly(point)) {
+      continue;
+    }
+    const error = $.sync_volume_np(point, SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT);
+    if (error !== 0 && mounted(point)) {
+      console.log('cannot flush ' + point + ': ' + $.strerror(error));
       status = 1;
     }
   }
@@ -80,7 +104,7 @@ impl GuestOs for MacosGuest {
         Command::new(["sysctl", "-n", "kern.bootsessionuuid"])
     }
 
-    /// Every local file system, read-only ones too: they sync without error (measured on macOS 27.2.1).
+    /// Every local file system that can take writes.
     fn flush_command(&self) -> Command {
         Command {
             run_as: RunAs::Elevated,

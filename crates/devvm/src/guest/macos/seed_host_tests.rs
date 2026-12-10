@@ -211,17 +211,11 @@ fn the_report_is_in_place_before_the_host_key(
     assert_eq!(text(&home.join("devvm").join("ssh_host_ed25519_key")), HOST_PRIVATE);
 }
 
-/// Mounts the seed on `device` at `<home>/elsewhere`.
-fn mount_elsewhere(home: &Path, device: &str) {
+/// Mounts the seed `disk` at `<home>/elsewhere`.
+fn mount_elsewhere(home: &Path, disk: &AttachedDisk) {
     let elsewhere = home.join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
-    let mounted = Command::new("diskutil")
-        .args(["mount", "-mountPoint"])
-        .arg(&elsewhere)
-        .arg(device)
-        .output()
-        .unwrap();
-    assert!(mounted.status.success(), "{mounted:?}");
+    disk.mount(&elsewhere, false).unwrap();
 }
 
 /// Disk Arbitration can mount the seed before the daemon runs, where every account can read its private host key. A
@@ -233,7 +227,7 @@ fn a_seed_mounted_elsewhere_is_applied_only_from_the_private_mount_point(
 ) {
     let disk = attach_seed(home);
     let device = disk.device().unwrap().unwrap();
-    mount_elsewhere(home, &device);
+    mount_elsewhere(home, &disk);
     let _held = std::fs::File::open(home.join("elsewhere").join("hostname")).unwrap();
 
     // The disk each place is on while the seed is applied.
@@ -306,7 +300,7 @@ fn a_seed_that_cannot_be_mounted_privately_is_ejected_and_reported(
     #[fixture(unicode_home)] home: &Path,
 ) {
     let disk = attach_seed(home);
-    mount_elsewhere(home, &disk.device().unwrap().unwrap());
+    mount_elsewhere(home, &disk);
     let _held = std::fs::File::open(home.join("elsewhere").join("hostname")).unwrap();
 
     let output = run(home, "mount_seed() { return 1; }");
@@ -342,7 +336,7 @@ fn a_seed_that_cannot_be_mounted_or_ejected_is_reported_on_the_console_and_no_ho
 /// it, a file open there.
 fn run_blocked(home: &Path, blocked: &Path) -> AttachedDisk {
     let disk = attach_seed(home);
-    mount_elsewhere(home, &disk.device().unwrap().unwrap());
+    mount_elsewhere(home, &disk);
     let _held = std::fs::File::open(home.join("elsewhere").join("hostname")).unwrap();
     std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
     std::fs::write(blocked, "").unwrap();

@@ -58,7 +58,8 @@ pub struct AttachedDisk {
     file: (u64, u64),
 }
 
-/// Attaches the raw image `image` (a seed devvm writes) without mounting it. Needs the `disk_image` group.
+/// Attaches the raw image `image` (a seed devvm writes) without mounting it, and returns once Disk Arbitration names its
+/// volume CIDATA, the name the seed daemon looks for. Needs the `disk_image` group.
 pub fn attach_raw(image: &Path) -> Result<AttachedDisk, String> {
     let file = file_identity(image).map_err(|e| format!("cannot read {}: {e}", image.display()))?;
     let printed = hdiutil(
@@ -72,12 +73,15 @@ pub fn attach_raw(image: &Path) -> Result<AttachedDisk, String> {
         .next()
         .ok_or_else(|| format!("hdiutil attach printed no device for {}: {printed:?}", image.display()))?;
     let lookup = match device_of(image, file) {
-        Ok(Some(_)) => {
-            return Ok(AttachedDisk {
-                image: image.to_owned(),
-                file,
-            });
-        }
+        Ok(Some(device)) => match wait_for_cidata(&device) {
+            Ok(()) => {
+                return Ok(AttachedDisk {
+                    image: image.to_owned(),
+                    file,
+                });
+            }
+            Err(e) => e,
+        },
         Ok(None) => format!("hdiutil info does not list {} as attached", image.display()),
         Err(e) => e,
     };
@@ -97,6 +101,19 @@ impl AttachedDisk {
     /// The disk's device while the image is attached.
     pub fn device(&self) -> Result<Option<String>, String> {
         device_of(&self.image, self.file)
+    }
+
+    /// Mounts the disk's volume at `point`, an existing directory.
+    pub fn mount(&self, point: &Path, read_only: bool) -> Result<(), String> {
+        let device = self
+            .device()?
+            .ok_or_else(|| format!("{} is not attached", self.image.display()))?;
+        let mut command = Command::new("diskutil");
+        command.arg("mount");
+        if read_only {
+            command.arg("readOnly");
+        }
+        printed(command.arg("-mountPoint").arg(point).arg(&device)).map(drop)
     }
 }
 
@@ -130,6 +147,18 @@ impl Drop for AttachedDisk {
         if let Err(e) = detached {
             eprintln!("{e}");
         }
+    }
+}
+
+/// Returns once `diskutil info` names the volume on `device` CIDATA. Disk Arbitration may probe the disk after hdiutil
+/// returns, and till then the seed daemon finds no seed and says it waits.
+fn wait_for_cidata(device: &str) -> Result<(), String> {
+    loop {
+        let info = printed(Command::new("diskutil").args(["info", "-plist", device]))?;
+        if plist_json(&info)?["VolumeName"] == "CIDATA" {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -172,15 +201,16 @@ fn plist_json(plist: &[u8]) -> Result<serde_json::Value, String> {
 
 /// Runs `hdiutil <args> [<path>]`, which must succeed, and returns what it printed.
 fn hdiutil(args: &[&str], path: Option<&Path>) -> Result<Vec<u8>, String> {
-    let mut command = Command::new("hdiutil");
-    command.args(args).args(path);
-    let output = command
-        .output()
-        .map_err(|e| format!("cannot run hdiutil {args:?}: {e}"))?;
+    printed(Command::new("hdiutil").args(args).args(path))
+}
+
+/// Runs `command`, which must succeed, and returns what it printed.
+fn printed(command: &mut Command) -> Result<Vec<u8>, String> {
+    let output = command.output().map_err(|e| format!("cannot run {command:?}: {e}"))?;
     match output.status.success() {
         true => Ok(output.stdout),
         false => Err(format!(
-            "hdiutil {args:?} {path:?} ended with {}: {}",
+            "{command:?} ended with {}: {}",
             output.status,
             String::from_utf8_lossy(&output.stderr)
         )),
