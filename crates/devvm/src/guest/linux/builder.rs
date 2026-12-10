@@ -108,7 +108,7 @@ fn describe(source: &Source) -> String {
         Source::Recipe(path) => format!("another recipe ({})", path.display()),
         Source::Embedded(name) => format!("the embedded recipe {name}"),
         Source::DiskImage(_) => "a disk image".to_owned(),
-        Source::Oci { reference, .. } => format!("the OCI image {reference}"),
+        Source::Ipsw(pin) => format!("the macOS restore image {}", pin.url),
         Source::Iso { path, .. } => format!("a Windows ISO ({})", path.display()),
     }
 }

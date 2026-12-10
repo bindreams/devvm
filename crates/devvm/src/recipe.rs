@@ -38,7 +38,7 @@ pub struct FlatStep {
 pub struct Flattened {
     pub name: String,
     pub guest: GuestKind,
-    /// A disk image, OCI image or ISO; never `Recipe` or `Embedded`.
+    /// A disk image, IPSW or ISO; never `Recipe` or `Embedded`.
     pub root: Source,
     pub resources: Resources,
     /// Ancestors' steps first, the root-most recipe's first.
@@ -109,7 +109,7 @@ impl Recipe {
 
         let guest = match &root {
             Source::Iso { .. } => GuestKind::Windows,
-            Source::Oci { .. } => GuestKind::Macos,
+            Source::Ipsw(_) => GuestKind::Macos,
             _ => GuestKind::Linux,
         };
         let pick = |field: fn(&Resources) -> Option<u64>| chain.iter().find_map(|recipe| field(&recipe.resources));

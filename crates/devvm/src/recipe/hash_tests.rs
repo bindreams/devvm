@@ -105,16 +105,6 @@ impl Chain {
 }
 
 #[skuld::test]
-fn oci_digest_case_does_not_change_the_key() {
-    let lower = format!("sha256:{}", sha(0xab));
-    let mut chain = Chain::base();
-    chain.content = RootContent::OciDigest(lower.clone());
-    let expected = chain.root();
-    chain.content = RootContent::OciDigest(lower.to_ascii_uppercase());
-    assert_eq!(chain.root(), expected);
-}
-
-#[skuld::test]
 fn the_image_selected_changes_the_layer_key() {
     let mut chain = Chain::base();
     let mut key = |index: u32, name: &str| {
@@ -174,12 +164,6 @@ fn every_key_input_changes_the_key() {
         c.content = RootContent::Pinned(sha512(1).into());
     });
     vary("source sha512", &|c| c.content = RootContent::Pinned(sha512(2).into()));
-    vary("oci digest vs equal sha256", &|c| {
-        c.content = RootContent::OciDigest(sha(1).to_string());
-    });
-    vary("oci digest", &|c| {
-        c.content = RootContent::OciDigest("sha256:other".into())
-    });
     vary("iso vs equal sha256", &|c| {
         c.content = RootContent::Iso {
             sha256: sha(1),

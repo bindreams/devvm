@@ -185,11 +185,11 @@ fn a_non_disk_source_is_not_supported_naming_it(#[fixture(unicode_home)] home: &
             "ISO",
         ),
         (
-            Source::Oci {
-                reference: "ghcr.io/example/image".to_owned(),
-                digest: "sha256:abc".to_owned(),
-            },
-            "ghcr.io/example/image",
+            Source::Ipsw(Pin {
+                url: "https://example.com/macos.ipsw".to_owned(),
+                hash: Sha256::from_bytes([1; 32]).into(),
+            }),
+            "https://example.com/macos.ipsw",
         ),
         (Source::Embedded("ubuntu-24.04".to_owned()), "ubuntu-24.04"),
         (Source::Recipe(PathBuf::from("base.devvm.yaml")), "base.devvm.yaml"),

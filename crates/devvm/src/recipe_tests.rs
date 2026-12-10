@@ -2,9 +2,9 @@ use std::error::Error as _;
 use std::path::{Path, PathBuf};
 
 use crate::recipe::embedded;
-use crate::recipe::{Recipe, Source, Step};
+use crate::recipe::{Pin, Recipe, Source, Step};
 use crate::test_support::fixtures::unicode_home;
-use crate::{ErrorKind, GuestKind};
+use crate::{ErrorKind, GuestKind, Sha256};
 
 fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
     let path = dir.join(name);
@@ -219,20 +219,29 @@ fn guest_kind_follows_the_root(#[fixture(unicode_home)] home: &Path) {
         }
     );
 
-    let sha = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-    let oci = write(
-        home,
-        "m.devvm.yaml",
-        &format!("from: {{ oci: r/m, digest: 'sha256:{sha}' }}\n"),
-    );
-    assert_eq!(
-        Recipe::from_file(&oci).unwrap().flatten().unwrap().guest,
-        GuestKind::Macos
-    );
-
     let flat = Recipe::embedded("ubuntu-24.04").unwrap().flatten().unwrap();
     assert_eq!(flat.guest, GuestKind::Linux);
     assert!(flat.steps.is_empty());
+}
+
+#[skuld::test]
+fn an_ipsw_source_parses_and_maps_to_macos(#[fixture(unicode_home)] home: &Path) {
+    let sha = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    let file = write(
+        home,
+        "m.devvm.yaml",
+        &format!("from:\n  ipsw:\n    url: https://h/m.ipsw\n    sha256: {sha}\n"),
+    );
+    let pin = Pin {
+        url: "https://h/m.ipsw".to_owned(),
+        hash: sha.parse::<Sha256>().unwrap().into(),
+    };
+    let recipe = Recipe::from_file(&file).unwrap();
+    assert_eq!(recipe.source, Source::Ipsw(pin.clone()));
+
+    let flat = recipe.flatten().unwrap();
+    assert_eq!(flat.guest, GuestKind::Macos);
+    assert_eq!(flat.root, Source::Ipsw(pin));
 }
 
 #[skuld::test]

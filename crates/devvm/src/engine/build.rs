@@ -180,7 +180,7 @@ fn step_command(guest: &dyn GuestOs, step: &Step, copy_paths: (&str, &str)) -> R
 
 /// What the root layer of a build is made from.
 enum BuildRoot {
-    /// A disk image or an OCI image, which the key hashes as it is.
+    /// A disk image or a macOS restore image, which the key hashes by its pinned digest.
     Pinned(RootContent),
     /// A Windows ISO, held, with the product key it is installed with.
     Iso(IsoRoot),
@@ -222,9 +222,9 @@ fn root_of(source: &Source, arch: Arch, iso_root: &KeyIso) -> Result<(BuildRoot,
                 format!("disk image {}", pin.url),
             ))
         }
-        Source::Oci { reference, digest } => Ok((
-            BuildRoot::Pinned(RootContent::OciDigest(digest.clone())),
-            format!("OCI image {reference}"),
+        Source::Ipsw(pin) => Ok((
+            BuildRoot::Pinned(RootContent::Pinned(pin.hash)),
+            format!("macOS restore image {}", pin.url),
         )),
         Source::Iso {
             path,
@@ -236,7 +236,7 @@ fn root_of(source: &Source, arch: Arch, iso_root: &KeyIso) -> Result<(BuildRoot,
         }
         Source::Recipe(_) | Source::Embedded(_) => Err(Error::new(
             ErrorKind::Internal,
-            "a flattened recipe starts from a disk image, an OCI image or an ISO",
+            "a flattened recipe starts from a disk image, an IPSW or an ISO",
         )),
     }
 }
