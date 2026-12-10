@@ -16,9 +16,19 @@ mount_parent=/var/run/devvm/seed
 mount_point=/var/run/devvm/seed/volume
 console=/dev/console
 
-# The device of the whole disk whose volume is labelled CIDATA; fails while no disk carries it.
+# Runs "$@", its output in the log only when it fails.
+quietly() {
+    if output=$("$@" 2>&1); then
+        return 0
+    fi
+    printf '%s\n' "$output" >&2
+    return 1
+}
+
+# Prints the device of the whole disk whose volume is labelled CIDATA. Returns 1 while no disk carries it, and 2 when
+# diskutil cannot list the disks.
 seed_device() {
-    disks=$(diskutil list -plist) || return 1
+    disks=$(diskutil list -plist) || return 2
     i=0
     while disk=$(printf '%s' "$disks" | plutil -extract "WholeDisks.$i" raw -o - - 2>/dev/null); do
         name=$(diskutil info -plist "$disk" | plutil -extract VolumeName raw -o - - 2>/dev/null) || name=
@@ -32,9 +42,21 @@ seed_device() {
 }
 
 # The disk can appear after launchd starts this daemon. The wait has no end of its own: devvm's bound on the boot is
-# the failure bound.
+# the failure bound. The log says why it waits once for each new reason.
 wait_for_seed() {
-    until device=$(seed_device); do
+    said=
+    while :; do
+        found=0
+        device=$(seed_device) || found=$?
+        case $found in
+            0) break ;;
+            1) reason="waiting for the seed disk" ;;
+            *) reason="cannot list the disks" ;;
+        esac
+        if [ "$reason" != "$said" ]; then
+            printf 'devvm.seed: %s\n' "$reason" >&2
+            said=$reason
+        fi
         sleep 1
     done
     printf '%s\n' "$device"
@@ -54,9 +76,9 @@ mount_seed() {
     while [ "$(stat -f %Sd "$mount_point")" != "${1#/dev/}" ]; do
         mounted=$(mount_point_of "$1") || return 1
         if [ -n "$mounted" ]; then
-            diskutil unmount force "$1" >/dev/null || return 1
+            quietly diskutil unmount force "$1" || return 1
         fi
-        diskutil mount readOnly -mountPoint "$mount_point" "$1" >/dev/null || return 1
+        quietly diskutil mount readOnly -mountPoint "$mount_point" "$1" || return 1
     done
 }
 
@@ -130,7 +152,7 @@ say() {
 
 # The seed sits under a mount point only root can reach, so one left attached fails no part of it: logged, not reported.
 eject_seed() {
-    if ! diskutil eject "$1" >/dev/null; then
+    if ! quietly diskutil eject "$1"; then
         say "cannot eject the seed"
     fi
 }
@@ -147,7 +169,7 @@ attempt() {
 # A seed the daemon cannot mount privately may be mounted where anyone can read it: it is ejected, files open there or
 # not.
 eject_seed_by_force() {
-    attempt "eject the seed" diskutil eject force "$1" >/dev/null
+    attempt "eject the seed" quietly diskutil eject force "$1"
 }
 
 # Mounts the seed on the disk "$1" at $mount_point, applies it and stages the host key.
@@ -208,6 +230,7 @@ main() {
     else
         eject_seed_by_force "$device"
     fi
+    report | sed 's/^/devvm.seed: /' >&2
     if [ -n "$problems" ]; then
         report | sed 's/^/devvm.seed: /' >> "$console"
     fi

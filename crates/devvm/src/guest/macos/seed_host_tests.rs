@@ -109,6 +109,7 @@ fn the_report_and_public_key_are_readable_by_anyone_and_the_private_key_only_by_
     );
     assert!(!disk.attached(), "the seed was not ejected");
     assert!(!home.join("console").exists(), "{}", text(&home.join("console")));
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "devvm.seed: applied\n");
 }
 
 /// Mounts the seed on `device` at `<home>/elsewhere`, as Disk Arbitration can before the daemon runs.
@@ -169,7 +170,14 @@ fn a_seed_that_cannot_be_ejected_is_logged_and_the_report_says_applied(
     assert_eq!(text(&keys.join("ssh_host_ed25519_key")), HOST_PRIVATE);
     assert_eq!(text(&home.join("console")), "devvm.seed: cannot eject the seed\n");
     let log = String::from_utf8_lossy(&output.stderr);
-    assert!(log.contains("devvm.seed: cannot eject the seed\n"), "{log}");
+    let diskutil = log
+        .strip_suffix("devvm.seed: cannot eject the seed\ndevvm.seed: applied\n")
+        .unwrap_or_else(|| panic!("{log}"));
+    let device = disk.device().unwrap().unwrap();
+    assert!(
+        diskutil.contains(device.strip_prefix("/dev/").unwrap()),
+        "diskutil's own output leads: {log}"
+    );
     assert!(disk.attached(), "the eject did not fail");
 }
 
@@ -180,11 +188,15 @@ fn a_step_that_fails_is_named_in_the_report_and_on_the_console_and_the_host_key_
 ) {
     let _disk = attach_seed(home);
 
-    run(home, "set_hostname() { return 1; }");
+    let output = run(home, "set_hostname() { return 1; }");
 
     let keys = home.join("devvm");
     assert_eq!(text(&keys.join("seed-status")), "cannot set the hostname\n");
     assert_eq!(text(&home.join("console")), "devvm.seed: cannot set the hostname\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "devvm.seed: cannot set the hostname\n"
+    );
     assert_eq!(text(&keys.join("ssh_host_ed25519_key")), HOST_PRIVATE);
 }
 
@@ -276,4 +288,50 @@ fn a_key_directory_that_cannot_be_made_and_a_seed_that_cannot_be_ejected_are_bot
         home.join("devvm").display()
     );
     assert_eq!(text(&home.join("console")), said);
+}
+
+/// The log says why the daemon waits once for each new reason, and keeps what diskutil said.
+#[skuld::test]
+fn the_wait_for_the_seed_logs_each_new_reason_once(#[fixture(unicode_home)] home: &Path) {
+    // Each call answers in turn: no seed disk twice, no disk list twice, then the seed.
+    let output = run(
+        home,
+        r#"
+seed_device() {
+    calls=$(cat "$keys.calls" 2>/dev/null || echo 0)
+    calls=$((calls + 1))
+    echo "$calls" > "$keys.calls"
+    case $calls in
+        1|2) return 1 ;;
+        3|4) echo "diskutil: no Disk Arbitration" >&2; return 2 ;;
+        *) printf '/dev/devvm-seed\n' ;;
+    esac
+}
+main() { wait_for_seed; }
+"#,
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "/dev/devvm-seed\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "devvm.seed: waiting for the seed disk\n\
+         diskutil: no Disk Arbitration\n\
+         devvm.seed: cannot list the disks\n\
+         diskutil: no Disk Arbitration\n"
+    );
+}
+
+#[skuld::test]
+fn a_disk_list_diskutil_refuses_is_told_from_an_absent_seed(#[fixture(unicode_home)] home: &Path) {
+    let output = run(
+        home,
+        "diskutil() { echo \"diskutil: no Disk Arbitration\" >&2; return 1; }\nmain() { seed_device; }",
+    );
+
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "diskutil: no Disk Arbitration\n"
+    );
 }
