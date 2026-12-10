@@ -1,7 +1,7 @@
 //! Drives the helper binary as devvm does: argv, the control socket, and the VM processes it leaves on the host.
 
-use std::fs::{File, TryLockError};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -38,16 +38,20 @@ impl Bundle {
         self.dir.join("aux.img")
     }
 
-    /// The bundle's files that the VM's process holds locked while it uses them, and that are still locked.
-    pub fn locked(&self) -> Vec<PathBuf> {
-        [self.disk(), self.aux()]
-            .into_iter()
-            .filter(|path| match File::open(path).unwrap().try_lock() {
-                Ok(()) => false,
-                Err(TryLockError::WouldBlock) => true,
-                Err(TryLockError::Error(e)) => panic!("cannot lock {}: {e}", path.display()),
-            })
-            .collect()
+    /// Waits, with no bound, until no process holds `disk.img` or `aux.img` locked, as devvm does before it uses a
+    /// bundle again. The VM's process holds an exclusive lock on each while it uses them, and may outlive its helper.
+    pub fn wait_until_released(&self) -> Result<(), String> {
+        for path in [self.disk(), self.aux()] {
+            let file = File::open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+            loop {
+                match file.lock() {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return Err(format!("cannot lock {}: {e}", path.display())),
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn control(&self) -> PathBuf {

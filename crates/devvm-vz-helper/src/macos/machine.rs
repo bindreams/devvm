@@ -13,20 +13,18 @@ use objc2::runtime::{AnyClass, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_foundation::{NSError, NSString};
 use objc2_virtualization::{
-    VZDiskImageStorageDeviceAttachment, VZErrorCode, VZMacGuestProvisioningOptions, VZMacOSVirtualMachineStartOptions,
+    VZDiskImageStorageDeviceAttachment, VZMacGuestProvisioningOptions, VZMacOSVirtualMachineStartOptions,
     VZUSBMassStorageDevice, VZUSBMassStorageDeviceConfiguration, VZVirtualMachine, VZVirtualMachineDelegate,
-    VZVirtualMachineState,
 };
 
 use super::bundle::{Bundle, file_url};
 use super::configuration::{Hardware, configuration};
 use super::control::{ConnectionId, Events, finish};
-use super::failure::{Failure, is_vz_error};
+use super::failure::Failure;
 use super::{Shared, sendable};
 
 pub(super) struct Machine {
     events: Events,
-    bundle: Bundle,
     vm: Retained<VZVirtualMachine>,
     state: Cell<State>,
     relay: RefCell<SshRelay>,
@@ -37,21 +35,16 @@ pub(super) struct Machine {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Created,
-    /// `killed`: a `kill` came while the VM started, and the start's completion carries it out.
-    Starting {
-        killed: bool,
-    },
+    Starting,
     Running,
-    /// A `kill` is stopping the VM.
-    Killing,
 }
 
 impl State {
     fn wire(self) -> VmState {
         match self {
             State::Created => VmState::Created,
-            State::Starting { .. } => VmState::Starting,
-            State::Running | State::Killing => VmState::Running,
+            State::Starting => VmState::Starting,
+            State::Running => VmState::Running,
         }
     }
 }
@@ -86,12 +79,11 @@ impl Machine {
         };
         // SAFETY: on the main thread, with a validated configuration; the VM then operates on the main queue.
         let vm = unsafe { VZVirtualMachine::initWithConfiguration(VZVirtualMachine::alloc(), &config) };
-        let delegate = Delegate::new(events.clone(), bundle.clone(), mtm);
+        let delegate = Delegate::new(events.clone(), mtm);
         // SAFETY: the delegate lives as long as the machine, which holds it.
         unsafe { vm.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
         Ok(Machine {
             events,
-            bundle,
             vm,
             state: Cell::new(State::Created),
             relay: RefCell::new(relay),
@@ -104,7 +96,7 @@ impl Machine {
         let this = shared.get(mtm);
         match request {
             Request::Start { provision } => this.start(shared, provision, from),
-            Request::Kill => this.kill(shared),
+            Request::Kill => this.kill(),
             Request::State => this.events.answer(
                 from,
                 &Event::State {
@@ -127,23 +119,20 @@ impl Machine {
             Ok(options) => options,
             Err(failure) => return self.events.answer(from, &failure.event()),
         };
-        self.state.set(State::Starting { killed: false });
+        self.state.set(State::Starting);
         let shared = shared.clone();
         let done = RcBlock::new(sendable(move |error: *mut NSError| {
             let mtm = MainThreadMarker::new().expect("the VM's completions run on its queue, the main one");
             // SAFETY: the framework passes nil or a valid error.
-            shared.get(mtm).started(&shared, unsafe { error.as_ref() }, from);
+            shared.get(mtm).started(unsafe { error.as_ref() }, from);
         }));
         // SAFETY: on the VM's queue, from `created`.
         unsafe { self.vm.startWithOptions_completionHandler(&options, &done) };
     }
 
-    fn started(&self, shared: &Shared<Machine>, error: Option<&NSError>, from: ConnectionId) {
+    fn started(&self, error: Option<&NSError>, from: ConnectionId) {
         if let Some(error) = error {
             finish(&self.events, &Failure::ns(error).event(), 1);
-        }
-        if self.state.get() == (State::Starting { killed: true }) {
-            return self.stop(shared);
         }
         let mut relay = self.relay.borrow_mut();
         match std::mem::replace(&mut *relay, SshRelay::Off) {
@@ -164,47 +153,9 @@ impl Machine {
         self.events.answer(from, &Event::Running);
     }
 
-    /// Stops the VM at once, and ends the process. A VM that is starting is stopped once it has started.
-    fn kill(&self, shared: &Shared<Machine>) {
-        match self.state.get() {
-            State::Created => stopped(&self.events, &self.bundle),
-            State::Starting { .. } => self.state.set(State::Starting { killed: true }),
-            State::Running => self.stop(shared),
-            State::Killing => {}
-        }
-    }
-
-    /// Stops the VM, which has started; the stop's completion ends the process.
-    fn stop(&self, shared: &Shared<Machine>) {
-        self.state.set(State::Killing);
-        // SAFETY: on the VM's queue.
-        if !unsafe { self.vm.canStop() } {
-            // SAFETY: a property read on the VM's queue.
-            let state = unsafe { self.vm.state() };
-            debug_assert!(state == VZVirtualMachineState::Stopped || state == VZVirtualMachineState::Error);
-            // The VM has ended on its own: the delegate's report of it ends the process.
-            return;
-        }
-        let shared = shared.clone();
-        let done = RcBlock::new(sendable(move |error: *mut NSError| {
-            let this = shared.get(MainThreadMarker::new().expect("the VM's completions run on the main queue"));
-            // SAFETY: the framework passes nil or a valid error.
-            match unsafe { error.as_ref() } {
-                Some(error) if !this.stopped_anyway(error) => finish(&this.events, &Failure::ns(error).event(), 1),
-                _ => stopped(&this.events, &this.bundle),
-            }
-        }));
-        // SAFETY: on the VM's queue, which can stop the VM.
-        unsafe { self.vm.stopWithCompletionHandler(&done) };
-    }
-
-    /// Whether a stop that failed with `error` found the VM ended: the guest stopped it first, or it failed.
-    fn stopped_anyway(&self, error: &NSError) -> bool {
-        // SAFETY: a property read on the VM's queue.
-        let state = unsafe { self.vm.state() };
-        state == VZVirtualMachineState::Stopped
-            || state == VZVirtualMachineState::Error
-            || is_vz_error(error, VZErrorCode::InvalidVirtualMachineStateTransition)
+    /// Ends the process, which ends the VM's.
+    fn kill(&self) -> ! {
+        finish(&self.events, &Event::Stopped, 0)
     }
 
     /// Plugs the raw image `disk` into the VM as a USB mass storage device.
@@ -228,14 +179,6 @@ impl Machine {
         }));
         // SAFETY: on the VM's queue, with a new device.
         unsafe { controller.attachDevice_completionHandler(ProtocolObject::from_ref(&*device), &done) };
-    }
-}
-
-/// Ends the process with `stopped` once the VM's process has let the bundle go.
-fn stopped(events: &Events, bundle: &Bundle) -> ! {
-    match bundle.wait_until_released() {
-        Ok(()) => finish(events, &Event::Stopped, 0),
-        Err(failure) => finish(events, &failure.event(), 1),
     }
 }
 
@@ -294,7 +237,6 @@ define_class!(
     #[name = "DevvmVzHelperDelegate"]
     struct Delegate {
         events: Events,
-        bundle: Bundle,
     }
 
     unsafe impl NSObjectProtocol for Delegate {}
@@ -302,7 +244,7 @@ define_class!(
     unsafe impl VZVirtualMachineDelegate for Delegate {
         #[unsafe(method(guestDidStopVirtualMachine:))]
         fn guest_did_stop(&self, _vm: &VZVirtualMachine) {
-            stopped(self.events(), self.bundle());
+            finish(self.events(), &Event::Stopped, 0);
         }
 
         #[unsafe(method(virtualMachine:didStopWithError:))]
@@ -313,8 +255,8 @@ define_class!(
 );
 
 impl Delegate {
-    fn new(events: Events, bundle: Bundle, mtm: MainThreadMarker) -> Retained<Delegate> {
-        let this = Delegate::alloc(mtm).set_ivars(objc2::Ivars::<Delegate> { events, bundle });
+    fn new(events: Events, mtm: MainThreadMarker) -> Retained<Delegate> {
+        let this = Delegate::alloc(mtm).set_ivars(objc2::Ivars::<Delegate> { events });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
     }

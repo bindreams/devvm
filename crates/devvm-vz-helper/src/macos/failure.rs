@@ -2,7 +2,6 @@
 
 use devvm_vz_helper::protocol::{Event, VZ_ERROR_DOMAIN};
 use objc2_foundation::NSError;
-use objc2_virtualization::VZErrorCode;
 
 #[derive(Debug)]
 pub(super) enum Failure {
@@ -56,9 +55,4 @@ impl std::fmt::Display for Failure {
             Failure::Helper(message) => f.write_str(message),
         }
     }
-}
-
-/// Whether `error` is Virtualization.framework's error `code`.
-pub(super) fn is_vz_error(error: &NSError, code: VZErrorCode) -> bool {
-    error.domain().to_string() == VZ_ERROR_DOMAIN && error.code() == code.0
 }

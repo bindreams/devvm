@@ -2,7 +2,6 @@
 //! and `machine-id.bin` (its machine identifier, made on its first run when absent, so each copy of a bundle without
 //! one is a machine of its own).
 
-use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -20,7 +19,6 @@ use serde::{Deserialize, Serialize};
 
 use super::failure::Failure;
 
-#[derive(Clone)]
 pub(super) struct Bundle(PathBuf);
 
 /// `hw.json`.
@@ -56,22 +54,6 @@ impl Bundle {
 
     pub(super) fn machine_id_file(&self) -> PathBuf {
         self.0.join("machine-id.bin")
-    }
-
-    /// Waits, with no bound, until no process holds `disk.img` or `aux.img` locked. The VM's process holds an
-    /// exclusive lock on each while it uses them.
-    pub(super) fn wait_until_released(&self) -> Result<(), Failure> {
-        for path in [self.disk(), self.aux()] {
-            let file = File::open(&path).map_err(|e| io_failure("cannot open", &path, e))?;
-            loop {
-                match file.lock() {
-                    Ok(()) => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                    Err(e) => return Err(io_failure("cannot lock", &path, e)),
-                }
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn hardware(&self) -> Result<Retained<VZMacHardwareModel>, Failure> {

@@ -90,10 +90,8 @@ fn installed(#[fixture(vz_group)] _group: &Group, #[fixture(signed)] signed: &Si
     if !status.success() || events.last() != Some(&Event::Installed) {
         return Err(format!("the install ended ({status}) with {:?}", events.last()));
     }
-    let locked = bundle.locked();
-    if !locked.is_empty() {
-        return Err(format!("the install's VM still holds {locked:?} after `installed`"));
-    }
+    // The clones copy the disk.
+    bundle.wait_until_released()?;
     Ok(Installed { root, events })
 }
 
@@ -135,12 +133,6 @@ fn start_relayed(helper: &mut Helper, provision: Option<Provision>) -> Guest {
     Guest::new(port, PASSWORD)
 }
 
-/// The VM of `bundle`, whose helper sent `stopped`, has let the bundle go.
-fn assert_released(bundle: &Bundle) {
-    let locked = bundle.locked();
-    assert!(locked.is_empty(), "the VM still holds {locked:?} after `stopped`");
-}
-
 /// Waits for the end of the VM of `bundle`, whose helper has ended.
 fn assert_vm_ends(bundle: &Bundle) {
     wait_for(VM_END_BOUND, "the VM ending with its helper", || {
@@ -173,7 +165,6 @@ fn install_then_provisioned_start_reaches_running_and_relays_ssh(
 
     helper.send(&Request::Kill);
     assert_eq!(helper.next(VM_BOUND, "killing the VM"), Event::Stopped);
-    assert_released(&bundle);
     assert!(helper.exit().success());
 }
 
@@ -193,8 +184,8 @@ fn a_bundle_started_again_relays_ssh_again(
     // The connection may end before ssh reports the command's status.
     guest.run(&guest.as_root("shutdown -h now"));
     assert_eq!(helper.next(VM_BOUND, "the guest shutting down"), Event::Stopped);
-    assert_released(&bundle);
     assert!(helper.exit().success());
+    bundle.wait_until_released().unwrap();
 
     let mut helper = Helper::spawn(&signed.binary, &bundle, &["run", "--relay"]);
     let guest = start_relayed(&mut helper, None);
@@ -202,11 +193,10 @@ fn a_bundle_started_again_relays_ssh_again(
     assert!(version.starts_with("27."), "{version:?}");
     helper.send(&Request::Kill);
     assert_eq!(helper.next(VM_BOUND, "killing the VM"), Event::Stopped);
-    assert_released(&bundle);
     assert!(helper.exit().success());
 }
 
-/// The kill comes before the start completes, and is carried out once it has.
+/// The kill comes before the start completes.
 #[skuld::test]
 fn killing_a_vm_while_it_starts_reports_stopped_and_ends_it(
     #[fixture(vz_slot)] _slot: &Slot,
@@ -217,8 +207,8 @@ fn killing_a_vm_while_it_starts_reports_stopped_and_ends_it(
     let mut helper = Helper::spawn(&signed.binary, &bundle, &["run"]);
     helper.send_all(&[&Request::Start { provision: None }, &Request::Kill]);
     assert_eq!(helper.next(VM_BOUND, "killing the starting VM"), Event::Stopped);
-    assert_released(&bundle);
     assert!(helper.exit().success());
+    assert_vm_ends(&bundle);
 }
 
 #[skuld::test]
@@ -316,8 +306,8 @@ fn extra_disks_reach_the_guest_and_a_read_only_one_refuses_writes(
 
     helper.send(&Request::Kill);
     assert_eq!(helper.next(VM_BOUND, "killing the VM"), Event::Stopped);
-    assert_released(&bundle);
     assert!(helper.exit().success());
+    assert_vm_ends(&bundle);
     assert_eq!(&std::fs::read(&read_only).unwrap()[..12], b"devvm-before");
 }
 
@@ -350,7 +340,6 @@ fn a_usb_disk_attached_to_a_running_vm_appears_in_the_guest(
 
     helper.send(&Request::Kill);
     assert_eq!(helper.next(VM_BOUND, "killing the VM"), Event::Stopped);
-    assert_released(&bundle);
 }
 
 /// The files an install makes in its bundle.
