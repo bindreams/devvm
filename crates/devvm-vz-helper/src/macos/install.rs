@@ -95,7 +95,7 @@ pub(super) fn handle(shared: &Shared<Install>, request: Request, from: Connectio
                 relay: None,
             },
         ),
-        Request::Stop | Request::AttachUsb { .. } => this.events.refuse(from, "the VM is not running"),
+        Request::AttachUsb { .. } => this.events.refuse(from, "the VM is not running"),
     }
 }
 

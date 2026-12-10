@@ -38,7 +38,6 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provision: Option<Provision>,
     },
-    Stop,
     Kill,
     State,
     AttachUsb {
@@ -91,7 +90,6 @@ pub enum VmState {
     Created,
     Starting,
     Running,
-    Stopping,
     Installing,
 }
 

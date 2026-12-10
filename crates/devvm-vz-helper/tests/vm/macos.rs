@@ -197,23 +197,6 @@ fn a_bundle_started_again_relays_ssh_again(
     assert!(helper.exit().success());
 }
 
-#[skuld::test]
-fn stopping_a_running_vm_shuts_its_guest_down_and_reports_stopped(
-    #[fixture(vz_slot)] _slot: &Slot,
-    #[fixture(signed)] signed: &Signed,
-    #[fixture(installed)] installed: &Installed,
-) {
-    let bundle = installed.clone_as("stop");
-    let mut helper = Helper::spawn(&signed.binary, &bundle, &["run", "--relay"]);
-    let guest = start_provisioned(&mut helper);
-    guest.when_up("true", BOOT_BOUND);
-
-    helper.send(&Request::Stop);
-    assert_eq!(helper.next(VM_BOUND, "the guest shutting down"), Event::Stopped);
-    assert!(helper.exit().success());
-    assert_vm_ends(&bundle);
-}
-
 /// The kill is carried out before the start completes.
 #[skuld::test]
 fn killing_a_vm_while_it_starts_reports_stopped_and_ends_it(
@@ -225,23 +208,6 @@ fn killing_a_vm_while_it_starts_reports_stopped_and_ends_it(
     let mut helper = Helper::spawn(&signed.binary, &bundle, &["run"]);
     helper.send_all(&[&Request::Start { provision: None }, &Request::Kill]);
     assert_eq!(helper.next(VM_BOUND, "killing the starting VM"), Event::Stopped);
-    assert!(helper.exit().success());
-    assert_vm_ends(&bundle);
-}
-
-#[skuld::test]
-fn killing_a_vm_whose_guest_is_shutting_down_reports_stopped(
-    #[fixture(vz_slot)] _slot: &Slot,
-    #[fixture(signed)] signed: &Signed,
-    #[fixture(installed)] installed: &Installed,
-) {
-    let bundle = installed.clone_as("kill-stopping");
-    let mut helper = Helper::spawn(&signed.binary, &bundle, &["run", "--relay"]);
-    let guest = start_provisioned(&mut helper);
-    guest.when_up("true", BOOT_BOUND);
-
-    helper.send_all(&[&Request::Stop, &Request::Kill]);
-    assert_eq!(helper.next(VM_BOUND, "killing the stopping VM"), Event::Stopped);
     assert!(helper.exit().success());
     assert_vm_ends(&bundle);
 }

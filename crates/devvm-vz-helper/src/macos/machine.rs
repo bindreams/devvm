@@ -40,7 +40,6 @@ enum State {
     Created,
     Starting,
     Running,
-    Stopping,
 }
 
 impl State {
@@ -49,7 +48,6 @@ impl State {
             State::Created => VmState::Created,
             State::Starting => VmState::Starting,
             State::Running => VmState::Running,
-            State::Stopping => VmState::Stopping,
         }
     }
 }
@@ -102,7 +100,6 @@ impl Machine {
         let this = shared.get(mtm);
         match request {
             Request::Start { provision } => this.start(shared, provision, from),
-            Request::Stop => this.stop(from),
             Request::Kill => this.kill(shared),
             Request::State => this.events.answer(
                 from,
@@ -160,23 +157,11 @@ impl Machine {
         self.events.answer(from, &Event::Running);
     }
 
-    /// Asks the guest to shut down; the delegate ends the process when it has.
-    fn stop(&self, from: ConnectionId) {
-        if self.state.get() != State::Running {
-            return self.events.refuse(from, "the VM is not running");
-        }
-        // SAFETY: on the VM's queue.
-        match unsafe { self.vm.requestStopWithError() } {
-            Ok(()) => self.state.set(State::Stopping),
-            Err(error) => self.events.answer(from, &Failure::ns(&error).event()),
-        }
-    }
-
     /// Ends the VM at once, and the process with it. The process's exit ends a VM that is not stopped first.
     fn kill(&self, shared: &Shared<Machine>) {
         match self.state.get() {
             State::Created | State::Starting => finish(&self.events, &Event::Stopped, 0),
-            State::Running | State::Stopping => {
+            State::Running => {
                 if self.killing.replace(true) {
                     return;
                 }
@@ -249,6 +234,7 @@ fn start_options(provision: Option<Provision>) -> Result<Retained<VZMacOSVirtual
             guest.setFullName(&user);
             guest.setUsername(&user);
             guest.setPassword(&NSString::from_str(provision.password.expose()));
+            // Guest programs get a logged-in GUI session, as macOS CI images provide.
             guest.setLogsInAutomatically(true);
             guest.setEnablesRemoteLogin(true);
             options

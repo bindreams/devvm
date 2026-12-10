@@ -19,7 +19,6 @@ fn protocol_round_trips_every_request_and_event() {
                 provision: Some(provision()),
             },
         ),
-        (r#"{"op":"stop"}"#, Request::Stop),
         (r#"{"op":"kill"}"#, Request::Kill),
         (r#"{"op":"state"}"#, Request::State),
         (
@@ -85,6 +84,7 @@ fn protocol_round_trips_every_request_and_event() {
 fn a_request_with_an_unknown_op_or_field_is_refused() {
     for line in [
         r#"{"op":"reboot"}"#,
+        r#"{"op":"stop"}"#,
         r#"{"op":"start","provison":{"user":"user","password":"pw"}}"#,
         r#"{"op":"start","provision":{"user":"user","password":"pw","admin":true}}"#,
         r#"{"op":"attach_usb"}"#,
