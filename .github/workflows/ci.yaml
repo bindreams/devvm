@@ -33,6 +33,8 @@ env:
   DEVVM_TEST_UNICODE_BASE: "0"
   # A GitHub-hosted Mac has no Hypervisor.framework support for the HVF test to find.
   DEVVM_TEST_HVF: "0"
+  # Boots macOS VMs, which a hosted Mac runner cannot nest; the helper's VM tests run on a developer Mac.
+  DEVVM_TEST_VZ: "0"
 
 jobs:
   lint:
