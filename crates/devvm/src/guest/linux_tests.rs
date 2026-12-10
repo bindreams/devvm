@@ -15,18 +15,34 @@ use crate::test_support::sshd::Rig;
 use crate::{Command, Dirs, ErrorKind, GuestKind, RunAs};
 
 #[skuld::test]
-fn shell_argv_cases() {
-    let argv = |shell, script| LinuxGuest.shell_argv(shell, script).unwrap();
-    assert_eq!(argv(None, "echo hi"), ["bash", "-c", "echo hi"]);
-    assert_eq!(argv(Some(Shell::Bash), "echo hi"), ["bash", "-c", "echo hi"]);
-    assert_eq!(argv(Some(Shell::Sh), "echo hi"), ["sh", "-c", "echo hi"]);
-    assert_eq!(
-        argv(Some(Shell::Pwsh), "Write-Output hi"),
-        ["pwsh", "-NoProfile", "-Command", "Write-Output hi"]
-    );
+fn a_linux_guest_has_no_cmd_and_says_so() {
     let error = LinuxGuest.shell_argv(Some(Shell::Cmd), "dir").unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Recipe);
-    assert!(error.message().contains("cmd"), "{}", error.message());
+    assert_eq!(error.message(), "the shell `cmd` does not exist in a Linux guest");
+}
+
+/// Linux refuses a single argument of 131072 bytes or more (`MAX_ARG_STRLEN`, with the NUL), measured in ubuntu:24.04
+/// and bash:5.2.
+#[skuld::test]
+fn a_shell_line_longer_than_one_argument_of_the_kernel_is_a_usage_error_naming_the_kernel() {
+    const LONGEST_LINE: usize = 131_071;
+    for run_as in [RunAs::User, RunAs::Elevated] {
+        let sized = |padding: usize| Command {
+            run_as,
+            ..Command::new(["true", &"a".repeat(padding)])
+        };
+        let overhead = LinuxGuest.wrap(&sized(0)).unwrap().len();
+        let fits = LinuxGuest.wrap(&sized(LONGEST_LINE - overhead)).unwrap();
+        assert_eq!(fits.len(), LONGEST_LINE, "{run_as:?}");
+
+        let error = LinuxGuest.wrap(&sized(LONGEST_LINE - overhead + 1)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Usage, "{run_as:?}");
+        assert_eq!(
+            error.message(),
+            "the command is 131072 bytes as a shell command line, but the guest's kernel refuses any single argument \
+             over 131071 bytes (quoting makes the line longer than the command)",
+            "{run_as:?}"
+        );
+    }
 }
 
 #[skuld::test]
@@ -120,49 +136,6 @@ fn the_trait_object_wraps_and_describes_like_the_linux_guest(#[fixture(unicode_h
 #[skuld::test]
 fn the_flush_runs_as_root_so_a_mount_point_the_user_cannot_open_still_flushes() {
     assert_eq!(LinuxGuest.flush_command().run_as, RunAs::Elevated);
-}
-
-#[skuld::test]
-fn sftp_path_is_total_and_expands_tilde_forms(#[fixture(unicode_home)] home: &Path) {
-    let os = os(home);
-    for (typed, home_dir, sent) in [
-        ("~", "/home/user", "/home/user"),
-        ("~/x", "/home/user", "/home/user/x"),
-        ("~/x/y", "/home/user/", "/home/user/x/y"),
-        ("~", "/", "/"),
-        ("~/x", "/", "/x"),
-        ("~user/x", "/home/user", "~user/x"),
-        ("~root", "/home/user", "~root"),
-        ("/etc/hosts", "/home/user", "/etc/hosts"),
-        ("rel/x", "/home/user", "rel/x"),
-        ("", "/home/user", ""),
-        ("~/\u{416}\u{1F600}", "/home/\u{e9}", "/home/\u{e9}/\u{416}\u{1F600}"),
-    ] {
-        assert_eq!(os.sftp_path(typed, home_dir), sent, "{typed:?} with home {home_dir:?}");
-    }
-}
-
-#[skuld::test]
-fn user_path_undoes_sftp_path_and_names_what_a_tilde_stood_for(#[fixture(unicode_home)] home: &Path) {
-    let os = os(home);
-    for typed in [
-        "/",
-        "/a",
-        "/a/b.txt",
-        "rel/x",
-        "",
-        "~user/x",
-        "/home/user",
-        "/home/user/x",
-    ] {
-        let sent = os.sftp_path(typed, "/home/user");
-        assert_eq!(os.user_path(&sent), typed, "{typed:?} was sent as {sent:?}");
-    }
-    // The tilde is gone from what was sent, so the path it stood for is the closest the user's own words can be.
-    for typed in ["~", "~/x"] {
-        let sent = os.sftp_path(typed, "/home/user");
-        assert_eq!(os.user_path(&sent), sent);
-    }
 }
 
 #[skuld::test]

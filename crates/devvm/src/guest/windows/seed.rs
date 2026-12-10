@@ -3,7 +3,7 @@
 use secrecy::ExposeSecret;
 use serde::Serialize;
 
-use crate::guest::SeedSpec;
+use crate::guest::{SeedSpec, terminated};
 use crate::media::SeedFile;
 use crate::{Error, ErrorKind, Result};
 
@@ -39,13 +39,4 @@ pub(super) fn seed_files(spec: &SeedSpec) -> Result<Vec<SeedFile>> {
         file("ssh_host_ed25519_key.pub", &spec.keys.host_public),
         file("authorized_keys", &spec.keys.client_public),
     ])
-}
-
-/// `text` with a final line feed: OpenSSH refuses a key file whose last line is unterminated.
-fn terminated(text: &str) -> String {
-    if text.ends_with('\n') {
-        text.to_owned()
-    } else {
-        format!("{text}\n")
-    }
 }

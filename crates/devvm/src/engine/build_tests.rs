@@ -235,6 +235,22 @@ fn a_disk_image_root_is_keyed_by_the_algorithm_its_pin_names() {
 }
 
 #[skuld::test]
+fn an_ipsw_root_is_keyed_by_its_pinned_hash_and_named_by_its_url() {
+    use crate::Sha256;
+    use crate::recipe::hash::RootContent;
+    use crate::recipe::{Pin, Source};
+
+    let sha = Sha256::from_bytes([3; 32]);
+    let source = Source::Ipsw(Pin {
+        url: "https://h/m.ipsw".to_owned(),
+        hash: sha.into(),
+    });
+    let (root, base) = root_of(&source, Arch::host(), &|_, _, _| unreachable!("no ISO here")).unwrap();
+    assert_eq!(root.content(), RootContent::Ipsw(sha.into()));
+    assert_eq!(base, "macOS restore image https://h/m.ipsw");
+}
+
+#[skuld::test]
 fn an_iso_root_is_keyed_by_content_and_the_image_selected(#[fixture(unicode_home)] home: &Path) {
     use crate::iso::IsoMemo;
     use crate::recipe::hash::root_key;

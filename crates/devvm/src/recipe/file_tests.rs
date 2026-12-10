@@ -46,14 +46,8 @@ fn each_from_variant_parses() {
         }
     );
 
-    let oci = format!("from: {{ oci: ghcr.io/x/macos:15, digest: 'sha256:{SHA_A}' }}");
-    assert_eq!(
-        parse(&oci).source,
-        Source::Oci {
-            reference: "ghcr.io/x/macos:15".into(),
-            digest: format!("sha256:{SHA_A}")
-        }
-    );
+    let ipsw = format!("from: {{ ipsw: {{ url: 'https://h/m.ipsw', sha256: {SHA_A} }} }}");
+    assert_eq!(parse(&ipsw).source, Source::Ipsw(pin("https://h/m.ipsw", SHA_A)));
 
     let one = format!("from: {{ url: 'https://h/a.img', sha256: {SHA_A} }}");
     assert_eq!(
@@ -100,6 +94,18 @@ fn a_disk_image_pin_takes_sha512_instead_of_sha256() {
     };
     assert_eq!(per_arch.get(Arch::Amd64), Some(&pin512("https://h/a-amd64.img")));
     assert_eq!(per_arch.get(Arch::Arm64), Some(&pin("https://h/a-arm64.img", SHA_B)));
+}
+
+#[skuld::test]
+fn an_ipsw_pin_takes_sha512_instead_of_sha256() {
+    let ipsw = format!("from: {{ ipsw: {{ url: 'https://h/m.ipsw', sha512: {SHA512_A} }} }}");
+    assert_eq!(
+        parse(&ipsw).source,
+        Source::Ipsw(Pin {
+            url: "https://h/m.ipsw".to_owned(),
+            hash: SHA512_A.parse::<Sha512>().unwrap().into(),
+        })
+    );
 }
 
 #[skuld::test]
@@ -536,24 +542,23 @@ fn out_of_scope_keys_win_over_other_errors() {
 }
 
 #[skuld::test]
-fn oci_digest_is_stored_lowercase() {
-    let upper = SHA_B.to_ascii_uppercase();
-    let oci = format!("from: {{ oci: ghcr.io/x/macos:15, digest: 'sha256:{upper}' }}");
-    assert_eq!(
-        parse(&oci).source,
-        Source::Oci {
-            reference: "ghcr.io/x/macos:15".into(),
-            digest: format!("sha256:{SHA_B}")
-        }
-    );
+fn an_oci_source_is_a_recipe_error_naming_ipsw() {
+    let error = parse_err(&format!(
+        "from: {{ oci: ghcr.io/x/macos:15, digest: 'sha256:{SHA_A}' }}"
+    ));
+    assert_eq!(error.kind(), ErrorKind::Recipe, "{error}");
+    assert!(error.message().contains("`ipsw`"), "{error}");
+    assert!(error.message().contains("macOS"), "{error}");
 }
 
 #[skuld::test]
 fn bad_values_are_errors() {
     let cases = [
         "from: { url: 'https://h/a', sha256: abc }".to_owned(),
-        "from: { oci: r, digest: 'sha256:abc' }".to_owned(),
-        format!("from: {{ oci: r, digest: '{SHA_A}' }}"),
+        "from: { ipsw: { url: 'https://h/m.ipsw' } }".to_owned(),
+        "from: { ipsw: { url: 'https://h/m.ipsw', sha256: abc } }".to_owned(),
+        format!("from: {{ ipsw: {{ url: 'https://h/m.ipsw', sha256: {SHA_A} }}, edition: x }}"),
+        "from: { ipsw: 'https://h/m.ipsw' }".to_owned(),
         "from: { url: 'https://h/a' }".to_owned(),
         "from: {}".to_owned(),
         "from: { iso: a, oci: b, digest: c }".to_owned(),
