@@ -13,8 +13,7 @@ use devvm_vz_helper::protocol::{CONNECTION_BOUND, Event, Password, Provision, Re
 use crate::test_groups::{Group, MACOS_IPSW_VAR, vz_group};
 use crate::test_harness::VZ;
 use driver::{
-    Bundle, EventReader, Helper, Signed, VM_END_BOUND, binary, holders, kill, our_macos_vms_holding, runs, wait_for,
-    wait_for_our_macos_vms,
+    Bundle, EventReader, Helper, Signed, VM_END_BOUND, binary, holders, kill, runs, wait_for, wait_for_our_macos_vms,
 };
 use guest::Guest;
 
@@ -210,9 +209,8 @@ fn killing_a_vm_while_it_starts_reports_stopped_and_ends_it(
     helper.send_all(&[&Request::Start { provision: None }, &Request::Kill]);
     assert_eq!(helper.next(VM_BOUND, "killing the starting VM"), Event::Stopped);
     assert!(helper.exit().success());
-    let vms = helper.vm_processes();
     wait_for(VM_END_BOUND, "the killed helper's VM processes ending", || {
-        vms.iter().all(|vm| vm.ended())
+        helper.vm_processes().is_empty()
     });
 }
 
@@ -419,11 +417,13 @@ fn an_install_whose_vm_process_ends_reports_an_error_and_removes_what_it_made(
     let Event::Progress { .. } = helper.next(INSTALL_BOUND, "the install's first progress") else {
         panic!("the install ended before it made progress")
     };
-    let vm = our_macos_vms_holding(&bundle.disk());
-    assert!(
-        !vm.is_empty(),
-        "no macOS VM process of the suite holds the install's disk"
-    );
+    let holding = holders(&bundle.disk());
+    let vm: Vec<u32> = helper
+        .vm_processes()
+        .into_iter()
+        .filter(|pid| holding.contains(pid))
+        .collect();
+    assert!(!vm.is_empty(), "no VM process of the helper holds the install's disk");
 
     for pid in vm {
         kill(pid);

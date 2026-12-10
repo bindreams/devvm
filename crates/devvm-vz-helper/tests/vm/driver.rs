@@ -143,35 +143,40 @@ impl Helper {
             .events
             .get_or_insert_with(|| EventReader::new(stream.try_clone().unwrap()));
         events.next(bound, awaiting).unwrap_or_else(|| {
-            let status = self.child.wait().unwrap();
+            let status = self.reap();
             panic!("the helper ended ({status}) while {awaiting}")
         })
     }
 
     /// Waits for the helper's exit, which follows its last event.
     pub fn exit(&mut self) -> ExitStatus {
-        self.child.wait().unwrap()
+        self.reap()
     }
 
-    /// The framework's VM processes, of any guest, made while this helper ran. A VM's process holds no `AVPLocks` file
-    /// until the VM is well into its start (measured), so none is left out for that.
-    pub fn vm_processes(&self) -> Vec<Process> {
+    /// The pids of the framework's VM processes, of any guest, that run now and were made while this helper ran. A
+    /// VM's process holds no `AVPLocks` file until the VM is well into its start (measured), so none is left out for
+    /// that.
+    pub fn vm_processes(&self) -> Vec<u32> {
         let running: Vec<u32> = vm_processes().iter().map(|line| pid_of(line)).collect();
         let spans = spans();
         let span = &spans[self.span.0];
         running
             .into_iter()
-            .filter_map(|pid| {
-                let id = process_id(pid)?;
-                span.holds(id).then_some(Process { pid, id })
-            })
+            .filter(|pid| process_id(*pid).is_some_and(|id| span.holds(id)))
             .collect()
     }
 
     /// Kills the helper process (SIGKILL) and waits for its exit. Its VM is not asked to stop.
     pub fn kill_process(&mut self) -> ExitStatus {
         self.child.kill().unwrap();
-        self.child.wait().unwrap()
+        self.reap()
+    }
+
+    /// Waits for the helper's exit and closes its span, so that the span holds no process made after the helper.
+    fn reap(&mut self) -> ExitStatus {
+        let status = self.child.wait().unwrap();
+        self.span.close();
+        status
     }
 }
 
@@ -215,7 +220,8 @@ fn spans() -> MutexGuard<'static, Vec<Span>> {
     HELPER_SPANS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A helper's span, opened before the helper starts and closed when dropped, on every way a test ends.
+/// A helper's span, opened before the helper starts and closed once the helper is reaped, or when dropped, on every
+/// way a test ends.
 struct SpanGuard(usize);
 
 impl SpanGuard {
@@ -225,14 +231,22 @@ impl SpanGuard {
         spans.push(Span { after, before: None });
         SpanGuard(spans.len() - 1)
     }
-}
 
-impl Drop for SpanGuard {
-    fn drop(&mut self) {
+    /// Closes the span at a process made now, unless it is closed already: a later close would widen it.
+    fn close(&self) {
+        if spans()[self.0].before.is_some() {
+            return;
+        }
         match newest_process_id() {
             Ok(before) => spans()[self.0].before = Some(before),
             Err(e) => eprintln!("a helper's span stays open: {e}"),
         }
+    }
+}
+
+impl Drop for SpanGuard {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -270,21 +284,7 @@ fn process_id(pid: u32) -> Option<u64> {
     (written == size).then(|| unsafe { info.assume_init() }.unique_id)
 }
 
-/// A process, told apart from a later one given the same pid.
-pub struct Process {
-    pid: u32,
-    /// Its `p_uniqueid`.
-    id: u64,
-}
-
-impl Process {
-    pub fn ended(&self) -> bool {
-        process_id(self.pid) != Some(self.id)
-    }
-}
-
 /// Who made a process.
-#[derive(PartialEq, Eq)]
 enum Maker {
     /// One of this suite's helpers: it was made while the helper ran. Another program's process made in such a span is
     /// taken for the suite's.
@@ -370,28 +370,22 @@ pub fn sign() -> Result<Signed, String> {
     })
 }
 
-/// The processes Virtualization.framework runs the host's macOS VMs in, as `<pid> <command>` lines. Every VM, of any
-/// guest, runs in a process of the same command; one of a macOS guest holds a lock file in an `AVPLocks` directory
-/// (Apple Virtual Platform, the macOS guests' machine). A process whose files cannot be listed is counted if it still
-/// runs (another user's), and not if it has exited.
-pub fn macos_vm_processes() -> Vec<String> {
-    vm_processes()
-        .into_iter()
-        .filter(|line| {
-            let pid = pid_of(line);
-            let files = Command::new("lsof")
-                .args(["-a", "-p", &pid.to_string(), "-Fn"])
-                .output()
-                .expect("lsof runs");
-            let files = String::from_utf8_lossy(&files.stdout);
-            if files.is_empty() {
-                return runs(pid);
-            }
-            files
-                .lines()
-                .any(|line| line.starts_with('n') && line.contains("/AVPLocks/"))
-        })
-        .collect()
+/// Whether the framework's VM process `pid` runs a macOS guest. Every VM, of any guest, runs in a process of the same
+/// command; one of a macOS guest holds a lock file in an `AVPLocks` directory (Apple Virtual Platform, the macOS
+/// guests' machine) once it is well into its start. A process whose files cannot be listed is counted if it still runs
+/// (another user's), and not if it has exited.
+fn runs_macos(pid: u32) -> bool {
+    let files = Command::new("lsof")
+        .args(["-a", "-p", &pid.to_string(), "-Fn"])
+        .output()
+        .expect("lsof runs");
+    let files = String::from_utf8_lossy(&files.stdout);
+    if files.is_empty() {
+        return runs(pid);
+    }
+    files
+        .lines()
+        .any(|line| line.starts_with('n') && line.contains("/AVPLocks/"))
 }
 
 /// The processes Virtualization.framework runs the host's VMs in, of any guest, as `<pid> <command>` lines.
@@ -422,17 +416,20 @@ pub fn runs(pid: u32) -> bool {
         .success()
 }
 
-/// Waits, re-checking with no bound, until no macOS VM that this suite's helpers made runs on the host, and says once
-/// what it waits for. Another program's macOS VM is refused at once, by name.
+/// Waits, re-checking with no bound, until no VM process that this suite's helpers made runs on the host, and says
+/// once what it waits for. The suite's VMs are macOS VMs, counted from the moment the framework makes their process.
+/// Another program's macOS VM, which counts toward the host's limit of two, is refused at once, by name; another
+/// program's VM of another guest is left alone.
 pub fn wait_for_our_macos_vms() -> Result<(), String> {
     let mut said = false;
     loop {
         let (mut ours, mut theirs) = (Vec::new(), Vec::new());
-        for line in macos_vm_processes() {
-            match maker(pid_of(&line)) {
+        for line in vm_processes() {
+            let pid = pid_of(&line);
+            match maker(pid) {
                 Maker::Suite => ours.push(line),
-                Maker::Other => theirs.push(line),
-                Maker::Gone => {}
+                Maker::Other if runs_macos(pid) => theirs.push(line),
+                Maker::Other | Maker::Gone => {}
             }
         }
         if !theirs.is_empty() {
@@ -453,16 +450,6 @@ pub fn wait_for_our_macos_vms() -> Result<(), String> {
         }
         std::thread::sleep(PACE);
     }
-}
-
-/// The macOS VM processes this suite's helpers made that hold `file` open.
-pub fn our_macos_vms_holding(file: &Path) -> Vec<u32> {
-    let holding = holders(file);
-    macos_vm_processes()
-        .iter()
-        .map(|line| pid_of(line))
-        .filter(|pid| holding.contains(pid) && maker(*pid) == Maker::Suite)
-        .collect()
 }
 
 /// Kills process `pid` (SIGKILL); one that has already exited is not an error.
