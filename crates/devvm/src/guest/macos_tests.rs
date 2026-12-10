@@ -33,8 +33,8 @@ fn a_macos_guest_has_no_cmd_and_says_so() {
     assert_eq!(error.message(), "the shell `cmd` does not exist in a macOS guest");
 }
 
-/// Measured on adjutant (macOS 27.2.1, Apple's OpenSSH 10.5p1 and Homebrew's 10.6): sshd ends the connection when an
-/// exec request's command is 262122 bytes or longer; 262121 bytes run. The kernel's limit, ARG_MAX, is 1 MiB.
+/// Measured on macOS 27.2.1 with Apple's OpenSSH 10.5p1 and Homebrew's 10.6: 262121 bytes run; at 262122 sshd ends the
+/// connection.
 #[skuld::test]
 fn a_shell_line_longer_than_sshd_takes_is_a_usage_error_naming_sshd() {
     const LONGEST_LINE: usize = 262_121;

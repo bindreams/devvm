@@ -123,7 +123,7 @@ fn a_macos_seed_with_an_empty_key_is_an_error_naming_it(#[fixture(unicode_home)]
     }
 }
 
-/// The daemon, the script and sshd's configuration name each other's paths; each is written once in its own file.
+/// The paths repeated across the plist, the script and sshd's configuration agree with the constants.
 #[skuld::test]
 fn the_daemon_runs_the_script_and_sshd_reads_the_host_key_the_script_writes() {
     assert!(

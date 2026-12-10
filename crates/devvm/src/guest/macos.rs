@@ -20,8 +20,8 @@ mod macos_tests;
 #[path = "macos_host_tests.rs"]
 mod macos_host_tests;
 
-/// Measured on macOS 27.2.1: sshd ends the connection on an exec request whose command is longer, the SSH packet
-/// limit of 256 KiB less the request's own bytes. The kernel's limit (`ARG_MAX`, 1 MiB) is never reached.
+/// The SSH packet limit (256 KiB) less the request's own bytes; sshd ends the connection on a longer command (measured on
+/// macOS 27.2.1). The kernel's `ARG_MAX` (1 MiB) is never reached.
 const LINE_LIMIT: LineLimit = LineLimit {
     bytes: 262_121,
     refuser: "the guest's sshd refuses a command line",
@@ -52,8 +52,8 @@ function run(argv) {
 pub(crate) struct MacosGuest;
 
 impl MacosGuest {
-    /// The command that shuts the guest down. Virtualization.framework's stop request opens loginwindow's Shut Down
-    /// dialog instead, which nothing headless answers.
+    /// Shuts the guest down from inside: Virtualization.framework's stop request only opens loginwindow's Shut Down
+    /// dialog, which nothing headless answers.
     pub(crate) fn shutdown_command(&self) -> Command {
         Command {
             run_as: RunAs::Elevated,

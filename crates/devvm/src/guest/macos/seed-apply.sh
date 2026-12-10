@@ -67,9 +67,9 @@ mount_point_of() {
     diskutil info -plist "$1" | plutil -extract MountPoint raw -o - -
 }
 
-# Mounts the seed on the disk "$1" at $mount_point. Disk Arbitration may have mounted it where any account can read it,
-# and `diskutil mount` leaves a mounted volume where it is: it is unmounted first, as often as it is found elsewhere,
-# by force, since a file open there must not keep the key readable.
+# Mounts the seed on the disk "$1" at $mount_point. Disk Arbitration may have mounted it world-readable, and
+# `diskutil mount` does not move a mounted volume: unmount until it is here, by force so an open file cannot keep the key
+# readable.
 mount_seed() {
     # Whether the seed is at $mount_point is asked of the file system: diskutil names a mount point by another spelling
     # (/private/var for /var, decomposed accents).
@@ -155,7 +155,7 @@ say() {
     printf 'devvm.seed: %s\n' "$1" >> "$console"
 }
 
-# The seed sits under a mount point only root can reach, so one left attached fails no part of it: logged, not reported.
+# Under a root-only mount point, a seed left attached exposes nothing: log the failure, do not report it.
 eject_seed() {
     if ! quietly diskutil eject "$1"; then
         say "cannot eject the seed"

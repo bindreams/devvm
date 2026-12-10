@@ -211,7 +211,7 @@ fn the_report_is_in_place_before_the_host_key(
     assert_eq!(text(&home.join("devvm").join("ssh_host_ed25519_key")), HOST_PRIVATE);
 }
 
-/// Mounts the seed on `device` at `<home>/elsewhere`, as Disk Arbitration can before the daemon runs.
+/// Mounts the seed on `device` at `<home>/elsewhere`.
 fn mount_elsewhere(home: &Path, device: &str) {
     let elsewhere = home.join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
@@ -252,7 +252,7 @@ fn a_seed_mounted_elsewhere_is_applied_only_from_the_private_mount_point(
     assert!(!disk.attached(), "the seed was not ejected");
 }
 
-/// The seed sits where only root can reach it, so a seed left attached fails nothing; the log and console say so.
+/// The seed sits where only root can reach it, so a seed left attached fails nothing.
 #[skuld::test(serial = DISK_IMAGE)]
 fn a_seed_that_cannot_be_ejected_is_logged_and_the_report_says_applied(
     #[fixture(disk_image)] _group: &Group,
@@ -299,7 +299,7 @@ fn a_step_that_fails_is_named_in_the_report_and_on_the_console_and_the_host_key_
     assert_eq!(text(&keys.join("ssh_host_ed25519_key")), HOST_PRIVATE);
 }
 
-/// A seed the daemon cannot mount privately may be mounted where anyone can read it, files open there or not.
+/// A seed the daemon cannot mount privately may be readable by anyone, so it is ejected even with files open on it.
 #[skuld::test(serial = DISK_IMAGE)]
 fn a_seed_that_cannot_be_mounted_privately_is_ejected_and_reported(
     #[fixture(disk_image)] _group: &Group,

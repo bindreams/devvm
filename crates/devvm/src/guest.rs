@@ -42,8 +42,7 @@ pub(crate) trait GuestOs: Send + Sync {
     /// A command that returns once every write the guest has accepted is on its disk.
     fn flush_command(&self) -> Command;
     /// The final string the guest's shell executes for `cmd`. A command no shell string can carry is a `usage` error
-    /// naming the cause: an empty argv or working directory, a NUL byte, or a string longer than the guest takes (each
-    /// guest refuses at its own limit, naming what imposes it).
+    /// naming the cause: an empty argv or working directory, a NUL byte, or a string longer than the guest takes.
     fn wrap(&self, cmd: &Command) -> Result<String>;
     /// `guest_path` as the guest's SFTP server expects it.
     fn sftp_path(&self, guest_path: &str, home: &str) -> String;

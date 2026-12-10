@@ -1,4 +1,5 @@
-//! A volume other than the one the tests' files are on. macOS only: an HFS+ disk image attached with hdiutil.
+//! Disk images attached with hdiutil, macOS only: an HFS+ volume other than the one the tests' files are on, and a raw
+//! image attached unmounted.
 
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
