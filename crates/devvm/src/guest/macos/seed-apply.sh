@@ -46,14 +46,15 @@ mount_point_of() {
 }
 
 # Mounts the seed on the disk "$1" at $mount_point. Disk Arbitration may have mounted it where any account can read it,
-# and `diskutil mount` leaves a mounted volume where it is: it is unmounted first, as often as it is found elsewhere.
+# and `diskutil mount` leaves a mounted volume where it is: it is unmounted first, as often as it is found elsewhere,
+# by force, since a file open there must not keep the key readable.
 mount_seed() {
     # Whether the seed is at $mount_point is asked of the file system: diskutil names a mount point by another spelling
     # (/private/var for /var, decomposed accents).
     while [ "$(stat -f %Sd "$mount_point")" != "${1#/dev/}" ]; do
         mounted=$(mount_point_of "$1") || return 1
         if [ -n "$mounted" ]; then
-            diskutil unmount "$1" >/dev/null || return 1
+            diskutil unmount force "$1" >/dev/null || return 1
         fi
         diskutil mount readOnly -mountPoint "$mount_point" "$1" >/dev/null || return 1
     done
@@ -143,10 +144,12 @@ attempt() {
     fi
 }
 
-# Mounts the seed on the disk "$1" at $seed, applies it and stages the host key.
+# Mounts the seed on the disk "$1" at $seed, applies it and stages the host key. A seed it cannot mount there may be
+# mounted where anyone can read it: it is ejected by force.
 apply_seed() {
     if ! mount_seed "$1"; then
         note "mount the seed"
+        attempt "eject the seed" diskutil eject force "$1" >/dev/null
         return 0
     fi
     seed=$mount_point

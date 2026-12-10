@@ -1,5 +1,7 @@
 //! A volume other than the one the tests' files are on. macOS only: an HFS+ disk image attached with hdiutil.
 
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -22,12 +24,12 @@ pub fn hfs_volume(#[fixture(disk_image)] _group: &Group) -> Result<HfsVolume, St
         &[
             "create", "-quiet", "-size", "8m", "-fs", "HFS+", "-volname", "devvm", "-layout", "NONE",
         ],
-        &image,
+        Some(&image),
     )?;
     let mount = dir.path().join(MOUNT);
     std::fs::create_dir(&mount).map_err(|e| format!("cannot make the mount point: {e}"))?;
     let mount = mount.to_str().ok_or("the mount point is not UTF-8")?;
-    hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", mount], &image)?;
+    hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", mount], Some(&image))?;
     Ok(HfsVolume { dir })
 }
 
@@ -41,7 +43,7 @@ impl HfsVolume {
 impl Drop for HfsVolume {
     fn drop(&mut self) {
         // Not a panic: a test's own failure is the one to report. Said, so an image left attached is explained.
-        if let Err(e) = hdiutil(&["detach", "-quiet"], &self.root()) {
+        if let Err(e) = hdiutil(&["detach", "-quiet"], Some(&self.root())) {
             eprintln!("{e}");
         }
     }
@@ -51,20 +53,37 @@ impl Drop for HfsVolume {
 /// ejected it first. Known by its image, not its /dev/diskN: macOS gives a detached disk's node to the next disk.
 pub struct AttachedDisk {
     image: PathBuf,
+    /// The image file's device and inode: hdiutil may name the file by another spelling than `image`.
+    file: (u64, u64),
 }
 
 /// Attaches the raw image `image` (a seed devvm writes) without mounting it. Needs the `disk_image` group.
 pub fn attach_raw(image: &Path) -> Result<AttachedDisk, String> {
-    hdiutil(
+    let file = file_identity(image).map_err(|e| format!("cannot read {}: {e}", image.display()))?;
+    let printed = hdiutil(
         &["attach", "-nomount", "-imagekey", "diskimage-class=CRawDiskImage"],
-        image,
+        Some(image),
     )?;
-    let disk = AttachedDisk {
-        image: image.to_owned(),
+    // The first word hdiutil prints is the whole disk's device.
+    let printed = String::from_utf8_lossy(&printed);
+    let attached = printed
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| format!("hdiutil attach printed no device for {}: {printed:?}", image.display()))?;
+    let lookup = match device_of(image, file) {
+        Ok(Some(_)) => {
+            return Ok(AttachedDisk {
+                image: image.to_owned(),
+                file,
+            });
+        }
+        Ok(None) => format!("hdiutil info does not list {} as attached", image.display()),
+        Err(e) => e,
     };
-    match disk.device()? {
-        Some(_) => Ok(disk),
-        None => Err(format!("hdiutil info does not list {} as attached", image.display())),
+    // Nothing has ejected it yet, so the device hdiutil printed is still this image's.
+    match hdiutil(&["detach", "-quiet"], Some(Path::new(attached))) {
+        Ok(_) => Err(lookup),
+        Err(e) => Err(format!("{lookup}; {e}")),
     }
 }
 
@@ -76,27 +95,34 @@ impl AttachedDisk {
 
     /// The disk's device while the image is attached.
     pub fn device(&self) -> Result<Option<String>, String> {
-        let images = attached_images()?;
-        let images = images["images"]
-            .as_array()
-            .ok_or("hdiutil info has no list of images")?;
-        let Some(image) = images
-            .iter()
-            .find(|image| image["image-path"].as_str() == self.image.to_str())
-        else {
-            return Ok(None);
-        };
-        image["system-entities"][0]["dev-entry"]
-            .as_str()
-            .map(|device| Some(device.to_owned()))
-            .ok_or_else(|| format!("hdiutil info lists no device for {}", self.image.display()))
+        device_of(&self.image, self.file)
     }
+}
+
+/// The device of the attached image whose file has the identity `file`; `image` names it in errors.
+fn device_of(image: &Path, file: (u64, u64)) -> Result<Option<String>, String> {
+    let images = plist_json(&hdiutil(&["info", "-plist"], None)?)?;
+    let images = images["images"]
+        .as_array()
+        .ok_or("hdiutil info has no list of images")?;
+    // An image whose file is gone or unreadable is not this one, whose file is in place.
+    let Some(attached) = images.iter().find(|attached| {
+        attached["image-path"]
+            .as_str()
+            .is_some_and(|path| file_identity(Path::new(path)).is_ok_and(|identity| identity == file))
+    }) else {
+        return Ok(None);
+    };
+    attached["system-entities"][0]["dev-entry"]
+        .as_str()
+        .map(|device| Some(device.to_owned()))
+        .ok_or_else(|| format!("hdiutil info lists no device for {}", image.display()))
 }
 
 impl Drop for AttachedDisk {
     fn drop(&mut self) {
         let detached = self.device().and_then(|device| match device {
-            Some(device) => hdiutil(&["detach", "-quiet"], Path::new(&device)),
+            Some(device) => hdiutil(&["detach", "-quiet"], Some(Path::new(&device))).map(drop),
             None => Ok(()),
         });
         // Not a panic: a test's own failure is the one to report.
@@ -106,22 +132,33 @@ impl Drop for AttachedDisk {
     }
 }
 
-/// `hdiutil info -plist`, as JSON.
-fn attached_images() -> Result<serde_json::Value, String> {
-    let mut info = Command::new("hdiutil")
-        .args(["info", "-plist"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot run hdiutil info: {e}"))?;
-    let json = Command::new("plutil")
+/// The device and inode of the file at `path`.
+fn file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    let metadata = std::fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// The property list `plist` as JSON, converted by plutil.
+fn plist_json(plist: &[u8]) -> Result<serde_json::Value, String> {
+    let mut plutil = Command::new("plutil")
         .args(["-convert", "json", "-o", "-", "-"])
-        .stdin(info.stdout.take().expect("stdout is piped"))
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("cannot run plutil: {e}"))?;
-    let status = info.wait().map_err(|e| format!("cannot wait for hdiutil info: {e}"))?;
-    if !status.success() {
-        return Err(format!("hdiutil info ended with {status}"));
-    }
+    let mut stdin = plutil.stdin.take().expect("stdin is piped");
+    // Written beside the read of plutil's output, so neither pipe can fill while the other waits.
+    let json = std::thread::scope(|scope| {
+        let written = scope.spawn(move || stdin.write_all(plist));
+        let json = plutil.wait_with_output();
+        (written.join().expect("the write to plutil does not panic"), json)
+    });
+    let json = match json {
+        (Err(e), _) => return Err(format!("cannot write to plutil: {e}")),
+        (Ok(()), Err(e)) => return Err(format!("cannot wait for plutil: {e}")),
+        (Ok(()), Ok(json)) => json,
+    };
     if !json.status.success() {
         return Err(format!(
             "plutil -convert json ended with {}: {}",
@@ -132,18 +169,17 @@ fn attached_images() -> Result<serde_json::Value, String> {
     serde_json::from_slice(&json.stdout).map_err(|e| format!("plutil printed no JSON: {e}"))
 }
 
-/// Runs `hdiutil <args> <path>`, which must succeed.
-fn hdiutil(args: &[&str], path: &Path) -> Result<(), String> {
-    let output = Command::new("hdiutil")
-        .args(args)
-        .arg(path)
+/// Runs `hdiutil <args> [<path>]`, which must succeed, and returns what it printed.
+fn hdiutil(args: &[&str], path: Option<&Path>) -> Result<Vec<u8>, String> {
+    let mut command = Command::new("hdiutil");
+    command.args(args).args(path);
+    let output = command
         .output()
         .map_err(|e| format!("cannot run hdiutil {args:?}: {e}"))?;
     match output.status.success() {
-        true => Ok(()),
+        true => Ok(output.stdout),
         false => Err(format!(
-            "hdiutil {args:?} {} ended with {}: {}",
-            path.display(),
+            "hdiutil {args:?} {path:?} ended with {}: {}",
             output.status,
             String::from_utf8_lossy(&output.stderr)
         )),

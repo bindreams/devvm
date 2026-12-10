@@ -111,7 +111,21 @@ fn the_report_and_public_key_are_readable_by_anyone_and_the_private_key_only_by_
     assert!(!home.join("console").exists(), "{}", text(&home.join("console")));
 }
 
-/// Disk Arbitration can mount the seed before the daemon runs, where every account can read its private host key.
+/// Mounts the seed on `device` at `<home>/elsewhere`, as Disk Arbitration can before the daemon runs.
+fn mount_elsewhere(home: &Path, device: &str) {
+    let elsewhere = home.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let mounted = Command::new("diskutil")
+        .args(["mount", "-mountPoint"])
+        .arg(&elsewhere)
+        .arg(device)
+        .output()
+        .unwrap();
+    assert!(mounted.status.success(), "{mounted:?}");
+}
+
+/// Disk Arbitration can mount the seed before the daemon runs, where every account can read its private host key. A
+/// file open there does not keep it there.
 #[skuld::test(serial = DISK_IMAGE)]
 fn a_seed_mounted_elsewhere_is_applied_only_from_the_private_mount_point(
     #[fixture(disk_image)] _group: &Group,
@@ -119,15 +133,8 @@ fn a_seed_mounted_elsewhere_is_applied_only_from_the_private_mount_point(
 ) {
     let disk = attach_seed(home);
     let device = disk.device().unwrap().unwrap();
-    let elsewhere = home.join("elsewhere");
-    std::fs::create_dir(&elsewhere).unwrap();
-    let mounted = Command::new("diskutil")
-        .args(["mount", "-mountPoint"])
-        .arg(&elsewhere)
-        .arg(&device)
-        .output()
-        .unwrap();
-    assert!(mounted.status.success(), "{mounted:?}");
+    mount_elsewhere(home, &device);
+    let _held = std::fs::File::open(home.join("elsewhere").join("hostname")).unwrap();
 
     // The disk each place is on while the seed is applied.
     let output = run(
@@ -181,16 +188,42 @@ fn a_step_that_fails_is_named_in_the_report_and_on_the_console_and_the_host_key_
     assert_eq!(text(&keys.join("ssh_host_ed25519_key")), HOST_PRIVATE);
 }
 
+/// A seed the daemon cannot mount privately may be mounted where anyone can read it, files open there or not.
+#[skuld::test(serial = DISK_IMAGE)]
+fn a_seed_that_cannot_be_mounted_privately_is_ejected_and_reported(
+    #[fixture(disk_image)] _group: &Group,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let disk = attach_seed(home);
+    mount_elsewhere(home, &disk.device().unwrap().unwrap());
+    let _held = std::fs::File::open(home.join("elsewhere").join("hostname")).unwrap();
+
+    let output = run(home, "mount_seed() { return 1; }");
+
+    assert!(output.status.success(), "{output:?}");
+    let keys = home.join("devvm");
+    assert_eq!(text(&keys.join("seed-status")), "cannot mount the seed\n");
+    assert_eq!(text(&home.join("console")), "devvm.seed: cannot mount the seed\n");
+    assert_eq!(names(&keys), ["seed", "seed-status"]);
+    assert!(!disk.attached(), "the seed was not ejected");
+}
+
 /// Without the seed there is no host key, so sshd answers nobody and the console is the only place the report reaches.
 #[skuld::test]
-fn a_seed_that_cannot_be_mounted_is_reported_on_the_console_and_no_host_key_is_installed(
+fn a_seed_that_cannot_be_mounted_or_ejected_is_reported_on_the_console_and_no_host_key_is_installed(
     #[fixture(unicode_home)] home: &Path,
 ) {
     run(home, "wait_for_seed() { printf '/dev/devvm-no-such-disk\\n'; }");
 
     let keys = home.join("devvm");
-    assert_eq!(text(&keys.join("seed-status")), "cannot mount the seed\n");
-    assert_eq!(text(&home.join("console")), "devvm.seed: cannot mount the seed\n");
+    assert_eq!(
+        text(&keys.join("seed-status")),
+        "cannot mount the seed\ncannot eject the seed\n"
+    );
+    assert_eq!(
+        text(&home.join("console")),
+        "devvm.seed: cannot mount the seed\ndevvm.seed: cannot eject the seed\n"
+    );
     assert_eq!(names(&keys), ["seed", "seed-status"]);
 }
 
