@@ -22,6 +22,11 @@ mod guest_tests;
 #[cfg(test)]
 pub(crate) mod fake;
 pub(crate) mod linux;
+#[allow(
+    dead_code,
+    reason = "the guests table takes it with the Virtualization.framework backend"
+)]
+pub(crate) mod macos;
 pub(crate) mod windows;
 
 /// Written next to the instance's other scratch files; its name is not part of any contract.
@@ -36,8 +41,8 @@ pub(crate) trait GuestOs: Send + Sync {
     /// A command that returns once every write the guest has accepted is on its disk.
     fn flush_command(&self) -> Command;
     /// The final string the guest's shell executes for `cmd`. A command no shell string can carry is a `usage` error
-    /// naming the cause: an empty argv or working directory, a NUL byte, or a string over the guest's single-argument
-    /// size limit.
+    /// naming the cause: an empty argv or working directory, a NUL byte, or a string longer than the guest takes (each
+    /// guest refuses at its own limit, naming what imposes it).
     fn wrap(&self, cmd: &Command) -> Result<String>;
     /// `guest_path` as the guest's SFTP server expects it.
     fn sftp_path(&self, guest_path: &str, home: &str) -> String;
@@ -205,6 +210,48 @@ pub(crate) struct BuildCtx {
     /// The held ISO of an ISO root, which the build takes: it is read once, by the builder that installs from it, which
     /// keeps it held until the guest's disk has opened it. `None` for any other root, and once taken.
     pub iso: Mutex<Option<IsoRoot>>,
+}
+
+/// [`GuestOs::shell_argv`] for a guest with POSIX shells: `bash` by default, and `pwsh` where a step installed it.
+/// `cmd` is a `recipe` error naming the guest as `guest`.
+pub(crate) fn posix_shell_argv(guest: &str, shell: Option<Shell>, script: &str) -> Result<Vec<String>> {
+    let program: &[&str] = match shell {
+        None | Some(Shell::Bash) => &["bash", "-c"],
+        Some(Shell::Sh) => &["sh", "-c"],
+        Some(Shell::Pwsh) => &["pwsh", "-NoProfile", "-Command"],
+        Some(Shell::Cmd) => {
+            return Err(Error::new(
+                ErrorKind::Recipe,
+                format!("the shell `cmd` does not exist in a {guest} guest"),
+            ));
+        }
+    };
+    Ok(program
+        .iter()
+        .map(|part| (*part).to_owned())
+        .chain([script.to_owned()])
+        .collect())
+}
+
+/// The `recipe` error of a guest of `kind` that does not have `setting`.
+pub(crate) fn unknown_setting(kind: GuestKind, setting: &Setting) -> Error {
+    Error::new(
+        ErrorKind::Recipe,
+        format!(
+            "a {} guest does not have the setting `{}`",
+            kind.as_str(),
+            setting.name()
+        ),
+    )
+}
+
+/// `text` with a final line feed: OpenSSH refuses a key file whose last line is unterminated.
+pub(crate) fn terminated(text: &str) -> String {
+    if text.ends_with('\n') {
+        text.to_owned()
+    } else {
+        format!("{text}\n")
+    }
 }
 
 pub(crate) fn missing(kind: GuestKind) -> Error {

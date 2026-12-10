@@ -2,13 +2,20 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use super::{script, wrap};
+use super::script;
+use crate::guest::GuestOs;
+use crate::guest::linux::LinuxGuest;
 use crate::host::Host;
 use crate::test_groups::{Group, symlinks};
 use crate::test_support::file_mode;
 use crate::test_support::host::TestHost;
 use crate::test_support::symlink::symlink;
 use crate::{Command, ErrorKind, RunAs};
+
+/// The Linux guest's wrapping, as production calls it.
+fn wrap(cmd: &Command) -> crate::Result<String> {
+    LinuxGuest.wrap(cmd)
+}
 
 fn cmd(argv: &[&str]) -> Command {
     Command::new(argv.iter().copied())

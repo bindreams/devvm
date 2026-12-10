@@ -236,9 +236,9 @@ fn a_disk_image_root_is_keyed_by_the_algorithm_its_pin_names() {
 
 #[skuld::test]
 fn an_ipsw_root_is_keyed_by_its_pinned_hash_and_named_by_its_url() {
+    use crate::Sha256;
     use crate::recipe::hash::RootContent;
     use crate::recipe::{Pin, Source};
-    use crate::Sha256;
 
     let sha = Sha256::from_bytes([3; 32]);
     let source = Source::Ipsw(Pin {

@@ -7,18 +7,22 @@ use crate::access::paths::expand_guest_path;
 use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, Video};
 use crate::guest::windows::WindowsGuest;
 use crate::guest::windows::builder::WindowsBuilder;
-use crate::guest::{BaseBuilder, GuestOs, Guests, Readiness, SEED_IMAGE, SeedMedia, SeedSpec, missing};
+use crate::guest::{
+    BaseBuilder, GuestOs, Guests, Readiness, SEED_IMAGE, SeedMedia, SeedSpec, missing, posix_shell_argv,
+    unknown_setting,
+};
 use crate::host::{Host, names};
 use crate::media::write_cidata_image;
 use crate::recipe::{Setting, Shell};
-use crate::{Command, Error, ErrorKind, GuestKind, Result, RunAs};
+use crate::{Command, GuestKind, Result, RunAs};
 
 pub(crate) mod builder;
 mod ready;
 mod seed;
-mod wrap;
+pub(crate) mod wrap;
 
 pub(crate) use builder::LinuxBuilder;
+use wrap::LineLimit;
 
 #[cfg(test)]
 #[path = "linux_tests.rs"]
@@ -60,6 +64,13 @@ impl Guests for QemuGuests {
 
 /// The cloud image's guests: Ubuntu 24.04 with cloud-init, reached as `user` over SSH.
 pub(crate) struct LinuxGuest;
+
+/// The longest single argument Linux passes to a program (`MAX_ARG_STRLEN` is 131072, with the NUL; measured in
+/// ubuntu:24.04 and bash:5.2: 131071 bytes run, 131072 fail with E2BIG).
+const LINE_LIMIT: LineLimit = LineLimit {
+    bytes: 131_071,
+    refuser: "the guest's kernel refuses any single argument",
+};
 
 /// `sync`, then `sync -f` on the mount point of every `/dev/` line of the mounts file (`$1`, else `/proc/mounts`);
 /// exits 1 if any failed or the mounts file cannot be opened.
@@ -112,7 +123,7 @@ impl GuestOs for LinuxGuest {
     /// The string sshd hands to the account's shell for `cmd`; `usage` for an empty argv or working directory, a NUL
     /// byte or a string over the single-argument size limit.
     fn wrap(&self, cmd: &Command) -> Result<String> {
-        wrap::wrap(cmd)
+        wrap::wrap(cmd, LINE_LIMIT)
     }
 
     /// Total. A `~user/...` path was refused where it entered (`check_guest_path`); here it passes unchanged.
@@ -144,33 +155,11 @@ impl GuestOs for LinuxGuest {
     }
 
     fn shell_argv(&self, shell: Option<Shell>, script: &str) -> Result<Vec<String>> {
-        let program: &[&str] = match shell {
-            None | Some(Shell::Bash) => &["bash", "-c"],
-            Some(Shell::Sh) => &["sh", "-c"],
-            Some(Shell::Pwsh) => &["pwsh", "-NoProfile", "-Command"],
-            Some(Shell::Cmd) => {
-                return Err(Error::new(
-                    ErrorKind::Recipe,
-                    "the shell `cmd` does not exist in a Linux guest",
-                ));
-            }
-        };
-        Ok(program
-            .iter()
-            .map(|part| (*part).to_owned())
-            .chain([script.to_owned()])
-            .collect())
+        posix_shell_argv("Linux", shell, script)
     }
 
     fn setting_command(&self, setting: &Setting) -> Result<Command> {
-        Err(Error::new(
-            ErrorKind::Recipe,
-            format!(
-                "a {} guest does not have the setting `{}`",
-                GuestKind::Linux.as_str(),
-                setting.name()
-            ),
-        ))
+        Err(unknown_setting(GuestKind::Linux, setting))
     }
 
     fn file_name_problem(&self, name: &str) -> Option<String> {
