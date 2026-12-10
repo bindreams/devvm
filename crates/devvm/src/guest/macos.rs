@@ -32,9 +32,10 @@ const LINE_LIMIT: LineLimit = LineLimit {
 /// named on stderr and the script exits 1. The kernel drops a volume's write-back error and returns only the
 /// `F_FULLFSYNC` one.
 ///
-/// Skipped, having nothing to write back: a volume Foundation calls read-only (a read-only FAT volume refuses the wait
-/// with `EACCES`, measured on macOS 27.2.1; Foundation calls the sealed system volume writable, and it syncs), and one
-/// whose sync failed and whose mount point is gone or no longer a volume's root, unmounted since `df` listed it.
+/// Skipped: a volume Foundation calls read-only (a read-only FAT volume refuses the wait with `EACCES`, measured as the
+/// user on macOS 27.2.1; Foundation calls the sealed system volume writable, and it syncs), and one whose sync failed and
+/// whose mount point is gone or no longer a volume's root, unmounted since `df` listed it. A volume the kernel made
+/// read-only after a write error is skipped too, so its lost writes go unreported, as the dropped write-back error is.
 const FLUSH_VOLUMES: &str = r#"ObjC.import('Foundation');
 ObjC.import('stdlib');
 ObjC.bindFunction('sync_volume_np', ['int', ['char *', 'int']]);
