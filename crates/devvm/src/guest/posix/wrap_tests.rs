@@ -2,13 +2,23 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use super::{script, wrap};
+use super::{LineLimit, script};
 use crate::host::Host;
 use crate::test_groups::{Group, symlinks};
 use crate::test_support::file_mode;
 use crate::test_support::host::TestHost;
 use crate::test_support::symlink::symlink;
 use crate::{Command, ErrorKind, RunAs};
+
+/// A guest that takes lines of up to 1000 bytes.
+const LIMIT: LineLimit = LineLimit {
+    bytes: 1000,
+    refuser: "the test guest refuses a line",
+};
+
+fn wrap(cmd: &Command) -> crate::Result<String> {
+    super::wrap(cmd, LIMIT)
+}
 
 fn cmd(argv: &[&str]) -> Command {
     Command::new(argv.iter().copied())
@@ -92,12 +102,10 @@ fn an_empty_working_directory_is_a_usage_error() {
     }
 }
 
+/// sshd hands the whole `wrap` string to the login shell as one argument, which is longer than the script, which is
+/// longer than the elevated script's inner one.
 #[skuld::test]
-fn a_shell_line_over_one_argument_of_the_kernel_is_a_usage_error_naming_the_size() {
-    // Linux refuses a single argument of 131072 bytes or more (MAX_ARG_STRLEN, with the NUL), measured in
-    // ubuntu:24.04 and bash:5.2. sshd hands the whole `wrap` string to the login shell as one argument, which is longer
-    // than the script, which is longer than the elevated script's inner one.
-    const LONGEST_ARGUMENT: usize = 131_071;
+fn a_line_over_the_guests_limit_is_a_usage_error_naming_the_size_and_what_refuses_it() {
     for run_as in [RunAs::User, RunAs::Elevated] {
         let sized = |padding: usize| {
             let mut command = cmd(&["true", &"a".repeat(padding)]);
@@ -105,21 +113,21 @@ fn a_shell_line_over_one_argument_of_the_kernel_is_a_usage_error_naming_the_size
             command
         };
         let overhead = wrap(&sized(0)).unwrap().len();
-        let fits = wrap(&sized(LONGEST_ARGUMENT - overhead)).unwrap();
-        assert_eq!(fits.len(), LONGEST_ARGUMENT, "{run_as:?}");
+        let fits = wrap(&sized(LIMIT.bytes - overhead)).unwrap();
+        assert_eq!(fits.len(), LIMIT.bytes, "{run_as:?}");
 
-        let error = wrap(&sized(LONGEST_ARGUMENT - overhead + 1)).unwrap_err();
+        let error = wrap(&sized(LIMIT.bytes - overhead + 1)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Usage, "{run_as:?}");
         assert_eq!(
             error.message(),
-            "the command is 131072 bytes as a shell command line, but the guest's kernel refuses any single argument \
-             over 131071 bytes (quoting makes the line longer than the command)",
+            "the command is 1001 bytes as a shell command line, but the test guest refuses a line over 1000 bytes \
+             (quoting makes the line longer than the command)",
             "{run_as:?}"
         );
     }
 
-    // The size is the quoted line's: 40000 quotes are small as an argument and about 4 times larger in the script.
-    let mut quotes = cmd(&["true", &"'".repeat(40_000)]);
+    // The size is the quoted line's: 300 quotes are small as an argument and about 4 times larger in the script.
+    let mut quotes = cmd(&["true", &"'".repeat(300)]);
     for run_as in [RunAs::User, RunAs::Elevated] {
         quotes.run_as = run_as;
         let error = wrap(&quotes).unwrap_err();

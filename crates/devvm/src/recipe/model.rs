@@ -47,10 +47,8 @@ pub enum Source {
     /// A base recipe embedded in devvm.
     Embedded(String),
     DiskImage(PerArch<Pin>),
-    Oci {
-        reference: String,
-        digest: String,
-    },
+    /// A macOS restore image (IPSW), for a macOS guest.
+    Ipsw(Pin),
     /// A Windows installer ISO; the path is already resolved against the declaring file's directory. `edition` is the
     /// `NAME` of the image to install, which an ISO with one image does not need.
     ///

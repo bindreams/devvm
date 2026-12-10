@@ -99,9 +99,8 @@ struct RawPerArch {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawOci {
-    oci: String,
-    digest: String,
+struct RawIpsw {
+    ipsw: RawPin,
 }
 
 #[derive(Deserialize)]
@@ -117,7 +116,7 @@ struct RawIso {
 enum RawFrom {
     Name(String),
     Iso(RawIso),
-    Oci(RawOci),
+    Ipsw(RawIpsw),
     Pin(RawPin),
     PerArch(RawPerArch),
 }
@@ -132,15 +131,15 @@ impl<'de> Deserialize<'de> for RawFrom {
                 let has = |key: &str| map.contains_key(key);
                 if has("iso") {
                     yaml_serde::from_value(value).map(RawFrom::Iso).map_err(wrong)
-                } else if has("oci") || has("digest") {
-                    yaml_serde::from_value(value).map(RawFrom::Oci).map_err(wrong)
+                } else if has("ipsw") {
+                    yaml_serde::from_value(value).map(RawFrom::Ipsw).map_err(wrong)
                 } else if has("url") || has("sha256") || has("sha512") {
                     yaml_serde::from_value(value).map(RawFrom::Pin).map_err(wrong)
                 } else if has("amd64") || has("arm64") {
                     yaml_serde::from_value(value).map(RawFrom::PerArch).map_err(wrong)
                 } else {
                     Err(D::Error::custom(
-                        "invalid `from`: expected one of `iso`, `oci` with `digest`, `url` with `sha256` or `sha512`, or `amd64` / `arm64`",
+                        "invalid `from`: expected one of `iso`, `ipsw` (a macOS restore image), `url` with `sha256` or `sha512`, or `amd64` / `arm64`",
                     ))
                 }
             }
@@ -243,22 +242,7 @@ fn source(raw: RawFrom, dir: &Path, origin: &Path) -> Result<Source> {
                 product_key,
             }
         }
-        RawFrom::Oci(oci) => {
-            let parsed = oci
-                .digest
-                .strip_prefix("sha256:")
-                .and_then(|hex| hex.parse::<Sha256>().ok());
-            let Some(parsed) = parsed else {
-                return Err(invalid(
-                    origin,
-                    format!("`digest` must be `sha256:` and 64 hex digits, got `{}`", oci.digest),
-                ));
-            };
-            Source::Oci {
-                reference: oci.oci,
-                digest: format!("sha256:{parsed}"),
-            }
-        }
+        RawFrom::Ipsw(raw) => Source::Ipsw(pin(raw.ipsw, origin)?),
         RawFrom::Pin(raw) => Source::DiskImage(PerArch::any(pin(raw, origin)?)),
         RawFrom::PerArch(raw) => Source::DiskImage(PerArch {
             amd64: raw.amd64.map(|raw| pin(raw, origin)).transpose()?,
