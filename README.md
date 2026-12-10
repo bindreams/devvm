@@ -154,7 +154,6 @@ What a recipe file takes (an unknown key is an error):
   - `{ iso, edition, product-key }`, a Windows ISO (see [Windows ISOs](#windows-isos));
   - `{ url, sha256 }` or `{ url, sha512 }` (exactly one of the two), a Linux cloud image with cloud-init (qcow2 or
     another format `qemu-img` converts); `amd64:` and `arm64:` each take one.
-  - `{ ipsw: { url, sha256 } }` (or `sha512`), a macOS restore image, for a macOS guest.
 - `name:` names the recipe; the default is the file name without `.devvm.yaml`.
 - `resources:` takes `cpus`, `memory` and `disk`, as `8GiB` or a byte count.
 - `steps:` run in order. A step is exactly one of:
