@@ -120,3 +120,46 @@ fn the_last_end_is_that_of_the_macs_lease_that_ends_last() {
     assert_eq!(last_end(text, mac("02:00:00:00:00:01")), Some(0x6b13c800));
     assert_eq!(last_end(text, mac("02:00:00:00:00:03")), None);
 }
+
+/// A guest names itself in its DHCP request. bootpd writes the name as it came, except that each newline becomes a `.`
+/// (measured on macOS 27.2.1 with a hand-made request), so braces and keys in it stay on the name's line.
+#[skuld::test]
+fn a_host_name_with_braces_and_keys_neither_hides_nor_forges_a_lease() {
+    let target = mac("da:1f:cb:93:b2:77");
+    let measured = "{
+	name=evil}.{.	ip_address=6.6.6.6.	hw_address=1,da:1f:cb:93:b2:77.	lease=0xffffffff.}.{.x
+	ip_address=192.168.64.53
+	hw_address=1,da:1f:cb:93:b2:77
+	identifier=1,da:1f:cb:93:b2:77
+	lease=0x6b1a06a6
+}
+";
+    let closing = "{
+	name=a}
+	ip_address=192.168.64.53
+	hw_address=1,da:1f:cb:93:b2:77
+	identifier=1,da:1f:cb:93:b2:77
+	lease=0x6b1a06a6
+}
+";
+    let opening = "{
+	name={
+	ip_address=192.168.64.53
+	hw_address=1,da:1f:cb:93:b2:77
+	identifier=1,da:1f:cb:93:b2:77
+	lease=0x6b1a06a6
+}
+";
+    for (how, text) in [
+        ("measured", measured),
+        ("closing brace", closing),
+        ("opening brace", opening),
+    ] {
+        assert_eq!(
+            guest_address(text, target, 0),
+            Some(Ipv4Addr::new(192, 168, 64, 53)),
+            "{how}"
+        );
+        assert_eq!(last_end(text, target), Some(0x6b1a06a6), "{how}");
+    }
+}
