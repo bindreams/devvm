@@ -227,12 +227,53 @@ fn a_seed_that_cannot_be_mounted_or_ejected_is_reported_on_the_console_and_no_ho
     assert_eq!(names(&keys), ["seed", "seed-status"]);
 }
 
+/// Runs the daemon with `blocked`, one of its directories, taken by a file, and the seed mounted where anyone can read
+/// it, a file open there.
+fn run_blocked(home: &Path, blocked: &Path) -> AttachedDisk {
+    let disk = attach_seed(home);
+    mount_elsewhere(home, &disk.device().unwrap().unwrap());
+    let _held = std::fs::File::open(home.join("elsewhere").join("hostname")).unwrap();
+    std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+    std::fs::write(blocked, "").unwrap();
+
+    let output = run(home, "");
+
+    assert!(output.status.success(), "{output:?}");
+    let said = format!("devvm.seed: cannot make {}\n", blocked.display());
+    assert_eq!(text(&home.join("console")), said);
+    disk
+}
+
+/// Without its mount point the seed cannot be applied, and it may be mounted where anyone can read it.
+#[skuld::test(serial = DISK_IMAGE)]
+fn a_key_directory_that_cannot_be_made_is_named_on_the_console_and_the_seed_is_ejected(
+    #[fixture(disk_image)] _group: &Group,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let disk = run_blocked(home, &home.join("devvm"));
+    assert!(!disk.attached(), "the seed was not ejected");
+}
+
+#[skuld::test(serial = DISK_IMAGE)]
+fn a_mount_point_that_cannot_be_made_is_named_on_the_console_and_the_seed_is_ejected(
+    #[fixture(disk_image)] _group: &Group,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let disk = run_blocked(home, &home.join("devvm").join("seed"));
+    assert!(!disk.attached(), "the seed was not ejected");
+}
+
 #[skuld::test]
-fn a_key_directory_that_cannot_be_made_is_reported_on_the_console(#[fixture(unicode_home)] home: &Path) {
+fn a_key_directory_that_cannot_be_made_and_a_seed_that_cannot_be_ejected_are_both_on_the_console(
+    #[fixture(unicode_home)] home: &Path,
+) {
     std::fs::write(home.join("devvm"), "").unwrap();
 
     run(home, "wait_for_seed() { printf '/dev/devvm-no-such-disk\\n'; }");
 
-    let said = format!("devvm.seed: cannot make {}\n", home.join("devvm").display());
+    let said = format!(
+        "devvm.seed: cannot make {}\ndevvm.seed: cannot eject the seed\n",
+        home.join("devvm").display()
+    );
     assert_eq!(text(&home.join("console")), said);
 }

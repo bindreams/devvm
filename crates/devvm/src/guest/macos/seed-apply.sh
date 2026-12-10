@@ -144,12 +144,17 @@ attempt() {
     fi
 }
 
-# Mounts the seed on the disk "$1" at $seed, applies it and stages the host key. A seed it cannot mount there may be
-# mounted where anyone can read it: it is ejected by force.
+# A seed the daemon cannot mount privately may be mounted where anyone can read it: it is ejected, files open there or
+# not.
+eject_seed_by_force() {
+    attempt "eject the seed" diskutil eject force "$1" >/dev/null
+}
+
+# Mounts the seed on the disk "$1" at $mount_point, applies it and stages the host key.
 apply_seed() {
     if ! mount_seed "$1"; then
         note "mount the seed"
-        attempt "eject the seed" diskutil eject force "$1" >/dev/null
+        eject_seed_by_force "$1"
         return 0
     fi
     seed=$mount_point
@@ -171,13 +176,27 @@ publish_report() {
     report | put 644 "$status"
 }
 
+# Makes the directories of the report, the keys and the seed's mount point; notes the first it cannot make.
+make_dirs() {
+    if ! mkdir -p -m 755 "$keys"; then
+        note "make $keys"
+        return 1
+    fi
+    for dir in "$mount_parent" "$mount_point"; do
+        if ! mkdir -p -m 700 "$dir"; then
+            note "make $dir"
+            return 1
+        fi
+    done
+}
+
 main() {
     problems=
     host_key=
     seed=
     attempt "grow the disk" grow_disk
-    if mkdir -p -m 755 "$keys" && mkdir -p -m 700 "$mount_parent" "$mount_point"; then
-        device=$(wait_for_seed)
+    device=$(wait_for_seed)
+    if make_dirs; then
         apply_seed "$device"
         attempt "write the report" publish_report
         if [ -n "$host_key" ]; then
@@ -187,7 +206,7 @@ main() {
             eject_seed "$device"
         fi
     else
-        note "make $keys"
+        eject_seed_by_force "$device"
     fi
     if [ -n "$problems" ]; then
         report | sed 's/^/devvm.seed: /' >> "$console"
