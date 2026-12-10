@@ -73,7 +73,7 @@ pub fn attach_raw(image: &Path) -> Result<AttachedDisk, String> {
         .next()
         .ok_or_else(|| format!("hdiutil attach printed no device for {}: {printed:?}", image.display()))?;
     let lookup = match device_of(image, file) {
-        Ok(Some(device)) => match wait_for_cidata(&device) {
+        Ok(Some(device)) => match wait_for_cidata(image, file, &device) {
             Ok(()) => {
                 return Ok(AttachedDisk {
                     image: image.to_owned(),
@@ -151,12 +151,15 @@ impl Drop for AttachedDisk {
 }
 
 /// Returns once `diskutil info` names the volume on `device` CIDATA. Disk Arbitration may probe the disk after hdiutil
-/// returns, and till then the seed daemon finds no seed and says it waits.
-fn wait_for_cidata(device: &str) -> Result<(), String> {
+/// returns, and till then the seed daemon finds no seed and says it waits. `diskutil info` failing is an error only once
+/// `image` (file identity `file`) is no longer attached on `device`.
+fn wait_for_cidata(image: &Path, file: (u64, u64), device: &str) -> Result<(), String> {
     loop {
-        let info = printed(Command::new("diskutil").args(["info", "-plist", device]))?;
-        if plist_json(&info)?["VolumeName"] == "CIDATA" {
-            return Ok(());
+        match printed(Command::new("diskutil").args(["info", "-plist", device])) {
+            Ok(info) if plist_json(&info)?["VolumeName"] == "CIDATA" => return Ok(()),
+            Ok(_) => {}
+            Err(e) if device_of(image, file)?.as_deref() != Some(device) => return Err(e),
+            Err(_) => {}
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
