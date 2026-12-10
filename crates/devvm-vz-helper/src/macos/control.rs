@@ -9,6 +9,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
+use devvm_vz_helper::accept::next_connection;
 use devvm_vz_helper::connection::Connection;
 use devvm_vz_helper::protocol::{Event, Fraction, Request};
 
@@ -297,24 +298,14 @@ pub(super) fn serve(
     listener: Listener,
     events: Events,
     dispatch: impl Fn(Line, ConnectionId, Ticket) + Send + 'static,
-) {
-    std::thread::spawn(move || {
+) -> std::io::Result<()> {
+    std::thread::Builder::new().name("control".to_owned()).spawn(move || {
         let Listener { listener, woken } = listener;
         let mut accepted = 0;
         loop {
-            let stream = match listener.accept() {
-                Ok((stream, _)) => stream,
-                Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::ConnectionAborted) => continue,
-                Err(e) => {
-                    // Persistent, such as out of descriptors: retried once the helper has done something.
-                    eprintln!("devvm-vz-helper: cannot accept a control connection: {e}");
-                    if let Err(e) = poll([(woken.as_raw_fd(), libc::POLLIN)]).and_then(|_| drain(&mut &woken)) {
-                        eprintln!("devvm-vz-helper: control thread failed: {e}");
-                        return;
-                    }
-                    continue;
-                }
-            };
+            let stream = next_connection("devvm-vz-helper: control socket", || {
+                listener.accept().map(|(stream, _)| stream)
+            });
             if let Err(e) = stream.set_nonblocking(true) {
                 eprintln!("devvm-vz-helper: cannot accept a control connection: {e}");
                 continue;
@@ -328,7 +319,8 @@ pub(super) fn serve(
             let _ = stream.shutdown(Shutdown::Both);
             events.0.detach(id);
         }
-    });
+    })?;
+    Ok(())
 }
 
 /// Serves connection `id` until it ends: the client closes its side, it fails, or it is dropped.

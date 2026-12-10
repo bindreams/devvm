@@ -50,9 +50,10 @@ pub fn main() -> ExitCode {
             }
         },
     };
-    control::serve(listener, events.clone(), move |line, from, ticket| {
+    let dispatching = events.clone();
+    let served = control::serve(listener, events.clone(), move |line, from, ticket| {
         let mode = mode.clone();
-        let events = events.clone();
+        let events = dispatching.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
             match line {
@@ -62,6 +63,11 @@ pub fn main() -> ExitCode {
             drop(ticket);
         });
     });
+    if let Err(e) = served {
+        events.remove_socket();
+        eprintln!("devvm-vz-helper: cannot serve {}: {e}", args.control.display());
+        return ExitCode::from(1);
+    }
     // The main run loop drains the main queue on the main thread, as the framework's main-thread-only calls need.
     // `dispatch_main` would not: it ends the main thread and drains the queue on a worker. The process ends in
     // `control::finish`.
