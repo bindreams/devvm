@@ -4,8 +4,8 @@
 # container into the room an instance disk has beyond its base's.
 #
 # sshd's only host key is the one this writes under /var/run, which macOS empties at boot, so sshd refuses every
-# connection of a boot until this has run. The key is written last: once devvm connects, the report it reads is there.
-# Without a host key nobody can read that report, so its lines also go to the console.
+# connection of a boot until this has run. The key is written after the report: once devvm connects, the report it reads
+# is there. Without a host key nobody can read that report, so its lines also go to the console.
 set -eu
 
 account=user
@@ -40,10 +40,23 @@ wait_for_seed() {
     printf '%s\n' "$device"
 }
 
-# Where the seed is mounted. `diskutil mount` leaves a volume that Disk Arbitration already mounted where it is.
-mount_seed() {
-    diskutil mount readOnly -mountPoint "$mount_point" "$1" >/dev/null || return 1
+# Where the volume on the disk "$1" is mounted; empty while it is not.
+mount_point_of() {
     diskutil info -plist "$1" | plutil -extract MountPoint raw -o - -
+}
+
+# Mounts the seed on the disk "$1" at $mount_point. Disk Arbitration may have mounted it where any account can read it,
+# and `diskutil mount` leaves a mounted volume where it is: it is unmounted first, as often as it is found elsewhere.
+mount_seed() {
+    # Whether the seed is at $mount_point is asked of the file system: diskutil names a mount point by another spelling
+    # (/private/var for /var, decomposed accents).
+    while [ "$(stat -f %Sd "$mount_point")" != "${1#/dev/}" ]; do
+        mounted=$(mount_point_of "$1") || return 1
+        if [ -n "$mounted" ]; then
+            diskutil unmount "$1" >/dev/null || return 1
+        fi
+        diskutil mount readOnly -mountPoint "$mount_point" "$1" >/dev/null || return 1
+    done
 }
 
 install_authorized_key() {
@@ -108,6 +121,19 @@ note() {
 "
 }
 
+# Writes "$1" to the log and the console.
+say() {
+    printf 'devvm.seed: %s\n' "$1" >&2
+    printf 'devvm.seed: %s\n' "$1" >> "$console"
+}
+
+# The seed sits under a mount point only root can reach, so one left attached fails no part of it: logged, not reported.
+eject_seed() {
+    if ! diskutil eject "$1" >/dev/null; then
+        say "cannot eject the seed"
+    fi
+}
+
 # Runs the command "$2" and on, noting "cannot $1" when it fails.
 attempt() {
     what=$1
@@ -117,16 +143,16 @@ attempt() {
     fi
 }
 
-# Mounts the seed on the disk "$1", applies it, stages the host key and ejects it.
+# Mounts the seed on the disk "$1" at $seed, applies it and stages the host key.
 apply_seed() {
-    if ! seed=$(mount_seed "$1"); then
+    if ! mount_seed "$1"; then
         note "mount the seed"
         return 0
     fi
+    seed=$mount_point
     attempt "install the authorized key of $account" install_authorized_key
     attempt "set the hostname" set_hostname
     attempt "read the host key" stage_host_key
-    attempt "eject the seed" diskutil eject "$1"
 }
 
 # `applied`, or the problems.
@@ -145,18 +171,23 @@ publish_report() {
 main() {
     problems=
     host_key=
+    seed=
     attempt "grow the disk" grow_disk
     if mkdir -p -m 755 "$keys" && mkdir -p -m 700 "$mount_parent" "$mount_point"; then
-        apply_seed "$(wait_for_seed)"
+        device=$(wait_for_seed)
+        apply_seed "$device"
         attempt "write the report" publish_report
         if [ -n "$host_key" ]; then
             attempt "install the host key" install_host_key
+        fi
+        if [ -n "$seed" ]; then
+            eject_seed "$device"
         fi
     else
         note "make $keys"
     fi
     if [ -n "$problems" ]; then
-        report | sed 's/^/devvm.seed: /' > "$console"
+        report | sed 's/^/devvm.seed: /' >> "$console"
     fi
 }
 

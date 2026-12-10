@@ -111,6 +111,61 @@ fn the_report_and_public_key_are_readable_by_anyone_and_the_private_key_only_by_
     assert!(!home.join("console").exists(), "{}", text(&home.join("console")));
 }
 
+/// Disk Arbitration can mount the seed before the daemon runs, where every account can read its private host key.
+#[skuld::test(serial = DISK_IMAGE)]
+fn a_seed_mounted_elsewhere_is_applied_only_from_the_private_mount_point(
+    #[fixture(disk_image)] _group: &Group,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let disk = attach_seed(home);
+    let device = disk.device().unwrap().unwrap();
+    let elsewhere = home.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let mounted = Command::new("diskutil")
+        .args(["mount", "-mountPoint"])
+        .arg(&elsewhere)
+        .arg(&device)
+        .output()
+        .unwrap();
+    assert!(mounted.status.success(), "{mounted:?}");
+
+    // The disk each place is on while the seed is applied.
+    let output = run(
+        home,
+        "install_authorized_key() { stat -f %Sd \"$mount_point\" \"$keys/../elsewhere\" > \"$keys/../disks\"; }",
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(text(&home.join("devvm").join("seed-status")), "applied\n");
+    let disks = text(&home.join("disks"));
+    let disks: Vec<&str> = disks.lines().collect();
+    let seed = device.strip_prefix("/dev/").unwrap();
+    assert_eq!(disks[0], seed, "the seed is not at the private mount point");
+    assert_ne!(disks[1], seed, "the seed is still mounted elsewhere");
+    assert!(!disk.attached(), "the seed was not ejected");
+}
+
+/// The seed sits where only root can reach it, so a seed left attached fails nothing; the log and console say so.
+#[skuld::test(serial = DISK_IMAGE)]
+fn a_seed_that_cannot_be_ejected_is_logged_and_the_report_says_applied(
+    #[fixture(disk_image)] _group: &Group,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let disk = attach_seed(home);
+
+    // A file open on the volume makes the eject fail for real.
+    let output = run(home, "set_hostname() { exec 3< \"$seed/hostname\"; }");
+
+    assert!(output.status.success(), "{output:?}");
+    let keys = home.join("devvm");
+    assert_eq!(text(&keys.join("seed-status")), "applied\n");
+    assert_eq!(text(&keys.join("ssh_host_ed25519_key")), HOST_PRIVATE);
+    assert_eq!(text(&home.join("console")), "devvm.seed: cannot eject the seed\n");
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(log.contains("devvm.seed: cannot eject the seed\n"), "{log}");
+    assert!(disk.attached(), "the eject did not fail");
+}
+
 #[skuld::test(serial = DISK_IMAGE)]
 fn a_step_that_fails_is_named_in_the_report_and_on_the_console_and_the_host_key_is_still_installed(
     #[fixture(disk_image)] _group: &Group,
