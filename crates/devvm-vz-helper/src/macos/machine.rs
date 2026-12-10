@@ -26,11 +26,10 @@ use super::{Shared, sendable};
 
 pub(super) struct Machine {
     events: Events,
+    bundle: Bundle,
     vm: Retained<VZVirtualMachine>,
     state: Cell<State>,
     relay: RefCell<SshRelay>,
-    /// A `kill` is in flight: its completion ends the process.
-    killing: Cell<bool>,
     /// The VM's delegate, which it does not retain.
     _delegate: Retained<Delegate>,
 }
@@ -38,16 +37,21 @@ pub(super) struct Machine {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Created,
-    Starting,
+    /// `killed`: a `kill` came while the VM started, and the start's completion carries it out.
+    Starting {
+        killed: bool,
+    },
     Running,
+    /// A `kill` is stopping the VM.
+    Killing,
 }
 
 impl State {
     fn wire(self) -> VmState {
         match self {
             State::Created => VmState::Created,
-            State::Starting => VmState::Starting,
-            State::Running => VmState::Running,
+            State::Starting { .. } => VmState::Starting,
+            State::Running | State::Killing => VmState::Running,
         }
     }
 }
@@ -82,15 +86,15 @@ impl Machine {
         };
         // SAFETY: on the main thread, with a validated configuration; the VM then operates on the main queue.
         let vm = unsafe { VZVirtualMachine::initWithConfiguration(VZVirtualMachine::alloc(), &config) };
-        let delegate = Delegate::new(events.clone(), mtm);
+        let delegate = Delegate::new(events.clone(), bundle.clone(), mtm);
         // SAFETY: the delegate lives as long as the machine, which holds it.
         unsafe { vm.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
         Ok(Machine {
             events,
+            bundle,
             vm,
             state: Cell::new(State::Created),
             relay: RefCell::new(relay),
-            killing: Cell::new(false),
             _delegate: delegate,
         })
     }
@@ -123,20 +127,23 @@ impl Machine {
             Ok(options) => options,
             Err(failure) => return self.events.answer(from, &failure.event()),
         };
-        self.state.set(State::Starting);
+        self.state.set(State::Starting { killed: false });
         let shared = shared.clone();
         let done = RcBlock::new(sendable(move |error: *mut NSError| {
             let mtm = MainThreadMarker::new().expect("the VM's completions run on its queue, the main one");
             // SAFETY: the framework passes nil or a valid error.
-            shared.get(mtm).started(unsafe { error.as_ref() }, from);
+            shared.get(mtm).started(&shared, unsafe { error.as_ref() }, from);
         }));
         // SAFETY: on the VM's queue, from `created`.
         unsafe { self.vm.startWithOptions_completionHandler(&options, &done) };
     }
 
-    fn started(&self, error: Option<&NSError>, from: ConnectionId) {
+    fn started(&self, shared: &Shared<Machine>, error: Option<&NSError>, from: ConnectionId) {
         if let Some(error) = error {
             finish(&self.events, &Failure::ns(error).event(), 1);
+        }
+        if self.state.get() == (State::Starting { killed: true }) {
+            return self.stop(shared);
         }
         let mut relay = self.relay.borrow_mut();
         match std::mem::replace(&mut *relay, SshRelay::Off) {
@@ -157,33 +164,38 @@ impl Machine {
         self.events.answer(from, &Event::Running);
     }
 
-    /// Ends the VM at once, and the process with it. The process's exit ends a VM that is not stopped first.
+    /// Stops the VM at once, and ends the process. A VM that is starting is stopped once it has started.
     fn kill(&self, shared: &Shared<Machine>) {
         match self.state.get() {
-            State::Created | State::Starting => finish(&self.events, &Event::Stopped, 0),
-            State::Running => {
-                if self.killing.replace(true) {
-                    return;
-                }
-                // SAFETY: on the VM's queue.
-                if !unsafe { self.vm.canStop() } {
-                    finish(&self.events, &Event::Stopped, 0);
-                }
-                let shared = shared.clone();
-                let done = RcBlock::new(sendable(move |error: *mut NSError| {
-                    let this = shared.get(MainThreadMarker::new().expect("the VM's completions run on the main queue"));
-                    // SAFETY: the framework passes nil or a valid error.
-                    match unsafe { error.as_ref() } {
-                        Some(error) if !this.stopped_anyway(error) => {
-                            finish(&this.events, &Failure::ns(error).event(), 1)
-                        }
-                        _ => finish(&this.events, &Event::Stopped, 0),
-                    }
-                }));
-                // SAFETY: on the VM's queue, which can stop the VM.
-                unsafe { self.vm.stopWithCompletionHandler(&done) };
-            }
+            State::Created => stopped(&self.events, &self.bundle),
+            State::Starting { .. } => self.state.set(State::Starting { killed: true }),
+            State::Running => self.stop(shared),
+            State::Killing => {}
         }
+    }
+
+    /// Stops the VM, which has started; the stop's completion ends the process.
+    fn stop(&self, shared: &Shared<Machine>) {
+        self.state.set(State::Killing);
+        // SAFETY: on the VM's queue.
+        if !unsafe { self.vm.canStop() } {
+            // SAFETY: a property read on the VM's queue.
+            let state = unsafe { self.vm.state() };
+            debug_assert!(state == VZVirtualMachineState::Stopped || state == VZVirtualMachineState::Error);
+            // The VM has ended on its own: the delegate's report of it ends the process.
+            return;
+        }
+        let shared = shared.clone();
+        let done = RcBlock::new(sendable(move |error: *mut NSError| {
+            let this = shared.get(MainThreadMarker::new().expect("the VM's completions run on the main queue"));
+            // SAFETY: the framework passes nil or a valid error.
+            match unsafe { error.as_ref() } {
+                Some(error) if !this.stopped_anyway(error) => finish(&this.events, &Failure::ns(error).event(), 1),
+                _ => stopped(&this.events, &this.bundle),
+            }
+        }));
+        // SAFETY: on the VM's queue, which can stop the VM.
+        unsafe { self.vm.stopWithCompletionHandler(&done) };
     }
 
     /// Whether a stop that failed with `error` found the VM ended: the guest stopped it first, or it failed.
@@ -216,6 +228,14 @@ impl Machine {
         }));
         // SAFETY: on the VM's queue, with a new device.
         unsafe { controller.attachDevice_completionHandler(ProtocolObject::from_ref(&*device), &done) };
+    }
+}
+
+/// Ends the process with `stopped` once the VM's process has let the bundle go.
+fn stopped(events: &Events, bundle: &Bundle) -> ! {
+    match bundle.wait_until_released() {
+        Ok(()) => finish(events, &Event::Stopped, 0),
+        Err(failure) => finish(events, &failure.event(), 1),
     }
 }
 
@@ -274,6 +294,7 @@ define_class!(
     #[name = "DevvmVzHelperDelegate"]
     struct Delegate {
         events: Events,
+        bundle: Bundle,
     }
 
     unsafe impl NSObjectProtocol for Delegate {}
@@ -281,7 +302,7 @@ define_class!(
     unsafe impl VZVirtualMachineDelegate for Delegate {
         #[unsafe(method(guestDidStopVirtualMachine:))]
         fn guest_did_stop(&self, _vm: &VZVirtualMachine) {
-            finish(self.events(), &Event::Stopped, 0);
+            stopped(self.events(), self.bundle());
         }
 
         #[unsafe(method(virtualMachine:didStopWithError:))]
@@ -292,8 +313,8 @@ define_class!(
 );
 
 impl Delegate {
-    fn new(events: Events, mtm: MainThreadMarker) -> Retained<Delegate> {
-        let this = Delegate::alloc(mtm).set_ivars(objc2::Ivars::<Delegate> { events });
+    fn new(events: Events, bundle: Bundle, mtm: MainThreadMarker) -> Retained<Delegate> {
+        let this = Delegate::alloc(mtm).set_ivars(objc2::Ivars::<Delegate> { events, bundle });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
     }

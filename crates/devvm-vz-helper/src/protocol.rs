@@ -15,6 +15,11 @@
 //! reading with its socket full holds the helper until then, so devvm reads each connection to its end. The last event
 //! also goes to stderr when it is an `error` or no connection takes it. After a helper is killed by a signal, devvm
 //! removes the socket, and the files an install made in the bundle.
+//!
+//! `kill` stops the VM; a VM that is starting is stopped once it has started. The VM runs in a process of
+//! Virtualization.framework's, which holds an exclusive lock (`flock`) on `disk.img` and `aux.img` while it uses them,
+//! and may outlive the helper. The helper sends `stopped` and `installed` once it could take that lock on both. After
+//! an `error`, or a helper killed by a signal, devvm takes the lock on both before it uses the bundle again.
 
 use std::path::PathBuf;
 

@@ -1,5 +1,6 @@
 //! Drives the helper binary as devvm does: argv, the control socket, and the VM processes it leaves on the host.
 
+use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,22 @@ pub struct Bundle {
 impl Bundle {
     pub fn disk(&self) -> PathBuf {
         self.dir.join("disk.img")
+    }
+
+    pub fn aux(&self) -> PathBuf {
+        self.dir.join("aux.img")
+    }
+
+    /// The bundle's files that the VM's process holds locked while it uses them, and that are still locked.
+    pub fn locked(&self) -> Vec<PathBuf> {
+        [self.disk(), self.aux()]
+            .into_iter()
+            .filter(|path| match File::open(path).unwrap().try_lock() {
+                Ok(()) => false,
+                Err(TryLockError::WouldBlock) => true,
+                Err(TryLockError::Error(e)) => panic!("cannot lock {}: {e}", path.display()),
+            })
+            .collect()
     }
 
     pub fn control(&self) -> PathBuf {
@@ -422,18 +439,6 @@ pub fn holders(file: &Path) -> Vec<u32> {
         .lines()
         .map(|pid| pid.parse().unwrap())
         .collect()
-}
-
-/// Waits, re-checking with no bound, until no process holds `file` open: the VM that last used it has let it go.
-pub fn wait_until_released(file: &Path) {
-    let mut said = false;
-    while !holders(file).is_empty() {
-        if !said {
-            eprintln!("waiting for {} to be let go", file.display());
-            said = true;
-        }
-        std::thread::sleep(PACE);
-    }
 }
 
 /// Waits until `done` holds; `bound` is the failure bound of the external event awaited, named by `awaiting`.

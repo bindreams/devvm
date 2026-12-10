@@ -1,7 +1,7 @@
 //! An install: the restore image is read, the bundle gets the hardware model, machine identifier and auxiliary
 //! storage of the image's most featureful configuration, and Virtualization.framework installs macOS onto `disk.img`,
-//! reporting its progress. The process ends when the install does; an install that fails or is killed by a `kill`
-//! request removes the files it made.
+//! reporting its progress. The process ends when the install does, once the install's VM has let the bundle go; an
+//! install that fails or is killed by a `kill` request removes the files it made.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -46,8 +46,20 @@ enum State {
 /// What a running install keeps alive until it ends.
 struct Running {
     _vm: Retained<VZVirtualMachine>,
-    _installer: Retained<VZMacOSInstaller>,
-    _observer: Retained<ProgressObserver>,
+    installer: Retained<VZMacOSInstaller>,
+    observer: Retained<ProgressObserver>,
+}
+
+impl Running {
+    /// Lets the install's VM go. Until then its process keeps `aux.img` open and locked.
+    fn end(self) {
+        // SAFETY: the observer was registered for this key path on this progress.
+        unsafe {
+            self.installer
+                .progress()
+                .removeObserver_forKeyPath(&self.observer, ns_string!("fractionCompleted"));
+        }
+    }
 }
 
 /// What the restore image asks of the VM, read on whichever thread loaded it.
@@ -190,16 +202,43 @@ fn install(shared: &Shared<Install>, requirements: Requirements, mtm: MainThread
         // SAFETY: the framework passes nil or a valid error.
         match unsafe { error.as_ref() } {
             Some(error) => fail(this, Failure::ns(error)),
-            None => finish(&this.events, &Event::Installed, 0),
+            None => installed(&shared),
         }
     }));
     // SAFETY: on the VM's queue, once.
     unsafe { installer.installWithCompletionHandler(&done) };
     *this.running.borrow_mut() = Some(Running {
         _vm: vm,
-        _installer: installer,
-        _observer: observer,
+        installer,
+        observer,
     });
+}
+
+/// Ends the process with `installed` once the install's VM has let the bundle go. The framework holds the VM until the
+/// installer's completion returns, so the wait is on a thread of its own.
+fn installed(shared: &Shared<Install>) {
+    let this = shared.get(MainThreadMarker::new().expect("the installer's completion runs on the main queue"));
+    if let Some(running) = this.running.take() {
+        running.end();
+    }
+    let bundle = this.bundle.clone();
+    let shared = shared.clone();
+    let waiting = std::thread::Builder::new().spawn(move || {
+        let released = bundle.wait_until_released();
+        DispatchQueue::main().exec_async(move || {
+            let this = shared.get(MainThreadMarker::new().expect("the main queue runs on the main thread"));
+            match released {
+                Ok(()) => finish(&this.events, &Event::Installed, 0),
+                Err(failure) => fail(this, failure),
+            }
+        });
+    });
+    if let Err(e) = waiting {
+        fail(
+            this,
+            Failure::Helper(format!("cannot wait for the install's VM to end: {e}")),
+        );
+    }
 }
 
 /// Ends the install with `failure`, once the files it made are removed. One that cannot be removed is named in the
