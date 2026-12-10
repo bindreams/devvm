@@ -5,15 +5,16 @@
 # ///
 """Release assets for the QEMU build: the zip, its checksum, and the files that go with it.
 
-    assets.py zip    --stage <dir> --triple <target triple> --out <zip>
+    assets.py zip    --track qemu|vz-helper --stage <dir> --triple <target triple> --out <zip>
     assets.py sha256 <file>
     assets.py qapi   --source <extracted qemu source> --out <zip>
     assets.py stanza --zip <zip>... --tag <tag> --repo <owner/repo> --targets <triple>[,<triple>...]
-                     --manifest <qemu-manifest.toml>
+                     --manifest <committed manifest> --track qemu|vz-helper
     assets.py notes  --tag <tag> --repo <owner/repo> --min-macos <version>
     assets.py check-urls --zip <zip> --tag <tag> --repo <owner/repo> --assets <name>...
     assets.py check-release <assets dir> --tag <tag> --repo <owner/repo>
-    assets.py check-manifest <qemu-manifest.toml> --repo <owner/repo>
+    assets.py check-manifest <manifest> --repo <owner/repo> --track qemu|vz-helper
+    assets.py check-release-manifest <assets dir> --tag <tag> --repo <owner/repo> --track vz-helper
 """
 
 import argparse
@@ -28,21 +29,50 @@ import tomllib
 import urllib.request
 import zipfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from contextlib import AbstractContextManager as ContextManager
 from pathlib import Path
 from typing import BinaryIO
 
-# The targets a release is built for, each with the suffix of its executables.
-TRIPLES = {"x86_64-pc-windows-msvc": ".exe", "aarch64-apple-darwin": ""}
+@dataclass(frozen=True)
+class Track:
+    """A release track devvm downloads from by a manifest: a published release `<name>-...` holds a zip
+    `<tag>-<triple>.zip` per target of `suffixes` (each with the suffix of its executables) holding `files` (`{exe}` is
+    that suffix), and a manifest table names one with the version `tag` matches (its group 1) under `version_key`.
+    `manifest` is the manifest's file name, in crates/devvm and as a release asset; `header` is the comment its tables
+    follow."""
+
+    name: str
+    tag: re.Pattern[str]
+    suffixes: dict[str, str]
+    files: tuple[str, ...]
+    version_key: str
+    manifest: str
+    header: str
+
+    @property
+    def triples(self) -> tuple[str, ...]:
+        return tuple(self.suffixes)
+
+    def required(self, triple: str) -> tuple[str, ...]:
+        """What devvm reads out of the zip for `triple`, plus the files that make it redistributable."""
+        return tuple(name.format(exe=self.suffixes[triple]) for name in self.files)
+
+    def version(self, tag: str) -> str:
+        match = self.tag.match(tag)
+        if match is None:
+            raise SystemExit(f"FAIL: {tag} is not a tag of the {self.name} track")
+        return match.group(1)
 
 
-def required(triple: str) -> tuple[str, ...]:
-    """What devvm reads out of the zip for `triple`, plus the files that make it redistributable."""
-    exe = TRIPLES[triple]
-    return (
-        f"bin/qemu-system-x86_64{exe}",
-        f"bin/qemu-system-aarch64{exe}",
-        f"bin/qemu-img{exe}",
+QEMU = Track(
+    "qemu",
+    re.compile(r"^qemu-(\d+\.\d+\.\d+)-(\d+)$"),
+    {"x86_64-pc-windows-msvc": ".exe", "aarch64-apple-darwin": ""},
+    (
+        "bin/qemu-system-x86_64{exe}",
+        "bin/qemu-system-aarch64{exe}",
+        "bin/qemu-img{exe}",
         "share/edk2-x86_64-code.fd",
         "share/edk2-i386-vars.fd",
         "share/edk2-aarch64-code.fd",
@@ -51,10 +81,23 @@ def required(triple: str) -> tuple[str, ...]:
         "BUILD-INFO.txt",
         "THIRD-PARTY.txt",
         "SOURCE.txt",
-    )
+    ),
+    "qemu_version",
+    "qemu-manifest.toml",
+    "# One table per target, each copied from the qemu-manifest.toml asset of the release it names. A release moves\n"
+    "# only the targets in its qemu/pin.env QEMU_MANIFEST_TARGETS; the other tables keep the release they name.",
+)
+VZ_HELPER = Track(
+    "vz-helper",
+    re.compile(r"^vz-helper-(\d+\.\d+\.\d+)$"),
+    {"aarch64-apple-darwin": ""},
+    ("bin/devvm-vz-helper{exe}", "LICENSE.md", "THIRD-PARTY.txt"),
+    "version",
+    "vz-helper-manifest.toml",
+    "# Copied from the vz-helper-manifest.toml asset of the release it names.",
+)
+TRACKS = {track.name: track for track in (QEMU, VZ_HELPER)}
 
-
-TAG = re.compile(r"^qemu-(\d+\.\d+\.\d+)-(\d+)$")
 VERIFY = (
     "gh attestation verify <file> -R {repo}"
     " --signer-workflow {repo}/.github/workflows/reusable-draft-release.yaml"
@@ -80,13 +123,6 @@ def zip_triple(zip_path: Path, tag: str) -> str:
     return name.removeprefix(f"{tag}-").removesuffix(".zip")
 
 
-def tag_version(tag: str) -> str:
-    match = TAG.match(tag)
-    if match is None:
-        raise SystemExit(f"FAIL: {tag} is not qemu-<version>-<revision>")
-    return match.group(1)
-
-
 def add_file(archive: zipfile.ZipFile, name: str, path: Path) -> None:
     # Fixed timestamp: the same input yields the same zip bytes. Unix permission bits, which devvm applies on extraction:
     # executable where the stage file is, else read-write.
@@ -100,7 +136,11 @@ def add_file(archive: zipfile.ZipFile, name: str, path: Path) -> None:
 
 
 def cmd_zip(args: argparse.Namespace) -> int:
-    missing = [name for name in required(args.triple) if not (args.stage / name).is_file()]
+    track = TRACKS[args.track]
+    if args.triple not in track.triples:
+        print(f"FAIL: {args.triple} is not a target of {', '.join(track.triples)}")
+        return 1
+    missing = [name for name in track.required(args.triple) if not (args.stage / name).is_file()]
     if missing:
         print(f"FAIL: the stage lacks {', '.join(missing)}")
         return 1
@@ -136,12 +176,6 @@ def cmd_qapi(args: argparse.Namespace) -> int:
     return 0
 
 
-MANIFEST_HEADER = (
-    "# One table per target, each copied from the qemu-manifest.toml asset of the release it names. A release moves\n"
-    "# only the targets in its qemu/pin.env QEMU_MANIFEST_TARGETS; the other tables keep the release they name."
-)
-
-
 def manifest_targets(manifest: Path) -> dict[str, dict]:
     """The `[targets.*]` tables of `manifest`; none when it does not exist."""
     if not manifest.exists():
@@ -150,41 +184,42 @@ def manifest_targets(manifest: Path) -> dict[str, dict]:
 
 
 def cmd_stanza(args: argparse.Namespace) -> int:
-    """Print the manifest tables of `args.targets` (comma-separated), the targets this release moves devvm to. Every
-    other target must keep a table of this release's QEMU version in the committed `args.manifest`."""
+    """Print the manifest tables of `args.targets` (comma-separated), the targets this release of `args.track` moves
+    devvm to. Every other target must keep a table of this release's version in the committed `args.manifest`."""
+    track = TRACKS[args.track]
     targets = args.targets.split(",")
-    unknown = [t for t in targets if t not in TRIPLES]
+    unknown = [t for t in targets if t not in track.triples]
     if unknown:
-        raise SystemExit(f"FAIL: {args.targets!r} names {unknown}, not targets of {', '.join(TRIPLES)}")
+        raise SystemExit(f"FAIL: {args.targets!r} names {unknown}, not targets of {', '.join(track.triples)}")
     zips = {zip_triple(z, args.tag): z for z in args.zip}
     missing = [t for t in targets if t not in zips]
     if missing:
         raise SystemExit(f"FAIL: no zip for {', '.join(missing)}")
-    version = tag_version(args.tag)
+    version = track.version(args.tag)
     kept = manifest_targets(args.manifest)
-    for triple in TRIPLES:
+    for triple in track.triples:
         if triple in targets:
             continue
         if triple not in kept:
             raise SystemExit(f"FAIL: {triple} is not moved by this release and has no table in {args.manifest}")
-        if kept[triple].get("qemu_version") != version:
+        if kept[triple].get(track.version_key) != version:
             raise SystemExit(
-                f"FAIL: {triple} is not moved by this release and its table names QEMU "
-                f"{kept[triple].get('qemu_version')}, not {version}; add it to qemu/pin.env QEMU_MANIFEST_TARGETS"
+                f"FAIL: {triple} is not moved by this release and its table names {track.version_key} "
+                f"{kept[triple].get(track.version_key)}, not {version}; add it to the targets the release moves"
             )
-    print(MANIFEST_HEADER)
+    print(track.header)
     for zip_path in sorted({zips[t] for t in targets}, key=lambda z: z.name):
         print(f"[targets.{zip_triple(zip_path, args.tag)}]")
-        print(f'qemu_version = "{tag_version(args.tag)}"')
+        print(f'{track.version_key} = "{version}"')
         print(f'url = "{release_url(args.repo, args.tag, zip_path.name)}"')
         print(f'sha256 = "{sha256_of(zip_path)}"')
     return 0
 
 
 def cmd_notes(args: argparse.Namespace) -> int:
-    version = tag_version(args.tag)
+    version = QEMU.version(args.tag)
     verify = VERIFY.format(repo=args.repo)
-    triples = ", ".join(f"`{triple}`" for triple in TRIPLES)
+    triples = ", ".join(f"`{triple}`" for triple in QEMU.triples)
     print(f"""QEMU {version} for devvm, built in CI from the upstream release tarball plus `qemu/patches/`.
 
 **Assets**
@@ -222,7 +257,7 @@ the attached source (LGPL section 6). Should an asset become unavailable, reques
 def zip_urls(zip_path: Path, tag: str, repo: str) -> list[str]:
     """Every release URL a published release must serve: those named in the zip's THIRD-PARTY.txt and SOURCE.txt (URLs,
     and the bare names of the mirrored source archives) plus the fixed assets of the release."""
-    version = tag_version(tag)
+    version = QEMU.version(tag)
     urls = {
         release_url(repo, tag, name)
         for name in (
@@ -260,12 +295,13 @@ def cmd_check_urls(args: argparse.Namespace) -> int:
 
 
 def cmd_check_release(args: argparse.Namespace) -> int:
-    """Fail unless the release in `args.dir` has one build zip per target in TRIPLES, each passing check-urls."""
+    """Fail unless the release in `args.dir` has one QEMU build zip per target, each passing check-urls."""
     names = sorted(p.name for p in args.dir.iterdir() if p.is_file())
     zips = [n for n in names if n.startswith(f"{args.tag}-") and n.endswith(".zip") and n != f"{args.tag}-qapi.zip"]
     triples = sorted(zip_triple(Path(n), args.tag) for n in zips)
-    if triples != sorted(TRIPLES):
-        print(f"FAIL: the build zips are for {', '.join(triples) or 'nothing'}, expected {', '.join(sorted(TRIPLES))}")
+    if triples != sorted(QEMU.triples):
+        expected = ", ".join(sorted(QEMU.triples))
+        print(f"FAIL: the build zips are for {', '.join(triples) or 'nothing'}, expected {expected}")
         return 1
     failed = 0
     for name in zips:
@@ -273,9 +309,10 @@ def cmd_check_release(args: argparse.Namespace) -> int:
     return failed
 
 
-def published_qemu_releases(repo: str) -> dict[str, list[str]]:
-    """The published (not draft) `qemu-*` releases of `repo`: each tag with its asset names."""
-    jq = '.[] | select((.draft | not) and (.tag_name | startswith("qemu-"))) | [.tag_name, [.assets[].name]] | tojson'
+def published_releases(repo: str, track: Track) -> dict[str, list[str]]:
+    """The published (not draft) releases of `track` in `repo`: each tag with its asset names."""
+    prefix = json.dumps(f"{track.name}-")
+    jq = f".[] | select((.draft | not) and (.tag_name | startswith({prefix}))) | [.tag_name, [.assets[].name]] | tojson"
     argv = ["gh", "api", "-X", "GET", "--paginate", f"repos/{repo}/releases", "--jq", jq]
     done = subprocess.run(argv, capture_output=True, text=True, check=False)
     if done.returncode != 0:
@@ -284,36 +321,57 @@ def published_qemu_releases(repo: str) -> dict[str, list[str]]:
 
 
 def cmd_check_manifest(args: argparse.Namespace) -> int:
-    return check_manifest(args.manifest, args.repo, published_qemu_releases(args.repo), urllib.request.urlopen)
+    track = TRACKS[args.track]
+    releases = published_releases(args.repo, track)
+    return check_manifest(args.manifest, args.repo, releases, urllib.request.urlopen, track=track)
+
+
+def cmd_check_release_manifest(args: argparse.Namespace) -> int:
+    """Fail unless the downloaded assets of the release `args.tag` in `args.dir` hold its track's manifest, and it
+    passes `check_manifest` with this release as the only one published and its assets as what the urls serve."""
+    track = TRACKS[args.track]
+    names = sorted(p.name for p in args.dir.iterdir() if p.is_file())
+    prefix = release_url(args.repo, args.tag, "")
+
+    def open_asset(url: str) -> BinaryIO:
+        assert url.startswith(prefix), url
+        return (args.dir / url.removeprefix(prefix)).open("rb")
+
+    return check_manifest(args.dir / track.manifest, args.repo, {args.tag: names}, open_asset, track=track)
 
 
 def check_manifest(
-    manifest: Path, repo: str, releases: dict[str, list[str]], open_url: Callable[[str], ContextManager[BinaryIO]]
+    manifest: Path,
+    repo: str,
+    releases: dict[str, list[str]],
+    open_url: Callable[[str], ContextManager[BinaryIO]],
+    *,
+    track: Track,
 ) -> int:
-    """Fail unless `manifest` has a table for every target of TRIPLES with a build zip in one of the published
-    `releases` of `repo`, and for no other target, and each table names its target's zip in one of those releases: its
-    release url, the release's QEMU version, and the sha256 `open_url` downloads."""
+    """Fail unless `manifest` has a table for every target of `track` with a build zip in one of the published
+    `releases` of `repo`, and for no other target, and each table names its target's zip in one of those releases of
+    `track`: its release url, the release's version, and the sha256 `open_url` downloads."""
     if not manifest.exists():
         if releases:
             print(f"FAIL: {manifest} does not exist, but {', '.join(releases)} is published; commit the manifest")
             return 1
-        print(f"notice: {manifest} does not exist yet and no qemu release is published; nothing to check")
+        print(f"notice: {manifest} does not exist yet and no {track.name} release is published; nothing to check")
         return 0
     targets = manifest_targets(manifest)
     if not targets:
         print(f"FAIL: {manifest} has no [targets.*] table")
         return 1
     failed = False
-    for triple in TRIPLES:
+    for triple in track.triples:
         if triple not in targets and any(f"{tag}-{triple}.zip" in names for tag, names in releases.items()):
             print(f"FAIL: {triple}: no table in {manifest}, though a published release has its zip")
             failed = True
     for triple, entry in targets.items():
-        if triple not in TRIPLES:
-            print(f"FAIL: {triple}: not a target of {', '.join(TRIPLES)}")
+        if triple not in track.triples:
+            print(f"FAIL: {triple}: not a target of {', '.join(track.triples)}")
             failed = True
             continue
-        missing = [key for key in ("url", "qemu_version", "sha256") if key not in entry]
+        missing = [key for key in ("url", track.version_key, "sha256") if key not in entry]
         if missing:
             print(f"FAIL: {triple}: missing {', '.join(missing)}")
             failed = True
@@ -322,16 +380,18 @@ def check_manifest(
         tags = [
             tag
             for tag, names in releases.items()
-            if f"{tag}-{triple}.zip" in names and url == release_url(repo, tag, f"{tag}-{triple}.zip")
+            if track.tag.match(tag)
+            and f"{tag}-{triple}.zip" in names
+            and url == release_url(repo, tag, f"{tag}-{triple}.zip")
         ]
         if not tags:
-            print(f"FAIL: {triple}: url {url} is not the {triple} zip of a published qemu release of {repo}")
+            print(f"FAIL: {triple}: url {url} is not the {triple} zip of a published {track.name} release of {repo}")
             failed = True
             continue
         (tag,) = tags
-        match = TAG.match(tag)
-        if match is None or match.group(1) != entry["qemu_version"]:
-            print(f"FAIL: {triple}: qemu_version {entry['qemu_version']}, but the url is a zip of the release {tag}")
+        version = entry[track.version_key]
+        if track.tag.match(tag).group(1) != version:
+            print(f"FAIL: {triple}: {track.version_key} {version}, but the url is a zip of the release {tag}")
             failed = True
             continue
         digest = hashlib.sha256()
@@ -358,8 +418,9 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     zip_ = sub.add_parser("zip", help="zip a stage directory")
+    zip_.add_argument("--track", choices=TRACKS, required=True, help="the track whose files the zip must hold")
     zip_.add_argument("--stage", type=Path, required=True)
-    zip_.add_argument("--triple", choices=TRIPLES, required=True)
+    zip_.add_argument("--triple", choices=sorted({t for track in TRACKS.values() for t in track.triples}), required=True)
     zip_.add_argument("--out", type=Path, required=True)
     zip_.set_defaults(func=cmd_zip)
 
@@ -372,12 +433,13 @@ def main() -> int:
     qapi.add_argument("--out", type=Path, required=True)
     qapi.set_defaults(func=cmd_qapi)
 
-    stanza = sub.add_parser("stanza", help="print the qemu-manifest.toml tables of the targets a release moves")
+    stanza = sub.add_parser("stanza", help="print the manifest tables of the targets a release moves")
     stanza.add_argument("--zip", type=Path, nargs="+", required=True)
     stanza.add_argument("--tag", required=True)
     stanza.add_argument("--repo", required=True)
-    stanza.add_argument("--targets", required=True, help="comma-separated triples (pin.env QEMU_MANIFEST_TARGETS)")
-    stanza.add_argument("--manifest", type=Path, required=True, help="the committed qemu-manifest.toml")
+    stanza.add_argument("--targets", required=True, help="comma-separated triples (qemu: pin.env QEMU_MANIFEST_TARGETS)")
+    stanza.add_argument("--manifest", type=Path, required=True, help="the committed manifest")
+    stanza.add_argument("--track", choices=TRACKS, required=True, help="the release's track: its tag shape, targets and version key")
     stanza.set_defaults(func=cmd_stanza)
 
     notes = sub.add_parser("notes", help="print the release notes")
@@ -402,7 +464,20 @@ def main() -> int:
     manifest = sub.add_parser("check-manifest", help="download each url in the manifest and compare sha256")
     manifest.add_argument("manifest", type=Path)
     manifest.add_argument("--repo", required=True)
+    manifest.add_argument("--track", choices=TRACKS, required=True, help="the release track the manifest points into")
     manifest.set_defaults(func=cmd_check_manifest)
+
+    release_manifest = sub.add_parser(
+        "check-release-manifest", help="check-manifest on a release's own manifest, against its downloaded assets"
+    )
+    release_manifest.add_argument("dir", type=Path)
+    release_manifest.add_argument("--tag", required=True)
+    release_manifest.add_argument("--repo", required=True)
+    # A QEMU release's manifest holds only the targets it moves (pin.env QEMU_MANIFEST_TARGETS), not one per zip.
+    release_manifest.add_argument(
+        "--track", choices=[VZ_HELPER.name], required=True, help="a track whose release manifest covers every target"
+    )
+    release_manifest.set_defaults(func=cmd_check_release_manifest)
 
     args = parser.parse_args()
     return args.func(args)

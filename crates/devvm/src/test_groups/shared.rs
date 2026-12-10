@@ -171,3 +171,15 @@ test_group!(SYMLINKS => symlinks, env = "DEVVM_TEST_SYMLINKS");
 // directory where off. Picked in `test_support/roots.rs::base_dir`, which the lib and `devvm-cli`'s `vm_cli` both
 // include.
 test_group!(UNICODE_BASE => unicode_base, env = "DEVVM_TEST_UNICODE_BASE");
+
+// Boots macOS VMs under Virtualization.framework, which only an Apple-silicon Mac on macOS 27 or later has; the tests
+// install macOS from the restore image `DEVVM_MACOS_IPSW` names. CI turns it off: hosted Mac runners cannot nest VMs.
+test_group!(
+    VZ => vz_group,
+    env = "DEVVM_TEST_VZ",
+    consent = "boots macOS VMs under Virtualization.framework, each adding a lease to the host's DHCP lease file"
+);
+
+/// Names the macOS 27 restore image (IPSW) the `vz_group` group's tests install from.
+#[allow(dead_code, reason = "only the binaries with macOS VM tests read it")]
+pub(crate) const MACOS_IPSW_VAR: &str = "DEVVM_MACOS_IPSW";

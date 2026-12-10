@@ -1,0 +1,207 @@
+name: VZ helper
+
+# Builds devvm-vz-helper for aarch64-apple-darwin, signs it ad hoc with the virtualization entitlement, and zips it with
+# its licences. draft-release-vz-helper.yaml calls it, then drafts a release from its artifacts. The helper's VM tests
+# need nested virtualization, which hosted Mac runners lack: they run on a developer Mac (DEVVM_TEST_VZ).
+
+on:
+  pull_request:
+    paths:
+      - "crates/devvm-vz-helper/**"
+      - "crates/devvm/vz-helper-manifest.toml"
+      - "qemu/assets.py"
+      - ".github/workflows/vz-helper.yaml"
+      - "Cargo.lock"
+  workflow_call:
+    outputs:
+      tag:
+        description: "The release tag, vz-helper-<version>"
+        value: ${{ jobs.build.outputs.tag }}
+      title:
+        description: "The release title"
+        value: ${{ jobs.build.outputs.title }}
+      sha256sums:
+        description: "`<sha256>  <file name>` lines: the tested zip"
+        value: ${{ jobs.test.outputs.sha256sums }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  TRIPLE: aarch64-apple-darwin
+
+jobs:
+  build:
+    name: Build (macos)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      title: ${{ steps.version.outputs.title }}
+      zip: ${{ steps.zip.outputs.zip }}
+      zip_sha256: ${{ steps.zip.outputs.zip_sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Read the version
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --format-version 1 --no-deps --locked \
+            | jq -r '.packages[] | select(.name == "devvm-vz-helper") | .version')"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=vz-helper-${version}" >> "$GITHUB_OUTPUT"
+          echo "title=devvm-vz-helper ${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: cargo build -p devvm-vz-helper --release --locked --target "$TRIPLE"
+
+      - name: Sign
+        run: bash crates/devvm-vz-helper/release/sign.sh "target/${TRIPLE}/release/devvm-vz-helper"
+
+      # The crates built into the binary, for the target only, under accepted licences (release/about.toml).
+      - name: List the third-party licences
+        run: |
+          set -euo pipefail
+          cargo install cargo-about --version 0.9.3 --locked --features cli
+          cargo about generate --locked --manifest-path crates/devvm-vz-helper/Cargo.toml \
+            --config crates/devvm-vz-helper/release/about.toml \
+            --output-file "${RUNNER_TEMP}/THIRD-PARTY.txt" crates/devvm-vz-helper/release/about.hbs
+
+      - name: Zip
+        id: zip
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          stage="${RUNNER_TEMP}/stage"
+          mkdir -p "${stage}/bin"
+          cp "target/${TRIPLE}/release/devvm-vz-helper" "${stage}/bin/"
+          cp LICENSE.md "${RUNNER_TEMP}/THIRD-PARTY.txt" "$stage/"
+          zip="vz-helper-${VERSION}-${TRIPLE}.zip"
+          uv run --script qemu/assets.py zip --track vz-helper --stage "$stage" --triple "$TRIPLE" \
+            --out "${RUNNER_TEMP}/zip/${zip}"
+          sha256="$(uv run --script qemu/assets.py sha256 "${RUNNER_TEMP}/zip/${zip}")"
+          echo "zip=${zip}" >> "$GITHUB_OUTPUT"
+          echo "zip_sha256=${sha256}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the zip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vz-helper-zip
+          path: ${{ runner.temp }}/zip
+          if-no-files-found: error
+
+  # The zip on a runner of its own: the binary is signed with the entitlement, and it serves its control socket (the
+  # VM tests' control-socket ones, which boot no VM).
+  test:
+    name: Test (macos)
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 30
+    outputs:
+      sha256sums: ${{ steps.sums.outputs.sha256sums }}
+    env:
+      ZIP: ${{ needs.build.outputs.zip }}
+      EXPECTED_SHA256: ${{ needs.build.outputs.zip_sha256 }}
+      TAG: ${{ needs.build.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+
+      - name: Download the zip
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vz-helper-zip
+          path: ${{ runner.temp }}/zip
+
+      - name: Accept
+        id: sums
+        run: |
+          set -euo pipefail
+          zip="${RUNNER_TEMP}/zip/${ZIP}"
+          actual="$(shasum -a 256 < "$zip")"
+          if [[ "${actual%% *}" != "$EXPECTED_SHA256" ]]; then
+            echo "::error::the downloaded zip is not the one the build produced: ${actual%% *} != ${EXPECTED_SHA256}"
+            exit 1
+          fi
+          out="${RUNNER_TEMP}/unzipped"
+          unzip -q "$zip" -d "$out"
+          bash crates/devvm-vz-helper/release/sign.sh --check-only "${out}/bin/devvm-vz-helper"
+          "${out}/bin/devvm-vz-helper" --version
+          {
+            echo "sha256sums<<SHA256SUMS_EOF"
+            echo "${EXPECTED_SHA256}  ${ZIP}"
+            echo "SHA256SUMS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Serve the control socket
+        env:
+          DEVVM_VZ_HELPER: ${{ runner.temp }}/unzipped/bin/devvm-vz-helper
+          DEVVM_TEST_VZ: "0"
+        run: cargo test -p devvm-vz-helper --test vm --locked
+
+      - name: Write the manifest and the notes
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/manifest"
+          mkdir -p "$out"
+          version="${TAG#vz-helper-}"
+          uv run --script qemu/assets.py stanza --zip "${RUNNER_TEMP}/zip/${ZIP}" --tag "$TAG" --repo "$REPO" \
+            --targets "$TRIPLE" --manifest crates/devvm/vz-helper-manifest.toml --track vz-helper \
+            > "${out}/vz-helper-manifest.toml"
+          {
+            echo "devvm-vz-helper ${version}: runs macOS VMs for devvm under Virtualization.framework on Apple-silicon Macs."
+            echo
+            echo "Signed ad hoc with \`com.apple.security.virtualization\`. devvm downloads it on first use and checks it"
+            echo "against the sha256 in its \`vz-helper-manifest.toml\`."
+          } > "${out}/notes.md"
+
+      - name: Upload the manifest and the notes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vz-helper-manifest
+          path: ${{ runner.temp }}/manifest
+          if-no-files-found: error
+
+  # The committed vz-helper-manifest.toml names a vz-helper release and a hash per target; each must be real. It may be
+  # absent only while no vz-helper release is published.
+  manifest:
+    name: Manifest matches its release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          uv run --script qemu/assets.py check-manifest crates/devvm/vz-helper-manifest.toml --track vz-helper
+          --repo "$GITHUB_REPOSITORY"
