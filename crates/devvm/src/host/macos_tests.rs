@@ -5,7 +5,6 @@ use super::{clone_error, hvf, major_minor, version_of};
 use crate::Arch;
 use crate::host::{Accel, current};
 use crate::test_groups::Group;
-use crate::test_harness::DISK_IMAGE;
 use crate::test_support::disk_image::{HfsVolume, hfs_volume};
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::helper;
@@ -167,7 +166,7 @@ fn a_failed_clone_is_an_error_naming_both_paths_and_what_the_volumes_lack() {
 }
 
 /// A clone onto another volume fails as clonefile does there, naming both paths.
-#[skuld::test(serial = DISK_IMAGE)]
+#[skuld::test]
 fn a_clone_onto_another_volume_is_an_error_saying_so(
     #[fixture(unicode_home)] home: &Path,
     #[fixture(hfs_volume)] volume: &HfsVolume,
@@ -188,7 +187,7 @@ fn a_clone_onto_another_volume_is_an_error_saying_so(
 }
 
 /// A clone on a volume that has no clones (HFS+) fails saying so.
-#[skuld::test(serial = DISK_IMAGE)]
+#[skuld::test]
 fn a_clone_on_a_volume_without_clones_is_an_error_saying_so(#[fixture(hfs_volume)] volume: &HfsVolume) {
     let (from, to) = (volume.root().join("layer.img"), volume.root().join("instance.img"));
     std::fs::write(&from, b"layer").unwrap();

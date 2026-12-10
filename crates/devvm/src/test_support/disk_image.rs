@@ -14,24 +14,26 @@ const MOUNT: &str = "mnt";
 /// An HFS+ volume, which cannot clone files, mounted in a temporary directory and detached when dropped.
 pub struct HfsVolume {
     dir: tempfile::TempDir,
+    image: Image,
 }
 
 /// An HFS+ volume of its own for one test.
 #[skuld::fixture]
 pub fn hfs_volume(#[fixture(disk_image)] _group: &Group) -> Result<HfsVolume, String> {
     let dir = tempfile::tempdir().map_err(|e| format!("cannot make a directory for the disk image: {e}"))?;
-    let image = dir.path().join("hfs.dmg");
+    let path = dir.path().join("hfs.dmg");
     hdiutil(
         &[
             "create", "-quiet", "-size", "8m", "-fs", "HFS+", "-volname", "devvm", "-layout", "NONE",
         ],
-        Some(&image),
+        Some(&path),
     )?;
+    let image = Image::of(&path)?;
     let mount = dir.path().join(MOUNT);
     std::fs::create_dir(&mount).map_err(|e| format!("cannot make the mount point: {e}"))?;
     let mount = mount.to_str().ok_or("the mount point is not UTF-8")?;
-    hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", mount], Some(&image))?;
-    Ok(HfsVolume { dir })
+    hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", mount], Some(&path))?;
+    Ok(HfsVolume { dir, image })
 }
 
 impl HfsVolume {
@@ -43,53 +45,31 @@ impl HfsVolume {
 
 impl Drop for HfsVolume {
     fn drop(&mut self) {
-        // Not a panic: a test's own failure is the one to report. Said, so an image left attached is explained.
-        if let Err(e) = hdiutil(&["detach", "-quiet"], Some(&self.root())) {
-            eprintln!("{e}");
-        }
+        self.image.detach();
     }
 }
 
 /// A raw disk image attached as a disk with its volume left unmounted, detached when dropped unless something
-/// ejected it first. Known by its image, not its /dev/diskN: macOS gives a detached disk's node to the next disk.
+/// ejected it first.
 pub struct AttachedDisk {
-    image: PathBuf,
-    /// The image file's device and inode: hdiutil may name the file by another spelling than `image`.
-    file: (u64, u64),
+    image: Image,
 }
 
-/// Attaches the raw image `image` (a seed devvm writes) without mounting it, and returns once Disk Arbitration names its
+/// Attaches the raw image `path` (a seed devvm writes) without mounting it, and returns once Disk Arbitration names its
 /// volume CIDATA, the name the seed daemon looks for. Needs the `disk_image` group.
-pub fn attach_raw(image: &Path) -> Result<AttachedDisk, String> {
-    let file = file_identity(image).map_err(|e| format!("cannot read {}: {e}", image.display()))?;
-    let printed = hdiutil(
+pub fn attach_raw(path: &Path) -> Result<AttachedDisk, String> {
+    let image = Image::of(path)?;
+    hdiutil(
         &["attach", "-nomount", "-imagekey", "diskimage-class=CRawDiskImage"],
-        Some(image),
+        Some(path),
     )?;
-    // The first word hdiutil prints is the whole disk's device.
-    let printed = String::from_utf8_lossy(&printed);
-    let attached = printed
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| format!("hdiutil attach printed no device for {}: {printed:?}", image.display()))?;
-    let lookup = match device_of(image, file) {
-        Ok(Some(device)) => match wait_for_cidata(image, file, &device) {
-            Ok(()) => {
-                return Ok(AttachedDisk {
-                    image: image.to_owned(),
-                    file,
-                });
-            }
-            Err(e) => e,
-        },
-        Ok(None) => format!("hdiutil info does not list {} as attached", image.display()),
-        Err(e) => e,
-    };
-    // Nothing has ejected it yet, so the device hdiutil printed is still this image's.
-    match hdiutil(&["detach", "-quiet"], Some(Path::new(attached))) {
-        Ok(_) => Err(lookup),
-        Err(e) => Err(format!("{lookup}; {e}")),
-    }
+    // Built at once, so every error below detaches the image as the disk drops.
+    let disk = AttachedDisk { image };
+    let device = disk
+        .device()?
+        .ok_or_else(|| format!("hdiutil info does not list {} as attached", path.display()))?;
+    wait_for_cidata(&disk.image, &device)?;
+    Ok(disk)
 }
 
 impl AttachedDisk {
@@ -100,14 +80,14 @@ impl AttachedDisk {
 
     /// The disk's device while the image is attached.
     pub fn device(&self) -> Result<Option<String>, String> {
-        device_of(&self.image, self.file)
+        self.image.device()
     }
 
     /// Mounts the disk's volume at `point`, an existing directory.
     pub fn mount(&self, point: &Path, read_only: bool) -> Result<(), String> {
         let device = self
             .device()?
-            .ok_or_else(|| format!("{} is not attached", self.image.display()))?;
+            .ok_or_else(|| format!("{} is not attached", self.image.path.display()))?;
         let mut command = Command::new("diskutil");
         command.arg("mount");
         if read_only {
@@ -117,33 +97,61 @@ impl AttachedDisk {
     }
 }
 
-/// The device of the attached image whose file has the identity `file`; `image` names it in errors.
-fn device_of(image: &Path, file: (u64, u64)) -> Result<Option<String>, String> {
-    let images = plist_json(&hdiutil(&["info", "-plist"], None)?)?;
-    let images = images["images"]
-        .as_array()
-        .ok_or("hdiutil info has no list of images")?;
-    // An image whose file is gone or unreadable is not this one, whose file is in place.
-    let Some(attached) = images.iter().find(|attached| {
-        attached["image-path"]
-            .as_str()
-            .is_some_and(|path| file_identity(Path::new(path)).is_ok_and(|identity| identity == file))
-    }) else {
-        return Ok(None);
-    };
-    attached["system-entities"][0]["dev-entry"]
-        .as_str()
-        .map(|device| Some(device.to_owned()))
-        .ok_or_else(|| format!("hdiutil info lists no device for {}", image.display()))
-}
-
 impl Drop for AttachedDisk {
     fn drop(&mut self) {
-        let detached = self.device().and_then(|device| match device {
-            Some(device) => hdiutil(&["detach", "-quiet"], Some(Path::new(&device))).map(drop),
-            None => Ok(()),
-        });
-        // Not a panic: a test's own failure is the one to report.
+        self.image.detach();
+    }
+}
+
+/// An image file, known by its device and inode: hdiutil may name it by another spelling, and macOS gives a detached
+/// disk's /dev/diskN to the next disk, so a device is good only as long as the lookup that found it.
+struct Image {
+    path: PathBuf,
+    file: (u64, u64),
+}
+
+impl Image {
+    fn of(path: &Path) -> Result<Image, String> {
+        let file = file_identity(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        Ok(Image {
+            path: path.to_owned(),
+            file,
+        })
+    }
+
+    /// The device of the disk this image is attached as, if it is.
+    fn device(&self) -> Result<Option<String>, String> {
+        let images = plist_json(&hdiutil(&["info", "-plist"], None)?)?;
+        let images = images["images"]
+            .as_array()
+            .ok_or("hdiutil info has no list of images")?;
+        // An image whose file is gone or unreadable is not this one, whose file is in place.
+        let Some(attached) = images.iter().find(|attached| {
+            attached["image-path"]
+                .as_str()
+                .is_some_and(|path| file_identity(Path::new(path)).is_ok_and(|identity| identity == self.file))
+        }) else {
+            return Ok(None);
+        };
+        attached["system-entities"][0]["dev-entry"]
+            .as_str()
+            .map(|device| Some(device.to_owned()))
+            .ok_or_else(|| format!("hdiutil info lists no device for {}", self.path.display()))
+    }
+
+    /// Detaches the image if it is attached, by the device a lookup made just now names: the only way this module
+    /// detaches a disk. Not a panic: a test's own failure is the one to report. Said, so an image left attached is
+    /// explained.
+    fn detach(&self) {
+        let detached = match self.device() {
+            Ok(Some(device)) => hdiutil(&["detach", "-quiet"], Some(Path::new(&device))).map(drop),
+            Ok(None) => Ok(()),
+            Err(e) => Err(format!(
+                "cannot tell whether {} is still attached: {e}; detach it with `hdiutil detach` and the device \
+                 `hdiutil info` lists for it",
+                self.path.display()
+            )),
+        };
         if let Err(e) = detached {
             eprintln!("{e}");
         }
@@ -151,15 +159,28 @@ impl Drop for AttachedDisk {
 }
 
 /// Returns once `diskutil info` names the volume on `device` CIDATA. Disk Arbitration may probe the disk after hdiutil
-/// returns, and till then the seed daemon finds no seed and says it waits. `diskutil info` failing is an error only once
-/// `image` (file identity `file`) is no longer attached on `device`.
-fn wait_for_cidata(image: &Path, file: (u64, u64), device: &str) -> Result<(), String> {
+/// returns, and till then the seed daemon finds no seed and says it waits. `diskutil info` not knowing the disk is an
+/// error only once `image` is no longer attached on `device`.
+fn wait_for_cidata(image: &Image, device: &str) -> Result<(), String> {
     loop {
-        match printed(Command::new("diskutil").args(["info", "-plist", device])) {
-            Ok(info) if plist_json(&info)?["VolumeName"] == "CIDATA" => return Ok(()),
-            Ok(_) => {}
-            Err(e) if device_of(image, file)?.as_deref() != Some(device) => return Err(e),
-            Err(_) => {}
+        // With -plist, diskutil prints its error as a property list on stdout and exits 1.
+        let output = Command::new("diskutil")
+            .args(["info", "-plist", device])
+            .output()
+            .map_err(|e| format!("cannot run diskutil info: {e}"))?;
+        let info = plist_json(&output.stdout)?;
+        if output.status.success() {
+            if info["VolumeName"] == "CIDATA" {
+                return Ok(());
+            }
+        } else {
+            let message = info["ErrorMessage"].as_str().unwrap_or_default();
+            if !message.starts_with("Could not find disk") || image.device()?.as_deref() != Some(device) {
+                return Err(format!(
+                    "diskutil info {device} ended with {}: {message}",
+                    output.status
+                ));
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
