@@ -97,6 +97,18 @@ fn a_disk_image_pin_takes_sha512_instead_of_sha256() {
 }
 
 #[skuld::test]
+fn an_ipsw_pin_takes_sha512_instead_of_sha256() {
+    let ipsw = format!("from: {{ ipsw: {{ url: 'https://h/m.ipsw', sha512: {SHA512_A} }} }}");
+    assert_eq!(
+        parse(&ipsw).source,
+        Source::Ipsw(Pin {
+            url: "https://h/m.ipsw".to_owned(),
+            hash: SHA512_A.parse::<Sha512>().unwrap().into(),
+        })
+    );
+}
+
+#[skuld::test]
 fn a_disk_image_pin_names_exactly_one_of_sha256_and_sha512() {
     let cases = [
         format!("from: {{ url: 'https://h/a', sha256: {SHA_A}, sha512: {SHA512_A} }}"),

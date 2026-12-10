@@ -24,6 +24,25 @@ fn an_applied_seed_is_ready() {
     assert_eq!(readiness(&applied).unwrap(), Readiness::Ready);
 }
 
+/// Only the whole report `applied`, from a `cat` that exited 0, is readiness.
+#[skuld::test]
+fn anything_but_a_whole_applied_report_is_an_error_quoting_it() {
+    for (status, report) in [
+        (ExitStatus::Code(0), "applied"),
+        (ExitStatus::Code(0), "applied\ncannot set the hostname\n"),
+        (ExitStatus::Code(0), "Applied\n"),
+        (ExitStatus::Code(0), " applied\n"),
+        (ExitStatus::Code(1), "applied\n"),
+    ] {
+        let error = readiness(&reply(status.clone(), report, "")).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Io, "{status:?} {report:?}");
+        assert!(
+            error.message().contains(report.trim()),
+            "{status:?} {report:?}: {error}"
+        );
+    }
+}
+
 #[skuld::test]
 fn a_seed_the_daemon_could_not_apply_is_an_error_quoting_its_report() {
     let failed = reply(

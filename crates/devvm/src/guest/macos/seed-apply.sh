@@ -120,13 +120,18 @@ stage() {
     return 1
 }
 
+# Renames the staged file "$1" over "$2"; removes it if it cannot.
+place() {
+    if ! mv -f "$1" "$2"; then
+        rm -f "$1"
+        return 1
+    fi
+}
+
 # Puts stdin at "$2" with mode "$1", whole.
 put() {
     staged=$(stage "$1" "$2") || return 1
-    if ! mv -f "$staged" "$2"; then
-        rm -f "$staged"
-        return 1
-    fi
+    place "$staged" "$2"
 }
 
 # Puts the public host key in place, and stages the private one in $host_key for install_host_key.
@@ -136,7 +141,7 @@ stage_host_key() {
 }
 
 install_host_key() {
-    mv -f "$host_key" "$keys/ssh_host_ed25519_key"
+    place "$host_key" "$keys/ssh_host_ed25519_key"
 }
 
 note() {
