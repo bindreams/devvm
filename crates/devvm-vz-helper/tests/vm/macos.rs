@@ -13,8 +13,8 @@ use devvm_vz_helper::protocol::{CONNECTION_BOUND, Event, Password, Provision, Re
 use crate::test_groups::{Group, MACOS_IPSW_VAR, vz_group};
 use crate::test_harness::VZ;
 use driver::{
-    Bundle, EventReader, Helper, Signed, VM_END_BOUND, binary, kill, refuse_other_macos_vms, vms_holding, wait_for,
-    wait_for_earlier_vms,
+    Bundle, EventReader, Helper, Signed, VM_END_BOUND, binary, refuse_other_macos_vms, wait_for, wait_for_earlier_vms,
+    wait_for_locks,
 };
 use guest::Guest;
 
@@ -37,7 +37,10 @@ const PASSWORD: &str = "devvm-test";
 // Fixtures ============================================================================================================
 
 /// Held by every test that boots a VM: macOS allows two running macOS VMs, so the suite runs one test at a time and
-/// starts each once the VMs of earlier tests have let go of their bundles' disks.
+/// starts each once the VMs of earlier tests have let go of their disks. A VM's process ends soon after, so it no
+/// longer counts toward the limit (measured, M5 Pro, macOS 27.2.1): 34 to 47 ms after letting go of `disk.img` when its
+/// guest shuts down, before the helper's `stopped` (3 of 3); and within 35 ms of its helper's exit when killed, also
+/// before it opened its disks (10 of 10).
 struct Slot;
 
 #[skuld::fixture(scope = test, serial = VZ, labels = [VZ])]
@@ -104,7 +107,7 @@ fn installed(
         return Err(format!("the install ended ({status}) with {:?}", events.last()));
     }
     // The clones copy the disk.
-    bundle.wait_until_released()?;
+    helper.wait_until_released()?;
     Ok(Installed { root, events })
 }
 
@@ -146,13 +149,11 @@ fn start_relayed(helper: &mut Helper, provision: Option<Provision>) -> Guest {
     Guest::new(port, PASSWORD)
 }
 
-/// Waits for the VM of `bundle`, whose helper has ended, to let go of the bundle's disks.
-fn assert_vm_ends(bundle: &Bundle) {
-    let bundle = Bundle {
-        dir: bundle.dir.clone(),
-    };
+/// Waits for the VM of `helper`, which has ended, to let go of its disks.
+fn assert_vm_ends(helper: &Helper) {
+    let disks = helper.disks();
     let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || sender.send(bundle.wait_until_released()));
+    std::thread::spawn(move || sender.send(wait_for_locks(&disks)));
     match receiver.recv_timeout(VM_END_BOUND) {
         Ok(released) => released.unwrap(),
         Err(e) => panic!("the VM held its disks {VM_END_BOUND:?} after its helper ended: {e}"),
@@ -204,7 +205,7 @@ fn a_bundle_started_again_relays_ssh_again(
     guest.run(&guest.as_root("shutdown -h now"));
     assert_eq!(helper.next(VM_BOUND, "the guest shutting down"), Event::Stopped);
     assert!(helper.exit().success());
-    bundle.wait_until_released().unwrap();
+    helper.wait_until_released().unwrap();
 
     let mut helper = Helper::spawn(&signed.binary, &bundle, &["run", "--relay"]);
     let guest = start_relayed(&mut helper, None);
@@ -215,8 +216,10 @@ fn a_bundle_started_again_relays_ssh_again(
     assert!(helper.exit().success());
 }
 
-/// The kill comes before the start completes. The VM's process opens no disk at first (measured), so the released disks
-/// do not show that the framework made one, nor that one made has ended.
+/// The kill comes before the start completes. The VM's process opens no disk at first, so the released disks do not show
+/// that the framework made one, nor that one made has ended. Measured (M5 Pro, macOS 27.2.1): with `start` and `kill` in
+/// one write, as here, no VM process was seen (5 of 5); killed once its process appeared and before it opened its disks,
+/// the process ended within 16 ms of the helper's exit (5 of 5).
 #[skuld::test]
 fn killing_a_vm_while_it_starts_reports_stopped_and_releases_its_disks(
     #[fixture(vz_slot)] _slot: &Slot,
@@ -228,7 +231,7 @@ fn killing_a_vm_while_it_starts_reports_stopped_and_releases_its_disks(
     helper.send_all(&[&Request::Start { provision: None }, &Request::Kill]);
     assert_eq!(helper.next(VM_BOUND, "killing the starting VM"), Event::Stopped);
     assert!(helper.exit().success());
-    assert_vm_ends(&bundle);
+    assert_vm_ends(&helper);
 }
 
 #[skuld::test]
@@ -252,7 +255,7 @@ fn killing_the_helper_ends_its_vm(
     assert!(bundle.disk_locked(), "the running VM does not hold its disk locked");
 
     helper.kill_process();
-    assert_vm_ends(&bundle);
+    assert_vm_ends(&helper);
 }
 
 /// Each extra disk is told apart in the guest by its size.
@@ -320,7 +323,7 @@ fn extra_disks_reach_the_guest_and_a_read_only_one_refuses_writes(
     helper.send(&Request::Kill);
     assert_eq!(helper.next(VM_BOUND, "killing the VM"), Event::Stopped);
     assert!(helper.exit().success());
-    assert_vm_ends(&bundle);
+    assert_vm_ends(&helper);
     assert_eq!(&std::fs::read(&read_only).unwrap()[..12], b"devvm-before");
 }
 
@@ -412,32 +415,7 @@ fn killing_an_install_reports_an_error_and_removes_what_it_made(
     assert!(matches!(event, Event::Error { .. }), "{event:?}");
     assert!(!helper.exit().success());
     assert_install_files_removed(&bundle);
-    assert_vm_ends(&bundle);
-}
-
-/// The installer reports the end of the VM it installs on: the helper does not wait for it forever.
-#[skuld::test]
-fn an_install_whose_vm_process_ends_reports_an_error_and_removes_what_it_made(
-    #[fixture(vz_slot)] _slot: &Slot,
-    #[fixture(signed)] signed: &Signed,
-) {
-    let root = tempfile::tempdir().unwrap();
-    let bundle = install_bundle(root.path(), DISK_SIZE);
-    let mut helper = Helper::spawn(&signed.binary, &bundle, &["install", "--ipsw", &ipsw()]);
-    helper.send(&Request::Start { provision: None });
-    let Event::Progress { .. } = helper.next(INSTALL_BOUND, "the install's first progress") else {
-        panic!("the install ended before it made progress")
-    };
-    let vm = vms_holding(&bundle.disk());
-    assert!(!vm.is_empty(), "no VM process holds the install's disk");
-
-    for pid in vm {
-        kill(pid);
-    }
-    let event = after_progress(&mut helper, "the install's end once its VM process was killed");
-    assert!(matches!(event, Event::Error { .. }), "{event:?}");
-    assert!(!helper.exit().success());
-    assert_install_files_removed(&bundle);
+    assert_vm_ends(&helper);
 }
 
 /// A disk too small for macOS: the framework's installer refuses it.

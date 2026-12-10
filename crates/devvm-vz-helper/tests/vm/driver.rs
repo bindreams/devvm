@@ -1,5 +1,6 @@
 //! Drives the helper binary as devvm does: argv, the control socket, and the VM processes it leaves on the host.
 
+use std::ffi::OsString;
 use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
@@ -9,6 +10,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use clap::Parser;
+use devvm_vz_helper::args::{Args, Mode};
 use devvm_vz_helper::protocol::{Event, Request};
 
 /// The pause between two checks of a condition that has no event to wait on. It paces a wait; it never ends one.
@@ -38,16 +41,6 @@ impl Bundle {
         self.dir.join("aux.img")
     }
 
-    /// Waits, with no bound, until no process holds `disk.img` or `aux.img` locked, as devvm does before it uses a
-    /// bundle again. The VM's process holds an exclusive lock on each while it uses them, and may outlive its helper. A
-    /// file that does not exist, such as the `aux.img` a failed install removed, is not waited for.
-    pub fn wait_until_released(&self) -> Result<(), String> {
-        for (path, file) in self.disks() {
-            wait_for_lock(&path, file)?;
-        }
-        Ok(())
-    }
-
     /// Whether a process holds `disk.img` locked: the bundle's VM does while it uses the disk.
     pub fn disk_locked(&self) -> bool {
         let file = File::open(self.disk()).unwrap();
@@ -56,17 +49,6 @@ impl Bundle {
             Err(TryLockError::WouldBlock) => true,
             Err(TryLockError::Error(e)) => panic!("cannot lock {}: {e}", self.disk().display()),
         }
-    }
-
-    /// `disk.img` and `aux.img`, opened, of those that exist.
-    fn disks(&self) -> impl Iterator<Item = (PathBuf, File)> {
-        [self.disk(), self.aux()]
-            .into_iter()
-            .filter_map(|path| match File::open(&path) {
-                Ok(file) => Some((path, file)),
-                Err(e) if e.kind() == ErrorKind::NotFound => None,
-                Err(e) => panic!("cannot open {}: {e}", path.display()),
-            })
     }
 
     pub fn control(&self) -> PathBuf {
@@ -78,28 +60,38 @@ impl Bundle {
     }
 }
 
-/// A running helper and its control connection. Dropping it kills the helper.
+/// A running helper and its control connection. Dropping it kills the helper and records its VM's disks for
+/// [`wait_for_earlier_vms`].
 pub struct Helper {
     child: Child,
     stream: UnixStream,
     /// The connection's events, read from the first [`Helper::next`] on.
     events: Option<EventReader>,
+    disks: Disks,
 }
 
 impl Helper {
     /// Starts the helper `binary` on `bundle` with 4 CPUs and 8 GiB in `mode` (`install ...` or `run ...`), and
-    /// connects to it. Records the bundle's disks for [`wait_for_earlier_vms`].
+    /// connects to it.
     pub fn spawn(binary: &Path, bundle: &Bundle, mode: &[&str]) -> Helper {
-        used_disks().extend(bundle.disks());
+        let mut argv: Vec<OsString> = vec![
+            "devvm-vz-helper".into(),
+            "--control".into(),
+            bundle.control().into(),
+            "--bundle".into(),
+            bundle.dir.clone().into(),
+            "--cpus".into(),
+            "4".into(),
+            "--memory".into(),
+            "8192".into(),
+            "--serial-log".into(),
+            bundle.serial_log().into(),
+        ];
+        argv.extend(mode.iter().map(OsString::from));
+        let mut disks = Disks::of(bundle, &Args::parse_from(&argv));
+        disks.open_new().unwrap();
         let mut child = Command::new(binary)
-            .arg("--control")
-            .arg(bundle.control())
-            .arg("--bundle")
-            .arg(&bundle.dir)
-            .args(["--cpus", "4", "--memory", "8192"])
-            .arg("--serial-log")
-            .arg(bundle.serial_log())
-            .args(mode)
+            .args(&argv[1..])
             .stdin(Stdio::null())
             .spawn()
             .expect("the helper starts");
@@ -122,21 +114,34 @@ impl Helper {
             child,
             stream,
             events: None,
+            disks,
         }
     }
 
     pub fn send(&mut self, request: &Request) {
-        self.send_bytes(&lines(&[request])).unwrap();
+        self.send_all(&[request]);
     }
 
     /// Sends `requests` in one write.
     pub fn send_all(&mut self, requests: &[&Request]) {
+        self.give_disks(requests);
         self.send_bytes(&lines(requests)).unwrap();
     }
 
     /// Sends `request` `times` times in one write; fails once the helper has closed the connection.
     pub fn try_send(&mut self, request: &Request, times: usize) -> std::io::Result<()> {
+        self.give_disks(&[request]);
         self.send_bytes(&lines(&[request]).repeat(times))
+    }
+
+    /// Records the disks `requests` give the VM.
+    fn give_disks(&mut self, requests: &[&Request]) {
+        for request in requests {
+            if let Request::AttachUsb { disk } = request {
+                self.disks.given.push(disk.clone());
+            }
+        }
+        self.disks.open_new().unwrap();
     }
 
     /// Sends `bytes` as they are, in one write; fails once the helper has closed the connection.
@@ -150,7 +155,10 @@ impl Helper {
         let events = self
             .events
             .get_or_insert_with(|| EventReader::new(stream.try_clone().unwrap()));
-        events.next(bound, awaiting).unwrap_or_else(|| {
+        let event = events.next(bound, awaiting);
+        // An install makes `aux.img` before its first event.
+        self.disks.open_new().unwrap();
+        event.unwrap_or_else(|| {
             let status = self.exit();
             panic!("the helper ended ({status}) while {awaiting}")
         })
@@ -166,14 +174,75 @@ impl Helper {
         self.child.kill().unwrap();
         self.child.wait().unwrap()
     }
+
+    /// Waits, with no bound, until no process holds a disk of this helper's VM locked, as devvm does before it uses one
+    /// again.
+    pub fn wait_until_released(&self) -> Result<(), String> {
+        wait_for_locks(&self.disks.opened)
+    }
+
+    /// This helper's VM's disks, opened again, for a wait on a thread of its own.
+    pub fn disks(&self) -> Vec<(PathBuf, File)> {
+        self.disks
+            .opened
+            .iter()
+            .map(|(path, file)| (path.clone(), file.try_clone().unwrap()))
+            .collect()
+    }
 }
 
 impl Drop for Helper {
     /// Kills the helper. Its VM, in a process of the framework's, may outlive it: the next test waits for that process to
-    /// let go of the bundle's disks.
+    /// let go of the VM's disks.
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Err(e) = self.disks.open_new() {
+            eprintln!("{e}");
+        }
+        used_disks().append(&mut self.disks.opened);
+    }
+}
+
+/// The disks a helper's VM was given: the bundle's `disk.img` and `aux.img`, each `--disk` and each USB disk, the set
+/// the protocol's lock contract names. Each is opened once it exists, so that one removed later, with its test or by a
+/// failed install, is still waited for; one removed before it was seen is not, as devvm cannot wait for it either.
+struct Disks {
+    /// Given and not yet seen.
+    given: Vec<PathBuf>,
+    opened: Vec<(PathBuf, File)>,
+}
+
+impl Disks {
+    /// The disks a helper on `bundle` with the command line `args` gives its VM.
+    fn of(bundle: &Bundle, args: &Args) -> Disks {
+        let mut given = vec![bundle.disk(), bundle.aux()];
+        match &args.mode {
+            Mode::Install(_) => {}
+            Mode::Run(run) => given.extend(run.disks.iter().map(|disk| disk.path.clone())),
+        }
+        Disks {
+            given,
+            opened: Vec::new(),
+        }
+    }
+
+    /// Opens each given disk that exists now; one that cannot be opened stays given.
+    fn open_new(&mut self) -> Result<(), String> {
+        let (opened, mut failed) = (&mut self.opened, Ok(()));
+        self.given.retain(|path| match File::open(path) {
+            Ok(file) => {
+                opened.push((path.clone(), file));
+                false
+            }
+            Err(e) => {
+                if e.kind() != ErrorKind::NotFound {
+                    failed = Err(format!("cannot open {}: {e}", path.display()));
+                }
+                true
+            }
+        });
+        failed
     }
 }
 
@@ -297,39 +366,42 @@ fn runs(pid: u32) -> bool {
         .success()
 }
 
-/// The disks of the bundles this suite's helpers ran on, opened, that no wait has found released yet. Open, so that a
-/// bundle removed with its test is still waited for.
+/// The disks of the VMs of this suite's helpers, opened, that no wait has found released yet.
 static USED_DISKS: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
 
 fn used_disks() -> MutexGuard<'static, Vec<(PathBuf, File)>> {
     USED_DISKS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Waits, with no bound, until the VMs of earlier tests have let go of their bundles' disks, as devvm does before it
-/// uses a bundle again.
+/// Waits, with no bound, until the VMs of earlier tests have let go of their disks, as devvm does before it uses one
+/// again.
 pub fn wait_for_earlier_vms() -> Result<(), String> {
-    let disks = std::mem::take(&mut *used_disks());
-    for (path, file) in disks {
-        wait_for_lock(&path, file)?;
-    }
-    Ok(())
+    wait_for_locks(&std::mem::take(&mut *used_disks()))
 }
 
-/// Takes and drops an exclusive lock on `file`, at `path`, waiting with no bound while another process holds one, and
-/// says once what it waits for.
-fn wait_for_lock(path: &Path, file: File) -> Result<(), String> {
-    match file.try_lock() {
-        Ok(()) => return Ok(()),
-        Err(TryLockError::WouldBlock) => eprintln!("waiting for a VM to let go of {}", path.display()),
-        Err(TryLockError::Error(e)) => return Err(format!("cannot lock {}: {e}", path.display())),
-    }
-    loop {
-        match file.lock() {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => return Err(format!("cannot lock {}: {e}", path.display())),
+/// Takes and releases an exclusive lock on each of `disks`, waiting with no bound while another process holds one, and
+/// says once per disk what it waits for.
+pub fn wait_for_locks(disks: &[(PathBuf, File)]) -> Result<(), String> {
+    for (path, file) in disks {
+        let cannot = |e: std::io::Error| format!("cannot lock {}: {e}", path.display());
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                eprintln!("waiting for a VM to let go of {}", path.display());
+                loop {
+                    match file.lock() {
+                        Ok(()) => break,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                        Err(e) => return Err(cannot(e)),
+                    }
+                }
+            }
+            Err(TryLockError::Error(e)) => return Err(cannot(e)),
         }
+        // Every open of the file this one was cloned from, or into, shares the lock: release it explicitly.
+        file.unlock().map_err(cannot)?;
     }
+    Ok(())
 }
 
 /// Refuses another program's macOS VM, which counts toward the host's limit of two, by name; a VM of another guest is
@@ -348,35 +420,6 @@ pub fn refuse_other_macos_vms() -> Result<(), String> {
             theirs.join("; ")
         ))
     }
-}
-
-/// The framework's VM processes that hold `file` open. Another program's VM does not open this suite's files.
-pub fn vms_holding(file: &Path) -> Vec<u32> {
-    let holding = holders(file);
-    vm_processes()
-        .iter()
-        .map(|line| pid_of(line))
-        .filter(|pid| holding.contains(pid))
-        .collect()
-}
-
-/// Kills process `pid` (SIGKILL); one that has already exited is not an error.
-pub fn kill(pid: u32) {
-    // SAFETY: a plain signal to a pid.
-    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) } != 0 {
-        let error = std::io::Error::last_os_error();
-        assert_eq!(error.raw_os_error(), Some(libc::ESRCH), "kill {pid}: {error}");
-    }
-}
-
-/// The processes that hold `file` open.
-fn holders(file: &Path) -> Vec<u32> {
-    let output = Command::new("lsof").arg("-t").arg(file).output().expect("lsof runs");
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .map(|pid| pid.parse().unwrap())
-        .collect()
 }
 
 /// Waits until `done` holds; `bound` is the failure bound of the external event awaited, named by `awaiting`.
