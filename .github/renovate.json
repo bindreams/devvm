@@ -60,6 +60,13 @@
       "matchUpdateTypes": ["major"],
       "groupName": null,
       "automerge": false
+    },
+    {
+      "description": "devvm-vz-helper's objc2 crates are pinned to one madsmtm/objc2 commit: they move together, and a human checks the bump on a Mac before it lands. After the major rule, so a major bump stays in the group.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["block2", "dispatch2", "objc2", "objc2-foundation", "objc2-virtualization"],
+      "groupName": "objc2 (git)",
+      "automerge": false
     }
   ]
 }

@@ -1,0 +1,145 @@
+//! The control socket's wire protocol: one JSON object per line. devvm connects and sends [`Request`]s; the helper
+//! answers with [`Event`]s.
+//!
+//! The helper serves one connection at a time, until the client closes its sending side. Each request's answers go
+//! only to the connection that sent it, and nowhere once that connection has ended. The other events, `progress` and
+//! the helper's last event, go to the connection being served. Lines are carried out in the order they came, and a line
+//! that is not a request is answered with an `error`; so answers keep that order, except that `start` and `attach_usb`
+//! report their success once the VM has done what they ask.
+//!
+//! The helper holds at most [`CONNECTION_BOUND`] bytes for a connection, and reads from it only while it holds less. It
+//! closes the connection, possibly within a line, when an event does not fit, or when one request line fills the bound.
+//!
+//! The helper creates the socket at `--control`, which must not exist, and removes it before its last event. It exits
+//! once that event is written to the connection being served, or that connection has ended: a client that stops
+//! reading with its socket full holds the helper until then, so devvm reads each connection to its end. The last event
+//! also goes to stderr when it is an `error` or no connection takes it. After a helper is killed by a signal, devvm
+//! removes the socket, and the files an install made in the bundle.
+//!
+//! `kill` answers `stopped` and ends the helper (status 0) in every state but an install in progress, where it removes
+//! the files the install made, answers `error` and ends the helper with status 1. Either end ends the VM: it runs in a
+//! process of Virtualization.framework's that ends with the helper. That process may outlive the helper's last event,
+//! and holds an exclusive lock (`flock`) on `disk.img`, `aux.img` and every disk it was given while it uses them.
+//! However the helper ends (`stopped`, `installed`, `error` or a signal), devvm takes a blocking `flock` on each before
+//! it uses it again.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(test)]
+#[path = "protocol_tests.rs"]
+mod protocol_tests;
+
+/// The most bytes the helper holds for one connection: the request line it is reading, the requests it has read and not
+/// yet carried out, and the events not yet sent.
+pub const CONNECTION_BOUND: usize = 1 << 20;
+
+/// The value of Virtualization.framework's `VZErrorDomain`.
+pub const VZ_ERROR_DOMAIN: &str = "VZErrorDomain";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Start {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provision: Option<Provision>,
+    },
+    Kill,
+    State,
+    AttachUsb {
+        disk: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provision {
+    pub user: String,
+    pub password: Password,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Password(String);
+
+impl Password {
+    pub fn new(text: String) -> Password {
+        Password(text)
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password(..)")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    Relay { port: u16 },
+    Running,
+    Stopped,
+    UsbAttached,
+    Progress { fraction: Fraction },
+    Installed,
+    Error { vz_code: Option<i64>, message: String },
+    State { state: VmState, relay: Option<u16> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmState {
+    Created,
+    Starting,
+    Running,
+    Installing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct Fraction(f64);
+
+impl Fraction {
+    pub fn new(value: f64) -> Option<Fraction> {
+        (0.0..=1.0).contains(&value).then_some(Fraction(value))
+    }
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl TryFrom<f64> for Fraction {
+    type Error = String;
+    fn try_from(value: f64) -> Result<Fraction, String> {
+        Fraction::new(value).ok_or_else(|| format!("{value} is not between 0 and 1"))
+    }
+}
+
+impl From<Fraction> for f64 {
+    fn from(fraction: Fraction) -> f64 {
+        fraction.0
+    }
+}
+
+impl Event {
+    /// The event of a failed VZ call, from its `NSError`: `vz_code` is the error's code when the error is
+    /// Virtualization.framework's own.
+    pub fn from_error(domain: &str, code: i64, message: String) -> Event {
+        Event::Error {
+            vz_code: (domain == VZ_ERROR_DOMAIN).then_some(code),
+            message,
+        }
+    }
+
+    /// The event as one line of the protocol.
+    pub fn to_line(&self) -> String {
+        let mut line = serde_json::to_string(self).expect("an event serializes");
+        line.push('\n');
+        line
+    }
+}

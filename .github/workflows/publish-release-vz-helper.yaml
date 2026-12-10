@@ -1,0 +1,66 @@
+name: Publish Release (vz-helper)
+
+# Step 2 of the vz-helper track: verify the draft that draft-release-vz-helper.yaml created, again, then make it public.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The draft's tag (e.g. vz-helper-0.1.0), shown in the draft run's summary"
+        required: true
+        type: string
+
+concurrency:
+  group: publish-release-vz-helper-${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Dispatched from main
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      INPUT_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Check the ref and the tag
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::Releases are published from main only, not ${GITHUB_REF}"
+            exit 1
+          fi
+          if [[ ! "$INPUT_TAG" =~ ^vz-helper-[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'${INPUT_TAG}' is not vz-helper-<version>"
+            exit 1
+          fi
+
+  verify:
+    name: Verify
+    needs: validate
+    permissions:
+      contents: write
+    uses: ./.github/workflows/reusable-verify-release.yaml
+    with:
+      tag: ${{ inputs.tag }}
+      require-draft: false
+      attested: |
+        vz-helper-*.zip
+      check-script: crates/devvm-vz-helper/release/verify-release.sh
+
+  publish:
+    name: Publish
+    needs: verify
+    permissions:
+      contents: write
+    uses: ./.github/workflows/reusable-publish-release.yaml
+    with:
+      tag: ${{ inputs.tag }}
+      commit: ${{ needs.verify.outputs.commit }}
+      release-id: ${{ needs.verify.outputs.release-id }}
+      assets: ${{ needs.verify.outputs.assets }}
+      latest: false
+      non-latest-tag-patterns: |
+        qemu-*
+        vz-helper-*
