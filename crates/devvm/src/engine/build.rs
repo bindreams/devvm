@@ -223,7 +223,7 @@ fn root_of(source: &Source, arch: Arch, iso_root: &KeyIso) -> Result<(BuildRoot,
             ))
         }
         Source::Ipsw(pin) => Ok((
-            BuildRoot::Pinned(RootContent::Pinned(pin.hash)),
+            BuildRoot::Pinned(RootContent::Ipsw(pin.hash)),
             format!("macOS restore image {}", pin.url),
         )),
         Source::Iso {

@@ -246,7 +246,7 @@ fn an_ipsw_root_is_keyed_by_its_pinned_hash_and_named_by_its_url() {
         hash: sha.into(),
     });
     let (root, base) = root_of(&source, Arch::host(), &|_, _, _| unreachable!("no ISO here")).unwrap();
-    assert_eq!(root.content(), RootContent::Pinned(sha.into()));
+    assert_eq!(root.content(), RootContent::Ipsw(sha.into()));
     assert_eq!(base, "macOS restore image https://h/m.ipsw");
 }
 

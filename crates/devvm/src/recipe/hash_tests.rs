@@ -164,6 +164,8 @@ fn every_key_input_changes_the_key() {
         c.content = RootContent::Pinned(sha512(1).into());
     });
     vary("source sha512", &|c| c.content = RootContent::Pinned(sha512(2).into()));
+    vary("ipsw vs equal sha256", &|c| c.content = RootContent::Ipsw(sha(1).into()));
+    vary("ipsw sha512 vs equal sha512", &|c| c.content = RootContent::Ipsw(sha512(1).into()));
     vary("iso vs equal sha256", &|c| {
         c.content = RootContent::Iso {
             sha256: sha(1),

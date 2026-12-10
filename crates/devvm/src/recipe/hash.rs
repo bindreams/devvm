@@ -77,9 +77,10 @@ pub struct KeyContext {
 /// What a root layer is made from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RootContent {
-    /// The pinned digest of a disk image or a macOS restore image, in the algorithm the pin names. The two never share
-    /// a key: the base-build definition hashed beside it is the guest kind's own.
+    /// The pinned digest of a disk image, in the algorithm the pin names.
     Pinned(ContentHash),
+    /// The pinned digest of a macOS restore image (IPSW), in the algorithm the pin names.
+    Ipsw(ContentHash),
     /// A Windows ISO: the sha256 of its content, the image installed from it (its index in the ISO and its name) and the
     /// product key. Two editions of one ISO are two roots, an `edition` omitted and one that names the only image are one,
     /// and a changed key is another root.
@@ -233,6 +234,8 @@ pub(crate) fn root_key_with(
     match content {
         RootContent::Pinned(ContentHash::Sha256(sha)) => framer.tag(1).bytes(sha.as_bytes()),
         RootContent::Pinned(ContentHash::Sha512(sha)) => framer.tag(4).bytes(sha.as_bytes()),
+        RootContent::Ipsw(ContentHash::Sha256(sha)) => framer.tag(5).bytes(sha.as_bytes()),
+        RootContent::Ipsw(ContentHash::Sha512(sha)) => framer.tag(6).bytes(sha.as_bytes()),
         RootContent::Iso {
             sha256,
             image_index,
