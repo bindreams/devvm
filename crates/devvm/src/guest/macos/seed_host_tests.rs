@@ -1,0 +1,150 @@
+//! The seed daemon's script run on this Mac as the user, against the seed image devvm writes, with its paths in a test
+//! directory. The steps only root can take on a guest (the authorized key, the hostname, growing the disk) answer as
+//! each test states; the VM tests run them for real.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use super::APPLY_SCRIPT;
+use super::seed_tests::{HOST_PRIVATE, spec};
+use crate::guest::GuestOs;
+use crate::guest::macos::MacosGuest;
+use crate::test_groups::{Group, disk_image};
+use crate::test_harness::DISK_IMAGE;
+use crate::test_support::disk_image::{AttachedDisk, attach_raw};
+use crate::test_support::file_mode::mode;
+use crate::test_support::fixtures::unicode_home;
+use crate::test_support::host::RecordingHost;
+
+/// The root-only steps succeed unless a test redefines them after these.
+const ROOT_STEPS: &str = "
+install_authorized_key() { return 0; }
+set_hostname() { return 0; }
+grow_disk() { return 0; }
+";
+
+/// Runs the script's `main` with its directory at `<dir>/devvm`, its console at `<dir>/console`, and `steps` defining
+/// shell functions over the script's own.
+fn run(dir: &Path, steps: &str) -> Output {
+    let functions = APPLY_SCRIPT
+        .strip_suffix("main\n")
+        .expect("the script ends by calling main");
+    let script = format!(
+        "{functions}
+keys=$1/devvm
+status=$keys/seed-status
+mount_parent=$keys/seed
+mount_point=$mount_parent/volume
+console=$1/console
+{ROOT_STEPS}
+{steps}
+main
+"
+    );
+    Command::new("/bin/sh")
+        .args(["-c", &script, "sh"])
+        .arg(dir)
+        .output()
+        .unwrap()
+}
+
+/// This instance's seed image, attached as a disk the script finds by its CIDATA label.
+fn attach_seed(home: &Path) -> AttachedDisk {
+    let media = MacosGuest
+        .instance_seed(&RecordingHost::new(), &spec(home, 1))
+        .unwrap()
+        .media;
+    attach_raw(&media.path).unwrap()
+}
+
+fn text(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The names in `dir`, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// `user` reads the report over SSH; sshd, as root, reads the private key, which nobody else may.
+#[skuld::test(serial = DISK_IMAGE)]
+fn the_report_and_public_key_are_readable_by_anyone_and_the_private_key_only_by_root(
+    #[fixture(disk_image)] _group: &Group,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let disk = attach_seed(home);
+
+    let output = run(home, "");
+
+    assert!(output.status.success(), "{output:?}");
+    let keys = home.join("devvm");
+    assert_eq!(text(&keys.join("seed-status")), "applied\n");
+    assert_eq!(text(&keys.join("ssh_host_ed25519_key")), HOST_PRIVATE);
+    assert_eq!(
+        text(&keys.join("ssh_host_ed25519_key.pub")),
+        "ssh-ed25519 AAAAhost devvm-host\n"
+    );
+    assert_eq!(mode(&keys), Some(0o755));
+    assert_eq!(mode(&keys.join("seed-status")), Some(0o644));
+    assert_eq!(mode(&keys.join("ssh_host_ed25519_key.pub")), Some(0o644));
+    assert_eq!(mode(&keys.join("ssh_host_ed25519_key")), Some(0o600));
+    assert_eq!(
+        mode(&keys.join("seed")),
+        Some(0o700),
+        "the seed volume, which holds the private key, is mounted here"
+    );
+    assert_eq!(
+        names(&keys),
+        [
+            "seed",
+            "seed-status",
+            "ssh_host_ed25519_key",
+            "ssh_host_ed25519_key.pub"
+        ]
+    );
+    assert!(!disk.attached(), "the seed was not ejected");
+    assert!(!home.join("console").exists(), "{}", text(&home.join("console")));
+}
+
+#[skuld::test(serial = DISK_IMAGE)]
+fn a_step_that_fails_is_named_in_the_report_and_on_the_console_and_the_host_key_is_still_installed(
+    #[fixture(disk_image)] _group: &Group,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let _disk = attach_seed(home);
+
+    run(home, "set_hostname() { return 1; }");
+
+    let keys = home.join("devvm");
+    assert_eq!(text(&keys.join("seed-status")), "cannot set the hostname\n");
+    assert_eq!(text(&home.join("console")), "devvm.seed: cannot set the hostname\n");
+    assert_eq!(text(&keys.join("ssh_host_ed25519_key")), HOST_PRIVATE);
+}
+
+/// Without the seed there is no host key, so sshd answers nobody and the console is the only place the report reaches.
+#[skuld::test]
+fn a_seed_that_cannot_be_mounted_is_reported_on_the_console_and_no_host_key_is_installed(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    run(home, "wait_for_seed() { printf '/dev/devvm-no-such-disk\\n'; }");
+
+    let keys = home.join("devvm");
+    assert_eq!(text(&keys.join("seed-status")), "cannot mount the seed\n");
+    assert_eq!(text(&home.join("console")), "devvm.seed: cannot mount the seed\n");
+    assert_eq!(names(&keys), ["seed", "seed-status"]);
+}
+
+#[skuld::test]
+fn a_key_directory_that_cannot_be_made_is_reported_on_the_console(#[fixture(unicode_home)] home: &Path) {
+    std::fs::write(home.join("devvm"), "").unwrap();
+
+    run(home, "wait_for_seed() { printf '/dev/devvm-no-such-disk\\n'; }");
+
+    let said = format!("devvm.seed: cannot make {}\n", home.join("devvm").display());
+    assert_eq!(text(&home.join("console")), said);
+}

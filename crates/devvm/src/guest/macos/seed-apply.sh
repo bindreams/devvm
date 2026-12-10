@@ -5,12 +5,16 @@
 #
 # sshd's only host key is the one this writes under /var/run, which macOS empties at boot, so sshd refuses every
 # connection of a boot until this has run. The key is written last: once devvm connects, the report it reads is there.
+# Without a host key nobody can read that report, so its lines also go to the console.
 set -eu
 
 account=user
 keys=/var/run/devvm
 status=/var/run/devvm/seed-status
-mount_point=/var/run/devvm/seed
+# The seed holds the private host key, and FAT has no owners: it is mounted where only root can reach it.
+mount_parent=/var/run/devvm/seed
+mount_point=/var/run/devvm/seed/volume
+console=/dev/console
 
 # The device of the whole disk whose volume is labelled CIDATA; fails while no disk carries it.
 seed_device() {
@@ -68,31 +72,92 @@ grow_disk() {
     fi
 }
 
-install_host_key() {
-    install -m 644 "$seed/ssh_host_ed25519_key.pub" "$keys/ssh_host_ed25519_key.pub" || return 1
-    install -m 600 "$seed/ssh_host_ed25519_key" "$keys/ssh_host_ed25519_key" || return 1
+# Copies stdin to a new file beside "$2" with mode "$1" and prints its path. Renamed over "$2", it appears whole: sshd
+# and devvm read files this writes while it runs.
+stage() {
+    staged=$(mktemp "$2.XXXXXX") || return 1
+    if cat > "$staged" && chmod "$1" "$staged"; then
+        printf '%s\n' "$staged"
+        return 0
+    fi
+    rm -f "$staged"
+    return 1
 }
 
-# Runs the step "$2", adding "cannot $1" to the report when it fails.
-attempt() {
-    if ! "$2"; then
-        problems="${problems}cannot $1
-"
+# Puts stdin at "$2" with mode "$1", whole.
+put() {
+    staged=$(stage "$1" "$2") || return 1
+    if ! mv -f "$staged" "$2"; then
+        rm -f "$staged"
+        return 1
     fi
 }
 
-mkdir -p -m 700 "$keys" "$mount_point"
-device=$(wait_for_seed)
-seed=$(mount_seed "$device")
+# Puts the public host key in place, and stages the private one in $host_key for install_host_key.
+stage_host_key() {
+    put 644 "$keys/ssh_host_ed25519_key.pub" < "$seed/ssh_host_ed25519_key.pub" || return 1
+    host_key=$(stage 600 "$keys/ssh_host_ed25519_key" < "$seed/ssh_host_ed25519_key") || return 1
+}
 
-problems=
-attempt "install the authorized key of $account" install_authorized_key
-attempt "set the hostname" set_hostname
-attempt "grow the disk" grow_disk
-if [ -z "$problems" ]; then
-    printf 'applied\n' > "$status"
-else
-    printf '%s' "$problems" > "$status"
-fi
-install_host_key
-diskutil eject "$device" >/dev/null
+install_host_key() {
+    mv -f "$host_key" "$keys/ssh_host_ed25519_key"
+}
+
+note() {
+    problems="${problems}cannot $1
+"
+}
+
+# Runs the command "$2" and on, noting "cannot $1" when it fails.
+attempt() {
+    what=$1
+    shift
+    if ! "$@"; then
+        note "$what"
+    fi
+}
+
+# Mounts the seed on the disk "$1", applies it, stages the host key and ejects it.
+apply_seed() {
+    if ! seed=$(mount_seed "$1"); then
+        note "mount the seed"
+        return 0
+    fi
+    attempt "install the authorized key of $account" install_authorized_key
+    attempt "set the hostname" set_hostname
+    attempt "read the host key" stage_host_key
+    attempt "eject the seed" diskutil eject "$1"
+}
+
+# `applied`, or the problems.
+report() {
+    if [ -z "$problems" ]; then
+        printf 'applied\n'
+    else
+        printf '%s' "$problems"
+    fi
+}
+
+publish_report() {
+    report | put 644 "$status"
+}
+
+main() {
+    problems=
+    host_key=
+    attempt "grow the disk" grow_disk
+    if mkdir -p -m 755 "$keys" && mkdir -p -m 700 "$mount_parent" "$mount_point"; then
+        apply_seed "$(wait_for_seed)"
+        attempt "write the report" publish_report
+        if [ -n "$host_key" ]; then
+            attempt "install the host key" install_host_key
+        fi
+    else
+        note "make $keys"
+    fi
+    if [ -n "$problems" ]; then
+        report | sed 's/^/devvm.seed: /' > "$console"
+    fi
+}
+
+main

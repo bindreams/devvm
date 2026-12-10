@@ -11,14 +11,14 @@ use crate::media::media_tests::read_image_file;
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::host::RecordingHost;
 
-const HOST_PRIVATE: &str =
+pub(super) const HOST_PRIVATE: &str =
     "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
 
 fn id(byte: u8) -> InstanceId {
     hex::encode([byte; 16]).parse().unwrap()
 }
 
-fn spec(dir: &Path, instance: u8) -> SeedSpec {
+pub(super) fn spec(dir: &Path, instance: u8) -> SeedSpec {
     SeedSpec {
         hostname: "devvm-0a1b2c3d".to_owned(),
         dir: dir.to_path_buf(),

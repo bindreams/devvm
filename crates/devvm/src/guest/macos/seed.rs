@@ -11,6 +11,10 @@ use crate::media::SeedFile;
 #[path = "seed_tests.rs"]
 mod seed_tests;
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "seed_host_tests.rs"]
+mod seed_host_tests;
+
 /// The script that applies the seed at every boot, run as root.
 pub(crate) const APPLY_SCRIPT: &str = include_str!("seed-apply.sh");
 /// Where the base build installs [`APPLY_SCRIPT`].

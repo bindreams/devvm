@@ -47,15 +47,53 @@ impl Drop for HfsVolume {
     }
 }
 
-/// Runs `hdiutil <args> <path>`, which must succeed.
-fn hdiutil(args: &[&str], path: &Path) -> Result<(), String> {
+/// A raw disk image attached as a disk with its volume left unmounted, detached when dropped unless something
+/// ejected it first.
+pub struct AttachedDisk {
+    device: PathBuf,
+}
+
+/// Attaches the raw image `image` (a seed devvm writes) without mounting it. Needs the `disk_image` group.
+pub fn attach_raw(image: &Path) -> Result<AttachedDisk, String> {
+    let stdout = hdiutil(
+        &["attach", "-nomount", "-imagekey", "diskimage-class=CRawDiskImage"],
+        image,
+    )?;
+    let device = stdout
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| format!("hdiutil attach printed no device for {}", image.display()))?;
+    Ok(AttachedDisk {
+        device: PathBuf::from(device),
+    })
+}
+
+impl AttachedDisk {
+    /// Whether the disk is still attached.
+    pub fn attached(&self) -> bool {
+        self.device.exists()
+    }
+}
+
+impl Drop for AttachedDisk {
+    fn drop(&mut self) {
+        if self.attached()
+            && let Err(e) = hdiutil(&["detach", "-quiet"], &self.device)
+        {
+            eprintln!("{e}");
+        }
+    }
+}
+
+/// Runs `hdiutil <args> <path>`, which must succeed, and returns its stdout.
+fn hdiutil(args: &[&str], path: &Path) -> Result<String, String> {
     let output = Command::new("hdiutil")
         .args(args)
         .arg(path)
         .output()
         .map_err(|e| format!("cannot run hdiutil {args:?}: {e}"))?;
     match output.status.success() {
-        true => Ok(()),
+        true => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
         false => Err(format!(
             "hdiutil {args:?} {} ended with {}: {}",
             path.display(),
