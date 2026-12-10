@@ -75,16 +75,44 @@ fn a_killed_status_command_is_an_error_naming_the_signal() {
     assert!(error.message().contains("signal KILL"), "{error}");
 }
 
-/// A report that arrived whole is read even when something was lost after it; a lost report names the loss.
+const LOSS: &str = "the guest closed the connection";
+
+fn with_loss(mut output: Output) -> Output {
+    output.loss = Some(Error::new(ErrorKind::ConnectionLost, LOSS));
+    output
+}
+
 #[skuld::test]
-fn a_loss_after_the_report_leaves_it_standing_and_a_lost_report_names_the_loss() {
-    let loss = Error::new(ErrorKind::ConnectionLost, "the guest closed the connection");
-    let mut applied = reply(ExitStatus::Code(0), "applied\n", "");
-    applied.loss = Some(loss.clone());
+fn a_loss_after_a_whole_report_leaves_it_standing() {
+    let applied = with_loss(reply(ExitStatus::Code(0), "applied\n", ""));
     assert_eq!(readiness(&applied).unwrap(), Readiness::Ready);
 
-    let mut empty = reply(ExitStatus::Code(0), "", "");
-    empty.loss = Some(loss);
-    let error = readiness(&empty).unwrap_err();
-    assert!(error.message().contains("the guest closed the connection"), "{error}");
+    let failed = with_loss(reply(ExitStatus::Code(0), "cannot set the hostname\n", ""));
+    let error = readiness(&failed).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Io);
+    assert!(
+        error
+            .message()
+            .starts_with("the guest did not apply its seed: cannot set the hostname"),
+        "{error}"
+    );
+    assert!(error.message().contains(LOSS), "{error}");
+}
+
+/// A report cut short by a lost connection is the loss's error, of its kind, for the caller to retry on a new
+/// connection.
+#[skuld::test]
+fn a_report_cut_short_by_a_loss_is_an_error_of_the_losss_kind() {
+    for stdout in ["", "cannot set the host"] {
+        let cut = with_loss(reply(ExitStatus::Code(0), stdout, ""));
+        let error = readiness(&cut).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{stdout:?}");
+        assert_eq!(
+            error.message(),
+            format!(
+                "the guest did not apply its seed: the output was lost (connection-lost: {LOSS}) (`{SEED_STATUS}`)"
+            ),
+            "{stdout:?}"
+        );
+    }
 }
