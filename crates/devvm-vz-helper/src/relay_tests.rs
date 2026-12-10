@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::mac::MacAddress;
-use crate::relay::{LeaseBaseline, LeaseWatch, Relay};
+use crate::relay::{EARLY_BOUND, LeaseBaseline, LeaseWatch, Relay};
 
 /// The failure bound of a read that waits on the OS reporting a change to the lease file.
 const NOTIFY_BOUND: Duration = Duration::from_secs(60);
@@ -144,6 +144,42 @@ fn a_connection_is_closed_when_the_guest_port_refuses() {
         Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) => {}
         other => panic!("the relay kept a connection the guest refused: {other:?}"),
     }
+}
+
+/// Reads from `client` until the relay ends the connection, which it must do before the guest has a lease.
+fn assert_ended_before_the_lease(client: &mut TcpStream, why: &str) {
+    let mut buffer = [0; 1];
+    match client.read(&mut buffer) {
+        Ok(0) => {}
+        Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) => {}
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            panic!("the relay kept a connection {why} for {NOTIFY_BOUND:?}")
+        }
+        other => panic!("the relay kept a connection {why}: {other:?}"),
+    }
+}
+
+#[skuld::test]
+fn a_connection_waiting_for_the_lease_ends_when_its_client_hangs_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = start(&leases_file(dir.path()), echo_server());
+
+    let mut client = connect(&relay);
+    client.write_all(b"early").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    assert_ended_before_the_lease(&mut client, "whose client hung up");
+}
+
+#[skuld::test]
+fn a_connection_that_sends_more_than_the_relay_holds_before_the_lease_is_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = start(&leases_file(dir.path()), echo_server());
+
+    let mut client = connect(&relay);
+    client.set_write_timeout(Some(NOTIFY_BOUND)).unwrap();
+    // The relay may end the connection while the write is under way.
+    let _ = client.write_all(&vec![0; EARLY_BOUND + 1]);
+    assert_ended_before_the_lease(&mut client, "that sent more than the relay holds");
 }
 
 #[skuld::test]

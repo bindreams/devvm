@@ -2,9 +2,11 @@
 //! address comes from the DHCP lease file by the guest's MAC, from a lease that has not expired and was not already there
 //! before the VM started. A connection that arrives before the guest has such a lease waits for it, and the lease file
 //! is read again each time the OS reports a change to its directory. The wait has no bound of its own: devvm's
-//! readiness wait, which holds the connection, is its failure bound.
+//! readiness wait, which holds the connection, is its failure bound. It ends when the client hangs up, or sends more
+//! than [`EARLY_BOUND`] bytes, before then. What the client sent before goes to the guest first, and a client that
+//! ended its sending side is relayed if the guest already has a lease.
 
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -12,12 +14,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::accept::next_connection;
 use crate::leases::{guest_address, last_end};
 use crate::mac::MacAddress;
 
 #[cfg(test)]
 #[path = "relay_tests.rs"]
 mod relay_tests;
+
+/// The most bytes the relay holds of what a client sends before the guest has a lease.
+const EARLY_BOUND: usize = 64 << 10;
 
 /// The guest's SSH port.
 pub const SSH_PORT: u16 = 22;
@@ -43,7 +49,7 @@ impl Relay {
             if let Err(e) = result {
                 eprintln!("relay: watching the lease file failed: {e}");
             }
-            on_change.change();
+            on_change.wake();
         })
         .map_err(io::Error::other)?;
         watcher
@@ -52,27 +58,16 @@ impl Relay {
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = listener.local_addr()?;
-        std::thread::spawn(move || {
-            let closes = Arc::new(Closes::default());
+        std::thread::Builder::new().name("relay".to_owned()).spawn(move || {
             loop {
-                match listener.accept() {
-                    Ok((client, _)) => {
-                        let lease = lease.clone();
-                        let closing = Closing(closes.clone());
-                        std::thread::spawn(move || {
-                            serve(client, &lease, guest_port);
-                            drop(closing);
-                        });
-                    }
-                    Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => {}
-                    Err(e) => {
-                        // Persistent, such as out of descriptors: retried once a connection closes.
-                        eprintln!("relay: accept failed: {e}");
-                        closes.wait_for_next();
-                    }
+                let client = next_connection("relay", || listener.accept().map(|(client, _)| client));
+                let lease = lease.clone();
+                // A connection that gets no thread is closed with the closure that holds it.
+                if let Err(e) = std::thread::Builder::new().spawn(move || serve(client, &lease, guest_port)) {
+                    eprintln!("relay: cannot serve a connection: {e}");
                 }
             }
-        });
+        })?;
         Ok(Relay {
             address,
             _watcher: watcher,
@@ -90,26 +85,61 @@ impl Relay {
 
 /// Forwards `client` to the guest once it has a lease. A guest that refuses ends the connection, as a closed port
 /// would.
-fn serve(client: TcpStream, lease: &LeaseWatch, guest_port: u16) {
-    let address = match lease.wait() {
-        Ok(address) => address,
-        Err(e) => return eprintln!("relay: {e}"),
+fn serve(client: TcpStream, lease: &Arc<LeaseWatch>, guest_port: u16) {
+    let upward = Arc::new(Upward::new());
+    let reading = match client.try_clone().and_then(|reader| {
+        let upward = upward.clone();
+        let lease = lease.clone();
+        std::thread::Builder::new().spawn(move || upward.carry(reader, &lease))
+    }) {
+        Ok(reading) => reading,
+        Err(e) => return eprintln!("relay: cannot serve a connection: {e}"),
+    };
+    let address = match lease.wait(|| upward.ended()) {
+        Ok(Some(address)) => address,
+        Ok(None) => return,
+        Err(e) => return end(&upward, &client, Some(&e)),
     };
     let guest = match TcpStream::connect((address, guest_port)) {
         Ok(guest) => guest,
-        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return,
-        Err(e) => return eprintln!("relay: cannot connect to {address}:{guest_port}: {e}"),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return end(&upward, &client, None),
+        Err(e) => {
+            return end(
+                &upward,
+                &client,
+                Some(&format!("cannot connect to {address}:{guest_port}: {e}")),
+            );
+        }
     };
-    let (Ok(client_reader), Ok(guest_reader)) = (client.try_clone(), guest.try_clone()) else {
-        return eprintln!("relay: cannot share a connection between its two directions");
+    let guest_reader = match guest.try_clone() {
+        Ok(reader) => reader,
+        Err(e) => {
+            return end(
+                &upward,
+                &client,
+                Some(&format!("cannot share the guest's connection: {e}")),
+            );
+        }
     };
-    let upward = std::thread::spawn(move || pipe(client_reader, guest));
+    if !upward.relay_to(guest) {
+        return;
+    }
     pipe(guest_reader, client);
-    let _ = upward.join();
+    let _ = reading.join();
+}
+
+/// Ends a connection before it is relayed, logging `why`. The thread reading the client sees the end at its next read,
+/// which closing the client's socket brings.
+fn end(upward: &Upward, client: &TcpStream, why: Option<&str>) {
+    upward.end();
+    let _ = client.shutdown(Shutdown::Both);
+    if let Some(why) = why {
+        eprintln!("relay: {why}");
+    }
 }
 
 /// Copies `from` to `to` until `from` ends, then ends `to`'s writing half.
-fn pipe(mut from: TcpStream, mut to: TcpStream) {
+fn pipe(mut from: impl Read, mut to: TcpStream) {
     if let Err(e) = io::copy(&mut from, &mut to)
         .map(drop)
         .and_then(|()| to.shutdown(Shutdown::Write))
@@ -122,29 +152,93 @@ fn pipe(mut from: TcpStream, mut to: TcpStream) {
     }
 }
 
-/// The number of the relay's connections that have closed.
-#[derive(Default)]
-struct Closes {
-    count: Mutex<u64>,
-    changed: Condvar,
+/// The client's direction of a connection. One thread reads the client from the start: it holds what the client sends
+/// until the guest is reachable, then forwards it.
+struct Upward(Mutex<UpwardState>);
+
+enum UpwardState {
+    /// No guest yet: what the client has sent so far.
+    Waiting(Vec<u8>),
+    /// No guest yet, and the client has ended its sending side: what it sent.
+    Sent(Vec<u8>),
+    /// The guest, which the reading thread takes at its next read.
+    Relaying(TcpStream),
+    /// The connection ended before it was relayed, or the reading thread has taken the guest.
+    Over,
 }
 
-impl Closes {
-    /// Waits until another connection closes.
-    fn wait_for_next(&self) {
-        let count = self.count.lock().unwrap();
-        let seen = *count;
-        let _closed = self.changed.wait_while(count, |count| *count == seen).unwrap();
+impl Upward {
+    fn new() -> Upward {
+        Upward(Mutex::new(UpwardState::Waiting(Vec::new())))
     }
-}
 
-/// Counts its connection as closed when dropped.
-struct Closing(Arc<Closes>);
+    /// Whether the client ended before the connection was relayed: it hung up, failed or sent too much.
+    fn ended(&self) -> bool {
+        matches!(*self.0.lock().unwrap(), UpwardState::Sent(_) | UpwardState::Over)
+    }
 
-impl Drop for Closing {
-    fn drop(&mut self) {
-        *self.0.count.lock().unwrap() += 1;
-        self.0.changed.notify_all();
+    fn end(&self) {
+        *self.0.lock().unwrap() = UpwardState::Over;
+    }
+
+    /// Sends `guest` what the client has sent so far and hands it to the reading thread; whether the connection is
+    /// still there to relay.
+    fn relay_to(&self, mut guest: TcpStream) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let (early, sent) = match std::mem::replace(&mut *state, UpwardState::Over) {
+            UpwardState::Waiting(early) => (early, false),
+            UpwardState::Sent(early) => (early, true),
+            UpwardState::Relaying(_) | UpwardState::Over => return false,
+        };
+        let written = guest.write_all(&early);
+        match written.and_then(|()| if sent { guest.shutdown(Shutdown::Write) } else { Ok(()) }) {
+            Ok(()) if !sent => *state = UpwardState::Relaying(guest),
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!("relay: {e}");
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Reads `client` until the connection ends: into the early bytes until the guest is reachable, then to the guest.
+    /// The end of the client's sending side, a failed read or too many early bytes before then wake `lease`'s waits.
+    fn carry(&self, mut client: TcpStream, lease: &LeaseWatch) {
+        let mut chunk = [0; 8192];
+        loop {
+            let read = match client.read(&mut chunk) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                read => read,
+            };
+            let mut state = self.0.lock().unwrap();
+            match std::mem::replace(&mut *state, UpwardState::Over) {
+                UpwardState::Waiting(mut early) => {
+                    match read {
+                        Ok(0) => *state = UpwardState::Sent(early),
+                        Ok(n) if early.len() + n <= EARLY_BOUND => {
+                            early.extend_from_slice(&chunk[..n]);
+                            *state = UpwardState::Waiting(early);
+                            continue;
+                        }
+                        Ok(_) | Err(_) => {}
+                    }
+                    drop(state);
+                    return lease.wake();
+                }
+                UpwardState::Relaying(guest) => {
+                    drop(state);
+                    return match read {
+                        Ok(n) => pipe((&chunk[..n]).chain(client), guest),
+                        Err(e) => {
+                            eprintln!("relay: {e}");
+                            let _ = guest.shutdown(Shutdown::Write);
+                        }
+                    };
+                }
+                UpwardState::Sent(_) | UpwardState::Over => return,
+            }
+        }
     }
 }
 
@@ -175,24 +269,24 @@ impl LeaseBaseline {
 /// The guest's lease file, and the changes the OS reports to it.
 struct LeaseWatch {
     baseline: LeaseBaseline,
-    /// The number of changes reported so far.
-    changes: Mutex<u64>,
-    changed: Condvar,
+    /// The number of wakes so far: changes reported to the file, and connections that ended while waiting.
+    wakes: Mutex<u64>,
+    woken: Condvar,
 }
 
 impl LeaseWatch {
     fn new(baseline: LeaseBaseline) -> LeaseWatch {
         LeaseWatch {
             baseline,
-            changes: Mutex::new(0),
-            changed: Condvar::new(),
+            wakes: Mutex::new(0),
+            woken: Condvar::new(),
         }
     }
 
-    /// Counts a change to the lease file and wakes the connections waiting for a lease.
-    fn change(&self) {
-        *self.changes.lock().unwrap() += 1;
-        self.changed.notify_all();
+    /// Wakes the connections waiting for a lease to check again.
+    fn wake(&self) {
+        *self.wakes.lock().unwrap() += 1;
+        self.woken.notify_all();
     }
 
     /// The address of the guest's current lease as the file holds it now: one that ends after both the clock's now and
@@ -210,19 +304,23 @@ impl LeaseWatch {
         }
     }
 
-    /// The address of the guest's current lease, once the file has one. The file is read again after each change.
-    fn wait(&self) -> Result<Ipv4Addr, String> {
-        let mut changes = self.changes.lock().unwrap();
+    /// The address of the guest's current lease, once the file has one; `None` if `ended` holds while it has none.
+    /// Both are checked again after each wake.
+    fn wait(&self, ended: impl Fn() -> bool) -> Result<Option<Ipv4Addr>, String> {
+        let mut wakes = self.wakes.lock().unwrap();
         loop {
-            // Counted before the read, so a change during it is waited past, not lost.
-            let seen = *changes;
-            drop(changes);
+            // Counted before the checks, so a wake during them is waited past, not lost.
+            let seen = *wakes;
+            drop(wakes);
             if let Some(address) = self.current()? {
-                return Ok(address);
+                return Ok(Some(address));
             }
-            changes = self
-                .changed
-                .wait_while(self.changes.lock().unwrap(), |now| *now == seen)
+            if ended() {
+                return Ok(None);
+            }
+            wakes = self
+                .woken
+                .wait_while(self.wakes.lock().unwrap(), |now| *now == seen)
                 .unwrap();
         }
     }
