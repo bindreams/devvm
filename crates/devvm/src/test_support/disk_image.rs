@@ -14,7 +14,6 @@ const MOUNT: &str = "mnt";
 /// An HFS+ volume, which cannot clone files, mounted in a temporary directory and detached when dropped.
 pub struct HfsVolume {
     dir: tempfile::TempDir,
-    image: Image,
 }
 
 /// An HFS+ volume of its own for one test.
@@ -28,12 +27,11 @@ pub fn hfs_volume(#[fixture(disk_image)] _group: &Group) -> Result<HfsVolume, St
         ],
         Some(&path),
     )?;
-    let image = Image::of(&path)?;
     let mount = dir.path().join(MOUNT);
     std::fs::create_dir(&mount).map_err(|e| format!("cannot make the mount point: {e}"))?;
     let mount = mount.to_str().ok_or("the mount point is not UTF-8")?;
     hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", mount], Some(&path))?;
-    Ok(HfsVolume { dir, image })
+    Ok(HfsVolume { dir })
 }
 
 impl HfsVolume {
@@ -45,12 +43,22 @@ impl HfsVolume {
 
 impl Drop for HfsVolume {
     fn drop(&mut self) {
-        self.image.detach();
+        // By its mount point, a directory of this volume's own, which no other disk is mounted on. Not a panic: a
+        // test's own failure is the one to report. Said, so an image left attached is explained.
+        if let Err(e) = hdiutil(&["detach", "-quiet"], Some(&self.root())) {
+            eprintln!("{e}");
+        }
     }
 }
 
 /// A raw disk image attached as a disk with its volume left unmounted, detached when dropped unless something
 /// ejected it first.
+///
+/// Its disk is named only by the /dev/diskN a lookup just made, as nothing else names it: hdiutil detaches by device
+/// alone, and diskutil knows no UUID of the disk, only the volume's, which comes from the FAT serial every devvm seed
+/// shares (`diskutil eject` by it picked one of two such disks). So if the disk is ejected and another attached
+/// between a lookup and its use, that other disk is the one detached or mounted. A limit of this attended test code:
+/// it takes a person ejecting and attaching disks during the run, as the scripts under test have exited by then.
 pub struct AttachedDisk {
     image: Image,
 }
@@ -139,8 +147,7 @@ impl Image {
             .ok_or_else(|| format!("hdiutil info lists no device for {}", self.path.display()))
     }
 
-    /// Detaches the image if it is attached, by the device a lookup made just now names: the only way this module
-    /// detaches a disk. Not a panic: a test's own failure is the one to report. Said, so an image left attached is
+    /// Detaches the image if it is attached, by the device a lookup made just now names. Not a panic: a test's own failure is the one to report. Said, so an image left attached is
     /// explained.
     fn detach(&self) {
         let detached = match self.device() {
@@ -174,6 +181,8 @@ fn wait_for_cidata(image: &Image, device: &str) -> Result<(), String> {
                 return Ok(());
             }
         } else {
+            // diskutil gives no error number, only `ExitCode` 1 as for every failure; the message is a literal in
+            // the binary, not localized.
             let message = info["ErrorMessage"].as_str().unwrap_or_default();
             if !message.starts_with("Could not find disk") || image.device()?.as_deref() != Some(device) {
                 return Err(format!(
