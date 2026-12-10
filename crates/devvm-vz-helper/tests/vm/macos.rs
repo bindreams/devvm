@@ -13,7 +13,8 @@ use devvm_vz_helper::protocol::{CONNECTION_BOUND, Event, Password, Provision, Re
 use crate::test_groups::{Group, MACOS_IPSW_VAR, vz_group};
 use crate::test_harness::VZ;
 use driver::{
-    Bundle, EventReader, Helper, Signed, VM_END_BOUND, binary, holders, kill, runs, wait_for, wait_for_our_macos_vms,
+    Bundle, EventReader, Helper, Signed, VM_END_BOUND, binary, kill, refuse_other_macos_vms, vms_holding, wait_for,
+    wait_for_earlier_vms,
 };
 use guest::Guest;
 
@@ -35,14 +36,23 @@ const PASSWORD: &str = "devvm-test";
 
 // Fixtures ============================================================================================================
 
-/// Held by every test that boots a VM: macOS allows two running macOS VMs, so the suite runs one test at a time, starts
-/// each once the previous test's VM process has ended, and refuses to start one beside another program's macOS VM.
+/// Held by every test that boots a VM: macOS allows two running macOS VMs, so the suite runs one test at a time and
+/// starts each once the VMs of earlier tests have let go of their bundles' disks.
 struct Slot;
 
 #[skuld::fixture(scope = test, serial = VZ, labels = [VZ])]
-fn vz_slot(#[fixture(vz_group)] _group: &Group) -> Result<Slot, String> {
-    wait_for_our_macos_vms()?;
+fn vz_slot(#[fixture(vz_group)] _group: &Group, #[fixture(alone)] _alone: &Alone) -> Result<Slot, String> {
+    wait_for_earlier_vms()?;
     Ok(Slot)
+}
+
+/// No other program's macOS VM ran on the host when the suite started its first VM.
+struct Alone;
+
+#[skuld::fixture(scope = process, serial = VZ, labels = [VZ])]
+fn alone(#[fixture(vz_group)] _group: &Group) -> Result<Alone, String> {
+    refuse_other_macos_vms()?;
+    Ok(Alone)
 }
 
 #[skuld::fixture(scope = process)]
@@ -57,10 +67,14 @@ struct Installed {
 }
 
 #[skuld::fixture(scope = process, serial = VZ, labels = [VZ])]
-fn installed(#[fixture(vz_group)] _group: &Group, #[fixture(signed)] signed: &Signed) -> Result<Installed, String> {
+fn installed(
+    #[fixture(vz_group)] _group: &Group,
+    #[fixture(alone)] _alone: &Alone,
+    #[fixture(signed)] signed: &Signed,
+) -> Result<Installed, String> {
     let ipsw = std::env::var_os(MACOS_IPSW_VAR)
         .ok_or_else(|| format!("the group needs {MACOS_IPSW_VAR} to name a macOS 27 restore image (IPSW)"))?;
-    wait_for_our_macos_vms()?;
+    wait_for_earlier_vms()?;
     let root = tempfile::tempdir().map_err(|e| e.to_string())?;
     let bundle = Bundle {
         dir: root.path().join("base"),
@@ -132,11 +146,17 @@ fn start_relayed(helper: &mut Helper, provision: Option<Provision>) -> Guest {
     Guest::new(port, PASSWORD)
 }
 
-/// Waits for the end of the VM of `bundle`, whose helper has ended.
+/// Waits for the VM of `bundle`, whose helper has ended, to let go of the bundle's disks.
 fn assert_vm_ends(bundle: &Bundle) {
-    wait_for(VM_END_BOUND, "the VM ending with its helper", || {
-        holders(&bundle.disk()).is_empty()
-    });
+    let bundle = Bundle {
+        dir: bundle.dir.clone(),
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(bundle.wait_until_released()));
+    match receiver.recv_timeout(VM_END_BOUND) {
+        Ok(released) => released.unwrap(),
+        Err(e) => panic!("the VM held its disks {VM_END_BOUND:?} after its helper ended: {e}"),
+    }
 }
 
 // Tests ===============================================================================================================
@@ -195,11 +215,10 @@ fn a_bundle_started_again_relays_ssh_again(
     assert!(helper.exit().success());
 }
 
-/// The kill comes before the start completes. The framework makes the VM's process after `start` is called, and it
-/// opens no disk at first (measured), so the test waits on the process. It cannot assert that one was made: the kill
-/// may land before the framework makes it, and one made may have ended before the test looks.
+/// The kill comes before the start completes. The VM's process opens no disk at first (measured), so the released disks
+/// do not show that the framework made one, nor that one made has ended.
 #[skuld::test]
-fn killing_a_vm_while_it_starts_reports_stopped_and_ends_it(
+fn killing_a_vm_while_it_starts_reports_stopped_and_releases_its_disks(
     #[fixture(vz_slot)] _slot: &Slot,
     #[fixture(signed)] signed: &Signed,
     #[fixture(installed)] installed: &Installed,
@@ -209,9 +228,7 @@ fn killing_a_vm_while_it_starts_reports_stopped_and_ends_it(
     helper.send_all(&[&Request::Start { provision: None }, &Request::Kill]);
     assert_eq!(helper.next(VM_BOUND, "killing the starting VM"), Event::Stopped);
     assert!(helper.exit().success());
-    wait_for(VM_END_BOUND, "the killed helper's VM processes ending", || {
-        helper.vm_processes().is_empty()
-    });
+    assert_vm_ends(&bundle);
 }
 
 #[skuld::test]
@@ -232,17 +249,10 @@ fn killing_the_helper_ends_its_vm(
             relay: None
         }
     );
-    let vm: Vec<u32> = holders(&bundle.disk())
-        .into_iter()
-        .filter(|pid| *pid != helper.pid())
-        .collect();
-    assert!(!vm.is_empty(), "no process outside the helper holds the VM's disk");
+    assert!(bundle.disk_locked(), "the running VM does not hold its disk locked");
 
     helper.kill_process();
     assert_vm_ends(&bundle);
-    wait_for(VM_END_BOUND, "the killed helper's VM process exiting", || {
-        vm.iter().all(|pid| !runs(*pid))
-    });
 }
 
 /// Each extra disk is told apart in the guest by its size.
@@ -402,6 +412,7 @@ fn killing_an_install_reports_an_error_and_removes_what_it_made(
     assert!(matches!(event, Event::Error { .. }), "{event:?}");
     assert!(!helper.exit().success());
     assert_install_files_removed(&bundle);
+    assert_vm_ends(&bundle);
 }
 
 /// The installer reports the end of the VM it installs on: the helper does not wait for it forever.
@@ -417,13 +428,8 @@ fn an_install_whose_vm_process_ends_reports_an_error_and_removes_what_it_made(
     let Event::Progress { .. } = helper.next(INSTALL_BOUND, "the install's first progress") else {
         panic!("the install ended before it made progress")
     };
-    let holding = holders(&bundle.disk());
-    let vm: Vec<u32> = helper
-        .vm_processes()
-        .into_iter()
-        .filter(|pid| holding.contains(pid))
-        .collect();
-    assert!(!vm.is_empty(), "no VM process of the helper holds the install's disk");
+    let vm = vms_holding(&bundle.disk());
+    assert!(!vm.is_empty(), "no VM process holds the install's disk");
 
     for pid in vm {
         kill(pid);

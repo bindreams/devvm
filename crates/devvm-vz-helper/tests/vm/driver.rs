@@ -1,6 +1,6 @@
 //! Drives the helper binary as devvm does: argv, the control socket, and the VM processes it leaves on the host.
 
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -39,19 +39,34 @@ impl Bundle {
     }
 
     /// Waits, with no bound, until no process holds `disk.img` or `aux.img` locked, as devvm does before it uses a
-    /// bundle again. The VM's process holds an exclusive lock on each while it uses them, and may outlive its helper.
+    /// bundle again. The VM's process holds an exclusive lock on each while it uses them, and may outlive its helper. A
+    /// file that does not exist, such as the `aux.img` a failed install removed, is not waited for.
     pub fn wait_until_released(&self) -> Result<(), String> {
-        for path in [self.disk(), self.aux()] {
-            let file = File::open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-            loop {
-                match file.lock() {
-                    Ok(()) => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                    Err(e) => return Err(format!("cannot lock {}: {e}", path.display())),
-                }
-            }
+        for (path, file) in self.disks() {
+            wait_for_lock(&path, file)?;
         }
         Ok(())
+    }
+
+    /// Whether a process holds `disk.img` locked: the bundle's VM does while it uses the disk.
+    pub fn disk_locked(&self) -> bool {
+        let file = File::open(self.disk()).unwrap();
+        match file.try_lock() {
+            Ok(()) => false,
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Error(e)) => panic!("cannot lock {}: {e}", self.disk().display()),
+        }
+    }
+
+    /// `disk.img` and `aux.img`, opened, of those that exist.
+    fn disks(&self) -> impl Iterator<Item = (PathBuf, File)> {
+        [self.disk(), self.aux()]
+            .into_iter()
+            .filter_map(|path| match File::open(&path) {
+                Ok(file) => Some((path, file)),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => panic!("cannot open {}: {e}", path.display()),
+            })
     }
 
     pub fn control(&self) -> PathBuf {
@@ -69,15 +84,13 @@ pub struct Helper {
     stream: UnixStream,
     /// The connection's events, read from the first [`Helper::next`] on.
     events: Option<EventReader>,
-    /// Dropped after the helper is killed.
-    span: SpanGuard,
 }
 
 impl Helper {
     /// Starts the helper `binary` on `bundle` with 4 CPUs and 8 GiB in `mode` (`install ...` or `run ...`), and
-    /// connects to it.
+    /// connects to it. Records the bundle's disks for [`wait_for_earlier_vms`].
     pub fn spawn(binary: &Path, bundle: &Bundle, mode: &[&str]) -> Helper {
-        let span = SpanGuard::open();
+        used_disks().extend(bundle.disks());
         let mut child = Command::new(binary)
             .arg("--control")
             .arg(bundle.control())
@@ -109,12 +122,7 @@ impl Helper {
             child,
             stream,
             events: None,
-            span,
         }
-    }
-
-    pub fn pid(&self) -> u32 {
-        self.child.id()
     }
 
     pub fn send(&mut self, request: &Request) {
@@ -143,46 +151,26 @@ impl Helper {
             .events
             .get_or_insert_with(|| EventReader::new(stream.try_clone().unwrap()));
         events.next(bound, awaiting).unwrap_or_else(|| {
-            let status = self.reap();
+            let status = self.exit();
             panic!("the helper ended ({status}) while {awaiting}")
         })
     }
 
     /// Waits for the helper's exit, which follows its last event.
     pub fn exit(&mut self) -> ExitStatus {
-        self.reap()
-    }
-
-    /// The pids of the framework's VM processes, of any guest, that run now and were made while this helper ran. A
-    /// VM's process holds no `AVPLocks` file until the VM is well into its start (measured), so none is left out for
-    /// that.
-    pub fn vm_processes(&self) -> Vec<u32> {
-        let running: Vec<u32> = vm_processes().iter().map(|line| pid_of(line)).collect();
-        let spans = spans();
-        let span = &spans[self.span.0];
-        running
-            .into_iter()
-            .filter(|pid| process_id(*pid).is_some_and(|id| span.holds(id)))
-            .collect()
+        self.child.wait().unwrap()
     }
 
     /// Kills the helper process (SIGKILL) and waits for its exit. Its VM is not asked to stop.
     pub fn kill_process(&mut self) -> ExitStatus {
         self.child.kill().unwrap();
-        self.reap()
-    }
-
-    /// Waits for the helper's exit and closes its span, so that the span holds no process made after the helper.
-    fn reap(&mut self) -> ExitStatus {
-        let status = self.child.wait().unwrap();
-        self.span.close();
-        status
+        self.child.wait().unwrap()
     }
 }
 
 impl Drop for Helper {
     /// Kills the helper. Its VM, in a process of the framework's, may outlive it: the next test waits for that process to
-    /// end.
+    /// let go of the bundle's disks.
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -197,113 +185,6 @@ fn lines(requests: &[&Request]) -> Vec<u8> {
         lines.push(b'\n');
     }
     lines
-}
-
-/// The processes made while one of this suite's helpers ran, as a span of the kernel's process ids (`p_uniqueid`, given
-/// to each new process in increasing order): the VM processes the helper made are in it.
-struct Span {
-    /// The id of a process made just before the helper.
-    after: u64,
-    /// The id of a process made just after the helper ended; `None` while it runs.
-    before: Option<u64>,
-}
-
-impl Span {
-    fn holds(&self, id: u64) -> bool {
-        self.after < id && self.before.is_none_or(|before| id < before)
-    }
-}
-
-static HELPER_SPANS: Mutex<Vec<Span>> = Mutex::new(Vec::new());
-
-fn spans() -> MutexGuard<'static, Vec<Span>> {
-    HELPER_SPANS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// A helper's span, opened before the helper starts and closed once the helper is reaped, or when dropped, on every
-/// way a test ends.
-struct SpanGuard(usize);
-
-impl SpanGuard {
-    fn open() -> SpanGuard {
-        let after = newest_process_id().unwrap();
-        let mut spans = spans();
-        spans.push(Span { after, before: None });
-        SpanGuard(spans.len() - 1)
-    }
-
-    /// Closes the span at a process made now, unless it is closed already: a later close would widen it.
-    fn close(&self) {
-        if spans()[self.0].before.is_some() {
-            return;
-        }
-        match newest_process_id() {
-            Ok(before) => spans()[self.0].before = Some(before),
-            Err(e) => eprintln!("a helper's span stays open: {e}"),
-        }
-    }
-}
-
-impl Drop for SpanGuard {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
-/// The kernel's id of a process made now.
-fn newest_process_id() -> Result<u64, String> {
-    let mut marker = Command::new("cat")
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start cat: {e}"))?;
-    let id = process_id(marker.id());
-    drop(marker.stdin.take());
-    marker.wait().map_err(|e| format!("cannot wait for cat: {e}"))?;
-    id.ok_or_else(|| "cannot read the id of a running cat".to_owned())
-}
-
-/// The kernel's id (`p_uniqueid`) of process `pid`, unique for the host's uptime; `None` once it has exited.
-fn process_id(pid: u32) -> Option<u64> {
-    /// `struct proc_uniqidentifierinfo` of `<sys/proc_info.h>`.
-    #[repr(C)]
-    struct UniqueIdInfo {
-        uuid: [u8; 16],
-        unique_id: u64,
-        parent_unique_id: u64,
-        id_version: i32,
-        reserved: [u32; 1],
-        reserved_more: [u64; 2],
-    }
-    /// `PROC_PIDUNIQIDENTIFIERINFO` of `<sys/proc_info.h>`.
-    const UNIQUE_ID_INFO: libc::c_int = 17;
-    let mut info = std::mem::MaybeUninit::<UniqueIdInfo>::zeroed();
-    let size = std::mem::size_of::<UniqueIdInfo>() as libc::c_int;
-    // SAFETY: a buffer of `size` bytes for the flavour's struct, which outlives the call.
-    let written = unsafe { libc::proc_pidinfo(pid as libc::c_int, UNIQUE_ID_INFO, 0, info.as_mut_ptr().cast(), size) };
-    // SAFETY: the kernel filled the whole struct.
-    (written == size).then(|| unsafe { info.assume_init() }.unique_id)
-}
-
-/// Who made a process.
-enum Maker {
-    /// One of this suite's helpers: it was made while the helper ran. Another program's process made in such a span is
-    /// taken for the suite's.
-    Suite,
-    Other,
-    /// The process has exited.
-    Gone,
-}
-
-fn maker(pid: u32) -> Maker {
-    match process_id(pid) {
-        Some(id) => {
-            let ours = spans().iter().any(|span| span.holds(id));
-            if ours { Maker::Suite } else { Maker::Other }
-        }
-        // Another user's process, whose id this user cannot read.
-        None if runs(pid) => Maker::Other,
-        None => Maker::Gone,
-    }
 }
 
 /// The events of a control connection, read on a thread of their own. A timed read would need a read timeout, and
@@ -407,7 +288,7 @@ fn pid_of(line: &str) -> u32 {
 }
 
 /// Whether process `pid` exists, whoever's it is.
-pub fn runs(pid: u32) -> bool {
+fn runs(pid: u32) -> bool {
     Command::new("ps")
         .args(["-p", &pid.to_string()])
         .stdout(Stdio::null())
@@ -416,40 +297,67 @@ pub fn runs(pid: u32) -> bool {
         .success()
 }
 
-/// Waits, re-checking with no bound, until no VM process that this suite's helpers made runs on the host, and says
-/// once what it waits for. The suite's VMs are macOS VMs, counted from the moment the framework makes their process.
-/// Another program's macOS VM, which counts toward the host's limit of two, is refused at once, by name; another
-/// program's VM of another guest is left alone.
-pub fn wait_for_our_macos_vms() -> Result<(), String> {
-    let mut said = false;
-    loop {
-        let (mut ours, mut theirs) = (Vec::new(), Vec::new());
-        for line in vm_processes() {
-            let pid = pid_of(&line);
-            match maker(pid) {
-                Maker::Suite => ours.push(line),
-                Maker::Other if runs_macos(pid) => theirs.push(line),
-                Maker::Other | Maker::Gone => {}
-            }
-        }
-        if !theirs.is_empty() {
-            return Err(format!(
-                "macOS VMs that are not this suite's are running on the host; stop them first: {}",
-                theirs.join("; ")
-            ));
-        }
-        if ours.is_empty() {
-            return Ok(());
-        }
-        if !said {
-            eprintln!(
-                "waiting for these macOS VMs of earlier tests to end: {}",
-                ours.join("; ")
-            );
-            said = true;
-        }
-        std::thread::sleep(PACE);
+/// The disks of the bundles this suite's helpers ran on, opened, that no wait has found released yet. Open, so that a
+/// bundle removed with its test is still waited for.
+static USED_DISKS: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
+
+fn used_disks() -> MutexGuard<'static, Vec<(PathBuf, File)>> {
+    USED_DISKS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Waits, with no bound, until the VMs of earlier tests have let go of their bundles' disks, as devvm does before it
+/// uses a bundle again.
+pub fn wait_for_earlier_vms() -> Result<(), String> {
+    let disks = std::mem::take(&mut *used_disks());
+    for (path, file) in disks {
+        wait_for_lock(&path, file)?;
     }
+    Ok(())
+}
+
+/// Takes and drops an exclusive lock on `file`, at `path`, waiting with no bound while another process holds one, and
+/// says once what it waits for.
+fn wait_for_lock(path: &Path, file: File) -> Result<(), String> {
+    match file.try_lock() {
+        Ok(()) => return Ok(()),
+        Err(TryLockError::WouldBlock) => eprintln!("waiting for a VM to let go of {}", path.display()),
+        Err(TryLockError::Error(e)) => return Err(format!("cannot lock {}: {e}", path.display())),
+    }
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("cannot lock {}: {e}", path.display())),
+        }
+    }
+}
+
+/// Refuses another program's macOS VM, which counts toward the host's limit of two, by name; a VM of another guest is
+/// left alone. Only before this suite's first VM: after it, a VM process of this suite's that has let go of its disks
+/// and not yet ended looks the same.
+pub fn refuse_other_macos_vms() -> Result<(), String> {
+    let theirs: Vec<String> = vm_processes()
+        .into_iter()
+        .filter(|line| runs_macos(pid_of(line)))
+        .collect();
+    if theirs.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "macOS VMs of other programs are running on the host; stop them first: {}",
+            theirs.join("; ")
+        ))
+    }
+}
+
+/// The framework's VM processes that hold `file` open. Another program's VM does not open this suite's files.
+pub fn vms_holding(file: &Path) -> Vec<u32> {
+    let holding = holders(file);
+    vm_processes()
+        .iter()
+        .map(|line| pid_of(line))
+        .filter(|pid| holding.contains(pid))
+        .collect()
 }
 
 /// Kills process `pid` (SIGKILL); one that has already exited is not an error.
@@ -462,7 +370,7 @@ pub fn kill(pid: u32) {
 }
 
 /// The processes that hold `file` open.
-pub fn holders(file: &Path) -> Vec<u32> {
+fn holders(file: &Path) -> Vec<u32> {
     let output = Command::new("lsof").arg("-t").arg(file).output().expect("lsof runs");
     String::from_utf8(output.stdout)
         .unwrap()
