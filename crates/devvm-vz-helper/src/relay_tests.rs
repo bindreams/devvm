@@ -2,10 +2,11 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::mac::MacAddress;
-use crate::relay::{EARLY_BOUND, LeaseBaseline, LeaseWatch, Relay};
+use crate::relay::{EARLY_BOUND, LeaseBaseline, LeaseWatch, Relay, Upward, UpwardState};
 
 /// The failure bound of a read that waits on the OS reporting a change to the lease file.
 const NOTIFY_BOUND: Duration = Duration::from_secs(60);
@@ -180,6 +181,27 @@ fn a_connection_that_sends_more_than_the_relay_holds_before_the_lease_is_ended()
     // The relay may end the connection while the write is under way.
     let _ = client.write_all(&vec![0; EARLY_BOUND + 1]);
     assert_ended_before_the_lease(&mut client, "that sent more than the relay holds");
+}
+
+/// Both ends of a loopback connection.
+fn connected_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (far, _) = listener.accept().unwrap();
+    (near, far)
+}
+
+#[skuld::test]
+fn a_connection_whose_early_bytes_cannot_reach_the_guest_is_ended() {
+    let (mut client, relayed) = connected_pair();
+    client.set_read_timeout(Some(NOTIFY_BOUND)).unwrap();
+    let (guest, _guest_side) = connected_pair();
+    // A socket whose sending side is shut down refuses every write.
+    guest.shutdown(Shutdown::Write).unwrap();
+    let upward = Upward(Mutex::new(UpwardState::Waiting(b"early".to_vec())));
+
+    assert!(!upward.relay_to(guest, &relayed));
+    assert_ended_before_the_lease(&mut client, "whose early bytes the guest did not take");
 }
 
 #[skuld::test]

@@ -121,7 +121,7 @@ fn serve(client: TcpStream, lease: &Arc<LeaseWatch>, guest_port: u16) {
             );
         }
     };
-    if !upward.relay_to(guest) {
+    if !upward.relay_to(guest, &client) {
         return;
     }
     pipe(guest_reader, client);
@@ -181,9 +181,9 @@ impl Upward {
         *self.0.lock().unwrap() = UpwardState::Over;
     }
 
-    /// Sends `guest` what the client has sent so far and hands it to the reading thread; whether the connection is
-    /// still there to relay.
-    fn relay_to(&self, mut guest: TcpStream) -> bool {
+    /// Sends `guest` what `client` has sent so far and hands it to the reading thread; whether the connection is
+    /// still there to relay. A failed send ends the connection.
+    fn relay_to(&self, mut guest: TcpStream, client: &TcpStream) -> bool {
         let mut state = self.0.lock().unwrap();
         let (early, sent) = match std::mem::replace(&mut *state, UpwardState::Over) {
             UpwardState::Waiting(early) => (early, false),
@@ -195,7 +195,12 @@ impl Upward {
             Ok(()) if !sent => *state = UpwardState::Relaying(guest),
             Ok(()) => {}
             Err(e) => {
-                eprintln!("relay: {e}");
+                drop(state);
+                end(
+                    self,
+                    client,
+                    Some(&format!("cannot send the guest what the client sent: {e}")),
+                );
                 return false;
             }
         }
