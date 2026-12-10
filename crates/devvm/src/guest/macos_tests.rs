@@ -12,6 +12,12 @@ fn the_shutdown_command_runs_shutdown_as_root() {
     assert_eq!(command.cwd, None);
 }
 
+/// A volume mounted where the user cannot look it up is flushed too.
+#[skuld::test]
+fn the_flush_runs_as_root() {
+    assert_eq!(MacosGuest.flush_command().run_as, RunAs::Elevated);
+}
+
 #[skuld::test]
 fn a_macos_guest_refuses_every_setting_naming_itself_and_the_setting() {
     let error = MacosGuest
