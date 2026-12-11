@@ -12,13 +12,16 @@ use crate::test_support::host::TestHost;
 use crate::test_support::qemu::write_config;
 use crate::{Dirs, Sha256, host};
 
-fn version(major: u32, minor: u32) -> std::io::Result<Option<(u32, u32)>> {
+/// What `Host::macos_version` answers.
+type Version = std::io::Result<Option<(u32, u32)>>;
+
+fn version(major: u32, minor: u32) -> Version {
     Ok(Some((major, minor)))
 }
 
 #[skuld::test]
 fn macos_guests_need_macos_27_and_the_line_says_what_the_host_runs_without_failing() {
-    let cases: [(std::io::Result<Option<(u32, u32)>>, Option<&str>, &str); 5] = [
+    let cases: [(Version, Option<&str>, &str); 5] = [
         (version(27, 2), None, "macOS 27.2"),
         (version(28, 0), None, "macOS 28.0"),
         (version(26, 4), Some("macOS 26.4"), "macOS 26.4"),

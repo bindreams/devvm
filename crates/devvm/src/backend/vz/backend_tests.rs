@@ -34,9 +34,12 @@ fn a_spec_the_helper_can_run_passes() {
     check_vz_spec(&spec()).unwrap();
 }
 
+/// A change to [`spec`].
+type Change = fn(&mut MachineSpec);
+
 #[skuld::test]
 fn what_the_helper_cannot_run_is_not_supported_naming_it() {
-    let cases: [(&str, fn(&mut MachineSpec), &str); 7] = [
+    let cases: [(&str, Change, &str); 7] = [
         ("amd64", |spec| spec.arch = Arch::Amd64, "arm64"),
         ("network none", |spec| spec.network = Network::None, "issues/251"),
         (

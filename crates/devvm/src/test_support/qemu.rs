@@ -14,6 +14,7 @@ use crate::backend::qemu::backend::QemuBackend;
 use crate::backend::qemu::qmp::{QmpEndpoint, Reservation};
 use crate::backend::qemu::sidecar::{LazyInstall, QemuInstall};
 use crate::backend::qemu::storage::QemuStorage;
+use crate::backend::vz::install::LazyHelper;
 use crate::backend::{FileClaim, Storage};
 use crate::config::Config;
 use crate::config::ConfigFile;
@@ -285,27 +286,46 @@ pub fn lazy_for(install: &QemuInstall) -> Arc<LazyInstall> {
 /// A `LazyInstall` over the QEMU whose executables are in `bin`. Its configuration is read here, from a `config.yaml`
 /// in a directory of its own that is gone when this returns.
 pub fn lazy_at(bin: &Path) -> Arc<LazyInstall> {
+    let (dirs, config, fetcher) = configured(Config {
+        qemu_path: Some(bin.to_path_buf()),
+        vz_helper_path: None,
+    });
+    Arc::new(LazyInstall::new(
+        dirs,
+        config,
+        fetcher,
+        stderr_progress(),
+        host::current(),
+    ))
+}
+
+/// A `LazyHelper` over the VZ helper at `path`, configured as [`lazy_at`] configures QEMU.
+pub fn helper_at(path: &Path) -> Arc<LazyHelper> {
+    let (dirs, config, fetcher) = configured(Config {
+        qemu_path: None,
+        vz_helper_path: Some(path.to_path_buf()),
+    });
+    Arc::new(LazyHelper::new(
+        dirs,
+        config,
+        fetcher,
+        stderr_progress(),
+        host::current(),
+        Ok(None),
+    ))
+}
+
+/// What a lazy install takes, under a directory that is gone when this returns: `config` is read here, from a
+/// `config.yaml` written there.
+fn configured(config: Config) -> (Dirs, Arc<ConfigFile>, Arc<Fetcher>) {
     let home = skuld::TempDir::new().expect("a temp dir");
     let dirs = Dirs::under(&home);
-    write_config(
-        &dirs,
-        &Config {
-            qemu_path: Some(bin.to_path_buf()),
-            vz_helper_path: None,
-        },
-    );
-    let progress = stderr_progress();
+    write_config(&dirs, &config);
+    let file = Arc::new(ConfigFile::new(&dirs));
+    file.get().expect("the config just written");
     let transport = HttpTransport::new().expect("an HTTP client");
-    let fetcher = Arc::new(Fetcher::new(dirs.downloads(), Arc::new(transport), progress.clone()));
-    let install = Arc::new(LazyInstall::new(
-        dirs.clone(),
-        Arc::new(ConfigFile::new(&dirs)),
-        fetcher,
-        progress,
-        host::current(),
-    ));
-    install.config().expect("the config just written");
-    install
+    let fetcher = Arc::new(Fetcher::new(dirs.downloads(), Arc::new(transport), stderr_progress()));
+    (dirs, file, fetcher)
 }
 
 /// A QEMU backend that reserves and sweeps in `run` and has no QEMU to launch.

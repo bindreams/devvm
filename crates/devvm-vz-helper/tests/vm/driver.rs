@@ -8,13 +8,14 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
 use devvm_vz_helper::args::{Args, Mode};
 use devvm_vz_helper::protocol::{Event, Request};
+
+pub use crate::macos_vms::{record_used, refuse_other_macos_vms, wait_for_earlier_vms, wait_for_locks};
 
 /// The pause between two checks of a condition that has no event to wait on. It paces a wait; it never ends one.
 pub const PACE: Duration = Duration::from_millis(200);
@@ -233,7 +234,7 @@ impl Drop for Helper {
         if let Err(e) = self.disks.open_new() {
             eprintln!("{e}");
         }
-        used_disks().append(&mut self.disks.opened);
+        record_used(&mut self.disks.opened);
     }
 }
 
@@ -366,108 +367,6 @@ pub fn sign() -> Result<Signed, String> {
         _dir: Some(dir),
         binary,
     })
-}
-
-/// Whether the framework's VM process `pid` runs a macOS guest. Every VM, of any guest, runs in a process of the same
-/// command; one of a macOS guest holds a lock file in an `AVPLocks` directory (Apple Virtual Platform, the macOS
-/// guests' machine) once it is well into its start. A process whose files cannot be listed is counted if it still runs
-/// (another user's), and not if it has exited.
-fn runs_macos(pid: u32) -> bool {
-    let files = Command::new("lsof")
-        .args(["-a", "-p", &pid.to_string(), "-Fn"])
-        .output()
-        .expect("lsof runs");
-    let files = String::from_utf8_lossy(&files.stdout);
-    if files.is_empty() {
-        return runs(pid);
-    }
-    files
-        .lines()
-        .any(|line| line.starts_with('n') && line.contains("/AVPLocks/"))
-}
-
-/// The processes Virtualization.framework runs the host's VMs in, of any guest, as `<pid> <command>` lines.
-fn vm_processes() -> Vec<String> {
-    let output = Command::new("pgrep")
-        .args(["-lf", "com.apple.Virtualization.VirtualMachine"])
-        .output()
-        .expect("pgrep runs");
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect()
-}
-
-/// The pid of a `<pid> <command>` line.
-fn pid_of(line: &str) -> u32 {
-    line.split_once(' ').map_or(line, |(pid, _)| pid).parse().unwrap()
-}
-
-/// Whether process `pid` exists, whoever's it is.
-fn runs(pid: u32) -> bool {
-    Command::new("ps")
-        .args(["-p", &pid.to_string()])
-        .stdout(Stdio::null())
-        .status()
-        .expect("ps runs")
-        .success()
-}
-
-/// The disks of the VMs of this suite's helpers, opened, that no wait has found released yet.
-static USED_DISKS: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
-
-fn used_disks() -> MutexGuard<'static, Vec<(PathBuf, File)>> {
-    USED_DISKS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Waits, with no bound, until the VMs of earlier tests have let go of their disks, as devvm does before it uses one
-/// again.
-pub fn wait_for_earlier_vms() -> Result<(), String> {
-    wait_for_locks(&std::mem::take(&mut *used_disks()))
-}
-
-/// Takes and releases an exclusive lock on each of `disks`, waiting with no bound while another process holds one, and
-/// says once per disk what it waits for.
-pub fn wait_for_locks(disks: &[(PathBuf, File)]) -> Result<(), String> {
-    for (path, file) in disks {
-        let cannot = |e: std::io::Error| format!("cannot lock {}: {e}", path.display());
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                eprintln!("waiting for a VM to let go of {}", path.display());
-                loop {
-                    match file.lock() {
-                        Ok(()) => break,
-                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                        Err(e) => return Err(cannot(e)),
-                    }
-                }
-            }
-            Err(TryLockError::Error(e)) => return Err(cannot(e)),
-        }
-        // Every open of the file this one was cloned from, or into, shares the lock: release it explicitly.
-        file.unlock().map_err(cannot)?;
-    }
-    Ok(())
-}
-
-/// Refuses another program's macOS VM, which counts toward the host's limit of two, by name; a VM of another guest is
-/// left alone. Only before this suite's first VM: after it, a VM process of this suite's that has let go of its disks
-/// and not yet ended looks the same.
-pub fn refuse_other_macos_vms() -> Result<(), String> {
-    let theirs: Vec<String> = vm_processes()
-        .into_iter()
-        .filter(|line| runs_macos(pid_of(line)))
-        .collect();
-    if theirs.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "macOS VMs of other programs are running on the host; stop them first: {}",
-            theirs.join("; ")
-        ))
-    }
 }
 
 /// Waits until `done` holds; `bound` is the failure bound of the external event awaited, named by `awaiting`.
