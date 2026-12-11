@@ -474,7 +474,10 @@ fn the_end_of_a_machine_waits_for_its_vm_process(inputs: &Inputs, home: &Path, e
         EndPath::EndMachine => {
             kill_helper(&record);
             let mut warnings = Vec::new();
-            end_machine(&*backend, &record, host::current(), &mut |warning| warnings.push(warning)).unwrap();
+            end_machine(&*backend, &record, host::current(), &mut |warning| {
+                warnings.push(warning)
+            })
+            .unwrap();
             assert!(warnings.is_empty(), "{warnings:?}");
         }
     }
@@ -603,9 +606,7 @@ fn launch_with_vm(target: &VzTarget, spec: &MachineSpec) -> (MachineRecord, u32)
 
 /// Kills the helper of the running machine `record` names, and waits for its exit.
 fn kill_helper(record: &MachineRecord) {
-    let helper = VmProcess::attach(&record.process)
-        .unwrap()
-        .expect("the helper runs");
+    let helper = VmProcess::attach(&record.process).unwrap().expect("the helper runs");
     signal("KILL", record.process.pid);
     helper.wait().unwrap();
 }

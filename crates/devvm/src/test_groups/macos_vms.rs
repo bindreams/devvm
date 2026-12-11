@@ -53,9 +53,7 @@ pub fn has_open(pid: u32, file: &Path) -> bool {
         .args(["-a", "-p", &pid.to_string(), "-Fi"])
         .output()
         .expect("lsof runs");
-    String::from_utf8_lossy(&files.stdout)
-        .lines()
-        .any(|line| line == inode)
+    String::from_utf8_lossy(&files.stdout).lines().any(|line| line == inode)
 }
 
 /// Whether process `pid` exists, whoever's it is.

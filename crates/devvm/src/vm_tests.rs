@@ -277,7 +277,11 @@ fn remove_of_a_machine_the_backend_reports_gone_deletes_the_instance_and_the_lef
 
     Instance::open_in(&fx.engine, "foo").unwrap().remove().unwrap();
 
-    assert_eq!(stub.calls(), ["attach", "await_gone"], "its end is awaited before its files go");
+    assert_eq!(
+        stub.calls(),
+        ["attach", "await_gone"],
+        "its end is awaited before its files go"
+    );
     assert!(!socket.exists());
     assert!(names(&fx.env.dirs.instances()).is_empty());
 }

@@ -148,7 +148,9 @@ impl VzMachine {
         }
         if let Err(wait) = self.vm.wait() {
             return error
-                .with_step_naming(&wait, |wait| format!("waiting for the {PROGRAM} to exit failed ({wait})"))
+                .with_step_naming(&wait, |wait| {
+                    format!("waiting for the {PROGRAM} to exit failed ({wait})")
+                })
                 .with_serial_log(&self.record.serial_log);
         }
         let mut error = error

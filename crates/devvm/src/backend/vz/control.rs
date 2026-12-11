@@ -150,7 +150,10 @@ impl Session {
             Err(e) => {
                 return Err(Error::io(
                     ErrorKind::Io,
-                    format!("cannot read from the {PROGRAM}'s socket {}", self.endpoint.path().display()),
+                    format!(
+                        "cannot read from the {PROGRAM}'s socket {}",
+                        self.endpoint.path().display()
+                    ),
                     e,
                 ));
             }
