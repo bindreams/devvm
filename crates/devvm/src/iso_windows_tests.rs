@@ -6,7 +6,7 @@ use crate::host::Host;
 use crate::iso::Known;
 use crate::test_support::fixtures::{MemoryProgress, iso_fixture, unicode_home};
 use crate::test_support::host::TestHost;
-use crate::{Dirs, ErrorKind};
+use crate::{Arch, Dirs, ErrorKind};
 
 /// Everything that could change an ISO under a build, tried on `iso`: each fails while it is held.
 fn assert_cannot_be_changed(home: &Path, iso: &Path) {
@@ -29,7 +29,7 @@ fn an_iso_is_held_from_the_key_until_the_install_that_carries_it_is_dropped(#[fi
     let memo = IsoMemo::new(&Dirs::under(home));
     let progress = MemoryProgress::default();
 
-    let root = key_iso(&TestHost, &memo, &iso, None, None, &progress).unwrap();
+    let root = key_iso(&TestHost, &memo, &iso, None, None, Arch::Amd64, &progress).unwrap();
     assert_cannot_be_changed(home, &iso);
 
     let install = read_install_iso(root).unwrap();
@@ -46,9 +46,9 @@ fn a_memo_hit_holds_the_iso_too(#[fixture(unicode_home)] home: &Path) {
     std::fs::copy(iso_fixture("single-image.iso"), &iso).unwrap();
     let memo = IsoMemo::new(&Dirs::under(home));
     let progress = MemoryProgress::default();
-    key_iso(&TestHost, &memo, &iso, None, None, &progress).unwrap();
+    key_iso(&TestHost, &memo, &iso, None, None, Arch::Amd64, &progress).unwrap();
 
-    let hit = key_iso(&TestHost, &memo, &iso, None, None, &progress).unwrap();
+    let hit = key_iso(&TestHost, &memo, &iso, None, None, Arch::Amd64, &progress).unwrap();
     assert_cannot_be_changed(home, &iso);
     drop(hit);
 }
@@ -60,9 +60,17 @@ fn an_iso_that_another_program_is_writing_is_refused_naming_it_and_the_reason(#[
     let _writer = OpenOptions::new().write(true).open(&iso).unwrap();
     let memo = IsoMemo::new(&Dirs::under(home));
 
-    let error = key_iso(&TestHost, &memo, &iso, None, None, &MemoryProgress::default())
-        .err()
-        .unwrap();
+    let error = key_iso(
+        &TestHost,
+        &memo,
+        &iso,
+        None,
+        None,
+        Arch::Amd64,
+        &MemoryProgress::default(),
+    )
+    .err()
+    .unwrap();
     assert_eq!(error.kind(), ErrorKind::Io);
     assert!(error.message().contains("win.iso"), "{error}");
     assert!(error.message().contains("open for writing"), "{error}");
@@ -85,7 +93,7 @@ fn spellings_that_differ_in_case_or_by_a_junction_are_one_iso_with_one_memo(#[fi
     ]
     .iter()
     .map(|spelling| {
-        key_iso(&TestHost, &memo, spelling, None, None, &progress)
+        key_iso(&TestHost, &memo, spelling, None, None, Arch::Amd64, &progress)
             .unwrap()
             .sha256
     })
@@ -114,6 +122,7 @@ fn the_final_path_of_a_held_iso_still_leads_to_it_after_a_junction_in_its_path_i
         &link.join("win.iso"),
         None,
         None,
+        Arch::Amd64,
         &MemoryProgress::default(),
     )
     .unwrap();
@@ -144,7 +153,16 @@ fn an_iso_replaced_and_then_reached_by_another_spelling_of_its_path_leaves_one_m
     junction::create(&real, home.join("alias")).unwrap();
     let memo = IsoMemo::new(&Dirs::under(home));
     let progress = MemoryProgress::default();
-    let old = key_iso(&TestHost, &memo, &real.join("win.iso"), None, None, &progress).unwrap();
+    let old = key_iso(
+        &TestHost,
+        &memo,
+        &real.join("win.iso"),
+        None,
+        None,
+        Arch::Amd64,
+        &progress,
+    )
+    .unwrap();
     drop(old);
 
     std::fs::copy(iso_fixture("install-esd.iso"), real.join("new.iso")).unwrap();
@@ -155,6 +173,7 @@ fn an_iso_replaced_and_then_reached_by_another_spelling_of_its_path_leaves_one_m
         &home.join("alias").join("win.iso"),
         None,
         None,
+        Arch::Amd64,
         &progress,
     )
     .unwrap();

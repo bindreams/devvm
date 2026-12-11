@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use crate::backend::contract::ContractTarget;
 use crate::backend::{
     Backend, Check, Detail, DeviceProfile, DiskBus, Endpoint, FileClaim, Machine, MachineExit, MachineRecord,
-    MachineSpec, NetModel, Patch, SshEndpoint, Storage, Video, check_blank_disk_size, check_machine_spec,
+    MachineSpec, NetModel, Patch, SerialPort, SshEndpoint, Storage, Video, check_blank_disk_size, check_machine_spec,
     check_overlay, make_overlay,
 };
 use crate::contain::{Lifetime, VmProcess};
@@ -725,6 +725,7 @@ pub(crate) fn fake_spec(disk: PathBuf, serial_log: PathBuf, lifetime: Lifetime) 
             disk: DiskBus::Virtio,
             net: NetModel::Virtio,
             video: Video::None,
+            serial: SerialPort::Uart,
             no_reboot: false,
         },
         firmware: None,

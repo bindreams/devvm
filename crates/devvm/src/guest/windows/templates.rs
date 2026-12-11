@@ -9,14 +9,15 @@
 use super::elevate::{
     CALLER, CLAIM, DONE, EXIT, PAUSE_MILLISECONDS, READ, ROOT, SCRIPT, STDERR, STDOUT, TASK, remove_request,
 };
-use super::pins::{ALL, OPENSSH, POWERSHELL, Pin, SSH_BROKER};
+use super::pins::{Pin, all, tools};
 use super::wrap::{BROKER_EXE, PWSH_EXE, literal};
 use super::{BOOT_ID_FILE, UTF8_OUTPUT, WindowsGuest};
+use crate::backend::{SerialPort, VIRTIO_SERIAL_PORT};
 use crate::guest::GuestOs;
 use crate::media::SeedFile;
 use crate::recipe::ProductKey;
 use crate::recipe::hash::Framer;
-use crate::{Error, ErrorKind, Result};
+use crate::{Arch, Error, ErrorKind, Result};
 
 #[cfg(test)]
 #[path = "templates_tests.rs"]
@@ -79,6 +80,8 @@ pub(super) const TEMPLATES: &[(&str, &str)] = &[
 
 /// What differs between two builds' answer files.
 pub(super) struct AnswerInputs<'a> {
+    /// The architecture of the image and of the machine that installs it.
+    pub arch: Arch,
     /// The account's password and the autologon's: random per build, never stored by devvm.
     pub password: &'a str,
     /// The index of the image to install, in the ISO's image list.
@@ -133,8 +136,9 @@ pub(super) fn disk_files(templates: &[(&str, &str)], values: &[(&str, String)]) 
 /// What the definition hash renders the templates with. The password is a fixed stand-in (the build's is random and
 /// never stored); the rest is what a build of any ISO shares: the image, its language and whether it is an evaluation come
 /// from the ISO, which is part of the base's key already.
-pub(super) fn probe_inputs() -> AnswerInputs<'static> {
+pub(super) fn probe_inputs(arch: Arch) -> AnswerInputs<'static> {
     AnswerInputs {
+        arch,
         password: "definition-hash-probe",
         image_index: 1,
         language: "en-US",
@@ -144,11 +148,12 @@ pub(super) fn probe_inputs() -> AnswerInputs<'static> {
     }
 }
 
-/// Hash of everything that decides what the base is: every file of the answer disk as a build renders it (so every
-/// constant a template substitutes is in it), every pin and the guest's semantics version.
-pub(super) fn definition_hash() -> [u8; 32] {
-    let files = answer_disk_files(&probe_inputs()).expect("the Windows templates render (checked by a test)");
-    definition_hash_of(&files, ALL, WindowsGuest.semantics_version())
+/// Hash of everything that decides what a base for guests of `arch` is: every file of the answer disk as a build for
+/// `arch` renders it (so every constant a template substitutes is in it), every pin of `arch` and the guest's semantics
+/// version.
+pub(super) fn definition_hash(arch: Arch) -> [u8; 32] {
+    let files = answer_disk_files(&probe_inputs(arch)).expect("the Windows templates render (checked by a test)");
+    definition_hash_of(&files, &all(arch), WindowsGuest.semantics_version())
 }
 
 /// [`definition_hash`] of the given parts. The lists are counted, so a file cannot be read as a pin.
@@ -202,17 +207,84 @@ impl Quoting {
 
 /// The virtio-win CD's driver folders on every letter the CD can have, as the answer file's `PathAndCredentials`
 /// entries; Setup skips a path that is not there. `winpe.cmd` finds the CD by file over the same letters.
-fn driver_paths(key_prefix: &str) -> String {
+fn driver_paths(key_prefix: &str, arch: Arch) -> String {
+    let drivers: &[&str] = match WindowsGuest.device_profile(arch).serial {
+        SerialPort::Uart => &["viostor", "NetKVM"],
+        SerialPort::Virtio => &["viostor", "NetKVM", "vioserial"],
+    };
+    let folder = virtio_folder(arch);
     let mut entries = Vec::new();
     for letter in DRIVE_LETTERS.chars() {
-        for driver in ["viostor", "NetKVM"] {
+        for driver in drivers {
             let key = format!("{key_prefix}{}", entries.len() + 1);
             entries.push(format!(
-                r#"<PathAndCredentials wcm:action="add" wcm:keyValue="{key}"><Path>{letter}:\{driver}\w11\amd64</Path></PathAndCredentials>"#
+                r#"<PathAndCredentials wcm:action="add" wcm:keyValue="{key}"><Path>{letter}:\{driver}\w11\{folder}</Path></PathAndCredentials>"#
             ));
         }
     }
     entries.join("\n        ")
+}
+
+/// The name of virtio-win's folder of Windows 11 drivers for `arch`, below each driver's folder.
+fn virtio_folder(arch: Arch) -> &'static str {
+    match arch {
+        Arch::Amd64 => "amd64",
+        Arch::Arm64 => "ARM64",
+    }
+}
+
+/// The answer file's name for `arch`, in each component's `processorArchitecture`.
+fn processor_architecture(arch: Arch) -> &'static str {
+    match arch {
+        Arch::Amd64 => "amd64",
+        Arch::Arm64 => "arm64",
+    }
+}
+
+/// The device the guest's markers are written to: the port whose output the guest's device profile logs.
+fn serial_device(serial: SerialPort) -> String {
+    match serial {
+        SerialPort::Uart => r"\\.\COM1".to_owned(),
+        SerialPort::Virtio => format!(r"\\.\Global\{VIRTIO_SERIAL_PORT}"),
+    }
+}
+
+/// The port as lib.ps1's comment names it.
+fn serial_name(serial: SerialPort) -> String {
+    match serial {
+        SerialPort::Uart => "COM1".to_owned(),
+        SerialPort::Virtio => format!("the virtio-serial port {VIRTIO_SERIAL_PORT}"),
+    }
+}
+
+/// The statements of `Send-Line` that write `$line` to [`serial_device`], indented for their place in lib.ps1. COM1 is a
+/// serial port. A virtio-serial port is not, and .NET's `FileStream` opens no device by its name, so the port is
+/// opened with `CreateFileW` and the stream made from the handle.
+fn serial_write(serial: SerialPort) -> String {
+    match serial {
+        SerialPort::Uart => "$com = New-Object System.IO.Ports.SerialPort 'COM1', 115200, 'None', 8, 'One'
+        $com.Encoding = [System.Text.Encoding]::UTF8
+        $com.Open()
+        try { $com.Write(\"`n\" + $line + \"`n\") } finally { $com.Close() }"
+            .to_owned(),
+        SerialPort::Virtio => format!(
+            "if (-not ('DevvmSerial.Native' -as [type])) {{
+            Add-Type -Namespace DevvmSerial -Name Native -MemberDefinition '[DllImport(\"kernel32.dll\", SetLastError = true, CharSet = CharSet.Unicode)] public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr attributes, uint disposition, uint flags, IntPtr template);'
+        }}
+        # GENERIC_WRITE, no sharing, OPEN_EXISTING.
+        $handle = [DevvmSerial.Native]::CreateFileW({}, 0x40000000, 0, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
+        if ($handle.IsInvalid) {{ throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error()) }}
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes(\"`n\" + $line + \"`n\")
+        $com = $null
+        try {{
+            $com = [System.IO.FileStream]::new($handle, [System.IO.FileAccess]::Write)
+            $com.Write($bytes, 0, $bytes.Length)
+        }} finally {{
+            if ($com) {{ $com.Close() }} else {{ $handle.Dispose() }}
+        }}",
+            literal(&serial_device(serial))
+        ),
+    }
 }
 
 /// The answer file's `ProductKey` element: the key, which Setup never asks for, or nothing for an evaluation edition.
@@ -227,7 +299,14 @@ fn product_key_element(key: Option<&ProductKey>) -> String {
 
 /// Every value a template can name.
 pub(super) fn values(inputs: &AnswerInputs) -> Vec<(&'static str, String)> {
+    let tools = tools(inputs.arch);
+    let serial = WindowsGuest.device_profile(inputs.arch).serial;
     let values: Vec<(&'static str, String)> = vec![
+        ("ARCH", processor_architecture(inputs.arch).to_owned()),
+        ("VIRTIO_ARCH", virtio_folder(inputs.arch).to_owned()),
+        ("SERIAL_DEVICE", serial_device(serial)),
+        ("SERIAL_NAME", serial_name(serial)),
+        ("SERIAL_WRITE", serial_write(serial)),
         ("PASSWORD", inputs.password.to_owned()),
         ("IMAGE_INDEX", inputs.image_index.to_string()),
         ("LANGUAGE", inputs.language.to_owned()),
@@ -237,8 +316,8 @@ pub(super) fn values(inputs: &AnswerInputs) -> Vec<(&'static str, String)> {
             if inputs.evaluation { "$true" } else { "$false" }.to_owned(),
         ),
         ("PRODUCT_KEY", product_key_element(inputs.product_key)),
-        ("DRIVER_PATHS_OFFLINE", driver_paths("off")),
-        ("DRIVER_PATHS_SPECIALIZE", driver_paths("os")),
+        ("DRIVER_PATHS_OFFLINE", driver_paths("off", inputs.arch)),
+        ("DRIVER_PATHS_SPECIALIZE", driver_paths("os", inputs.arch)),
         (
             "DRIVE_LETTERS",
             DRIVE_LETTERS.chars().map(String::from).collect::<Vec<_>>().join(" "),
@@ -263,12 +342,12 @@ pub(super) fn values(inputs: &AnswerInputs) -> Vec<(&'static str, String)> {
         ("EB_READ", READ.to_owned()),
         ("EB_PAUSE", PAUSE_MILLISECONDS.to_string()),
         ("EB_REMOVE_REQUEST", remove_request()),
-        ("OPENSSH_URL", OPENSSH.url.to_owned()),
-        ("OPENSSH_SHA256", OPENSSH.sha256.to_owned()),
-        ("POWERSHELL_URL", POWERSHELL.url.to_owned()),
-        ("POWERSHELL_SHA256", POWERSHELL.sha256.to_owned()),
-        ("SSH_BROKER_URL", SSH_BROKER.url.to_owned()),
-        ("SSH_BROKER_SHA256", SSH_BROKER.sha256.to_owned()),
+        ("OPENSSH_URL", tools.openssh.url.to_owned()),
+        ("OPENSSH_SHA256", tools.openssh.sha256.to_owned()),
+        ("POWERSHELL_URL", tools.powershell.url.to_owned()),
+        ("POWERSHELL_SHA256", tools.powershell.sha256.to_owned()),
+        ("SSH_BROKER_URL", tools.ssh_broker.url.to_owned()),
+        ("SSH_BROKER_SHA256", tools.ssh_broker.sha256.to_owned()),
     ];
     values
 }

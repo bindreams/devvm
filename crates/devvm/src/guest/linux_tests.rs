@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::backend::fake::{FakeBackend, FakeStorage};
-use crate::backend::{DeviceProfile, DiskBus, NetModel, Video};
+use crate::backend::{DeviceProfile, DiskBus, NetModel, SerialPort, Video};
 use crate::guest::linux::{LinuxBuilder, LinuxGuest, QemuGuests};
 use crate::guest::windows::builder::{Bounds, WindowsBuilder};
 use crate::guest::{GuestOs, Guests, Readiness};
@@ -12,7 +12,7 @@ use crate::store::fetch::{Fetcher, HttpTransport};
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::host::TestHost;
 use crate::test_support::sshd::Rig;
-use crate::{Command, Dirs, ErrorKind, GuestKind, RunAs};
+use crate::{Arch, Command, Dirs, ErrorKind, GuestKind, RunAs};
 
 #[skuld::test]
 fn a_linux_guest_has_no_cmd_and_says_so() {
@@ -52,15 +52,19 @@ fn semantics_version_is_one() {
 
 #[skuld::test]
 fn virtio_devices_and_a_guest_that_reboots_inside_its_process() {
-    assert_eq!(
-        LinuxGuest.device_profile(),
-        DeviceProfile {
-            disk: DiskBus::Virtio,
-            net: NetModel::Virtio,
-            video: Video::None,
-            no_reboot: false,
-        }
-    );
+    for arch in [Arch::Amd64, Arch::Arm64] {
+        assert_eq!(
+            LinuxGuest.device_profile(arch),
+            DeviceProfile {
+                disk: DiskBus::Virtio,
+                net: NetModel::Virtio,
+                video: Video::None,
+                serial: SerialPort::Uart,
+                no_reboot: false,
+            },
+            "{arch:?}"
+        );
+    }
 }
 
 // The `Guests` and `GuestOs` implementations ==========================================================================
@@ -128,7 +132,7 @@ fn the_trait_object_wraps_and_describes_like_the_linux_guest(#[fixture(unicode_h
     assert_eq!(os.boot_id_command().argv, ["cat", "/proc/sys/kernel/random/boot_id"]);
     assert_eq!(os.flush_command().argv[..2], ["sh", "-c"]);
     assert_eq!(os.semantics_version(), 1);
-    assert_eq!(os.device_profile().disk, DiskBus::Virtio);
+    assert_eq!(os.device_profile(Arch::host()).disk, DiskBus::Virtio);
     assert_eq!(os.shell_argv(Some(Shell::Sh), "true").unwrap(), ["sh", "-c", "true"]);
 }
 

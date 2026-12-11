@@ -5,12 +5,12 @@
 //! this is what the host knows of the guest they make.
 
 use crate::access::SshSession;
-use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, Video};
+use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, SerialPort, Video};
 use crate::guest::{GuestOs, Readiness, SEED_IMAGE, SeedMedia, SeedSpec};
 use crate::host::{Host, names};
 use crate::media::write_cidata_image;
 use crate::recipe::{Setting, Shell, UacMode};
-use crate::{Command, Error, ErrorKind, Result, RunAs};
+use crate::{Arch, Command, Error, ErrorKind, Result, RunAs};
 
 pub(crate) mod builder;
 mod cmdquote;
@@ -88,11 +88,18 @@ impl GuestOs for WindowsGuest {
         2
     }
 
-    fn device_profile(&self) -> DeviceProfile {
+    /// On arm64 (`virt`), VGA has no driver in the firmware or in Windows, and Windows gives the PL011 UART no COM name:
+    /// the guest writes its markers to a virtio-serial port, which virtio-win's `vioserial` drives.
+    fn device_profile(&self, arch: Arch) -> DeviceProfile {
+        let (video, serial) = match arch {
+            Arch::Amd64 => (Video::Vga, SerialPort::Uart),
+            Arch::Arm64 => (Video::Ramfb, SerialPort::Virtio),
+        };
         DeviceProfile {
             disk: DiskBus::Virtio,
             net: NetModel::Virtio,
-            video: Video::Vga,
+            video,
+            serial,
             no_reboot: false,
         }
     }

@@ -220,3 +220,50 @@ fn windows_a_script_at_the_computed_limit_runs_and_one_over_is_refused_before_se
     .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Usage, "a pad of {over}: {error}");
 }
+
+/// Names a copy cannot tell apart by their text alone (one with a mark, one without) are asked of the guest's own
+/// server: a probe directory made in the destination's parent, through Win32-OpenSSH. NTFS tells them apart, so both
+/// are carried, and the probe is gone.
+#[skuld::test]
+fn windows_cp_asks_win32_openssh_about_names_that_may_be_one_and_carries_those_ntfs_tells_apart(
+    #[fixture(shared_windows_guest)] guest: &SharedWindowsGuest,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let names = ["cafe", "caf\u{e9}"];
+    let twins = home.join("twins");
+    std::fs::create_dir(&twins).unwrap();
+    for name in names {
+        std::fs::write(twins.join(name), name.as_bytes()).unwrap();
+    }
+    // A parent of the test's own, so the instance's other tests do not write beside the probe.
+    printed(
+        &guest.vm,
+        "New-Item -ItemType Directory -Path 'C:\\ProgramData\\devvm\\cp-twins' | Out-Null",
+    );
+
+    transfer("the copy of the names in", || {
+        guest.vm.copy_in(&twins, "C:/ProgramData/devvm/cp-twins/t")
+    });
+
+    let lines = |script: &str| -> Vec<String> {
+        let mut lines: Vec<String> = printed(&guest.vm, script)
+            .lines()
+            .map(|line| line.trim().to_owned())
+            .collect();
+        lines.sort();
+        lines
+    };
+    assert_eq!(
+        lines(
+            "Get-ChildItem -LiteralPath 'C:\\ProgramData\\devvm\\cp-twins\\t' -Name | ForEach-Object { \
+             [IO.File]::ReadAllText('C:\\ProgramData\\devvm\\cp-twins\\t\\' + $_) }"
+        ),
+        names,
+        "each name holds its own file"
+    );
+    assert_eq!(
+        lines("Get-ChildItem -LiteralPath 'C:\\ProgramData\\devvm\\cp-twins' -Force -Name"),
+        ["t"],
+        "the probe is gone"
+    );
+}

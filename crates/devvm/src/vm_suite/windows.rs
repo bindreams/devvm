@@ -25,11 +25,13 @@ use crate::test_groups::{Group, WINDOWS_ISO_VAR, windows_edition, windows_guest,
 use crate::test_harness::GUEST;
 use crate::test_support::fixtures::MemoryProgress;
 use crate::test_support::qemu::{qemu_sidecar, socket_dir};
-use crate::{BuildOptions, Command, Error, ExitStatus, Guest, Image, Output, RunAs, StartOptions, Vm};
+use crate::{Arch, BuildOptions, Command, Error, ExitStatus, Guest, Image, Output, RunAs, StartOptions, Vm};
 
 mod boots;
 mod bounds;
 mod commands;
+#[cfg(target_arch = "x86_64")]
+mod cpuid;
 mod elevation;
 mod machine;
 mod seed;
@@ -145,6 +147,7 @@ fn installed_with(dirs: &Dirs, recipe: &Recipe) -> Result<(bool, Option<ProductK
         &iso,
         edition.as_deref(),
         product_key.as_ref(),
+        Arch::host(),
         &MemoryProgress::default(),
     )
     .map_err(|e| format!("cannot read the edition of {}: {e}", iso.display()))?;
@@ -320,6 +323,24 @@ fn the_answer_disk_logs_fit_the_spare_room(#[fixture(windows_base)] base: &Windo
 }
 
 // The guest ===========================================================================================================
+
+/// The base is built for the host's architecture (plan Task 10: on an Apple-silicon host, Windows 11 arm64), and its
+/// guest answers over SSH, elevated, from tools built for that architecture.
+#[skuld::test]
+fn the_base_of_the_hosts_architecture_builds_and_answers_ssh_elevated(
+    #[fixture(shared_windows_guest)] guest: &SharedWindowsGuest,
+) {
+    let native = match Arch::host() {
+        Arch::Amd64 => "X64",
+        Arch::Arm64 => "Arm64",
+    };
+    let script = "\"$([Runtime.InteropServices.RuntimeInformation]::OSArchitecture) $([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)\"";
+    assert_eq!(
+        printed_as(&guest.vm, RunAs::Elevated, script),
+        format!("{native} {native}")
+    );
+    assert_eq!(facts(&guest.vm, RunAs::Elevated), elevated_facts());
+}
 
 #[skuld::test]
 fn pwsh_resolves_by_name_in_the_built_base(#[fixture(shared_windows_guest)] guest: &SharedWindowsGuest) {

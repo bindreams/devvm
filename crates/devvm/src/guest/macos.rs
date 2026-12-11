@@ -1,13 +1,13 @@
 //! The macOS guest: a POSIX guest whose boot daemon applies the per-instance seed.
 
 use crate::access::SshSession;
-use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, Video};
+use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, SerialPort, Video};
 use crate::guest::posix::{self, LineLimit};
 use crate::guest::{GuestOs, Readiness, SEED_IMAGE, SeedMedia, SeedSpec, unknown_setting};
 use crate::host::{Host, names};
 use crate::media::write_cidata_image;
 use crate::recipe::{Setting, Shell};
-use crate::{Command, GuestKind, Result, RunAs};
+use crate::{Arch, Command, GuestKind, Result, RunAs};
 
 mod ready;
 pub(crate) mod seed;
@@ -135,11 +135,12 @@ impl GuestOs for MacosGuest {
         posix::SEMANTICS_VERSION
     }
 
-    fn device_profile(&self) -> DeviceProfile {
+    fn device_profile(&self, _arch: Arch) -> DeviceProfile {
         DeviceProfile {
             disk: DiskBus::Virtio,
             net: NetModel::Virtio,
             video: Video::None,
+            serial: SerialPort::Uart,
             no_reboot: false,
         }
     }

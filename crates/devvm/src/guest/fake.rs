@@ -9,7 +9,7 @@ use secrecy::ExposeSecret;
 
 use crate::access::SshSession;
 use crate::backend::fake::LAYER_DISK;
-use crate::backend::{DeviceProfile, DiskBus, Media, MediaFormat, MediaKind, NetModel, Video};
+use crate::backend::{DeviceProfile, DiskBus, Media, MediaFormat, MediaKind, NetModel, SerialPort, Video};
 use crate::exit::ExitStatus;
 use crate::guest::linux::LinuxGuest;
 use crate::guest::windows::WindowsGuest;
@@ -22,7 +22,7 @@ use crate::recipe::hash::LayerKey;
 use crate::recipe::{Setting, Shell, Source};
 use crate::store::layers::{Generation, LayerDir, LayerMeta};
 use crate::test_support::sshd::TestSshd;
-use crate::{Command, Error, ErrorKind, GuestKind, Result};
+use crate::{Arch, Command, Error, ErrorKind, GuestKind, Result};
 
 pub(crate) struct FakeGuests;
 
@@ -113,7 +113,7 @@ impl BaseBuilder for FakeBaseBuilder {
         })
     }
 
-    fn definition_hash(&self) -> [u8; 32] {
+    fn definition_hash(&self, _arch: Arch) -> [u8; 32] {
         [7; 32]
     }
 }
@@ -219,11 +219,12 @@ impl GuestOs for FakeGuestOs {
         1
     }
 
-    fn device_profile(&self) -> DeviceProfile {
+    fn device_profile(&self, _arch: Arch) -> DeviceProfile {
         DeviceProfile {
             disk: DiskBus::Virtio,
             net: NetModel::Virtio,
             video: Video::None,
+            serial: SerialPort::Uart,
             no_reboot: false,
         }
     }

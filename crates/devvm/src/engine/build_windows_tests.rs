@@ -5,15 +5,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use super::build_tests::fixture;
-use crate::BuildOptions;
 use crate::recipe::Recipe;
-use crate::test_support::fixtures::{iso_fixture, unicode_home};
+use crate::test_support::fixtures::{single_image_iso, unicode_home};
+use crate::{Arch, BuildOptions};
 
 #[skuld::test]
 fn the_iso_is_held_while_the_root_layer_is_built_and_not_while_a_step_runs(#[fixture(unicode_home)] home: &Path) {
     let fx = fixture(home);
     let iso = home.join("win.iso");
-    std::fs::copy(iso_fixture("single-image.iso"), &iso).unwrap();
+    std::fs::copy(single_image_iso(Arch::host()), &iso).unwrap();
     // Say whether the ISO could be written when the root layer is built, and when each step's guest is waited for.
     let probe = |log: &Arc<Mutex<Vec<bool>>>| {
         let (log, iso) = (log.clone(), iso.clone());

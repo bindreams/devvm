@@ -1,9 +1,9 @@
 use crate::ErrorKind;
-use crate::backend::{DeviceProfile, DiskBus, NetModel, Video};
+use crate::backend::{DeviceProfile, DiskBus, NetModel, SerialPort, Video};
 use crate::guest::GuestOs;
 use crate::guest::windows::WindowsGuest;
 use crate::recipe::Shell;
-use crate::{Command, RunAs};
+use crate::{Arch, Command, RunAs};
 
 #[skuld::test]
 fn boot_id_command_reads_the_boot_task_file_and_needs_no_elevation() {
@@ -65,15 +65,32 @@ fn shell_argv_for_sh_and_bash_is_a_recipe_error_naming_the_guest() {
 #[skuld::test]
 fn the_devices_are_virtio_with_a_vga_display_and_a_guest_that_reboots_inside_its_process() {
     assert_eq!(
-        WindowsGuest.device_profile(),
+        WindowsGuest.device_profile(Arch::Amd64),
         DeviceProfile {
             disk: DiskBus::Virtio,
             net: NetModel::Virtio,
             video: Video::Vga,
+            serial: SerialPort::Uart,
             no_reboot: false,
         }
     );
     assert_eq!(WindowsGuest.semantics_version(), 2);
+}
+
+/// Measured on `virt` under HVF: VGA is a dead device there and ramfb shows the desktop; the PL011 is no COM port,
+/// and virtio-win's `vioser` drives a virtio-serial port.
+#[skuld::test]
+fn an_arm64_guest_has_a_ramfb_display_and_its_serial_log_on_a_virtio_port() {
+    assert_eq!(
+        WindowsGuest.device_profile(Arch::Arm64),
+        DeviceProfile {
+            disk: DiskBus::Virtio,
+            net: NetModel::Virtio,
+            video: Video::Ramfb,
+            serial: SerialPort::Virtio,
+            no_reboot: false,
+        }
+    );
 }
 
 #[skuld::test]

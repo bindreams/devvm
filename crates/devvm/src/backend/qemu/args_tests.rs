@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use super::{AHCI_PORTS, LaunchPaths, build_args, escape_option_value, guest_port};
 use crate::backend::fake::fake_spec;
 use crate::backend::{
-    DeviceProfile, DiskBus, Endpoint, Firmware, MachineSpec, Media, MediaFormat, MediaKind, NetModel, Video,
+    DeviceProfile, DiskBus, Endpoint, Firmware, MachineSpec, Media, MediaFormat, MediaKind, NetModel, SerialPort,
+    VIRTIO_SERIAL_PORT, Video,
 };
 use crate::contain::Lifetime;
 use crate::host::Accel;
@@ -92,11 +93,27 @@ fn expected_args(spec: &MachineSpec, paths: &LaunchPaths, accel: &str, machine: 
         ("-drive", format!("if=pflash,format=raw,file={vars}")),
         ("-drive", format!("if=none,id=d0,file={disk},format=qcow2")),
         ("-device", "virtio-blk-pci,drive=d0,bootindex=1".to_owned()),
+    ] {
+        expected.push(flag.to_owned());
+        expected.push(value);
+    }
+    // `virt` has no IDE bus, and its firmware boots no CD on AHCI: a CD-ROM there is a USB one.
+    if spec.arch == Arch::Arm64 {
+        expected.extend(["-device", "qemu-xhci,id=xhci"].map(str::to_owned));
+    }
+    for (flag, value) in [
         (
             "-drive",
             format!("if=none,id=m0,file={seed},format=raw,media=cdrom,readonly=on"),
         ),
-        ("-device", "ide-cd,drive=m0,bus=ide.0".to_owned()),
+        (
+            "-device",
+            match spec.arch {
+                Arch::Amd64 => "ide-cd,drive=m0,bus=ide.0",
+                Arch::Arm64 => "usb-storage,drive=m0,bus=xhci.0",
+            }
+            .to_owned(),
+        ),
         ("-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:0-:22".to_owned()),
         ("-device", "virtio-net-pci,netdev=n0".to_owned()),
     ] {
@@ -274,6 +291,7 @@ fn device_profiles_select_buses_and_models() {
         disk: DiskBus::Sata,
         net: NetModel::E1000,
         video: Video::None,
+        serial: SerialPort::Uart,
         no_reboot: false,
     };
     let sata = args(&spec, &paths());
@@ -808,4 +826,95 @@ fn as_many_cdroms_as_ahci_ports_fit_and_one_more_is_refused() {
         "{error}"
     );
     assert!(error.message().contains(&format!("cd{AHCI_PORTS}.iso")), "{error}");
+}
+
+/// The install CD and the driver CD of a Windows arm64 build, as measured on `virt` under HVF.
+#[skuld::test]
+fn an_arm64_cdrom_is_a_usb_cd_on_the_one_xhci_controller_beside_the_usb_disks() {
+    let mut spec = spec();
+    spec.arch = Arch::Arm64;
+    spec.accel = Accel::Hvf;
+    spec.media = cdroms(AHCI_PORTS + 1);
+    spec.media[0].boot_index = Some(1);
+    spec.media.push(usb("inst/answer.img", None, false));
+
+    let args = args(&spec, &paths());
+
+    let devices = values_of(&args, "-device");
+    assert_eq!(
+        devices.iter().filter(|device| device.starts_with("qemu-xhci")).count(),
+        1,
+        "{devices:?}"
+    );
+    assert!(
+        !devices.iter().any(|device| device.starts_with("ide-cd")),
+        "{devices:?}"
+    );
+    assert_eq!(
+        devices[1], "qemu-xhci,id=xhci",
+        "the bus before the devices on it: {devices:?}"
+    );
+    assert_eq!(devices[2], "usb-storage,drive=m0,bus=xhci.0,bootindex=1", "{devices:?}");
+    for index in 1..=AHCI_PORTS {
+        assert!(
+            devices.contains(&format!("usb-storage,drive=m{index},bus=xhci.0").as_str()),
+            "no AHCI port limit on a USB bus: {devices:?}"
+        );
+    }
+    let drives = values_of(&args, "-drive");
+    assert!(
+        drives.contains(&"if=none,id=m0,file=cd0.iso,format=raw,media=cdrom,readonly=on"),
+        "a USB CD is still a CD: {drives:?}"
+    );
+}
+
+#[skuld::test]
+fn the_ramfb_profile_adds_a_ramfb_device_on_either_machine() {
+    for (arch, accel) in [(Arch::Amd64, Accel::Whpx), (Arch::Arm64, Accel::Hvf)] {
+        let mut spec = spec();
+        spec.arch = arch;
+        spec.accel = accel;
+        spec.profile.video = Video::Ramfb;
+
+        let args = args(&spec, &paths());
+
+        let devices = values_of(&args, "-device");
+        assert!(devices.contains(&"ramfb"), "{arch:?}: {devices:?}");
+        assert!(!devices.contains(&"VGA"), "{arch:?}: {devices:?}");
+        assert_eq!(values_of(&args, "-display"), ["none"]);
+    }
+}
+
+#[skuld::test]
+fn a_virtio_serial_profile_writes_the_serial_log_from_a_named_virtio_port_and_has_no_uart_console() {
+    let mut spec = spec();
+    spec.arch = Arch::Arm64;
+    spec.accel = Accel::Hvf;
+    spec.profile.serial = SerialPort::Virtio;
+
+    let args = args(&spec, &paths());
+
+    assert!(values_of(&args, "-serial").is_empty(), "{args:?}");
+    assert!(
+        values_of(&args, "-chardev").contains(&"file,id=ser0,path=inst/serial.log"),
+        "{args:?}"
+    );
+    let devices = values_of(&args, "-device");
+    let bus = devices
+        .iter()
+        .position(|device| *device == "virtio-serial-pci,id=vser")
+        .unwrap_or_else(|| panic!("no virtio-serial controller: {devices:?}"));
+    let port = format!("virtserialport,bus=vser.0,chardev=ser0,name={VIRTIO_SERIAL_PORT}");
+    let port = devices
+        .iter()
+        .position(|device| *device == port)
+        .unwrap_or_else(|| panic!("no {port}: {devices:?}"));
+    assert!(bus < port, "the bus before the port on it: {devices:?}");
+}
+
+#[skuld::test]
+fn a_uart_profile_writes_the_serial_log_from_the_machines_serial_port() {
+    let args = args(&spec(), &paths());
+    assert_eq!(values_of(&args, "-serial"), ["chardev:ser0"]);
+    assert!(!args.iter().any(|arg| arg.contains("virtio-serial")), "{args:?}");
 }

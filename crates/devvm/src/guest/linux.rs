@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::access::SshSession;
-use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, Video};
+use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, SerialPort, Video};
 use crate::guest::windows::WindowsGuest;
 use crate::guest::windows::builder::WindowsBuilder;
 use crate::guest::{
@@ -12,7 +12,7 @@ use crate::guest::{
 use crate::host::{Host, names};
 use crate::media::write_cidata_image;
 use crate::recipe::{Setting, Shell};
-use crate::{Command, GuestKind, Result, RunAs};
+use crate::{Arch, Command, GuestKind, Result, RunAs};
 
 pub(crate) mod builder;
 mod ready;
@@ -131,11 +131,12 @@ impl GuestOs for LinuxGuest {
         posix::SEMANTICS_VERSION
     }
 
-    fn device_profile(&self) -> DeviceProfile {
+    fn device_profile(&self, _arch: Arch) -> DeviceProfile {
         DeviceProfile {
             disk: DiskBus::Virtio,
             net: NetModel::Virtio,
             video: Video::None,
+            serial: SerialPort::Uart,
             no_reboot: false,
         }
     }

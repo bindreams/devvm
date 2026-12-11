@@ -251,6 +251,26 @@ fn every_launch_is_contained_and_without_a_reboot_and_has_its_files_in_the_work_
     }
 }
 
+/// The machine of an arm64 build is the arm64 guest's: the ramfb display and the virtio-serial port the guest writes its
+/// markers to, which the build reads as the serial log.
+#[skuld::test]
+fn an_arm64_build_launches_the_arm64_guests_devices(#[fixture(unicode_home)] home: &Path) {
+    let backend = FakeBackend::new(&TestHost).with_guest(guest(vec![Launch::off(""), finished(LICENSED)]));
+    let (mut rig, backend) = rig(home, "single-arm64-image.iso", backend, Bounds::default());
+    rig.ctx.arch = Arch::Arm64;
+
+    rig.build(None).unwrap();
+
+    let specs = backend.specs();
+    assert_eq!(specs.len(), 2);
+    for spec in specs {
+        assert_eq!(spec.arch, Arch::Arm64);
+        assert_eq!(spec.profile.video, crate::backend::Video::Ramfb);
+        assert_eq!(spec.profile.serial, crate::backend::SerialPort::Virtio);
+        assert!(spec.profile.no_reboot);
+    }
+}
+
 #[skuld::test]
 fn a_launch_after_the_first_without_a_new_progress_marker_is_a_boot_loop_and_fails_naming_the_launch(
     #[fixture(unicode_home)] home: &Path,

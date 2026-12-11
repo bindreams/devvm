@@ -6,14 +6,15 @@ use super::{
     WINPE_FAILED, answer_disk_files, answer_file, definition_hash, definition_hash_of, disk_files, log_files,
     probe_inputs, render, template, values,
 };
-use crate::ErrorKind;
+use crate::backend::VIRTIO_SERIAL_PORT;
 use crate::guest::GuestOs;
 use crate::guest::windows::WindowsGuest;
 use crate::guest::windows::elevate::{self, caller_script};
-use crate::guest::windows::pins::{ALL, Pin, SSH_BROKER, VIRTIO_WIN};
+use crate::guest::windows::pins::{Pin, VIRTIO_WIN, all, tools};
 use crate::guest::windows::wrap::{BROKER_EXE, PWSH_EXE, literal};
 use crate::media::SeedFile;
 use crate::recipe::ProductKey;
+use crate::{Arch, ErrorKind};
 
 const PASSWORD: &str = "SENTINEL-Pw-1";
 
@@ -22,6 +23,7 @@ const INSTALL: &str = "Install-Broker \"$work\\ssh-broker.exe\"";
 
 pub(super) fn inputs() -> AnswerInputs<'static> {
     AnswerInputs {
+        arch: Arch::Amd64,
         password: PASSWORD,
         image_index: 2,
         language: "de-DE",
@@ -95,6 +97,7 @@ fn section<'a>(text: &'a str, from: &str, to: &str) -> &'a str {
 #[skuld::test]
 fn the_answer_file_renders_deterministically_and_escapes_xml() {
     let hostile = AnswerInputs {
+        arch: Arch::Amd64,
         password: "a<b>&\"c'd]]>",
         image_index: 3,
         language: "x<y",
@@ -729,7 +732,7 @@ fn the_native_helper_is_compiled_once_by_the_bootstrap_and_only_loaded_by_the_sc
 fn every_download_is_checked_against_its_pin_before_it_is_used() {
     let bootstrap = rendered("bootstrap.ps1");
     // The host fetches virtio-win; the guest downloads every other pin.
-    for pin in ALL.iter().filter(|pin| pin.url != VIRTIO_WIN.url) {
+    for pin in all(Arch::Amd64).into_iter().filter(|pin| pin.url != VIRTIO_WIN.url) {
         assert!(
             bootstrap.contains(&format!("Get-Pinned {} {}", literal(pin.url), literal(pin.sha256))),
             "{}",
@@ -741,8 +744,8 @@ fn every_download_is_checked_against_its_pin_before_it_is_used() {
         &bootstrap,
         &format!(
             "Get-Pinned {} {} \"$work\\ssh-broker.exe\"",
-            literal(SSH_BROKER.url),
-            literal(SSH_BROKER.sha256)
+            literal(tools(Arch::Amd64).ssh_broker.url),
+            literal(tools(Arch::Amd64).ssh_broker.sha256)
         ),
         INSTALL,
     );
@@ -1481,12 +1484,13 @@ fn copy(files: &[SeedFile]) -> Vec<SeedFile> {
 #[skuld::test]
 fn the_definition_hash_changes_with_each_file_and_each_pin() {
     let version = WindowsGuest.semantics_version();
-    let files = answer_disk_files(&probe_inputs()).unwrap();
-    let base = definition_hash_of(&files, ALL, version);
-    assert_eq!(base, definition_hash_of(&files, ALL, version), "a pure function");
+    let files = answer_disk_files(&probe_inputs(Arch::Amd64)).unwrap();
+    let pins = all(Arch::Amd64);
+    let base = definition_hash_of(&files, &pins, version);
+    assert_eq!(base, definition_hash_of(&files, &pins, version), "a pure function");
     assert_eq!(
         base,
-        definition_hash(),
+        definition_hash(Arch::Amd64),
         "the builder's hash is that of the rendered templates and the pins"
     );
 
@@ -1495,7 +1499,7 @@ fn the_definition_hash_changes_with_each_file_and_each_pin() {
         changed[at].bytes.push(b'x');
         assert_ne!(
             base,
-            definition_hash_of(&changed, ALL, version),
+            definition_hash_of(&changed, &pins, version),
             "the text of {}",
             files[at].name
         );
@@ -1503,54 +1507,59 @@ fn the_definition_hash_changes_with_each_file_and_each_pin() {
         changed[at].name = "renamed".to_owned();
         assert_ne!(
             base,
-            definition_hash_of(&changed, ALL, version),
+            definition_hash_of(&changed, &pins, version),
             "the name of {}",
             files[at].name
         );
     }
-    for at in 0..ALL.len() {
-        let other_hash = leak(format!("{}0", &ALL[at].sha256[..63]));
-        let other_url = leak(format!("{}x", ALL[at].url));
+    for at in 0..pins.len() {
+        let other_hash = leak(format!("{}0", &pins[at].sha256[..63]));
+        let other_url = leak(format!("{}x", pins[at].url));
         for changed in [
             Pin {
-                what: ALL[at].what,
-                url: ALL[at].url,
+                what: pins[at].what,
+                url: pins[at].url,
                 sha256: other_hash,
             },
             Pin {
-                what: ALL[at].what,
+                what: pins[at].what,
                 url: other_url,
-                sha256: ALL[at].sha256,
+                sha256: pins[at].sha256,
             },
             Pin {
                 what: "another",
-                url: ALL[at].url,
-                sha256: ALL[at].sha256,
+                url: pins[at].url,
+                sha256: pins[at].sha256,
             },
         ] {
-            let mut pins: Vec<&Pin> = ALL.to_vec();
+            let mut pins: Vec<&Pin> = pins.to_vec();
             pins[at] = &changed;
             assert_ne!(
                 base,
                 definition_hash_of(&files, &pins, version),
                 "the pin {}",
-                ALL[at].what
+                pins[at].what
             );
         }
     }
     assert_ne!(
         base,
-        definition_hash_of(&files, ALL, version + 1),
+        definition_hash_of(&files, &pins, version + 1),
         "the semantics version"
     );
-    assert_ne!(base, definition_hash_of(&files[1..], ALL, version), "a file taken away");
+    assert_ne!(
+        base,
+        definition_hash_of(&files[1..], &pins, version),
+        "a file taken away"
+    );
 }
 
 #[skuld::test]
 fn the_definition_hash_changes_with_every_value_the_templates_substitute_but_the_password() {
     let version = WindowsGuest.semantics_version();
-    let probe = probe_inputs();
-    let base = definition_hash();
+    let probe = probe_inputs(Arch::Amd64);
+    let base = definition_hash(Arch::Amd64);
+    let pins = all(Arch::Amd64);
     for (name, value) in values(&probe) {
         if name == "PASSWORD" {
             continue;
@@ -1558,7 +1567,7 @@ fn the_definition_hash_changes_with_every_value_the_templates_substitute_but_the
         let mut changed = values(&probe);
         changed.iter_mut().find(|(known, _)| *known == name).unwrap().1 = format!("{value}x");
         let files = disk_files(TEMPLATES, &changed).unwrap();
-        assert_ne!(base, definition_hash_of(&files, ALL, version), "{name}");
+        assert_ne!(base, definition_hash_of(&files, &pins, version), "{name}");
     }
 }
 
@@ -1581,4 +1590,98 @@ fn the_definition_hash_of_known_parts_is_pinned() {
         hex::encode(definition_hash_of(&[file("a", "b")], &[&pin], 1)),
         "424819f97ec7616b1476d1808e28db4c24f6df7d530231f4e7c667205060b63b"
     );
+}
+
+#[skuld::test]
+fn the_x64_definition_hash_is_unchanged() {
+    // The value before arm64 guests existed: an upgrade must not rebuild any existing Windows base.
+    assert_eq!(
+        hex::encode(definition_hash(Arch::Amd64)),
+        "57d48e0c424f60bb3ee27a7a86af7b9dfa72101ddad04070aebc26aee07dc0f3"
+    );
+}
+
+// arm64 ===============================================================================================================
+
+fn arm64_inputs() -> AnswerInputs<'static> {
+    AnswerInputs {
+        arch: Arch::Arm64,
+        ..inputs()
+    }
+}
+
+fn arm64_files() -> Vec<SeedFile> {
+    answer_disk_files(&arm64_inputs()).unwrap()
+}
+
+#[skuld::test]
+fn each_arch_hashes_only_its_own_pins_and_templates() {
+    let version = WindowsGuest.semantics_version();
+    let arm64 = answer_disk_files(&probe_inputs(Arch::Arm64)).unwrap();
+    assert_eq!(
+        definition_hash(Arch::Arm64),
+        definition_hash_of(&arm64, &all(Arch::Arm64), version)
+    );
+    assert_ne!(definition_hash(Arch::Arm64), definition_hash(Arch::Amd64));
+}
+
+/// Measured with the arm64 ISO and virtio-win 0.1.302: Setup applies the components of the image's architecture only,
+/// and the drivers are in `w11\ARM64`.
+#[skuld::test]
+fn an_arm64_answer_disk_names_arm64_components_and_the_arm64_driver_folders_and_nothing_of_amd64() {
+    let answer = answer_file(&arm64_inputs()).unwrap();
+    let components = answer.matches("<component ").count();
+    assert!(components > 0);
+    assert_eq!(
+        answer.matches(r#"processorArchitecture="arm64""#).count(),
+        components,
+        "{answer}"
+    );
+    for pass in ["offlineServicing", "specialize"] {
+        let paths = section(&answer, &format!("pass=\"{pass}\""), "<settings");
+        for letter in DRIVE_LETTERS.chars() {
+            for driver in ["viostor", "NetKVM", "vioserial"] {
+                let path = format!("<Path>{letter}:\\{driver}\\w11\\ARM64</Path>");
+                assert!(paths.contains(&path), "{pass}: {path}");
+            }
+        }
+    }
+    let winpe = rendered_with("winpe.cmd", &arm64_inputs());
+    assert!(winpe.contains(r"\viostor\w11\ARM64\viostor.inf"), "{winpe}");
+    for file in arm64_files() {
+        let text = String::from_utf8(file.bytes).unwrap();
+        assert!(!text.to_ascii_lowercase().contains("amd64"), "{}", file.name);
+    }
+}
+
+/// The arm64 guest's UART is the PL011, which Windows gives no COM name: its markers go to the virtio-serial port its
+/// device profile logs instead.
+#[skuld::test]
+fn an_arm64_guest_writes_its_markers_to_the_virtio_serial_port_and_never_to_com1() {
+    let device = format!(r"\\.\Global\{VIRTIO_SERIAL_PORT}");
+    let answer = answer_file(&arm64_inputs()).unwrap();
+    assert!(
+        answer.contains(&format!("(echo.&amp;echo DEVVM-PROGRESS=specialize)&gt;{device} &amp;")),
+        "{answer}"
+    );
+    let lib = rendered_with("lib.ps1", &arm64_inputs());
+    assert!(lib.contains(&literal(&device)), "{lib}");
+    assert!(lib.contains(r#"GetBytes("`n" + $line + "`n")"#), "{lib}");
+    for file in arm64_files() {
+        let text = String::from_utf8(file.bytes).unwrap();
+        assert!(!text.contains("COM1") && !text.contains("SerialPort"), "{}", file.name);
+    }
+}
+
+#[skuld::test]
+fn the_arm64_bootstrap_downloads_and_checks_the_arm64_tools() {
+    let bootstrap = rendered_with("bootstrap.ps1", &arm64_inputs());
+    let tools = tools(Arch::Arm64);
+    for pin in [&tools.openssh, &tools.powershell, &tools.ssh_broker] {
+        assert!(
+            bootstrap.contains(&format!("Get-Pinned {} {}", literal(pin.url), literal(pin.sha256))),
+            "{}",
+            pin.what
+        );
+    }
 }
