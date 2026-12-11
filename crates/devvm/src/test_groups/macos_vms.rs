@@ -5,6 +5,7 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -43,6 +44,18 @@ pub fn vm_processes() -> Vec<String> {
 /// The pid of a `<pid> <command>` line.
 pub fn pid_of(line: &str) -> u32 {
     line.split_once(' ').map_or(line, |(pid, _)| pid).parse().unwrap()
+}
+
+/// Whether process `pid` has `file` open. Told by the file's inode: `lsof` escapes the bytes of a name it does not print.
+pub fn has_open(pid: u32, file: &Path) -> bool {
+    let inode = format!("i{}", std::fs::metadata(file).unwrap().ino());
+    let files = Command::new("lsof")
+        .args(["-a", "-p", &pid.to_string(), "-Fi"])
+        .output()
+        .expect("lsof runs");
+    String::from_utf8_lossy(&files.stdout)
+        .lines()
+        .any(|line| line == inode)
 }
 
 /// Whether process `pid` exists, whoever's it is.

@@ -13,8 +13,8 @@ use devvm_vz_helper::protocol::{CONNECTION_BOUND, Event, Password, Provision, Re
 use crate::test_groups::{Group, MACOS_IPSW_VAR, vz_group};
 use crate::test_harness::VZ;
 use driver::{
-    Bundle, EventReader, Helper, Signed, VM_END_BOUND, binary, refuse_other_macos_vms, wait_for, wait_for_earlier_vms,
-    wait_for_locks,
+    Bundle, EventReader, Helper, Signed, VM_END_BOUND, binary, has_open, open_serial_log, refuse_other_macos_vms,
+    wait_for, wait_for_earlier_vms, wait_for_locks,
 };
 use guest::Guest;
 
@@ -250,6 +250,32 @@ fn killing_the_helper_ends_its_vm(
     assert!(bundle.disk_locked(), "the running VM does not hold its disk locked");
 
     helper.kill_process();
+    assert_vm_ends(&helper);
+}
+
+/// A serial log another process holds locked (the VM process of an earlier helper that still ends) is waited for: the
+/// helper starts its VM once the lock is free.
+#[skuld::test]
+fn a_helper_waits_for_a_serial_log_another_process_holds_locked_then_starts(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(signed)] signed: &Signed,
+    #[fixture(installed)] installed: &Installed,
+) {
+    let bundle = installed.clone_as("log-held");
+    let (_, held) = open_serial_log(&bundle.serial_log());
+    held.lock().unwrap();
+    let mut helper = Helper::spawn(&signed.binary, &bundle, &["run"]);
+    // It opens the serial log, then waits for the lock.
+    wait_for(VM_BOUND, "the helper opening its serial log", || {
+        helper.has_exited() || has_open(helper.pid(), &bundle.serial_log())
+    });
+    held.unlock().unwrap();
+
+    helper.send(&Request::Start { provision: None });
+    assert_eq!(helper.next(VM_BOUND, "starting the VM"), Event::Running);
+    helper.send(&Request::Kill);
+    assert_eq!(helper.next(VM_BOUND, "killing the VM"), Event::Stopped);
+    assert!(helper.exit().success());
     assert_vm_ends(&helper);
 }
 

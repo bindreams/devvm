@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use devvm_vz_helper::protocol::{Event, Request};
 
 pub use crate::macos_vms::{
-    open_serial_log, record_used, refuse_other_macos_vms, wait_for_earlier_vms, wait_for_locks,
+    has_open, open_serial_log, record_used, refuse_other_macos_vms, wait_for_earlier_vms, wait_for_locks,
 };
 
 /// The pause between two checks of a condition that has no event to wait on. It paces a wait; it never ends one.
@@ -166,6 +166,14 @@ impl Helper {
             let status = self.exit();
             panic!("the helper ended ({status}) while {awaiting}")
         })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn has_exited(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_some()
     }
 
     /// Waits for the helper's exit, which follows its last event.

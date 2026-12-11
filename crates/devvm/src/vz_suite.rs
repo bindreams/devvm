@@ -8,13 +8,16 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::ErrorKind;
 use crate::backend::contract::{self, ContractTarget, KillsOnDrop};
 use crate::backend::vz::backend::VzBackend;
 use crate::backend::vz::control::TWO_VM_LIMIT;
 use crate::backend::vz::storage::{AUX, DISK, HARDWARE};
-use crate::backend::{Backend, Check, Detail, Machine, MachineRecord, MachineSpec, Storage};
+use crate::backend::{Backend, Check, Detail, Machine, MachineRecord, MachineSpec, Storage, end_machine};
 use crate::contain::{Lifetime, VmProcess};
 use crate::host;
 use crate::instance::record::InstanceId;
@@ -22,7 +25,7 @@ use crate::progress::Progress;
 use crate::store::layers::layers_tests::{key, request};
 use crate::store::layers::{Built, ChainLease, LayerStore};
 use crate::test_groups::macos_vms::{
-    open_serial_log, pid_of, record_used, refuse_other_macos_vms, vm_processes, wait_for_earlier_vms,
+    has_open, open_serial_log, pid_of, record_used, refuse_other_macos_vms, vm_processes, wait_for_earlier_vms,
 };
 use crate::test_groups::{Group, MACOS_BUNDLE_VAR, vz_group};
 use crate::test_harness::VZ;
@@ -401,8 +404,9 @@ enum EndPath {
     Kill,
     /// The helper is killed by a signal, then `Machine::await_end`.
     AwaitEnd,
-    /// The helper is killed by a signal, then `Backend::attach` finds no machine.
-    Attach,
+    /// The helper is killed by a signal, then [`end_machine`], which a holder of the instance's op lock calls, finds no
+    /// machine.
+    EndMachine,
 }
 
 /// A process held stopped (`SIGSTOP`) and let go (`SIGCONT`) when this drops, if not before and if it still runs.
@@ -447,47 +451,27 @@ fn the_end_of_a_machine_waits_for_its_vm_process(inputs: &Inputs, home: &Path, e
     let specs: Vec<MachineSpec> = (0..3).map(|n| contract::prepared(&target, &world, home, n)).collect();
     let backend = target.backend();
 
-    let before = vm_pids();
-    // Launched elsewhere, so that the helper is not this process's child and a signal ends it for every `End`.
-    let record = target.launch_elsewhere(&specs[0]).unwrap();
+    let (record, vm) = launch_with_vm(&target, &specs[0]);
     let _first = KillsOnDrop(&record);
-    let new: Vec<u32> = vm_pids().into_iter().filter(|pid| !before.contains(pid)).collect();
-    let [vm] = new[..] else {
-        panic!("not one new VM process for the first machine: {new:?}")
-    };
     let mut second = backend.launch(&specs[1]).unwrap();
     let second_record = second.record();
     let _second = KillsOnDrop(&second_record);
     second.resume().unwrap();
 
     let _held = Stopped::new(vm);
-    let serial_log = record.serial_log.display().to_string();
-    std::thread::spawn(move || {
-        for text in said {
-            if text.starts_with("waiting for") && text.contains(&serial_log) {
-                signal("CONT", vm);
-                return;
-            }
-        }
-    });
-    let kill_helper = || {
-        let helper = VmProcess::attach(&record.process)
-            .unwrap()
-            .expect("the first helper runs");
-        signal("KILL", record.process.pid);
-        helper.wait().unwrap();
-    };
+    let _waits = let_go_when_waited(said, &record.serial_log, vm);
     match end {
         EndPath::Kill => backend.attach(&record).unwrap().kill().unwrap(),
         EndPath::AwaitEnd => {
             let mut first = backend.attach(&record).unwrap();
-            kill_helper();
+            kill_helper(&record);
             first.await_end().unwrap();
         }
-        EndPath::Attach => {
-            kill_helper();
-            let error = backend.attach(&record).err().expect("the helper is dead");
-            assert_eq!(error.kind(), ErrorKind::NotFound, "{error}");
+        EndPath::EndMachine => {
+            kill_helper(&record);
+            let mut warnings = Vec::new();
+            end_machine(&*backend, &record, host::current(), &mut |warning| warnings.push(warning)).unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
         }
     }
 
@@ -520,10 +504,134 @@ fn await_end_returns_once_the_vm_process_has_exited_so_another_vm_can_start(
 }
 
 #[skuld::test]
-fn attach_finds_no_machine_once_the_vm_process_has_exited_so_another_vm_can_start(
+fn end_machine_returns_once_the_vm_process_has_exited_so_another_vm_can_start(
     #[fixture(vz_slot)] _slot: &Slot,
     #[fixture(inputs)] inputs: &Inputs,
     #[fixture(unicode_home)] home: &Path,
 ) {
-    the_end_of_a_machine_waits_for_its_vm_process(inputs, home, EndPath::Attach);
+    the_end_of_a_machine_waits_for_its_vm_process(inputs, home, EndPath::EndMachine);
 }
+
+// A lookup ============================================================================================================
+
+/// A lookup (what `devvm list`, `ssh` and `exec` run) of a machine whose helper has exited finds no machine at once: it
+/// does not wait for the VM's process, which is still ending.
+#[skuld::test]
+fn a_lookup_during_the_end_of_a_machine_finds_no_machine_without_waiting_for_its_vm_process(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(inputs)] inputs: &Inputs,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (progress, said) = ChannelProgress::new();
+    let target = VzTarget::over(inputs, &inputs.bundle, None, progress.clone());
+    let world = contract::world(&target, home);
+    let spec = contract::prepared(&target, &world, home, 0);
+    let (record, vm) = launch_with_vm(&target, &spec);
+    let _first = KillsOnDrop(&record);
+    let held = Stopped::new(vm);
+    let waits = let_go_when_waited(said, &record.serial_log, vm);
+    kill_helper(&record);
+
+    let found = target.backend().find(&record).unwrap();
+    progress.message(LOOKED);
+
+    assert!(found.is_none(), "a machine whose helper has exited was found");
+    assert!(!waits.join().unwrap(), "the lookup waited for the VM's process");
+    drop(held);
+}
+
+/// A start in the directory of a machine whose helper has exited, while that machine's VM process still ends, waits for
+/// that process and starts. A lookup of the ended machine meanwhile finds no machine, does not wait, and does not fail
+/// the start.
+#[skuld::test]
+fn a_lookup_during_a_start_neither_waits_nor_fails_the_start(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(inputs)] inputs: &Inputs,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (progress, said) = ChannelProgress::new();
+    let target = VzTarget::over(inputs, &inputs.bundle, None, progress.clone());
+    let world = contract::world(&target, home);
+    let spec = contract::prepared(&target, &world, home, 0);
+    let backend = target.backend();
+    let (ended, vm) = launch_with_vm(&target, &spec);
+    let _ended = KillsOnDrop(&ended);
+    let held = Stopped::new(vm);
+    let waits = let_go_when_waited(said, &ended.serial_log, vm);
+    kill_helper(&ended);
+
+    let mut next = backend.launch(&spec).unwrap();
+    let next_record = next.record();
+    let _next = KillsOnDrop(&next_record);
+    let starting = std::thread::spawn(move || {
+        let started = next.resume();
+        (next, started)
+    });
+    // The new helper opens the serial log, then waits for its lock, which the stopped VM process holds.
+    wait_until_open(next_record.process.pid, &spec.serial_log, &starting);
+    let found = backend.find(&ended).unwrap();
+    progress.message(LOOKED);
+    drop(held);
+    let (mut next, started) = starting.join().unwrap();
+
+    started.expect("the start failed");
+    assert!(found.is_none(), "a machine whose helper has exited was found");
+    assert!(!waits.join().unwrap(), "the lookup waited for the VM's process");
+    next.kill().unwrap();
+}
+
+// Helpers =============================================================================================================
+
+/// What a test says once its lookup has returned; it ends [`let_go_when_waited`]'s watch.
+const LOOKED: &str = "the test's lookup returned";
+
+/// Launches the machine of `spec` elsewhere, so that its helper is not this process's child and a signal ends it.
+/// Returns its record and its VM's process.
+fn launch_with_vm(target: &VzTarget, spec: &MachineSpec) -> (MachineRecord, u32) {
+    let before = vm_pids();
+    let record = target.launch_elsewhere(spec).unwrap();
+    let new: Vec<u32> = vm_pids().into_iter().filter(|pid| !before.contains(pid)).collect();
+    let [vm] = new[..] else {
+        panic!("not one new VM process for the machine: {new:?}")
+    };
+    (record, vm)
+}
+
+/// Kills the helper of the running machine `record` names, and waits for its exit.
+fn kill_helper(record: &MachineRecord) {
+    let helper = VmProcess::attach(&record.process)
+        .unwrap()
+        .expect("the helper runs");
+    signal("KILL", record.process.pid);
+    helper.wait().unwrap();
+}
+
+/// Watches what devvm `said` on a thread of its own, and lets the stopped VM process `vm` go (`SIGCONT`) when devvm says
+/// it waits for the VM that writes `serial_log`. At [`LOOKED`] the thread returns whether devvm said so.
+fn let_go_when_waited(said: Receiver<String>, serial_log: &Path, vm: u32) -> JoinHandle<bool> {
+    let serial_log = serial_log.display().to_string();
+    std::thread::spawn(move || {
+        let mut waited = false;
+        for text in said {
+            if text == LOOKED {
+                break;
+            }
+            if text.starts_with("waiting for") && text.contains(&serial_log) {
+                waited = true;
+                signal("CONT", vm);
+            }
+        }
+        waited
+    })
+}
+
+/// Returns once process `pid` has `file` open, or `starting` has finished. No event announces an open file, so this
+/// looks every [`PACE`], with no time limit.
+fn wait_until_open<T>(pid: u32, file: &Path, starting: &JoinHandle<T>) {
+    while !starting.is_finished() && !has_open(pid, file) {
+        std::thread::sleep(PACE);
+    }
+}
+
+/// The pause between two looks at a process's open files.
+const PACE: Duration = Duration::from_millis(200);
