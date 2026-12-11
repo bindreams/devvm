@@ -174,10 +174,12 @@ impl Backend for VzBackend {
     /// Starts the helper frozen, in the instance directory, with this process's environment. Its output goes to
     /// `<instance>/vz-helper.log`. Refused first, starting nothing: what the helper cannot run ([`check_vz_spec`]),
     /// and a host older than macOS 27 (`Unavailable`). Resolving the helper here is the only place a launch can
-    /// download it.
+    /// download it. Before the helper starts, waits (with no time limit) for any VM that still writes the serial log
+    /// ([`wait_for_vm_end`]), so the helper's own lock on it does not block unseen.
     fn launch(&self, spec: &MachineSpec) -> Result<Box<dyn Machine>> {
         check_vz_spec(spec)?;
         macos_27(&self.host.macos_version()).map_err(|missing| Error::new(ErrorKind::Unavailable, missing))?;
+        wait_for_vm_end(self.host, &*self.progress, &spec.serial_log)?;
         let run = self.run()?;
         QmpEndpoint::prepare_run_dir(self.host, run)?;
         let helper = self.helper.get()?;
