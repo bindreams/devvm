@@ -733,7 +733,7 @@ fn from_env_reaps_before_it_fails_on_an_unreadable_config(
 }
 
 #[skuld::test]
-fn doctor_checks_gives_every_line_and_the_config_failure_on_the_qemu_line_after_the_reap(
+fn doctor_checks_gives_every_line_and_the_config_failure_on_each_line_that_reads_it_after_the_reap(
     #[fixture(env)] env: &skuld::EnvGuard,
     #[fixture(unicode_home)] home: &Path,
 ) {
@@ -743,25 +743,27 @@ fn doctor_checks_gives_every_line_and_the_config_failure_on_the_qemu_line_after_
         .expect("an unreadable config.yaml does not fail doctor");
 
     let names: Vec<_> = checks.iter().map(|check| check.name.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "accelerator",
-            "free space (data)",
-            "free space (cache)",
-            "free space (state)",
-            "ssh",
-            "git",
-            "qemu"
-        ]
-    );
-    let why = checks
-        .last()
-        .unwrap()
-        .outcome
-        .as_ref()
-        .expect_err("the config is broken");
-    assert!(why.contains("config.yaml"), "{why}");
+    let mut expected = vec![
+        "accelerator",
+        "free space (data)",
+        "free space (cache)",
+        "free space (state)",
+        "ssh",
+        "git",
+        "qemu",
+    ];
+    let reading_config = if host::current().runs_macos_guests() {
+        expected.extend(["vz helper", "macos guests"]);
+        &["qemu", "vz helper"][..]
+    } else {
+        &["qemu"][..]
+    };
+    assert_eq!(names, expected);
+    for name in reading_config {
+        let check = checks.iter().find(|check| check.name == *name).unwrap();
+        let why = check.outcome.as_ref().expect_err("the config is broken");
+        assert!(why.contains("config.yaml"), "{name}: {why}");
+    }
     assert!(
         host::symlink_metadata_if_present(&leftover).unwrap().is_none(),
         "doctor reaps like every other command"
