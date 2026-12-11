@@ -21,7 +21,7 @@ pub fn next_connection<T>(listener: &str, mut accept: impl FnMut() -> io::Result
             Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => {}
             Err(e) => {
                 if !failing {
-                    eprintln!("{listener}: accept failed: {e}");
+                    crate::log!("{listener}: accept failed: {e}");
                     failing = true;
                 }
                 std::thread::sleep(RETRY_PAUSE);

@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use devvm_vz_helper::accept::next_connection;
 use devvm_vz_helper::connection::Connection;
+use devvm_vz_helper::log;
 use devvm_vz_helper::protocol::{CONNECTION_BOUND, Event, Fraction, Request};
 
 /// Where events go.
@@ -111,9 +112,7 @@ impl Events {
 
     /// Removes the socket, so no client finds it once the helper ends.
     pub(super) fn remove_socket(&self) {
-        if let Err(e) = std::fs::remove_file(&self.0.socket) {
-            eprintln!("devvm-vz-helper: cannot remove {}: {e}", self.0.socket.display());
-        }
+        self.0.report_removal(self.0.remove_socket());
     }
 }
 
@@ -144,19 +143,26 @@ impl QueueOutcome {
     /// Logs a dropped connection. Called without the state lock.
     fn report(&self) {
         if *self == QueueOutcome::Dropped {
-            log(format_args!(
-                "dropped the control connection: an event does not fit in its {CONNECTION_BOUND}-byte bound"
-            ));
+            log!(
+                "devvm-vz-helper: dropped the control connection: an event does not fit in its \
+                 {CONNECTION_BOUND}-byte bound"
+            );
         }
     }
 }
 
-/// Writes `line` to stderr, ignoring a failure, where `eprintln!` would panic.
-fn log(line: std::fmt::Arguments) {
-    let _ = writeln!(std::io::stderr(), "devvm-vz-helper: {line}");
-}
-
 impl Control {
+    fn remove_socket(&self) -> std::io::Result<()> {
+        std::fs::remove_file(&self.socket)
+    }
+
+    /// Logs a failed [`Control::remove_socket`]. Called without the state lock.
+    fn report_removal(&self, removed: std::io::Result<()>) {
+        if let Err(e) = removed {
+            log!("devvm-vz-helper: cannot remove {}: {e}", self.socket.display());
+        }
+    }
+
     /// Logs `outcome`, and wakes the serving thread for an event that went to its connection. Called without the state
     /// lock.
     fn queued(&self, outcome: QueueOutcome) {
@@ -170,7 +176,7 @@ impl Control {
         match (&self.wake).write(&[0]) {
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-            Err(e) => eprintln!("devvm-vz-helper: cannot wake the control thread: {e}"),
+            Err(e) => log!("devvm-vz-helper: cannot wake the control thread: {e}"),
         }
     }
 
@@ -235,9 +241,10 @@ impl Control {
         let dropped = served.connection.dropped();
         drop(state);
         if dropped {
-            log(format_args!(
-                "dropped the control connection: a request line reached its {CONNECTION_BOUND}-byte bound"
-            ));
+            log!(
+                "devvm-vz-helper: dropped the control connection: a request line reached its \
+                 {CONNECTION_BOUND}-byte bound"
+            );
         }
         Ok(ReadOutcome::Lines(lengths))
     }
@@ -300,15 +307,16 @@ impl Drop for Ticket {
 pub(super) fn finish(events: &Events, event: &Event, code: i32) -> ! {
     let control = &events.0;
     let mut state = control.state.lock().unwrap();
-    events.remove_socket();
+    let removed = control.remove_socket();
     let outcome = state.queue(None, event);
     state.finishing = true;
     drop(state);
+    control.report_removal(removed);
     outcome.report();
     match event {
-        Event::Error { message, .. } => eprintln!("devvm-vz-helper: {message}"),
+        Event::Error { message, .. } => log!("devvm-vz-helper: {message}"),
         _ if outcome != QueueOutcome::Queued => {
-            eprintln!("devvm-vz-helper: undelivered: {}", event.to_line().trim_end())
+            log!("devvm-vz-helper: undelivered: {}", event.to_line().trim_end())
         }
         _ => {}
     }
@@ -340,14 +348,14 @@ pub(super) fn serve(
                 listener.accept().map(|(stream, _)| stream)
             });
             if let Err(e) = stream.set_nonblocking(true) {
-                eprintln!("devvm-vz-helper: cannot accept a control connection: {e}");
+                log!("devvm-vz-helper: cannot accept a control connection: {e}");
                 continue;
             }
             accepted += 1;
             let id = ConnectionId(accepted);
             events.0.attach(id);
             if let Err(e) = connection(&stream, id, &events, &woken, &dispatch) {
-                eprintln!("devvm-vz-helper: control connection failed: {e}");
+                log!("devvm-vz-helper: control connection failed: {e}");
             }
             let _ = stream.shutdown(Shutdown::Both);
             events.0.detach(id);
@@ -384,10 +392,10 @@ fn connection(
                 ReadOutcome::Lines(lengths) => lengths,
                 ReadOutcome::Ended => {
                     if !inbound.is_empty() {
-                        log(format_args!(
-                            "the control connection ended inside a request line: {} bytes discarded",
+                        log!(
+                            "devvm-vz-helper: the control connection ended inside a request line: {} bytes discarded",
                             inbound.len()
-                        ));
+                        );
                     }
                     return Ok(());
                 }

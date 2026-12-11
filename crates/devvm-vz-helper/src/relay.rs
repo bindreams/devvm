@@ -47,7 +47,7 @@ impl Relay {
         let on_change = lease.clone();
         let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
             if let Err(e) = result {
-                eprintln!("relay: watching the lease file failed: {e}");
+                crate::log!("relay: watching the lease file failed: {e}");
             }
             on_change.wake();
         })
@@ -64,7 +64,7 @@ impl Relay {
                 let lease = lease.clone();
                 // A connection that gets no thread is closed with the closure that holds it.
                 if let Err(e) = std::thread::Builder::new().spawn(move || serve(client, &lease, guest_port)) {
-                    eprintln!("relay: cannot serve a connection: {e}");
+                    crate::log!("relay: cannot serve a connection: {e}");
                 }
             }
         })?;
@@ -93,7 +93,7 @@ fn serve(client: TcpStream, lease: &Arc<LeaseWatch>, guest_port: u16) {
         std::thread::Builder::new().spawn(move || log_carried(upward.carry(reader, &lease)))
     }) {
         Ok(reading) => reading,
-        Err(e) => return eprintln!("relay: cannot serve a connection: {e}"),
+        Err(e) => return crate::log!("relay: cannot serve a connection: {e}"),
     };
     let address = match lease.wait(|| upward.ended()) {
         Ok(Some(address)) => address,
@@ -137,8 +137,7 @@ fn log_carried(outcome: CarryOutcome) {
         }
         CarryOutcome::Unreadable(e) => format!("cannot read the client: {e}"),
     };
-    // Not `eprintln!`, which panics if stderr cannot be written.
-    let _ = writeln!(io::stderr(), "relay: {why}");
+    crate::log!("relay: {why}");
 }
 
 /// Ends a connection before it is relayed, logging `why`. The thread reading the client sees the end at its next read,
@@ -147,7 +146,7 @@ fn end(upward: &Upward, client: &TcpStream, why: Option<&str>) {
     upward.end();
     let _ = client.shutdown(Shutdown::Both);
     if let Some(why) = why {
-        eprintln!("relay: {why}");
+        crate::log!("relay: {why}");
     }
 }
 
@@ -161,7 +160,7 @@ fn pipe(mut from: impl Read, mut to: TcpStream) {
             io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
         )
     {
-        eprintln!("relay: {e}");
+        crate::log!("relay: {e}");
     }
 }
 

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use block2::RcBlock;
 use devvm_vz_helper::args::{self, Vm};
+use devvm_vz_helper::log;
 use devvm_vz_helper::protocol::{Event, Fraction, Provision, Request, VmState};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -271,7 +272,7 @@ define_class!(
             let fraction = progress.fractionCompleted();
             match Fraction::new(fraction) {
                 Some(fraction) => self.events().progress(fraction),
-                None => eprintln!("devvm-vz-helper: install progress out of range: {fraction}"),
+                None => log!("devvm-vz-helper: install progress out of range: {fraction}"),
             }
         }
     }
