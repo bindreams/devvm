@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use super::args::ArchFiles;
-use crate::config::Config;
+use crate::config::{Config, ConfigFile};
 use crate::host::{Host, SystemDirs};
 use crate::lazy::Lazy;
 use crate::progress::Progress;
@@ -162,7 +162,7 @@ fn run_version(host: &dyn Host, install: &QemuInstall, name: &str) -> Result<Str
 pub(crate) struct Source {
     host: &'static dyn Host,
     dirs: Dirs,
-    config: Lazy<Config>,
+    config: Arc<ConfigFile>,
     fetcher: Arc<Fetcher>,
     progress: Arc<dyn Progress>,
     entry: Result<ManifestEntry>,
@@ -173,6 +173,7 @@ impl Source {
     pub(crate) fn new(
         host: &'static dyn Host,
         dirs: Dirs,
+        config: Arc<ConfigFile>,
         fetcher: Arc<Fetcher>,
         progress: Arc<dyn Progress>,
         entry: Result<ManifestEntry>,
@@ -181,7 +182,7 @@ impl Source {
         Source {
             host,
             dirs,
-            config: Lazy::new(),
+            config,
             fetcher,
             progress,
             entry,
@@ -189,9 +190,8 @@ impl Source {
         }
     }
 
-    /// The configuration, read from `config.yaml` under the source's `Dirs` by the first call that succeeds.
     pub(crate) fn config(&self) -> Result<&Config> {
-        self.config.get(|| Config::load(&self.dirs))
+        self.config.get()
     }
 
     fn entry(&self) -> Result<&ManifestEntry> {
@@ -335,6 +335,7 @@ pub(crate) struct LazyInstall {
 impl LazyInstall {
     pub(crate) fn new(
         dirs: Dirs,
+        config: Arc<ConfigFile>,
         fetcher: Arc<Fetcher>,
         progress: Arc<dyn Progress>,
         host: &'static dyn Host,
@@ -342,6 +343,7 @@ impl LazyInstall {
         LazyInstall::from_source(Source::new(
             host,
             dirs,
+            config,
             fetcher,
             progress,
             manifest_entry(crate::TARGET),

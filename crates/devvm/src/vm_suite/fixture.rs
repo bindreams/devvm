@@ -18,6 +18,7 @@ use crate::backend::qemu::qemu_parts;
 use crate::backend::qemu::sidecar::QemuInstall;
 use crate::backend::{Backends, MachineRecord};
 use crate::config::Config;
+use crate::config::ConfigFile;
 use crate::engine::engine_tests::engine_with_bound;
 use crate::engine::{DEFAULT_BOOT_BOUND, Engine, LaunchHooks, LaunchStep};
 use crate::host;
@@ -160,7 +161,13 @@ pub(super) fn engine_reporting_to(
     );
     let transport = HttpTransport::new().expect("an HTTP client");
     let fetcher = Arc::new(Fetcher::new(dirs.downloads(), Arc::new(transport), progress.clone()));
-    let parts = qemu_parts(dirs, fetcher, host::current(), progress.clone());
+    let parts = qemu_parts(
+        dirs,
+        Arc::new(ConfigFile::new(dirs)),
+        fetcher,
+        host::current(),
+        progress.clone(),
+    );
     engine_with_bound(
         dirs.clone(),
         host::current(),

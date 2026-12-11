@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::config::Config;
+use crate::config::{Config, ConfigFile};
 use crate::test_support::fixtures::unicode_home;
 use crate::{Dirs, ErrorKind};
 
@@ -73,6 +73,27 @@ fn invalid_yaml_error_names_the_file() {
 fn bom_and_crlf_are_accepted() {
     let config = Config::parse("\u{feff}qemu:\r\n  path: /q\r\n", origin()).unwrap();
     assert_eq!(config.qemu_path, Some(PathBuf::from("/q")));
+}
+
+#[skuld::test]
+fn the_config_file_is_read_on_first_use_and_a_bad_one_fails_naming_it(#[fixture(unicode_home)] home: &Path) {
+    let dirs = Dirs::under(home);
+    let config = ConfigFile::new(&dirs);
+    let file = dirs.config.join("config.yaml");
+
+    // Written after the value exists: a read at construction would have found no file.
+    std::fs::create_dir_all(&dirs.config).unwrap();
+    std::fs::write(&file, "qemu: [not, a, mapping]").unwrap();
+    let error = config.get().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Config, "{error}");
+    assert!(error.message().contains(&file.display().to_string()), "{error}");
+
+    std::fs::write(&file, "qemu: { path: /q }").unwrap();
+    assert_eq!(
+        config.get().unwrap().qemu_path,
+        Some(PathBuf::from("/q")),
+        "a failure is not kept"
+    );
 }
 
 #[skuld::test]

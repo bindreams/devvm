@@ -16,6 +16,7 @@ use crate::backend::qemu::sidecar::{LazyInstall, QemuInstall};
 use crate::backend::qemu::storage::QemuStorage;
 use crate::backend::{FileClaim, Storage};
 use crate::config::Config;
+use crate::config::ConfigFile;
 use crate::host::{self, ProcessWatch, symlink_metadata_if_present};
 use crate::progress::NullProgress;
 use crate::random;
@@ -59,14 +60,20 @@ pub fn qemu_sidecar(#[fixture(vm_group)] _group: &Group) -> Result<Arc<QemuInsta
     let transport = HttpTransport::new().map_err(|e| format!("cannot build the HTTP client: {e}"))?;
     let progress = stderr_progress();
     let fetcher = Arc::new(Fetcher::new(dirs.downloads(), Arc::new(transport), progress.clone()));
-    LazyInstall::new(dirs, fetcher, progress, host::current())
-        .get()
-        .map_err(|e| {
-            format!(
-                "QEMU is not available for the VM tests: {e} (set {QEMU_DIR_VAR} to a QEMU build's directory, or {})",
-                vm_group::OPT_OUT
-            )
-        })
+    LazyInstall::new(
+        dirs.clone(),
+        Arc::new(ConfigFile::new(&dirs)),
+        fetcher,
+        progress,
+        host::current(),
+    )
+    .get()
+    .map_err(|e| {
+        format!(
+            "QEMU is not available for the VM tests: {e} (set {QEMU_DIR_VAR} to a QEMU build's directory, or {})",
+            vm_group::OPT_OUT
+        )
+    })
 }
 
 /// A QMP socket path in [`socket_run`], reserved as a launch reserves one; the files beside it are deleted on drop.
@@ -290,7 +297,13 @@ pub fn lazy_at(bin: &Path) -> Arc<LazyInstall> {
     let progress = stderr_progress();
     let transport = HttpTransport::new().expect("an HTTP client");
     let fetcher = Arc::new(Fetcher::new(dirs.downloads(), Arc::new(transport), progress.clone()));
-    let install = Arc::new(LazyInstall::new(dirs, fetcher, progress, host::current()));
+    let install = Arc::new(LazyInstall::new(
+        dirs.clone(),
+        Arc::new(ConfigFile::new(&dirs)),
+        fetcher,
+        progress,
+        host::current(),
+    ));
     install.config().expect("the config just written");
     install
 }

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::lazy::Lazy;
 use crate::{Dirs, Error, ErrorKind, Result};
 
 #[cfg(test)]
@@ -57,5 +58,26 @@ impl Config {
             qemu_path: raw.qemu.and_then(|qemu| qemu.path),
             vz_helper_path: raw.vz_helper.and_then(|helper| helper.path),
         })
+    }
+}
+
+/// The `config.yaml` of one `Dirs`, read by the first use that succeeds. Every part of devvm that needs a setting reads
+/// it through the one value its engine holds.
+pub(crate) struct ConfigFile {
+    dirs: Dirs,
+    loaded: Lazy<Config>,
+}
+
+impl ConfigFile {
+    pub(crate) fn new(dirs: &Dirs) -> ConfigFile {
+        ConfigFile {
+            dirs: dirs.clone(),
+            loaded: Lazy::new(),
+        }
+    }
+
+    /// The configuration; a failure is not kept, so the next call reads the file again.
+    pub(crate) fn get(&self) -> Result<&Config> {
+        self.loaded.get(|| Config::load(&self.dirs))
     }
 }

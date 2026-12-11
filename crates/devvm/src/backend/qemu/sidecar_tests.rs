@@ -9,7 +9,7 @@ use zip::write::SimpleFileOptions;
 
 use super::{LazyInstall, ManifestEntry, QemuInstall, Source, Verify, configured, manifest_entry, run_version};
 use crate::backend::qemu::args::ArchFiles;
-use crate::config::Config;
+use crate::config::{Config, ConfigFile};
 use crate::host::{self, SystemDirs};
 use crate::progress::{Event, Outcome as TaskOutcome};
 use crate::store::fetch::{Fetcher, Response, Resume, Transport};
@@ -135,6 +135,7 @@ fn world_with(home: &Path, served: Vec<u8>, pinned: Sha256, asked: Arc<Mutex<Vec
     let source = Source::new(
         host::current(),
         dirs.clone(),
+        Arc::new(ConfigFile::new(&dirs)),
         fetcher.clone(),
         progress.clone(),
         Ok(entry.clone()),
@@ -158,6 +159,7 @@ impl World {
         Source::new(
             host::current(),
             self.dirs.clone(),
+            Arc::new(ConfigFile::new(&self.dirs)),
             self.fetcher.clone(),
             self.progress.clone(),
             Ok(self.entry.clone()),
@@ -216,6 +218,7 @@ fn a_manifest_entry_that_failed_is_told_whole_each_time(#[fixture(unicode_home)]
     let source = Source::new(
         host::current(),
         world.dirs.clone(),
+        Arc::new(ConfigFile::new(&world.dirs)),
         world.fetcher.clone(),
         world.progress.clone(),
         Err(failed),
@@ -668,9 +671,17 @@ pub(crate) fn extract_and_wait(args: &[String]) {
         let _ = std::io::stdin().read_to_end(&mut sink);
         Ok(format!("QEMU emulator version {VERSION}"))
     });
-    Source::new(host::current(), dirs, fetcher, progress, Ok(entry), verify)
-        .resolve()
-        .unwrap();
+    Source::new(
+        host::current(),
+        dirs.clone(),
+        Arc::new(ConfigFile::new(&dirs)),
+        fetcher,
+        progress,
+        Ok(entry),
+        verify,
+    )
+    .resolve()
+    .unwrap();
 }
 
 pub(crate) fn touch(path: PathBuf) {
@@ -926,6 +937,7 @@ fn an_unknown_triple_fails_at_get_naming_it_and_downloads_nothing(#[fixture(unic
     let source = Source::new(
         host::current(),
         world.dirs.clone(),
+        Arc::new(ConfigFile::new(&world.dirs)),
         world.fetcher.clone(),
         world.progress.clone(),
         manifest_entry("riscv64-unknown-plan9"),
