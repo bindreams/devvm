@@ -35,6 +35,9 @@ pub(super) trait UnixOs: Send + Sync {
     /// [`Host::macos_version`].
     fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>>;
 
+    /// [`Host::runs_macos_guests`].
+    fn runs_macos_guests(&self) -> bool;
+
     /// Options that create a file readable and writable by its owner only, from the first moment it exists.
     fn private_options(&self) -> OpenOptions;
 
@@ -260,6 +263,10 @@ impl<M: UnixOs> Host for M {
 
     fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
         UnixOs::macos_version(self)
+    }
+
+    fn runs_macos_guests(&self) -> bool {
+        UnixOs::runs_macos_guests(self)
     }
 
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {

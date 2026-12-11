@@ -40,7 +40,7 @@ fn files() -> Vec<(String, Vec<u8>)> {
     files
 }
 
-fn zip_of(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn zip_of(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     zip_with(files, |_| SimpleFileOptions::default())
 }
 
@@ -54,25 +54,25 @@ fn zip_with(files: &[(String, Vec<u8>)], options: impl Fn(&str) -> SimpleFileOpt
     writer.finish().unwrap().into_inner()
 }
 
-fn sha_of(data: &[u8]) -> Sha256 {
+pub(crate) fn sha_of(data: &[u8]) -> Sha256 {
     Sha256::from_bytes(Sha2::digest(data).into())
 }
 
 /// Serves `data` for every URL and counts the requests.
-struct Counting {
+pub(crate) struct Counting {
     data: Vec<u8>,
     gets: AtomicUsize,
 }
 
 impl Counting {
-    fn serving(data: Vec<u8>) -> Arc<Counting> {
+    pub(crate) fn serving(data: Vec<u8>) -> Arc<Counting> {
         Arc::new(Counting {
             data,
             gets: AtomicUsize::new(0),
         })
     }
 
-    fn gets(&self) -> usize {
+    pub(crate) fn gets(&self) -> usize {
         self.gets.load(Ordering::SeqCst)
     }
 }

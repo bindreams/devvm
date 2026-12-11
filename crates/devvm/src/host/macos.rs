@@ -92,6 +92,11 @@ pub(super) fn macos_version() -> io::Result<Option<(u32, u32)>> {
     version_of(product_version()).map(Some)
 }
 
+/// Virtualization.framework runs macOS guests on Apple silicon only.
+pub(super) fn runs_macos_guests() -> bool {
+    crate::Arch::host() == crate::Arch::Arm64
+}
+
 /// The major and minor numbers of the product version `read`.
 fn version_of(read: io::Result<String>) -> io::Result<(u32, u32)> {
     let version = read.map_err(|e| failed("cannot read kern.osproductversion", e))?;

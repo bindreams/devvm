@@ -145,6 +145,10 @@ impl Host for TestHost {
         host::current().macos_version()
     }
 
+    fn runs_macos_guests(&self) -> bool {
+        host::current().runs_macos_guests()
+    }
+
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {
         host::current().create_runtime_dir(dir)
     }
@@ -321,6 +325,10 @@ impl Host for NoAccelHost {
 
     fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
         TestHost.macos_version()
+    }
+
+    fn runs_macos_guests(&self) -> bool {
+        TestHost.runs_macos_guests()
     }
 
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {
@@ -709,6 +717,10 @@ impl Host for RecordingHost {
         TestHost.macos_version()
     }
 
+    fn runs_macos_guests(&self) -> bool {
+        TestHost.runs_macos_guests()
+    }
+
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {
         TestHost.create_runtime_dir(dir)?;
         if self.remove_runtime_dirs.load(Ordering::SeqCst) {
@@ -902,6 +914,10 @@ impl Host for NoGuestReset {
 
     fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
         host::current().macos_version()
+    }
+
+    fn runs_macos_guests(&self) -> bool {
+        host::current().runs_macos_guests()
     }
 
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {
