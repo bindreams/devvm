@@ -10,7 +10,6 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use crate::ErrorKind;
 use crate::backend::contract::{self, ContractTarget, KillsOnDrop};
@@ -607,9 +606,10 @@ fn a_start_while_another_process_holds_the_serial_log_says_it_waits_and_starts_o
     let serial_log = spec.serial_log.clone();
     let backend = target.backend();
     let starting = std::thread::spawn(move || {
-        let started = start(&*backend, &spec);
+        let mut machine = backend.launch(&spec).unwrap();
         progress.message(LAUNCHED);
-        started
+        let started = machine.resume();
+        (machine, started)
     });
     says_it_waits(&said, &serial_log);
     drop(held);

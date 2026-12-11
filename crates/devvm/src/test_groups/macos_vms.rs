@@ -47,6 +47,7 @@ pub fn pid_of(line: &str) -> u32 {
 }
 
 /// Whether process `pid` has `file` open. Told by the file's inode: `lsof` escapes the bytes of a name it does not print.
+#[allow(dead_code, reason = "only the helper's VM tests read it")]
 pub fn has_open(pid: u32, file: &Path) -> bool {
     let inode = format!("i{}", std::fs::metadata(file).unwrap().ino());
     let files = Command::new("lsof")
