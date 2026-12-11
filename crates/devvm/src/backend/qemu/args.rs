@@ -56,7 +56,7 @@ pub(super) fn qemu_arch(arch: Arch) -> &'static str {
 
 /// The files QEMU needs for guests of one architecture: the one rule behind a launch, an image's firmware template and
 /// what a configured `qemu.path` is accepted for.
-pub(super) struct ArchFiles {
+pub(crate) struct ArchFiles {
     /// The system emulator, `qemu-system-<arch>`, without the platform suffix.
     pub system: String,
     /// The firmware code image in the share directory.
@@ -66,7 +66,7 @@ pub(super) struct ArchFiles {
 }
 
 impl ArchFiles {
-    pub(super) fn of(arch: Arch) -> ArchFiles {
+    pub(crate) fn of(arch: Arch) -> ArchFiles {
         ArchFiles {
             system: format!("qemu-system-{}", qemu_arch(arch)),
             code: format!("edk2-{}-code.fd", qemu_arch(arch)),

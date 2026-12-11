@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
-use crate::backend::qemu::args::escape_option_value;
+use crate::backend::qemu::args::{ArchFiles, escape_option_value};
 use crate::backend::qemu::backend::QemuBackend;
 use crate::backend::qemu::qmp::{QmpEndpoint, Reservation};
 use crate::backend::qemu::sidecar::{LazyInstall, QemuInstall};
@@ -26,7 +26,7 @@ use crate::test_support::fixtures::MemoryProgress;
 use crate::test_support::fixtures::stderr_progress;
 use crate::test_support::qemu_dir::{QEMU_DIR_VAR, config_text, qemu_path_from_env};
 use crate::test_support::roots;
-use crate::{Dirs, ErrorKind};
+use crate::{Arch, Dirs, ErrorKind};
 
 #[path = "qemu_tests.rs"]
 mod qemu_tests;
@@ -221,7 +221,8 @@ impl BareQemu {
         let cwd = dir.join("cwd");
         std::fs::create_dir_all(&cwd).unwrap();
         let log = std::fs::File::create(dir.join("qemu.log")).unwrap();
-        let mut command = Command::new(install.tool("qemu-system-x86_64"));
+        let system = install.tool(&ArchFiles::of(Arch::host()).system);
+        let mut command = Command::new(&system);
         command
             .args([
                 "-machine",
@@ -250,7 +251,7 @@ impl BareQemu {
         host::current().quiet(&mut command);
         let child = command
             .spawn()
-            .unwrap_or_else(|e| panic!("cannot start {}: {e}", install.tool("qemu-system-x86_64").display()));
+            .unwrap_or_else(|e| panic!("cannot start {}: {e}", system.display()));
         let pid = child.id();
         let process = match cosca::identity::ProcessId::of(pid) {
             cosca::identity::Resolved::Found(id) => host::current().watch_process(id).unwrap(),

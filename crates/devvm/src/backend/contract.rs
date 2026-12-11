@@ -45,8 +45,8 @@ pub(crate) trait ContractTarget {
     fn has_run(&self, spec: &MachineSpec) -> bool;
 
     /// Whether the machine launched from `spec` was ended by being asked to (`Machine::shutdown`) and not by being
-    /// killed. Observed from outside the backend: a killed machine never asked. Asked once the machine has ended; it may
-    /// wait for the end to be reported.
+    /// killed. Observed from outside the backend: a killed machine never asked. Call only once the machine has ended;
+    /// may block until the end is reported.
     fn ended_gracefully(&self, spec: &MachineSpec) -> bool;
 
     /// The files that the machines of this target leave outside their instance directories, as they are now: those in
@@ -570,7 +570,7 @@ pub(crate) fn storage_refuses_what_its_contract_refuses(storage: &dyn Storage, r
         .build(&request(key(7)), None, |staging| {
             for size in [u64::MAX, u64::MAX - 510, (1 << 51) + 1] {
                 let error = storage
-                    .create_blank_disk(size, crate::Arch::Amd64, staging.dir)
+                    .create_blank_disk(size, crate::Arch::host(), staging.dir)
                     .expect_err("no backend makes this disk");
                 assert_eq!(error.kind(), ErrorKind::Recipe, "{size}: {error}");
                 assert!(error.message().contains(&size.to_string()), "{size}: {error}");
@@ -606,7 +606,7 @@ pub(crate) fn storage_accepts_what_its_contract_allows(storage: &dyn Storage, ro
         env.store
             .build(&request(key(n as u8)), None, |staging| {
                 storage
-                    .create_blank_disk(size, crate::Arch::Amd64, staging.dir)
+                    .create_blank_disk(size, crate::Arch::host(), staging.dir)
                     .unwrap_or_else(|e| panic!("{size}: {e}"));
                 assert!(
                     std::fs::read_dir(staging.dir.path()).unwrap().next().is_some(),
