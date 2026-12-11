@@ -3,12 +3,12 @@
 //! containment. A client that then sends [`SHUTDOWN_REQUEST`] makes it exit by itself, and [`CRASH_REQUEST`] makes it
 //! exit with a failure status.
 //!
-//! Only the tests that spawn a frozen process (Windows in 0.1.0) use most of this.
+//! Only the tests that spawn a frozen process (Windows and macOS) use most of this.
 #![cfg_attr(
-    not(windows),
+    not(any(windows, target_os = "macos")),
     allow(
         dead_code,
-        reason = "used by tests that spawn a frozen VM, which only Windows can do"
+        reason = "used by tests that spawn a frozen VM, which only Windows and macOS can do"
     )
 )]
 
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use crate::Result;
 use crate::contain::{Lifetime, VmCommand, VmProcess};
-use crate::host::{self, Host};
+use crate::host::{self, Hold, Host};
 use crate::test_support::helper;
 
 #[cfg(windows)]
@@ -67,11 +67,31 @@ pub fn forget_earlier_runs(state_dir: &Path) -> std::io::Result<()> {
 
 /// Spawns the fake VM frozen on `host`, with `state_dir` for its `started` file and its log.
 pub fn spawn_frozen(host: &dyn Host, state_dir: &Path, lifetime: Lifetime) -> Result<VmProcess> {
+    spawn_command(host, state_dir, lifetime, None)
+}
+
+/// `spawn_frozen`, with `hold` given to the VM.
+pub fn spawn_frozen_holding(
+    host: &dyn Host,
+    state_dir: &Path,
+    lifetime: Lifetime,
+    hold: Box<dyn Hold>,
+) -> Result<VmProcess> {
+    spawn_command(host, state_dir, lifetime, Some(hold))
+}
+
+fn spawn_command(
+    host: &dyn Host,
+    state_dir: &Path,
+    lifetime: Lifetime,
+    hold: Option<Box<dyn Hold>>,
+) -> Result<VmProcess> {
     let command = VmCommand {
         args: vec![state_dir.into()],
         clear_env: false,
         env: vec![(helper::HELPER_VAR.into(), "fake-vm".into())],
         cwd: None,
+        hold,
     };
     VmProcess::spawn_frozen(host, &helper::exe(), command, lifetime, &log(state_dir))
 }
@@ -198,6 +218,14 @@ fn print_record(vm: &VmProcess) {
 /// Helper `contain-owner <state-dir>`: owns a `DiesWithOwner` fake VM and parks until its stdin closes.
 pub fn contain_owner(args: &[String]) {
     let vm = spawn_and_report(args, Lifetime::DiesWithOwner);
+    print_record(&vm);
+    let mut sink = Vec::new();
+    std::io::stdin().read_to_end(&mut sink).unwrap();
+}
+
+/// Helper `frozen-owner <state-dir>`: owns a frozen fake VM, prints its identity and parks until its stdin closes.
+pub fn frozen_owner(args: &[String]) {
+    let vm = frozen(Path::new(&args[0]), Lifetime::DiesWithOwner);
     print_record(&vm);
     let mut sink = Vec::new();
     std::io::stdin().read_to_end(&mut sink).unwrap();

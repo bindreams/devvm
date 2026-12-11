@@ -12,7 +12,7 @@ use crate::engine::Engine;
 use crate::engine::keys::{read_record, read_target};
 use crate::exit::{ExitStatus, Output};
 use crate::guest::GuestOs;
-use crate::instance::dir::{InstanceDir, OpShared};
+use crate::instance::dir::{EndMachineError, InstanceDir, OpShared};
 use crate::instance::name::InstanceName;
 use crate::instance::registry::Owned;
 use crate::store::fetch::LazyHttp;
@@ -31,13 +31,21 @@ use launch::write_ssh_entry;
 #[path = "vm_tests.rs"]
 pub(crate) mod vm_tests;
 
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[path = "vm_frozen_tests.rs"]
+mod vm_frozen_tests;
+
 #[cfg(all(test, windows))]
 #[path = "vm_windows_tests.rs"]
 mod vm_windows_tests;
 
-#[cfg(all(test, not(windows)))]
-#[path = "vm_other_tests.rs"]
-mod vm_other_tests;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "vm_macos_tests.rs"]
+mod vm_macos_tests;
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+#[path = "vm_linux_tests.rs"]
+mod vm_linux_tests;
 
 /// Running commands in a guest and moving files in and out of it. Each method waits for the commands that change the
 /// instance (`start`, `stop`, `remove`, `reboot`) and fails with `unavailable` when the VM is not running. A VM that
@@ -124,18 +132,15 @@ impl Instance {
     ///
     /// Returns once the guest has finished booting and answers over SSH, the instance record names the machine and the
     /// machine has been released from this process. A guest that does not answer fails the start and is killed.
-    /// VMs start only on Windows hosts; elsewhere this is `not-supported`.
+    /// VMs start on Windows and macOS hosts; on Linux this is `not-supported`.
     pub fn start(&self) -> Result<()> {
         let dir = self.dir();
         let op = dir.op_exclusive()?;
-        let Some(Started { mut machine, .. }) = launch::launch(&self.engine, dir, &op, Lifetime::OutlivesOwner)? else {
-            return Ok(());
-        };
-        // Released under the op lock: until then the machine dies with this process, and a second `start` must not
-        // find it running.
-        machine
-            .release()
-            .map_err(|e| launch::abandon(&self.engine, dir, &op, &mut *machine, e))
+        // Released under the op lock: a second `start` must not find running a machine that is still contained.
+        launch::launch(&self.engine, dir, &op, Lifetime::OutlivesOwner, &mut |machine| {
+            machine.release()
+        })
+        .map(drop)
     }
 
     /// Launches under the exclusive op lock and waits for the guest; `None` when the machine already runs. The machine
@@ -143,7 +148,7 @@ impl Instance {
     pub(crate) fn start_with(&self, lifetime: Lifetime) -> Result<Option<Started>> {
         let dir = self.dir();
         let op = dir.op_exclusive()?;
-        launch::launch(&self.engine, dir, &op, lifetime)
+        launch::launch(&self.engine, dir, &op, lifetime, &mut |_| Ok(()))
     }
 
     /// Shuts the VM down and returns once its process has exited. Does nothing to an instance that is not running.
@@ -152,15 +157,22 @@ impl Instance {
         let dir = self.dir();
         let op = dir.op_exclusive()?;
         let record = dir.record()?;
-        let Some(machine) = record.machine else {
+        let Some(recorded) = record.machine else {
             return Ok(());
         };
-        // A machine the backend does not find is not running: the record is stale.
         let backend = self.engine.backends().for_guest(record.guest)?;
-        if let Some(mut running) = dir.find_machine(&**backend, &machine)? {
+        let warn = &mut warn_for(&self.engine, dir);
+        let Some(machine) = recorded.launched() else {
+            // The mark is cleared only under this lock, so its launcher died: the machine was never handed over.
+            return dir
+                .end_machine(&op, &**backend, &recorded.machine, self.engine.host(), warn)
+                .map_err(EndMachineError::into_error);
+        };
+        // A machine the backend does not find is not running: the record is stale.
+        if let Some(mut running) = dir.find_machine(&**backend, machine)? {
             running.shutdown()?;
         }
-        dir.retire_machine(&op, &machine, self.engine.host(), &mut warn_for(&self.engine, dir))
+        dir.retire_machine(&op, machine, self.engine.host(), warn)
     }
 
     /// Kills the VM by its recorded identity and deletes the instance. Waits for other commands working on it; if
@@ -169,13 +181,17 @@ impl Instance {
         let dir = self.dir();
         let op = dir.op_exclusive()?;
         let record = dir.record()?;
-        if let Some(machine) = &record.machine {
+        if let Some(recorded) = &record.machine {
             let backend = self.engine.backends().for_guest(record.guest)?;
-            if let Some(mut running) = dir.find_machine(&**backend, machine)? {
-                running.kill()?;
-            }
-            // A destroy that fails below must not leave a record naming a dead machine.
-            dir.retire_machine(&op, machine, self.engine.host(), &mut warn_for(&self.engine, dir))?;
+            // Cleared first: a destroy that fails below must not leave a record naming a dead machine.
+            dir.end_machine(
+                &op,
+                &**backend,
+                &recorded.machine,
+                self.engine.host(),
+                &mut warn_for(&self.engine, dir),
+            )
+            .map_err(EndMachineError::into_error)?;
         }
         remove_ssh_entry(&self.engine, dir);
         dir.destroy(op)?;

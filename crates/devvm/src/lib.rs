@@ -87,6 +87,7 @@ mod test_helpers {
         ("fake-cli-run", crate::vm::vm_tests::fake_cli_run),
         ("fake-cli-up", crate::vm::vm_tests::fake_cli_up),
         ("contain-owner", crate::test_support::fake_vm::contain_owner),
+        ("frozen-owner", crate::test_support::fake_vm::frozen_owner),
         ("release-owner", crate::test_support::fake_vm::release_owner),
         ("pipe-owner", crate::test_support::fake_vm::pipe_owner),
         ("console-window", crate::test_support::fake_vm::console_window),

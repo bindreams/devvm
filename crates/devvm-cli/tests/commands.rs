@@ -165,12 +165,13 @@ fn seed_a_running_machine(home: &Home, name: &str) {
     let process = cosca::identity::ProcessId::current().to_record().unwrap();
     let machine = serde_json::json!({
         "process": process,
-        "qmp": "",
+        "control": "",
         "ssh": [{ "endpoint": "normal", "addr": "127.0.0.1:2222" }],
         "serial_log": dir.join("serial.log"),
         "leftovers": [],
         "claim": { "path": dir.join("claim"), "id": "0:0" },
         "no_reboot": false,
+        "launch_unfinished": false,
     });
     let path = dir.join("record.json");
     let mut record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

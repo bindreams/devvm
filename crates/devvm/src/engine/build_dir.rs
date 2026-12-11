@@ -3,23 +3,31 @@
 //! A build names itself by `<hex>` and takes the lock `build-<hex>.lock` (`Locks::acquire_build_new_with`) before it
 //! makes `<state>/builds/<hex>`, so a sweep that sees the directory sees the lock file of a live build, or of none (a
 //! builder that died or finished unlinked it after the directory).
+//!
+//! A build that runs a machine of its own (a base build) records it in the directory ([`record_machine`]), and the sweep
+//! of a dead build ends that machine before it removes the directory.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use super::Engine;
-use crate::host::{remove_tree, symlink_metadata_if_present};
+use crate::backend::{EndError, MachineRecord, end_machine};
+use crate::host::{Host, remove_tree, symlink_metadata_if_present};
 use crate::instance::locks::Probe;
+use crate::instance::record::{guest_parse, write_file};
 use crate::store::lock::FileLock;
-use crate::{Error, ErrorKind, Result, random};
+use crate::{Error, ErrorKind, GuestKind, Result, random};
 
 #[cfg(test)]
 #[path = "build_dir_tests.rs"]
 mod build_dir_tests;
 
 /// One build's directory, with the lock that names it held for as long as this lives. Dropping it (the build returned,
-/// failed or unwound) removes the directory and then the lock file, still holding the lock. A removal that fails is a
-/// warning: the lock file stays, and the next [`sweep`] retries. A build that is killed leaves both.
+/// failed or unwound) ends the machine the build recorded, as [`sweep`] does, then removes the directory and the lock
+/// file, still holding the lock. A machine that may still run keeps both, with a warning, as in [`sweep`]; a removal
+/// that fails keeps the lock file, with a warning, and the next [`sweep`] retries. A build that is killed leaves both.
 pub(super) struct BuildDir<'a> {
     engine: &'a Engine,
     hex: String,
@@ -68,6 +76,9 @@ impl<'a> BuildDir<'a> {
 impl Drop for BuildDir<'_> {
     fn drop(&mut self) {
         let progress = self.engine.progress();
+        if !end_recorded_machine(self.engine, &self.hex) {
+            return;
+        }
         if let Err(e) = remove_tree(&self.path) {
             progress.warn(&format!("cannot remove {}: {e}", self.path.display()));
             return;
@@ -79,8 +90,10 @@ impl Drop for BuildDir<'_> {
 }
 
 /// Removes the directory and the lock file of every build that is no longer running: the lock is free, or its file is
-/// not there. A build whose lock is held is skipped, and so is a name that is not a build's. A problem is a warning on
-/// the progress channel that the next sweep retries, and nothing the sweep could not look at is deleted. A directory
+/// not there. The machine such a build recorded is killed first and its files outside the directory deleted; a
+/// directory whose machine may still run stays. A build whose lock is held is skipped, and so is a name that is not a
+/// build's. A problem is a warning on the progress channel that the next sweep retries (a machine that no devvm command
+/// can end names the step by hand instead), and nothing the sweep could not look at is deleted. A directory
 /// with no lock file is removed under `dead.lock`, which it only tries, so another deleter's tree is left to the next
 /// sweep. It makes nothing but that `dead.lock` (and the locks directory), whenever a build it found has no lock file:
 /// a directory with none, or a build that finished and unlinked its lock after the sweep listed it.
@@ -97,7 +110,8 @@ pub(super) fn sweep(engine: &Engine) {
         match locks.try_build(&hex) {
             Ok(Probe::Held) => {}
             Ok(Probe::Free(_lock)) => {
-                if remove_directory(engine, &hex)
+                if end_recorded_machine(engine, &hex)
+                    && remove_directory(engine, &hex)
                     && let Err(e) = locks.remove_build(&hex)
                 {
                     progress.warn(e.message());
@@ -105,10 +119,12 @@ pub(super) fn sweep(engine: &Engine) {
             }
             // No lock file to serialize on: two sweeps removing one tree make each other fail on Windows, so the one that
             // does not hold `dead.lock` leaves it to the next sweep.
-            Ok(Probe::Gone) => match locks.deleting(|| remove_directory(engine, &hex)) {
-                Ok(_) => {}
-                Err(e) => progress.warn(&format!("cannot delete build {hex}: {}", e.message())),
-            },
+            Ok(Probe::Gone) => {
+                match locks.deleting(|| end_recorded_machine(engine, &hex) && remove_directory(engine, &hex)) {
+                    Ok(_) => {}
+                    Err(e) => progress.warn(&format!("cannot delete build {hex}: {}", e.message())),
+                }
+            }
             Err(e) => progress.warn(&format!("cannot look at the lock of build {hex}: {}", e.message())),
         }
     }
@@ -171,5 +187,90 @@ fn remove_directory(engine: &Engine, hex: &str) -> bool {
                 .warn(&format!("cannot remove {}: {e}", path.display()));
             false
         }
+    }
+}
+
+// The machine of a build ==============================================================================================
+
+/// The file in a build's directory that names the machine the build runs.
+const MACHINE_FILE: &str = "machine.json";
+
+/// What [`MACHINE_FILE`] holds: the machine, and the guest kind that picks its backend.
+pub(crate) struct BuildMachine {
+    pub guest: GuestKind,
+    pub machine: MachineRecord,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Wire {
+    guest: String,
+    machine: MachineRecord,
+}
+
+/// Records `machine`, of a `guest` guest, as the machine of the build whose directory is `build`, replacing the one
+/// recorded before. Call it before the machine first runs: a sweep after this process died then finds it.
+pub(crate) fn record_machine(host: &dyn Host, build: &Path, guest: GuestKind, machine: &MachineRecord) -> Result<()> {
+    let wire = Wire {
+        guest: guest.as_str().to_owned(),
+        machine: machine.clone(),
+    };
+    let text = serde_json::to_string_pretty(&wire).map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))?;
+    write_file(host, build, MACHINE_FILE, &text)
+}
+
+/// The machine recorded in the build directory `build`; `None` when none is. The error says why the file cannot be
+/// read.
+pub(crate) fn read_machine(build: &Path) -> std::result::Result<Option<BuildMachine>, String> {
+    let path = build.join(MACHINE_FILE);
+    let unreadable = |why: &dyn std::fmt::Display| format!("cannot read {}: {why}", path.display());
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unreadable(&e)),
+    };
+    let wire: Wire = serde_json::from_str(&text).map_err(|e| unreadable(&e))?;
+    let guest = guest_parse(&wire.guest).map_err(|why| unreadable(&why))?;
+    Ok(Some(BuildMachine {
+        guest,
+        machine: wire.machine,
+    }))
+}
+
+/// Ends the machine the build `hex` recorded, if any ([`end_machine`]); whether its directory may go. A machine that
+/// may still run keeps it, with a warning: one that a later devvm command may end is left to it, and one that no devvm
+/// command can end (its record cannot be read or checked, or no backend runs its guest) names the step by hand.
+fn end_recorded_machine(engine: &Engine, hex: &str) -> bool {
+    let dir = engine.dirs.builds().join(hex);
+    let progress = engine.progress();
+    let left = |what: &str, why: &str| {
+        progress.warn(&format!(
+            "cannot {what} the VM of build {hex}: {why}; it is left for the next devvm command"
+        ));
+        false
+    };
+    let by_hand = |what: &str, why: &str| {
+        progress.warn(&format!(
+            "cannot {what} the VM of build {hex}: {why}; stop the VM by hand if it still runs, then delete {}",
+            dir.display()
+        ));
+        false
+    };
+    let recorded = match read_machine(&dir) {
+        Ok(None) => return true,
+        Ok(Some(recorded)) => recorded,
+        Err(why) => return by_hand("check", &why),
+    };
+    let backend = match engine.backends().for_guest(recorded.guest) {
+        Ok(backend) => backend,
+        Err(e) => return by_hand("stop", e.message()),
+    };
+    let ended = end_machine(&**backend, &recorded.machine, engine.host(), &mut |text| {
+        progress.warn(&format!("build {hex}: {text}"))
+    });
+    match ended {
+        Ok(()) => true,
+        Err(EndError::Find(e)) if e.kind() == ErrorKind::ProcessRecord => by_hand("check", e.message()),
+        Err(EndError::Find(e)) => left("check", e.message()),
+        Err(EndError::Kill(e)) => left("stop", e.message()),
     }
 }

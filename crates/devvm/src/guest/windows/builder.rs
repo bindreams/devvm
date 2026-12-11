@@ -22,6 +22,7 @@ use crate::backend::{
     PRINTED_NOTHING, Patch,
 };
 use crate::contain::Lifetime;
+use crate::engine::build_dir::record_machine;
 use crate::error::last_lines;
 use crate::guest::{BaseBuilder, BuildCtx, GuestOs};
 use crate::host::Host;
@@ -34,13 +35,17 @@ use crate::recipe::hash::LayerKey;
 use crate::store::fetch::Fetcher;
 use crate::store::layers::{Generation, LayerDir, LayerMeta};
 use crate::vm::{DEFAULT_CPUS, DEFAULT_MEMORY};
-use crate::{Error, ErrorKind, Network, Result, random};
+use crate::{Error, ErrorKind, GuestKind, Network, Result, random};
 
 mod serial;
 
 #[cfg(test)]
 #[path = "builder_tests.rs"]
 mod builder_tests;
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[path = "builder_frozen_tests.rs"]
+mod builder_frozen_tests;
 
 #[cfg(all(test, windows))]
 #[path = "builder_windows_tests.rs"]
@@ -506,7 +511,9 @@ impl<'a> Build<'a> {
         self.number = number;
         self.task.status(format!("launch {number}"));
         let mut machine = self.builder.backend.launch(&spec)?;
-        if let Err(error) = machine.resume() {
+        // Recorded before it runs, so a sweep after this process died finds it.
+        let recorded = record_machine(self.builder.host, &self.ctx.work, GuestKind::Windows, &machine.record());
+        if let Err(error) = recorded.and_then(|()| machine.resume()) {
             return after_kill(Err(error), machine.kill());
         }
         // The ISO is open in QEMU once `resume` has returned: `Machine::resume` completes a command of QEMU's main

@@ -71,13 +71,19 @@ pub(crate) fn claim_of_deleting_name(name: &str) -> Option<&str> {
 /// An exclusive hold on a file, and the open file that carries it.
 pub(crate) trait Hold: Send + fmt::Debug {
     /// The held file. A duplicate of it keeps the hold, so it goes to another process only through
-    /// [`Hold::share_with`].
+    /// [`Hold::pass_to_spawn`] and [`Hold::share_with`].
     fn file(&self) -> &File;
 
-    /// Puts a duplicate of the held file in `process`, which keeps the hold after this one is dropped, until it exits.
-    /// The duplicate is not inheritable, so no other process ever gets it: a handle made inheritable for a child's
-    /// spawn is inherited by any process spawned meanwhile. The caller holds `process` open, so its identity cannot be
-    /// taken by another.
+    /// The first half of giving the hold to a process, before `cmd` spawns it; [`Hold::share_with`] is the second, once
+    /// it exists. The process then keeps the hold after this one is dropped, until it exits, and no other process gets
+    /// it. Off Windows the held file goes to the child as descriptor 3 and stays close-on-exec here. Windows does
+    /// nothing: a handle made inheritable for a child's spawn is inherited by any process spawned meanwhile by a spawn
+    /// outside cosca's lock (std's, as devvm's sidecar tools and ssh are).
+    fn pass_to_spawn(&self, cmd: &mut cosca::Command) -> io::Result<()>;
+
+    /// The second half of giving the hold to `process`, which [`Hold::pass_to_spawn`] spawned. Windows puts a
+    /// duplicate of the held file in it, not inheritable; elsewhere the process has it already and nothing is done. The
+    /// caller holds `process` open, so its identity cannot be taken by another.
     fn share_with(&self, process: ProcessId) -> io::Result<()>;
 
     /// The identity of the held file, read from the open file and not from a name: a name can be given to another file

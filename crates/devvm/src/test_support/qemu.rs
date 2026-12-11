@@ -1,7 +1,7 @@
 //! QEMU for the tests: the sidecar, a socket path that fits `sun_path`, and a bare machine to talk QMP to.
 #![cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "used by the VM tests, which only Windows can run")
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "used by the VM tests, which only Windows and macOS can run")
 )]
 
 use std::ffi::OsStr;

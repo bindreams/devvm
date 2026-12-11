@@ -75,6 +75,7 @@ fn a_relative_program_is_refused_before_anything_is_created() {
             clear_env: true,
             env: Vec::new(),
             cwd: None,
+            hold: None,
         };
         let error = VmProcess::spawn_frozen(
             crate::host::current(),
@@ -159,7 +160,8 @@ fn record_names_the_attached_process() {
 #[skuld::test]
 fn a_host_that_cannot_freeze_a_process_is_not_supported_naming_the_host() {
     let refusal = cosca::error::Error::Unsupported {
-        op: "spawn_suspended".into(),
+        // What cosca refuses `spawn_suspended_with(SuspendMode::StartSuspended)` with on Linux.
+        op: "spawn_suspended_with(SuspendMode::StartSuspended)".into(),
         platform: "plan9",
         detail: "no gate before exec".into(),
         source: Some(std::sync::Arc::new(cosca::error::Error::Io(std::io::Error::other(
@@ -179,12 +181,17 @@ fn a_host_that_cannot_freeze_a_process_is_not_supported_naming_the_host() {
 }
 
 /// On macOS cosca contains a detached VM by its fd marker, or, where it could not install one, by a session the VM can
-/// leave: the host's detach names what it needs, and a VM contained otherwise is refused.
+/// leave; inside another cosca process's tree a VM it did not mark is `Delegated`. The host's detach names what it needs,
+/// and a VM contained otherwise is refused.
 #[skuld::test]
 fn a_vm_contained_otherwise_than_the_hosts_detach_needs_is_refused() {
     use cosca::Containment::{Delegated, FdMarker, JobObject, Session};
     assert!(check_containment(Some(FdMarker), FdMarker, 7).is_ok());
-    for (required, got) in [(Some(FdMarker), Session), (Some(JobObject), FdMarker)] {
+    for (required, got) in [
+        (Some(FdMarker), Session),
+        (Some(FdMarker), Delegated),
+        (Some(JobObject), FdMarker),
+    ] {
         let error = check_containment(required, got, 7).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Io);
         assert_eq!(
@@ -198,20 +205,6 @@ fn a_vm_contained_otherwise_than_the_hosts_detach_needs_is_refused() {
     for got in [Session, FdMarker, JobObject, Delegated] {
         assert!(check_containment(None, got, 7).is_ok(), "{got}");
     }
-}
-
-/// Inside another contained process tree cosca puts a macOS VM in that tree (`Delegated`): it stays in devvm's session,
-/// and a crashed devvm leaves it to the outer process. Such a VM is refused.
-#[skuld::test]
-fn a_vm_that_joined_another_contained_tree_is_refused_where_the_host_needs_its_marker() {
-    use cosca::Containment::{Delegated, FdMarker};
-    let error = check_containment(Some(FdMarker), Delegated, 7).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::NotSupported);
-    assert_eq!(
-        error.message(),
-        "cannot start the VM: devvm runs inside another contained process tree, where cosca gives the VM neither a \
-         session of its own nor its fd marker (bindreams/cosca#1095)"
-    );
 }
 
 #[skuld::test]

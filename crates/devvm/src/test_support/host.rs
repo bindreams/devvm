@@ -399,6 +399,8 @@ pub struct RecordingHost {
     fail_sync_dir_of: Mutex<Option<PathBuf>>,
     /// What `free_space` answers for a directory; the real host answers for any other.
     free_space: Mutex<HashMap<PathBuf, std::result::Result<u64, String>>>,
+    /// The containment `detach` says a VM must have, in place of the real host's answer.
+    detach_requires: Option<cosca::Containment>,
 }
 
 /// What [`RecordingHost`] saw done to directories, in order.
@@ -444,6 +446,15 @@ impl RecordingHost {
     pub fn with_link_kinds(kinds: bool) -> RecordingHost {
         RecordingHost {
             link_kinds: Some(kinds),
+            ..RecordingHost::default()
+        }
+    }
+
+    /// A host whose `detach` detaches as the real one does and then says a VM must be contained by `containment`.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn requiring_containment(containment: cosca::Containment) -> RecordingHost {
+        RecordingHost {
+            detach_requires: Some(containment),
             ..RecordingHost::default()
         }
     }
@@ -549,7 +560,8 @@ impl Host for RecordingHost {
     }
 
     fn detach(&self, cmd: &mut cosca::Command) -> Result<Option<cosca::Containment>> {
-        TestHost.detach(cmd)
+        let real = TestHost.detach(cmd)?;
+        Ok(self.detach_requires.or(real))
     }
 
     fn exit_width(&self) -> ExitWidth {

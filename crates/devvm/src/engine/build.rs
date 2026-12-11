@@ -22,6 +22,10 @@ use crate::{Arch, BuildOptions, Command, Error, ErrorKind, Result, StartOptions,
 #[path = "build_tests.rs"]
 mod build_tests;
 
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[path = "build_frozen_tests.rs"]
+mod build_frozen_tests;
+
 #[cfg(all(test, windows))]
 #[path = "build_windows_tests.rs"]
 mod build_windows_tests;

@@ -28,7 +28,7 @@ use crate::store::layers::{Clock, LayerStore, SystemClock};
 use crate::{Dirs, Error, ErrorKind, GuestKind, Instance, Result};
 
 mod build;
-mod build_dir;
+pub(crate) mod build_dir;
 mod checks;
 pub(crate) mod keys;
 pub(crate) mod ready;
@@ -63,9 +63,11 @@ pub(crate) enum LaunchStep {
     Recorded,
     /// The machine runs; it is still contained.
     Resumed,
+    /// The guest answered; the machine is not handed over yet.
+    Answered,
 }
 
-/// Called by `Instance::start_with` after each step. The default does nothing; a test parks here on a real primitive.
+/// Called by a launch after each step. The default does nothing; a test parks here on a real primitive.
 pub(crate) trait LaunchHooks: Send + Sync {
     fn reached(&self, _step: LaunchStep, _machine: &MachineRecord) {}
 }
@@ -295,7 +297,11 @@ impl Engine {
             infos.push(InstanceInfo {
                 name: record.name.as_str().to_owned(),
                 hostname: record.id.hostname(),
-                state: self.state_of(record.guest, &record.machine, &dir),
+                state: self.state_of(
+                    record.guest,
+                    record.machine.as_ref().map(|recorded| &recorded.machine),
+                    &dir,
+                ),
                 guest: record.guest,
                 arch: record.arch,
                 created: record.created,
@@ -307,7 +313,7 @@ impl Engine {
         Ok(infos)
     }
 
-    fn state_of(&self, guest: GuestKind, machine: &Option<MachineRecord>, dir: &InstanceDir) -> InstanceState {
+    fn state_of(&self, guest: GuestKind, machine: Option<&MachineRecord>, dir: &InstanceDir) -> InstanceState {
         let Some(machine) = machine else {
             return InstanceState::Stopped;
         };

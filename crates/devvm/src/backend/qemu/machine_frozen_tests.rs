@@ -1,5 +1,5 @@
 //! `QemuMachine` against a fake QMP server and a fake VM process (a real process, as the stand-in for QEMU): the paths
-//! where QEMU exits, or the connection fails, at the wrong moment. Windows only, like every test that freezes a process.
+//! where QEMU exits, or the connection fails, at the wrong moment. Windows and macOS, like every test that freezes a process.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

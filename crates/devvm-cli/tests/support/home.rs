@@ -82,7 +82,7 @@ impl Home {
 }
 
 impl Home {
-    /// Writes the files of a stopped instance the way a devvm with schema 1 does.
+    /// Writes the files of a stopped instance the way a devvm with schema 2 does.
     pub fn seed(&self, name: &str, id: &str, created_from: &Path, owner: &str) {
         let dir = self.state().join("instances").join(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -92,7 +92,7 @@ impl Home {
             .replace("@ID@", id)
             .replace("@FROM@", &from);
         std::fs::write(dir.join("record.json"), record).unwrap();
-        let marker = format!(r#"{{"schema":1,"owner":"{owner}","id":"{id}"}}"#);
+        let marker = format!(r#"{{"schema":2,"owner":"{owner}","id":"{id}"}}"#);
         std::fs::write(dir.join("owner.json"), marker).unwrap();
         std::fs::write(dir.join("disk.img"), "disk").unwrap();
         // Every instance has its two lock files, created with it.
@@ -104,9 +104,9 @@ impl Home {
     }
 }
 
-/// `record.json` of a stopped instance, as schema 1 defines it.
+/// `record.json` of a stopped instance, as schema 2 defines it.
 pub const RECORD: &str = r#"{
-  "schema": 1,
+  "schema": 2,
   "id": "@ID@",
   "name": "@NAME@",
   "created": "2023-11-14T22:13:20Z",

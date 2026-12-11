@@ -14,7 +14,9 @@ use crate::engine::engine_tests::{
 };
 use crate::engine::{Engine, EngineParts, LaunchHooks, LaunchStep};
 use crate::guest::fake::ServedGuests;
+use crate::instance::dir::InstanceDir;
 use crate::instance::name::InstanceName;
+use crate::instance::record::record_tests::{launched, unfinished};
 use crate::instance::record::{InstanceRecord, RecordRead};
 use crate::instance::registry::registry_tests::lock_files_in;
 use crate::store::layers::layers_tests::names;
@@ -24,7 +26,7 @@ use crate::test_support::fixtures::{ChannelProgress, MemoryProgress, stderr_prog
 use crate::test_support::host::{NO_ACCELERATOR, NoAccelHost, TestHost};
 use crate::test_support::sshd::TestSshd;
 use crate::test_support::stub_backend::{Attach, StubBackend};
-use crate::{Dirs, ErrorKind, GuestKind, Instance, StartOptions};
+use crate::{Command, Dirs, ErrorKind, Guest, GuestKind, Instance, InstanceState, ListFilter, StartOptions};
 
 /// Reads progress messages until `count` of them say `waiting for`: that many commands are provably queued on a lock.
 pub(crate) fn queued(messages: &Receiver<String>, count: usize) {
@@ -51,8 +53,10 @@ fn remove_kills_a_running_machine_by_recorded_identity_and_deletes_everything(#[
         no_reboot: false,
     };
     let op = dir.op_exclusive().unwrap();
-    dir.update(&op, &mut |r: &mut InstanceRecord| r.machine = Some(machine.clone()))
-        .unwrap();
+    dir.update(&op, &mut |r: &mut InstanceRecord| {
+        r.machine = Some(launched(machine.clone()))
+    })
+    .unwrap();
     drop(op);
 
     Instance::open_in(&fx.engine, "foo").unwrap().remove().unwrap();
@@ -296,7 +300,7 @@ fn remove_that_cannot_kill_the_machine_keeps_the_instance_and_its_record(#[fixtu
     assert!(error.message().contains("refuses to kill"), "{error}");
     assert_eq!(
         dir.record().unwrap().machine,
-        Some(machine),
+        Some(launched(machine.clone())),
         "the record still names it"
     );
     assert!(socket.exists(), "a machine that may still run keeps its files");
@@ -333,6 +337,56 @@ fn stop_shuts_the_machine_down_through_the_backend(#[fixture(unicode_home)] home
     assert!(dir.record().unwrap().machine.is_none());
 }
 
+/// Records `machine` as the machine of `dir` while its launch has not finished, as a launcher killed then leaves it.
+fn record_unfinished(dir: &InstanceDir, machine: &MachineRecord) {
+    let op = dir.op_exclusive().unwrap();
+    dir.update(&op, &mut |r| r.machine = Some(unfinished(machine.clone())))
+        .unwrap();
+}
+
+/// The machine of a launch that did not finish was never handed over: stop kills it rather than asking its guest.
+#[skuld::test]
+fn stop_kills_a_machine_whose_launch_did_not_finish(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Running);
+    let dir = instance_in(&fx, "foo", home);
+    let socket = home.join("machine.sock");
+    std::fs::write(&socket, b"x").unwrap();
+    record_unfinished(&dir, &dead_machine(vec![socket.clone()]));
+
+    Instance::open_in(&fx.engine, "foo").unwrap().stop().unwrap();
+
+    assert_eq!(stub.calls(), ["attach", "kill"]);
+    assert!(!socket.exists());
+    assert!(dir.record().unwrap().machine.is_none());
+}
+
+/// `list` takes no op lock, so it may meet a launch at work: what it shows is whether the recorded machine runs.
+#[skuld::test]
+fn an_instance_whose_launch_did_not_finish_is_listed_by_whether_its_machine_runs(#[fixture(unicode_home)] home: &Path) {
+    let (fx, _stub, _) = stub_fixture(home, Attach::Running);
+    let dir = instance_in(&fx, "foo", home);
+    record_unfinished(&dir, &dead_machine(Vec::new()));
+
+    assert_eq!(
+        fx.engine.list(ListFilter::All).unwrap()[0].state,
+        InstanceState::Running
+    );
+}
+
+#[skuld::test]
+fn an_instance_whose_launch_did_not_finish_has_no_guest_to_reach(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Running);
+    let dir = instance_in(&fx, "foo", home);
+    record_unfinished(&dir, &dead_machine(Vec::new()));
+
+    let error = Instance::open_in(&fx.engine, "foo")
+        .unwrap()
+        .run(&Command::new(["true"]))
+        .expect_err("nothing runs");
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+    assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+}
+
 #[skuld::test]
 fn stop_that_cannot_shut_the_machine_down_keeps_the_record(#[fixture(unicode_home)] home: &Path) {
     let (fx, stub, _) = stub_fixture(home, Attach::Running);
@@ -349,7 +403,7 @@ fn stop_that_cannot_shut_the_machine_down_keeps_the_record(#[fixture(unicode_hom
         .expect_err("the shutdown fails");
 
     assert!(error.message().contains("refuses to shutdown"), "{error}");
-    assert_eq!(dir.record().unwrap().machine, Some(machine));
+    assert_eq!(dir.record().unwrap().machine, Some(launched(machine)));
     assert!(socket.exists());
 }
 
@@ -553,13 +607,19 @@ pub(crate) fn step_name(step: LaunchStep) -> &'static str {
         LaunchStep::Spawned => "spawned",
         LaunchStep::Recorded => "recorded",
         LaunchStep::Resumed => "resumed",
+        LaunchStep::Answered => "answered",
     }
 }
 
 fn step_named(name: &str) -> Option<LaunchStep> {
-    [LaunchStep::Spawned, LaunchStep::Recorded, LaunchStep::Resumed]
-        .into_iter()
-        .find(|step| step_name(*step) == name)
+    [
+        LaunchStep::Spawned,
+        LaunchStep::Recorded,
+        LaunchStep::Resumed,
+        LaunchStep::Answered,
+    ]
+    .into_iter()
+    .find(|step| step_name(*step) == name)
 }
 
 /// The engine of a helper process: the fake backend over the state under `home`, its machines served by an SSH server
@@ -624,15 +684,15 @@ const UP_NAME: &str = "fake-up";
 /// The machine the record in the instance directory `dir` names, read without any lock.
 fn recorded_machine(dir: &Path) -> MachineRecord {
     match InstanceRecord::read(dir).unwrap() {
-        RecordRead::Valid(record) => record.machine.expect("a started VM names its machine"),
+        RecordRead::Valid(record) => record.machine.expect("a started VM names its machine").machine,
         _ => panic!("the record in {} should be valid", dir.display()),
     }
 }
 
 /// Helper `fake-cli-up <home> [step]`: `up` over the fake backend. An owned VM that outlives its owner, then the
 /// handover. With a step (`spawned`, `recorded`, `resumed`, or `disarmed`, which is after the containment is disarmed
-/// and before the owner marker is flipped) it parks there. Otherwise it reads the VM's own report of its containment
-/// (it must be disarmed) and prints `up <name> <machine record>`.
+/// and before the owner marker is flipped) it parks there. Otherwise it reads the VM's own report (on Windows, the VM
+/// must be out of its kill-on-close job) and prints `up <name> <machine record>`.
 pub(crate) fn fake_cli_up(args: &[String]) {
     let step = args.get(1).map(String::as_str);
     let hooks: Arc<dyn LaunchHooks> = match step.and_then(step_named) {
@@ -653,8 +713,9 @@ pub(crate) fn fake_cli_up(args: &[String]) {
 
     let process = VmProcess::attach(&machine.process).unwrap().expect("the VM runs");
     let report = connect_when_up(&process, started_port(instance.dir().path()));
+    // A host without jobs reports `kill-on-close=n/a`.
     assert!(
-        report.contains("kill-on-close=false"),
+        !report.contains("kill-on-close=true"),
         "the VM is still contained: {report}"
     );
     println!("up {} {}", instance.name(), serde_json::to_string(&machine).unwrap());

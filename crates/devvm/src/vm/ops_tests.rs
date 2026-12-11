@@ -38,7 +38,12 @@ pub(crate) fn running_instance(fx: &EngineFixture, home: &Path) -> Instance {
 }
 
 fn recorded(instance: &Instance) -> Option<MachineRecord> {
-    instance.dir().record().unwrap().machine
+    instance
+        .dir()
+        .record()
+        .unwrap()
+        .machine
+        .map(|recorded| recorded.machine)
 }
 
 /// A writer that tells a channel every chunk it is given.

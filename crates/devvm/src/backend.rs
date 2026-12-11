@@ -375,8 +375,7 @@ pub(crate) struct SshEndpoint {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MachineRecord {
     pub process: ProcessIdRecord,
-    /// Where the machine's control channel listens. `qmp` on disk, so records from released versions still read.
-    #[serde(rename = "qmp")]
+    /// Where the machine's control channel listens.
     pub control: String,
     pub ssh: Vec<SshEndpoint>,
     /// The machine's serial console log, named in boot-failure errors by a machine found with `Backend::attach`.
@@ -405,6 +404,30 @@ impl MachineRecord {
     pub(crate) fn remove_leftovers(&self, host: &dyn Host, warn: &mut dyn FnMut(String)) {
         remove_files(host, &self.leftovers, self.claim.as_ref(), warn);
     }
+}
+
+/// Why [`end_machine`] left a machine as it was.
+#[derive(Debug)]
+pub(crate) enum EndError {
+    /// The backend cannot tell whether the machine runs.
+    Find(Error),
+    /// The machine runs, and the kill failed.
+    Kill(Error),
+}
+
+/// Ends the machine `record` names, whose owner is gone: kills it if `backend` finds it running, then deletes its
+/// `leftovers` (a file that cannot be deleted goes to `warn`). Nothing is deleted while the machine may still run.
+pub(crate) fn end_machine(
+    backend: &dyn Backend,
+    record: &MachineRecord,
+    host: &dyn Host,
+    warn: &mut dyn FnMut(String),
+) -> std::result::Result<(), EndError> {
+    if let Some(mut running) = backend.find(record).map_err(EndError::Find)? {
+        running.kill().map_err(EndError::Kill)?;
+    }
+    record.remove_leftovers(host, warn);
+    Ok(())
 }
 
 /// Deletes `paths`, the files of a dead machine, best effort. They go only while the caller holds `claim`'s file, the

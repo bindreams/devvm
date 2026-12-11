@@ -16,6 +16,7 @@ use crate::host::{self, Host};
 use crate::instance::dir::InstanceDir;
 use crate::instance::info::{InstanceInfo, InstanceState};
 use crate::instance::name::InstanceName;
+use crate::instance::record::record_tests::launched;
 use crate::instance::record::{InstanceId, InstanceRecord, Marker, Owner, write_marker};
 use crate::instance::registry::registry_tests::new_instance_on;
 use crate::progress::Progress;
@@ -215,8 +216,10 @@ pub(crate) fn dead_machine(leftovers: Vec<PathBuf>) -> MachineRecord {
 /// Records `machine` as the machine of `dir`.
 pub(crate) fn record_machine(dir: &InstanceDir, machine: &MachineRecord) {
     let op = dir.op_exclusive().unwrap();
-    dir.update(&op, &mut |r: &mut InstanceRecord| r.machine = Some(machine.clone()))
-        .unwrap();
+    dir.update(&op, &mut |r: &mut InstanceRecord| {
+        r.machine = Some(launched(machine.clone()))
+    })
+    .unwrap();
 }
 
 /// The image on the fixture's layer (key 1), leased through the engine's own store.
@@ -423,8 +426,10 @@ fn list_marks_running_by_recorded_identity(#[fixture(unicode_home)] home: &Path)
         no_reboot: false,
     };
     let op = dir.op_exclusive().unwrap();
-    dir.update(&op, &mut |r: &mut InstanceRecord| r.machine = Some(record.clone()))
-        .unwrap();
+    dir.update(&op, &mut |r: &mut InstanceRecord| {
+        r.machine = Some(launched(record.clone()))
+    })
+    .unwrap();
     drop(op);
     assert_eq!(
         fx.engine.list(ListFilter::All).unwrap()[0].state,
@@ -434,8 +439,10 @@ fn list_marks_running_by_recorded_identity(#[fixture(unicode_home)] home: &Path)
     let mut forged = record.clone();
     forged.process.token ^= 1;
     let op = dir.op_exclusive().unwrap();
-    dir.update(&op, &mut |r: &mut InstanceRecord| r.machine = Some(forged.clone()))
-        .unwrap();
+    dir.update(&op, &mut |r: &mut InstanceRecord| {
+        r.machine = Some(launched(forged.clone()))
+    })
+    .unwrap();
     drop(op);
     assert_eq!(
         fx.engine.list(ListFilter::All).unwrap()[0].state,
@@ -530,7 +537,7 @@ fn list_names_why_a_marker_is_unusable(#[fixture(unicode_home)] home: &Path) {
     let torn = instance_in(&fx, "torn", home);
     std::fs::write(torn.path().join("owner.json"), "{ torn").unwrap();
     let newer = instance_in(&fx, "newer", home);
-    std::fs::write(newer.path().join("owner.json"), r#"{"schema": 2}"#).unwrap();
+    std::fs::write(newer.path().join("owner.json"), r#"{"schema": 3}"#).unwrap();
 
     assert!(fx.engine.list(ListFilter::All).unwrap().is_empty());
 

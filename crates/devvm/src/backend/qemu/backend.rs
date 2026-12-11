@@ -74,8 +74,9 @@ impl QemuBackend {
         error
     }
 
-    /// Everything of a launch after its names are reserved, up to the frozen process and its watch. `hold` is shared
-    /// with the frozen process and dropped here, so the launch's own copy never outlives the spawn.
+    /// Everything of a launch after its names are reserved, up to the frozen process and its watch. `hold` goes to the
+    /// frozen process, which keeps it, unused, until it exits or is killed; the launch's own copy never outlives the
+    /// spawn.
     fn start(
         &self,
         spec: &MachineSpec,
@@ -99,15 +100,12 @@ impl QemuBackend {
             clear_env: true,
             env: install.environment(self.host.system_dirs().as_ref())?,
             cwd: Some(cwd),
+            hold: Some(hold),
         };
         // Every launch in a directory appends to its `qemu.log`: this one's output begins where the file ends now.
         let log = qemu_log(&spec.dir);
         let log_from = log_length(&log)?;
         let vm = started.insert(VmProcess::spawn_frozen(self.host, &tool, command, spec.lifetime, &log)?);
-        // QEMU keeps the hold, unused, until it exits or is killed.
-        hold.share_with(vm.id())
-            .map_err(|e| Error::io(ErrorKind::Io, "cannot give the launch's hold to QEMU", e))?;
-        drop(hold);
         let process = vm.record()?;
         let watch = self.host.watch_process(vm.id())?;
         Ok((MachineRecordParts { process, log, log_from }, watch))

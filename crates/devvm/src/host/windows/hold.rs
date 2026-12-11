@@ -274,6 +274,11 @@ impl Hold for WindowsHold {
         &self.file
     }
 
+    /// Nothing: `share_with` gives the hold once the process exists.
+    fn pass_to_spawn(&self, _cmd: &mut cosca::Command) -> std::io::Result<()> {
+        Ok(())
+    }
+
     /// Duplicates the file's handle into `process` with access 0 and not inheritable: the hold belongs to the file
     /// object, so the duplicate keeps it, and `process` cannot write or delete the file.
     fn share_with(&self, process: ProcessId) -> std::io::Result<()> {

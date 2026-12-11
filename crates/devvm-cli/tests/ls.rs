@@ -159,11 +159,12 @@ fn seed_a_machine(home: &Home, name: &str) {
         r#""machine": null"#,
         r#""machine": {
     "process": {"v": 2, "platform": "windows", "pid": 4242, "token": "133000000000000000"},
-    "qmp": "",
+    "control": "",
     "ssh": [],
     "serial_log": "serial.log",
     "leftovers": [],
-    "no_reboot": false
+    "no_reboot": false,
+    "launch_unfinished": false
   }"#,
     );
     std::fs::write(path, record).unwrap();

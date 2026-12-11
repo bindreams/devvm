@@ -27,13 +27,21 @@ use crate::{Arch, BuildOptions, Command, Error, ErrorKind, GuestKind, Result, St
 #[path = "image_tests.rs"]
 mod image_tests;
 
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[path = "image_frozen_tests.rs"]
+mod image_frozen_tests;
+
 #[cfg(all(test, windows))]
 #[path = "image_windows_tests.rs"]
 mod image_windows_tests;
 
-#[cfg(all(test, not(windows)))]
-#[path = "image_other_tests.rs"]
-mod image_other_tests;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "image_macos_tests.rs"]
+mod image_macos_tests;
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+#[path = "image_linux_tests.rs"]
+mod image_linux_tests;
 
 /// The CPUs and memory of a guest whose recipe sets none: an instance's, and a Windows base build's.
 pub(crate) const DEFAULT_CPUS: u32 = 2;

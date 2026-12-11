@@ -29,9 +29,9 @@ use crate::{Arch, Error, ErrorKind, Network, Result};
 #[path = "fake_tests.rs"]
 mod fake_tests;
 
-#[cfg(all(test, windows))]
-#[path = "fake_windows_tests.rs"]
-mod fake_windows_tests;
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[path = "fake_frozen_tests.rs"]
+mod fake_frozen_tests;
 
 /// What a fake machine leaves outside its instance directory (see [`FakeBackend::with_leftovers_in`]).
 struct Leftovers {

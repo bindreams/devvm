@@ -4,6 +4,7 @@ use std::path::Path;
 use crate::backend::table::table_tests::as_qemu;
 use crate::engine::engine_tests::dead_machine;
 use crate::instance::record::InstanceId;
+use crate::instance::record::record_tests::launched;
 use crate::instance::registry::registry_tests::{create, fixture, fixture_with};
 use crate::store::layers::layers_tests::names;
 use crate::test_support::fixtures::unicode_home;
@@ -63,7 +64,7 @@ fn an_instance_whose_files_cannot_be_updated_or_removed_is_warned_about_and_reap
     let op = owned.dir().op_exclusive().unwrap();
     owned
         .dir()
-        .update(&op, &mut |r| r.machine = Some(dead_machine(Vec::new())))
+        .update(&op, &mut |r| r.machine = Some(launched(dead_machine(Vec::new()))))
         .unwrap();
     drop((op, owned));
     // A program outside devvm opens the record without sharing just as the VM is killed.

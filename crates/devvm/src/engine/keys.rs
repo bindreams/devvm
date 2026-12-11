@@ -10,7 +10,7 @@ use crate::host::Host;
 use crate::instance::dir::{InstanceDir, OpExclusive, OpHeld};
 use crate::instance::expiry::warn_if_expired;
 use crate::instance::name::InstanceName;
-use crate::instance::record::InstanceRecord;
+use crate::instance::record::{InstanceRecord, RecordedMachine};
 use crate::vm::warn_for;
 use crate::{Error, ErrorKind, Result};
 
@@ -105,7 +105,7 @@ pub(crate) fn running_of(
     _op: &impl OpHeld,
 ) -> Result<Running> {
     // A stopped instance may be one that never started, and has no keys.
-    let Some(machine) = &record.machine else {
+    let Some(machine) = record.machine.as_ref().and_then(RecordedMachine::launched) else {
         return Err(not_running(record));
     };
     let Some(found) = dir.find_machine(&**engine.backends().for_guest(record.guest)?, machine)? else {

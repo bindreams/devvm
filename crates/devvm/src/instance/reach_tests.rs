@@ -175,7 +175,7 @@ fn chains_fails_on_a_record_from_a_newer_devvm(#[fixture(unicode_home)] home: &P
     drop(create(&fx, Some("foo")));
     std::fs::write(
         fx.env.dirs.instances().join("foo").join("record.json"),
-        r#"{"schema": 2}"#,
+        r#"{"schema": 3}"#,
     )
     .unwrap();
     let error = fx.registry.chains().unwrap_err();
