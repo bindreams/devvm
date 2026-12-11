@@ -12,7 +12,7 @@ use crate::store::layers::SystemClock;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::{RecordingHost, TestHost};
 use crate::test_support::stub_backend::{Attach, StubBackend};
-use crate::{Dirs, GuestKind};
+use crate::{Dirs, ErrorKind, GuestKind};
 
 /// An engine over `Dirs::under(home)` that has no backend: nothing a sweep does needs one.
 fn engine_at(home: &Path, progress: Arc<MemoryProgress>) -> Arc<Engine> {
@@ -383,4 +383,116 @@ fn a_build_records_the_machine_it_runs_last_written(#[fixture(unicode_home)] hom
     let recorded = read_machine(&dir).unwrap().unwrap();
     assert_eq!(recorded.guest, GuestKind::Windows);
     assert_eq!(recorded.machine, second);
+}
+
+#[skuld::test]
+fn a_build_whose_machine_may_still_run_keeps_its_directory_and_record_until_a_sweep_ends_it(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let stub = StubBackend::new(Attach::Running);
+    stub.fail_stops();
+    let progress = memory();
+    let engine = engine_with_stub(home, progress.clone(), stub.clone());
+    let build = BuildDir::create(&engine).unwrap();
+    let (hex, dir) = (name_of(&build), build.path().to_path_buf());
+    let machine = dead_machine(leftovers(home));
+    record_machine(&TestHost, &dir, GuestKind::Windows, &machine).unwrap();
+
+    drop(build);
+
+    assert_eq!(
+        read_machine(&dir).unwrap().unwrap().machine,
+        machine,
+        "the record stays"
+    );
+    assert!(lock_is_there(&engine, &hex), "and the lock file");
+    let warnings = progress.warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.starts_with(&format!("cannot stop the VM of build {hex}: "))
+                && w.ends_with("; it is left for the next devvm command")),
+        "{warnings:?}"
+    );
+    // The next devvm command ends the machine, then removes what the build left.
+    stub.answer(Attach::Gone);
+    sweep(&engine);
+    assert!(!is_there(&dir));
+    assert!(!lock_is_there(&engine, &hex));
+}
+
+#[skuld::test]
+fn a_build_that_ends_removes_the_files_its_dead_machine_left_with_the_directory(#[fixture(unicode_home)] home: &Path) {
+    let stub = StubBackend::new(Attach::Gone);
+    let progress = memory();
+    let engine = engine_with_stub(home, progress.clone(), stub);
+    let build = BuildDir::create(&engine).unwrap();
+    let (hex, dir) = (name_of(&build), build.path().to_path_buf());
+    let machine = dead_machine(leftovers(home));
+    record_machine(&TestHost, &dir, GuestKind::Windows, &machine).unwrap();
+
+    drop(build);
+
+    for file in &machine.leftovers {
+        assert!(!is_there(file), "{} goes with the dead machine", file.display());
+    }
+    assert!(!is_there(&dir));
+    assert!(!lock_is_there(&engine, &hex));
+    assert!(progress.warnings().is_empty(), "{:?}", progress.warnings());
+}
+
+/// A dead build whose machine no devvm command can end: its directory and lock file stay, and the warning names the
+/// build and the way out by hand.
+fn assert_kept_with_the_step_by_hand(engine: &Engine, progress: &MemoryProgress, hex: &str, dir: &Path) {
+    assert!(dir.join("machine.json").is_file(), "the record stays");
+    assert!(lock_is_there(engine, hex), "and the lock file");
+    let step = format!("; stop the VM by hand if it still runs, then delete {}", dir.display());
+    let warnings = progress.warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains(&format!(" the VM of build {hex}: ")) && w.ends_with(&step)),
+        "{warnings:?}"
+    );
+}
+
+#[skuld::test]
+fn a_dead_build_whose_machine_record_cannot_be_read_is_kept_with_the_step_by_hand(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let progress = memory();
+    let engine = engine_at(home, progress.clone());
+    let (hex, dir) = dead_build(&engine, &Dirs::under(home));
+    std::fs::write(dir.join("machine.json"), "{ torn").unwrap();
+
+    sweep(&engine);
+
+    assert_kept_with_the_step_by_hand(&engine, &progress, &hex, &dir);
+}
+
+#[skuld::test]
+fn a_dead_build_whose_machine_no_backend_runs_is_kept_with_the_step_by_hand(#[fixture(unicode_home)] home: &Path) {
+    let progress = memory();
+    let engine = engine_at(home, progress.clone());
+    let (hex, dir) = dead_build(&engine, &Dirs::under(home));
+    record_machine(&TestHost, &dir, GuestKind::Windows, &dead_machine(Vec::new())).unwrap();
+
+    sweep(&engine);
+
+    assert_kept_with_the_step_by_hand(&engine, &progress, &hex, &dir);
+}
+
+#[skuld::test]
+fn a_dead_build_whose_process_record_cannot_be_checked_is_kept_with_the_step_by_hand(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let stub = StubBackend::new(Attach::Fails(ErrorKind::ProcessRecord));
+    let progress = memory();
+    let engine = engine_with_stub(home, progress.clone(), stub);
+    let (hex, dir) = dead_build(&engine, &Dirs::under(home));
+    record_machine(&TestHost, &dir, GuestKind::Windows, &dead_machine(Vec::new())).unwrap();
+
+    sweep(&engine);
+
+    assert_kept_with_the_step_by_hand(&engine, &progress, &hex, &dir);
 }

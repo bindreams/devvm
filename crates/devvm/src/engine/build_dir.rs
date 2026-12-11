@@ -25,8 +25,9 @@ use crate::{Error, ErrorKind, GuestKind, Result, random};
 mod build_dir_tests;
 
 /// One build's directory, with the lock that names it held for as long as this lives. Dropping it (the build returned,
-/// failed or unwound) removes the directory and then the lock file, still holding the lock. A removal that fails is a
-/// warning: the lock file stays, and the next [`sweep`] retries. A build that is killed leaves both.
+/// failed or unwound) ends the machine the build recorded, as [`sweep`] does, then removes the directory and the lock
+/// file, still holding the lock. A machine that may still run keeps both, with a warning, as in [`sweep`]; a removal
+/// that fails keeps the lock file, with a warning, and the next [`sweep`] retries. A build that is killed leaves both.
 pub(super) struct BuildDir<'a> {
     engine: &'a Engine,
     hex: String,
@@ -75,6 +76,9 @@ impl<'a> BuildDir<'a> {
 impl Drop for BuildDir<'_> {
     fn drop(&mut self) {
         let progress = self.engine.progress();
+        if !end_recorded_machine(self.engine, &self.hex) {
+            return;
+        }
         if let Err(e) = remove_tree(&self.path) {
             progress.warn(&format!("cannot remove {}: {e}", self.path.display()));
             return;
@@ -88,8 +92,8 @@ impl Drop for BuildDir<'_> {
 /// Removes the directory and the lock file of every build that is no longer running: the lock is free, or its file is
 /// not there. The machine such a build recorded is killed first and its files outside the directory deleted; a
 /// directory whose machine may still run stays. A build whose lock is held is skipped, and so is a name that is not a
-/// build's. A problem is a warning on
-/// the progress channel that the next sweep retries, and nothing the sweep could not look at is deleted. A directory
+/// build's. A problem is a warning on the progress channel that the next sweep retries (a machine that no devvm command
+/// can end names the step by hand instead), and nothing the sweep could not look at is deleted. A directory
 /// with no lock file is removed under `dead.lock`, which it only tries, so another deleter's tree is left to the next
 /// sweep. It makes nothing but that `dead.lock` (and the locks directory), whenever a build it found has no lock file:
 /// a directory with none, or a build that finished and unlinked its lock after the sweep listed it.
@@ -232,8 +236,9 @@ pub(crate) fn read_machine(build: &Path) -> std::result::Result<Option<BuildMach
     }))
 }
 
-/// Ends the machine the dead build `hex` recorded, if any ([`end_machine`]); whether its directory may go. A machine
-/// that may still run keeps it, with a warning, and the next sweep retries.
+/// Ends the machine the build `hex` recorded, if any ([`end_machine`]); whether its directory may go. A machine that
+/// may still run keeps it, with a warning: one that a later devvm command may end is left to it, and one that no devvm
+/// command can end (its record cannot be read or checked, or no backend runs its guest) names the step by hand.
 fn end_recorded_machine(engine: &Engine, hex: &str) -> bool {
     let dir = engine.dirs.builds().join(hex);
     let progress = engine.progress();
@@ -243,27 +248,28 @@ fn end_recorded_machine(engine: &Engine, hex: &str) -> bool {
         ));
         false
     };
+    let by_hand = |what: &str, why: &str| {
+        progress.warn(&format!(
+            "cannot {what} the VM of build {hex}: {why}; stop the VM by hand if it still runs, then delete {}",
+            dir.display()
+        ));
+        false
+    };
     let recorded = match read_machine(&dir) {
         Ok(None) => return true,
         Ok(Some(recorded)) => recorded,
-        Err(why) => return left("check", &why),
+        Err(why) => return by_hand("check", &why),
     };
     let backend = match engine.backends().for_guest(recorded.guest) {
         Ok(backend) => backend,
-        Err(e) => return left("stop", e.message()),
+        Err(e) => return by_hand("stop", e.message()),
     };
     let ended = end_machine(&**backend, &recorded.machine, engine.host(), &mut |text| {
         progress.warn(&format!("build {hex}: {text}"))
     });
     match ended {
         Ok(()) => true,
-        Err(EndError::Find(e)) if e.kind() == ErrorKind::ProcessRecord => {
-            let e = e.with_step(format_args!(
-                "stop the VM by hand if it still runs, then delete {}",
-                dir.display()
-            ));
-            left("check", e.message())
-        }
+        Err(EndError::Find(e)) if e.kind() == ErrorKind::ProcessRecord => by_hand("check", e.message()),
         Err(EndError::Find(e)) => left("check", e.message()),
         Err(EndError::Kill(e)) => left("stop", e.message()),
     }
