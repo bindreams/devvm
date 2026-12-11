@@ -208,7 +208,8 @@ impl Upward {
     }
 
     /// Reads `client` until the connection ends: into the early bytes until the guest is reachable, then to the guest.
-    /// The end of the client's sending side, a failed read or too many early bytes before then wake `lease`'s waits.
+    /// The end of the client's sending side, a failed read or too many early bytes before then wake `lease`'s waits;
+    /// the last two are logged.
     fn carry(&self, mut client: TcpStream, lease: &LeaseWatch) {
         let mut chunk = [0; 8192];
         loop {
@@ -226,7 +227,10 @@ impl Upward {
                             *state = UpwardState::Waiting(early);
                             continue;
                         }
-                        Ok(_) | Err(_) => {}
+                        Ok(_) => eprintln!(
+                            "relay: the client sent more than {EARLY_BOUND} bytes before the guest had a lease"
+                        ),
+                        Err(e) => eprintln!("relay: cannot read the client: {e}"),
                     }
                     drop(state);
                     return lease.wake();
