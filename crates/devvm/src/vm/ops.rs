@@ -85,9 +85,9 @@ pub(super) fn copy_out(
 
 /// Ends `machine` gracefully, as `guest` is shut down ([`GuestOs::shutdown`]), and returns once its process has exited:
 /// by the power button, or by the guest's own command, run through `run`, then a wait with no time limit for the
-/// machine's end. A command whose connection is lost after it reached the guest has started the shutdown. A status
-/// other than 0 is `unavailable`, naming the command and the status; it and a command that never reached the guest
-/// leave the machine running.
+/// machine's end. A command whose connection is lost after it reached the guest, or that a signal ended (the guest
+/// ends its processes as it goes down), has started the shutdown. Another status than 0 is `unavailable`, naming the
+/// command and the status; it and a command that never reached the guest leave the machine running.
 pub(super) fn shut_down(
     guest: &dyn GuestOs,
     machine: &mut dyn Machine,
@@ -98,7 +98,7 @@ pub(super) fn shut_down(
         Shutdown::Command(command) => command,
     };
     match run(&command) {
-        Ok(output) if output.status == ExitStatus::Code(0) => {}
+        Ok(output) if matches!(output.status, ExitStatus::Code(0) | ExitStatus::Signal { .. }) => {}
         Ok(output) => {
             return Err(Error::new(
                 ErrorKind::Unavailable,

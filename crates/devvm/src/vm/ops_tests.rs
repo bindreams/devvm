@@ -322,6 +322,25 @@ fn stop_takes_a_connection_lost_under_the_shutdown_command_as_the_shutdown_under
 }
 
 #[skuld::test]
+fn stop_takes_a_shutdown_command_ended_by_a_signal_as_the_shutdown_under_way(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, instance) = shut_down_by(home, "signal TERM");
+
+    instance.stop().unwrap();
+
+    assert_eq!(fx.server.commands(), ["signal TERM"]);
+    assert_eq!(
+        stub.calls().last().map(String::as_str),
+        Some("await_end"),
+        "{:?}",
+        stub.calls()
+    );
+    assert!(
+        recorded(&instance).is_none(),
+        "the stopped machine is no longer recorded"
+    );
+}
+
+#[skuld::test]
 fn stop_fails_naming_the_status_of_a_failed_shutdown_command_and_leaves_the_machine(
     #[fixture(unicode_home)] home: &Path,
 ) {
