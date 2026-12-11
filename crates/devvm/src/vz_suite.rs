@@ -639,7 +639,10 @@ fn start(backend: &dyn Backend, spec: &MachineSpec) -> (Box<dyn Machine>, crate:
 fn says_it_waits(said: &Receiver<String>, serial_log: &Path) {
     let serial_log = serial_log.display().to_string();
     for text in said {
-        assert_ne!(text, LAUNCHED, "the start went on without waiting for the VM that writes {serial_log}");
+        assert_ne!(
+            text, LAUNCHED,
+            "the start went on without waiting for the VM that writes {serial_log}"
+        );
         if text.starts_with("waiting for") && text.contains(&serial_log) {
             return;
         }
