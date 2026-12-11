@@ -6,20 +6,28 @@ use std::path::{Path, PathBuf};
 use cosca::error::RecordErrorKind;
 use cosca::identity::{Liveness, ProcessId, ProcessIdRecord};
 
-use crate::host::Host;
+use crate::host::{Hold, Host};
 use crate::{Error, ErrorKind, Result};
 
 #[cfg(test)]
 #[path = "contain_tests.rs"]
 pub(crate) mod contain_tests;
 
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[path = "contain_frozen_tests.rs"]
+mod contain_frozen_tests;
+
 #[cfg(all(test, windows))]
 #[path = "contain_windows_tests.rs"]
 mod contain_windows_tests;
 
-#[cfg(all(test, not(windows)))]
-#[path = "contain_other_tests.rs"]
-mod contain_other_tests;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "contain_macos_tests.rs"]
+mod contain_macos_tests;
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+#[path = "contain_linux_tests.rs"]
+mod contain_linux_tests;
 
 /// How long a VM process may live relative to the devvm process that started it. The lifetime is the permission and
 /// `VmProcess::release` the switch.
@@ -129,6 +137,8 @@ pub(crate) struct VmCommand {
     pub(crate) clear_env: bool,
     pub(crate) env: Vec<(OsString, OsString)>,
     pub(crate) cwd: Option<PathBuf>,
+    /// A hold the process keeps until it exits. This process's own copy goes once the process has it.
+    pub(crate) hold: Option<Box<dyn Hold>>,
 }
 
 impl VmProcess {
@@ -165,14 +175,25 @@ impl VmProcess {
                 format!("the VM program {} is not an absolute path", program.display()),
             ));
         }
+        let VmCommand {
+            args,
+            clear_env,
+            env,
+            cwd,
+            hold,
+        } = command;
         let mut cmd = cosca::Command::new();
-        cmd.arg(program).args(command.args);
-        if command.clear_env {
+        cmd.arg(program).args(args);
+        if clear_env {
             cmd.env_clear();
         }
-        cmd.envs(command.env);
-        if let Some(cwd) = command.cwd {
+        cmd.envs(env);
+        if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
+        }
+        let giving = |e| Error::io(ErrorKind::Io, "cannot give the VM process its hold", e);
+        if let Some(hold) = &hold {
+            hold.pass_to_spawn(&mut cmd).map_err(giving)?;
         }
         cmd.executable(program).contain();
         let file = std::fs::OpenOptions::new()
@@ -197,6 +218,9 @@ impl VmProcess {
                 ),
             ));
         };
+        if let Some(hold) = hold {
+            hold.share_with(id).map_err(giving)?;
+        }
         Ok(VmProcess {
             id,
             state: State::Frozen(frozen, lifetime),

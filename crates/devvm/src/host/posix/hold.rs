@@ -11,6 +11,9 @@ use crate::host::{
     symlink_metadata_if_present,
 };
 
+/// The descriptor a process given a hold has it at. The program does not know it is there.
+const HOLD_FD: i32 = 3;
+
 #[derive(Debug)]
 struct FlockHold {
     file: File,
@@ -119,11 +122,18 @@ impl Hold for FlockHold {
         &self.file
     }
 
+    /// A duplicate of the file at the child's descriptor [`HOLD_FD`]: the lock belongs to the open file, so the
+    /// duplicate keeps it. The copy here is close-on-exec, as every file std opens is.
+    fn pass_to_spawn(&self, cmd: &mut cosca::Command) -> std::io::Result<()> {
+        let duplicate = self.file.try_clone()?;
+        cmd.fd(HOLD_FD, cosca::Stdio::from_file(duplicate))
+            .map(drop)
+            .map_err(std::io::Error::other)
+    }
+
+    /// Nothing: `pass_to_spawn` gave the process the hold.
     fn share_with(&self, _process: ProcessId) -> std::io::Result<()> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "only Windows gives a hold to a process before it runs",
-        ))
+        Ok(())
     }
 
     fn id(&self) -> std::io::Result<FileId> {

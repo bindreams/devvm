@@ -75,6 +75,7 @@ fn a_relative_program_is_refused_before_anything_is_created() {
             clear_env: true,
             env: Vec::new(),
             cwd: None,
+            hold: None,
         };
         let error = VmProcess::spawn_frozen(
             crate::host::current(),
