@@ -49,7 +49,7 @@ use crate::{Arch, BuildOptions, ErrorKind, Network, Result};
 #[derive(Default)]
 struct Watches {
     /// A process handle, which gives the exit code after the process is gone.
-    processes: Mutex<HashMap<InstanceId, Watch>>,
+    processes: Mutex<HashMap<InstanceId, Arc<Watch>>>,
     /// Where the control socket is: every launch has its own, so it is known only from the machine's record.
     endpoints: Mutex<HashMap<InstanceId, QmpEndpoint>>,
 }
@@ -57,12 +57,19 @@ struct Watches {
 impl Watches {
     fn launched(&self, id: InstanceId, record: &MachineRecord) {
         if let Some(watch) = Watch::new(record.process.pid) {
-            self.processes.lock().unwrap().insert(id, watch);
+            self.processes.lock().unwrap().insert(id, Arc::new(watch));
         }
         self.endpoints
             .lock()
             .unwrap()
             .insert(id, QmpEndpoint::from_record(&record.control));
+    }
+
+    /// Waits for the process of `id`'s last launch to exit and returns its exit code; `None` when it was not watched.
+    /// The wait holds no lock, so launches go on while one process outlives its reported end.
+    fn exit_code(&self, id: InstanceId) -> Option<u32> {
+        let watch = self.processes.lock().unwrap().get(&id).cloned();
+        watch.map(|watch| watch.exit_code())
     }
 }
 
@@ -266,13 +273,7 @@ impl ContractTarget for QemuTarget {
     }
 
     fn ended_gracefully(&self, spec: &MachineSpec) -> bool {
-        self.watches
-            .processes
-            .lock()
-            .unwrap()
-            .get(&spec.id)
-            .map(Watch::exit_code)
-            .is_some_and(|code| code == 0)
+        self.watches.exit_code(spec.id) == Some(0)
     }
 
     fn has_run(&self, spec: &MachineSpec) -> bool {
@@ -839,9 +840,13 @@ fn vm_qemu_a_running_machine_leaves_no_leftovers_after_kill(
 
     machine.kill().unwrap();
 
+    assert!(!is_running(&machine.record()), "QEMU exited before kill returned");
     assert_eq!(target.leftover_files(), Vec::<PathBuf>::new(), "kill left files");
-    // `ended_gracefully` is false for a process nobody watched too: the index fails unless this one was.
-    let code = target.watches.processes.lock().unwrap()[&spec.id].exit_code();
+    // `ended_gracefully` is false for a process nobody watched too: the code must come from this one's watch.
+    let code = target
+        .watches
+        .exit_code(spec.id)
+        .expect("the machine's process was watched");
     assert!(!target.ended_gracefully(&spec), "a kill is not a graceful end: {code}");
 }
 
@@ -929,11 +934,7 @@ fn vm_qemu_a_system_reset_that_reaches_a_no_reboot_qemu_reports_no_reboot_and_th
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert!(error.message().contains("no-reboot"), "{error}");
     assert!(!is_running(&record), "QEMU exits at its reset under -no-reboot");
-    assert_eq!(
-        target.watches.processes.lock().unwrap()[&spec.id].exit_code(),
-        0,
-        "and exits normally"
-    );
+    assert_eq!(target.watches.exit_code(spec.id), Some(0), "and exits normally");
 }
 
 #[skuld::test]
