@@ -23,7 +23,7 @@ mod contain_windows_tests;
 
 #[cfg(all(test, target_os = "macos"))]
 #[path = "contain_macos_tests.rs"]
-mod contain_macos_tests;
+pub(crate) mod contain_macos_tests;
 
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
 #[path = "contain_linux_tests.rs"]

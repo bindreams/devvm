@@ -43,6 +43,10 @@ mod serial;
 #[path = "builder_tests.rs"]
 mod builder_tests;
 
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[path = "builder_frozen_tests.rs"]
+mod builder_frozen_tests;
+
 #[cfg(all(test, windows))]
 #[path = "builder_windows_tests.rs"]
 mod builder_windows_tests;

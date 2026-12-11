@@ -1,10 +1,10 @@
 //! The backend contract: properties every `Backend` must have, as functions a backend's own tests call with a
 //! [`ContractTarget`]. The fake backend runs them here; the QEMU backend runs the same ones.
 //!
-//! The machine properties start a frozen process, which only Windows can do in 0.1.0, so a backend's tests run them
-//! there only.
+//! The machine properties start a frozen process, which Windows and macOS can do, so a backend's tests run them there
+//! only.
 #![cfg_attr(
-    not(windows),
+    not(any(windows, target_os = "macos")),
     allow(
         dead_code,
         reason = "the machine properties run only where a process can be spawned frozen"

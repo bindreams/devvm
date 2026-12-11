@@ -31,13 +31,21 @@ use launch::write_ssh_entry;
 #[path = "vm_tests.rs"]
 pub(crate) mod vm_tests;
 
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[path = "vm_frozen_tests.rs"]
+mod vm_frozen_tests;
+
 #[cfg(all(test, windows))]
 #[path = "vm_windows_tests.rs"]
 mod vm_windows_tests;
 
-#[cfg(all(test, not(windows)))]
-#[path = "vm_other_tests.rs"]
-mod vm_other_tests;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "vm_macos_tests.rs"]
+mod vm_macos_tests;
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+#[path = "vm_linux_tests.rs"]
+mod vm_linux_tests;
 
 /// Running commands in a guest and moving files in and out of it. Each method waits for the commands that change the
 /// instance (`start`, `stop`, `remove`, `reboot`) and fails with `unavailable` when the VM is not running. A VM that

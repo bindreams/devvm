@@ -1,5 +1,5 @@
 //! `Engine::build` over the fake backend, whose machines are served by the test SSH server. The tests that launch a
-//! machine need a frozen spawn, which only Windows has, and run in `build_windows_tests.rs`; these never launch one.
+//! machine need a frozen spawn, which Windows and macOS have, and run in `build_frozen_tests.rs`; these never launch one.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

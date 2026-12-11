@@ -273,7 +273,7 @@ fn a_path_that_is_gone_is_not_a_directory_and_not_a_failure(#[fixture(unicode_ho
     assert!(!is_directory(&file).unwrap());
 }
 
-// The machine a build recorded -----------------------------------------------------------------------------------------
+// The machine a build recorded ----------------------------------------------------------------------------------------
 
 /// An engine over `Dirs::under(home)` whose Windows guests run on `stub`.
 fn engine_with_stub(home: &Path, progress: Arc<MemoryProgress>, stub: Arc<StubBackend>) -> Arc<Engine> {

@@ -28,10 +28,15 @@ pub(crate) struct Started {
 /// Launches the machine of `dir` unless it already runs (`None`), and waits until the guest answers. The machine comes
 /// back resumed and still contained, with the session that found the guest ready.
 ///
-/// Until the caller releases the machine, it dies with this process. A devvm killed after the launch returns therefore
-/// leaves no VM running. One killed inside the launch, between cosca creating the frozen process and putting it into
-/// its job, leaves a frozen process nothing kills and nothing records. A failure at any step after the resume kills
-/// the machine and clears its record.
+/// Until the caller releases the machine, it dies with this process, by host:
+/// - Windows: a devvm killed after the launch returns leaves no VM running. One killed inside the launch, between
+///   cosca creating the frozen process and putting it into its job, leaves a frozen process nothing kills and nothing
+///   records.
+/// - macOS: a devvm killed before the resume leaves the VM frozen; it never runs. Killed before the record, nothing
+///   records it and nothing kills it; after, `remove` (and, for an owned instance, the next devvm command's reap)
+///   kills it by its record. Killed after the resume, the VM runs on until then.
+///
+/// A failure at any step after the resume kills the machine and clears its record.
 pub(super) fn launch(
     engine: &Engine,
     dir: &InstanceDir,

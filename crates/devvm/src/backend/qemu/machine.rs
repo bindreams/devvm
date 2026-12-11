@@ -21,9 +21,9 @@ use crate::{Arch, Error, ErrorKind, Result};
 #[path = "machine_tests.rs"]
 mod machine_tests;
 
-#[cfg(all(test, windows))]
-#[path = "machine_windows_tests.rs"]
-mod machine_windows_tests;
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[path = "machine_frozen_tests.rs"]
+mod machine_frozen_tests;
 
 /// The run states in which a guest powers down on request, or is already going.
 const POWERDOWN_STATES: &[&str] = &["running", "suspended", "shutdown"];

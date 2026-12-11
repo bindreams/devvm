@@ -1,5 +1,5 @@
 //! `WindowsBuilder::build_base` over the fake backend, for what the build makes before its first launch. The tests with
-//! machines that launch need a frozen spawn, which only Windows has, and run in `builder_windows_tests.rs`.
+//! machines that launch need a frozen spawn, which Windows and macOS have, and run in `builder_frozen_tests.rs`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

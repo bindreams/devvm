@@ -20,7 +20,7 @@ const TIOCSCTTY: libc::c_ulong = 0x2000_7461;
 const TIOCPTYGNAME: libc::c_ulong = 0x4080_7453;
 
 /// Whether the process `pid` is stopped, as the kernel reports it.
-fn is_stopped(pid: u32) -> bool {
+pub(crate) fn is_stopped(pid: u32) -> bool {
     // SAFETY: a zeroed `proc_bsdinfo` is valid; `proc_pidinfo` writes at most the size it is given.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = libc::c_int::try_from(size_of::<libc::proc_bsdinfo>()).unwrap();

@@ -631,8 +631,8 @@ fn recorded_machine(dir: &Path) -> MachineRecord {
 
 /// Helper `fake-cli-up <home> [step]`: `up` over the fake backend. An owned VM that outlives its owner, then the
 /// handover. With a step (`spawned`, `recorded`, `resumed`, or `disarmed`, which is after the containment is disarmed
-/// and before the owner marker is flipped) it parks there. Otherwise it reads the VM's own report of its containment
-/// (it must be disarmed) and prints `up <name> <machine record>`.
+/// and before the owner marker is flipped) it parks there. Otherwise it reads the VM's own report (on Windows, the VM
+/// must be out of its kill-on-close job) and prints `up <name> <machine record>`.
 pub(crate) fn fake_cli_up(args: &[String]) {
     let step = args.get(1).map(String::as_str);
     let hooks: Arc<dyn LaunchHooks> = match step.and_then(step_named) {
@@ -653,8 +653,9 @@ pub(crate) fn fake_cli_up(args: &[String]) {
 
     let process = VmProcess::attach(&machine.process).unwrap().expect("the VM runs");
     let report = connect_when_up(&process, started_port(instance.dir().path()));
+    // A host without jobs reports `kill-on-close=n/a`.
     assert!(
-        report.contains("kill-on-close=false"),
+        !report.contains("kill-on-close=true"),
         "the VM is still contained: {report}"
     );
     println!("up {} {}", instance.name(), serde_json::to_string(&machine).unwrap());
