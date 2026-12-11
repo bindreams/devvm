@@ -52,10 +52,9 @@ fn hv_support() -> io::Result<bool> {
     Ok(value != 0)
 }
 
-/// cosca's `Session` containment `setsid`s the child. cosca contains the session leader by the inherited-fd marker; one
-/// whose marker it could not install it contains by the session, which the process can leave, so the marker is
-/// required. Inside another cosca process's tree cosca neither `setsid`s nor marks the child (`Delegated`), and such a
-/// VM is refused.
+/// cosca's `Session` containment `setsid`s the child, inside another cosca process's tree too. cosca contains the session
+/// leader by the inherited-fd marker; one whose marker it could not install it contains by the session, which the
+/// process can leave, so the marker is required.
 pub(super) fn detach(cmd: &mut cosca::Command) -> Option<cosca::Containment> {
     cmd.contain_with(cosca::ContainMode::Session);
     Some(cosca::Containment::FdMarker)
