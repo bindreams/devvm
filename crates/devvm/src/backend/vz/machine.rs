@@ -105,15 +105,20 @@ impl VzMachine {
         })
     }
 
-    /// Starts the VM over a new session, and returns the relay port the helper bound, if it relays.
+    /// Starts the VM over a new session, and returns the relay port the helper bound, if it relays. Only a failure on
+    /// the session is explained: a connect that fails says nothing of the helper, which may be alive (another launch's
+    /// claim is `ConnectionLost` too).
     fn start(&self) -> Result<Option<u16>> {
         let mut session = Session::connect(self.host, &self.endpoint, &self.claim, &self.process, &*self.progress)?;
-        session.send(&super::control::Request::Start)?;
-        started(&mut || session.next())
+        session
+            .send(&super::control::Request::Start)
+            .and_then(|()| started(&mut || session.next()))
+            .map_err(|e| self.explain(e))
     }
 
-    /// `error` with what the helper left behind, when the error means the helper is gone (`ConnectionLost`): this waits
-    /// for the exit before it reads the log. Any other error says nothing of the process, which may be alive.
+    /// `error` with what the helper left behind, when the error means the helper closed the session
+    /// (`ConnectionLost`): this waits for the exit before it reads the log. Any other error says nothing of the
+    /// process, which may be alive.
     fn explain(&self, error: Error) -> Error {
         if error.kind() != ErrorKind::ConnectionLost {
             return error;
@@ -165,7 +170,7 @@ impl Machine for VzMachine {
             ));
         }
         self.vm.resume()?;
-        let relay = self.start().map_err(|e| self.explain(e))?;
+        let relay = self.start()?;
         let mut ssh = Vec::new();
         for endpoint in &self.forwards {
             let Some(port) = relay.filter(|_| *endpoint == Endpoint::Normal) else {
