@@ -37,10 +37,8 @@ const PASSWORD: &str = "devvm-test";
 // Fixtures ============================================================================================================
 
 /// Held by every test that boots a VM: macOS allows two running macOS VMs, so the suite runs one test at a time and
-/// starts each once the VMs of earlier tests have let go of their disks. A VM's process ends soon after, so it no
-/// longer counts toward the limit (measured, M5 Pro, macOS 27.2.1): 34 to 47 ms after letting go of `disk.img` when its
-/// guest shuts down, before the helper's `stopped` (3 of 3); and within 35 ms of its helper's exit when killed, also
-/// before it opened its disks (10 of 10).
+/// starts each once the VMs of earlier tests have let go of their disks. A VM's process ends within tens of
+/// milliseconds of letting go, and then no longer counts toward the limit (measured, macOS 27.2.1).
 struct Slot;
 
 #[skuld::fixture(scope = test, serial = VZ, labels = [VZ])]
@@ -217,9 +215,8 @@ fn a_bundle_started_again_relays_ssh_again(
 }
 
 /// The kill comes before the start completes. The VM's process opens no disk at first, so the released disks do not show
-/// that the framework made one, nor that one made has ended. Measured (M5 Pro, macOS 27.2.1): with `start` and `kill` in
-/// one write, as here, no VM process was seen (5 of 5); killed once its process appeared and before it opened its disks,
-/// the process ended within 16 ms of the helper's exit (5 of 5).
+/// that the framework made one, nor that one made has ended. With `start` and `kill` in one write, as here, no VM process
+/// has been seen to start.
 #[skuld::test]
 fn killing_a_vm_while_it_starts_reports_stopped_and_releases_its_disks(
     #[fixture(vz_slot)] _slot: &Slot,
