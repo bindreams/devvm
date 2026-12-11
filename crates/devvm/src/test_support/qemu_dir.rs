@@ -1,7 +1,6 @@
 //! The QEMU build the VM tests run when [`QEMU_DIR_VAR`] names one, written into devvm's `config.yaml` as `qemu.path`.
 //!
-//! The lib declares this file as a module of `test_support`, and `devvm-cli/tests/vm_cli.rs` includes it by `#[path]`, so
-//! the library's VM tests and the `devvm` executable's run the same build.
+//! `devvm-cli/tests/vm_cli.rs` includes this file by `#[path]`, so both crates' VM tests run the same build.
 
 use std::path::{Path, PathBuf};
 

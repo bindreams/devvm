@@ -617,8 +617,8 @@ fn line_of<'a>(lines: &'a [String], name: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no line for {name}: {lines:?}"))
 }
 
-/// On the host the VM tests run on, every check passes, and the QEMU line gives the hash of the build: the one devvm
-/// downloads, with its version, or the one `qemu_dir::QEMU_DIR_VAR` names.
+/// On the host the VM tests run on, every check passes, and the QEMU line names the build with a SHA-256: the one
+/// `qemu_dir::QEMU_DIR_VAR` names, or else the one devvm downloads.
 #[skuld::test]
 fn doctor_reports_accelerator_qemu_version_hash_and_free_space_each_with_pass_or_fail(
     #[fixture(cli_env)] env: &CliEnv,
@@ -642,7 +642,16 @@ fn doctor_reports_accelerator_qemu_version_hash_and_free_space_each_with_pass_or
         assert!(line.starts_with("pass "), "{line}");
     }
     let qemu = line_of(&lines, "qemu");
-    assert!(qemu.starts_with("pass qemu: QEMU "), "{qemu}");
+    match qemu_dir::qemu_path_from_env() {
+        Some(bin) => {
+            let named = format!("pass qemu: QEMU in {}, ", bin.display());
+            assert!(qemu.starts_with(&named), "{qemu} is not the build in {}", bin.display());
+        }
+        None => assert!(
+            qemu.starts_with("pass qemu: QEMU ") && qemu.ends_with(", downloaded on first use if not cached"),
+            "{qemu} is not the downloaded build"
+        ),
+    }
     let hash = qemu.split("sha256 ").nth(1).expect("a hash").split(',').next().unwrap();
     assert!(
         hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),
