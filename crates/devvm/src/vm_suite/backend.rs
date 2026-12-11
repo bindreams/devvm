@@ -17,7 +17,7 @@ use crate::backend::contract::{self, ContractTarget};
 use crate::backend::qemu::backend::QemuBackend;
 use crate::backend::qemu::qmp::{Qmp, QmpEndpoint};
 use crate::backend::qemu::sidecar::QemuInstall;
-use crate::backend::qemu::storage::{DISK, QemuStorage, VARS};
+use crate::backend::qemu::storage::QemuStorage;
 use crate::backend::{
     Backend, Check, Detail, DeviceProfile, DiskBus, Endpoint, FileClaim, Firmware, Machine, MachineRecord, MachineSpec,
     Media, MediaKind, NetModel, Storage, Video,
@@ -39,7 +39,7 @@ use crate::test_groups::{Group, unicode_socket_dir, vm_group};
 use crate::test_support::fixtures::stderr_progress;
 use crate::test_support::fixtures::{MemoryProgress, UNICODE_DIR, unicode_home};
 use crate::test_support::host::{NO_GUEST_RESET, WINDOWS_11};
-use crate::test_support::qemu::{ScratchRun, assert_unicode_socket_path, lazy_at, qemu_img, qemu_sidecar, scratch_run};
+use crate::test_support::qemu::{ScratchRun, assert_unicode_socket_path, lazy_at, qemu_sidecar, scratch_run};
 use crate::{Arch, BuildOptions, ErrorKind, Network, Result};
 
 // The target ==========================================================================================================
@@ -67,7 +67,7 @@ impl Watches {
 }
 
 /// A [`QemuBackend`] that keeps a process handle of every machine launched through it, so that the exit code is known
-/// after the process is gone (a graceful end exits 0, a kill exits 1).
+/// after the process is gone (a graceful end exits 0, a kill does not).
 struct Observing {
     inner: QemuBackend,
     watches: Arc<Watches>,
@@ -107,15 +107,15 @@ fn backend_over(bin: &Path, host: &'static dyn Host, run: &Path) -> QemuBackend 
     QemuBackend::new(install, storage, host, Ok(run.to_path_buf()), stderr_progress())
 }
 
-/// A spec for a firmware-only machine in `dir`, on the host's accelerator.
+/// A spec for a firmware-only machine in `dir`, of the host's architecture on the host's accelerator.
 fn spec_in(dir: &Path, id: InstanceId, lifetime: Lifetime) -> MachineSpec {
     let accel = host::current()
-        .accelerator(Arch::Amd64)
-        .unwrap_or_else(|e| panic!("the VM tests need WHPX: {e}; {}", vm_group::OPT_OUT));
+        .accelerator(Arch::host())
+        .unwrap_or_else(|e| panic!("the VM tests need the host's hypervisor: {e}; {}", vm_group::OPT_OUT));
     MachineSpec {
         id,
         dir: dir.to_path_buf(),
-        arch: Arch::Amd64,
+        arch: Arch::host(),
         accel,
         cpus: 1,
         memory: 512 << 20,
@@ -216,26 +216,12 @@ impl ContractTarget for QemuTarget {
         self.backend.clone()
     }
 
-    /// A layer holding an empty qcow2 and the UEFI variables template: firmware boots, finds nothing to boot, and waits.
+    /// A layer holding an empty qcow2 and the UEFI variables template of the host's architecture: firmware boots, finds
+    /// nothing to boot, and waits.
     fn parent_layer(&self, store: &LayerStore) -> ChainLease {
         store
             .build(&request(key(1)), None, |staging| {
-                let disk = staging.dir.path().join(DISK);
-                qemu_img(
-                    &self.install,
-                    &[
-                        "create".as_ref(),
-                        "-f".as_ref(),
-                        "qcow2".as_ref(),
-                        disk.as_os_str(),
-                        "1M".as_ref(),
-                    ],
-                );
-                std::fs::copy(
-                    self.install.share.join("edk2-i386-vars.fd"),
-                    staging.dir.path().join(VARS),
-                )
-                .unwrap();
+                self.backend.storage().create_blank_disk(1 << 20, Arch::host(), staging.dir)?;
                 Ok(Built::default())
             })
             .unwrap()
