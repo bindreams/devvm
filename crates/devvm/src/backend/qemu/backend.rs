@@ -9,6 +9,7 @@ use super::machine::{QemuMachine, qemu_log};
 use super::qmp::{QmpEndpoint, Reservation};
 use super::sidecar::{LazyInstall, QemuInstall};
 use super::storage::QemuStorage;
+use super::sweep::sweep_run_dir;
 use crate::backend::{Backend, Check, Detail, FileClaim, Machine, MachineRecord, MachineSpec, Storage, remove_files};
 use crate::contain::{VmCommand, VmProcess};
 use crate::host::{Hold, Host, is_absent, remove_tree};
@@ -211,7 +212,7 @@ impl Backend for QemuBackend {
     }
 
     fn sweep(&self, warn: &mut dyn FnMut(String)) {
-        self.sweep_run_dir(warn);
+        sweep_run_dir(self.host, self.run(), warn);
     }
 
     fn checks(&self, detail: Detail) -> Vec<Check> {
