@@ -4,28 +4,21 @@
 #[macro_use]
 mod shared;
 pub(crate) use shared::*;
+pub(crate) mod suites;
 
 use crate::host;
 
 /// Set, to its manifest's locale, in the child `host_tests` pins to code page 1252: stops it from spawning another.
 pub(crate) const PINNED_CHILD: &str = "DEVVM_PINNED_CHILD";
 
-test_group!(ACP_1252 => acp_1252, env = "DEVVM_TEST_ACP_1252", precondition = host_has_code_page_1252);
-test_group!(
-    UNICODE_SOCKET_DIR => unicode_socket_dir,
-    env = "DEVVM_TEST_UNICODE_SOCKET_DIR",
-    precondition = socket_dir_fits_unicode
-);
-
-// The tests run the scripts of `guest/windows/wrap.rs` in `pwsh`, whose first statement ends the script in session 0.
-test_group!(
-    PWSH_WRAP => pwsh_wrap,
-    env = "DEVVM_TEST_PWSH_WRAP",
-    precondition = host_runs_pwsh_outside_session_0
-);
-
-// A Mac with Hypervisor.framework support (`kern.hv_support`); a GitHub-hosted Mac is a VM without it.
-test_group!(HVF => hvf, env = "DEVVM_TEST_HVF");
+test_groups! {
+    ACP_1252 => acp_1252, env = "DEVVM_TEST_ACP_1252", precondition = host_has_code_page_1252;
+    UNICODE_SOCKET_DIR => unicode_socket_dir, env = "DEVVM_TEST_UNICODE_SOCKET_DIR", precondition = socket_dir_fits_unicode;
+    // The tests run the scripts of `guest/windows/wrap.rs` in `pwsh`, whose first statement ends the script in session 0.
+    PWSH_WRAP => pwsh_wrap, env = "DEVVM_TEST_PWSH_WRAP", precondition = host_runs_pwsh_outside_session_0;
+    // A Mac with Hypervisor.framework support (`kern.hv_support`); a GitHub-hosted Mac is a VM without it.
+    HVF => hvf, env = "DEVVM_TEST_HVF";
+}
 
 fn host_has_code_page_1252(opt_out: &str) -> Result<(), String> {
     let code_page = host::current().ansi_code_page();

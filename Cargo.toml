@@ -13,6 +13,7 @@ authors = ["bindreams"]
 
 [workspace.dependencies]
 skuld = "0.7"
+clap = "4.6.7"
 
 # Panics must unwind: `devvm-cli`'s panic hook relies on it, and library users get a normal unwind with `Vm` drop.
 [profile.release]

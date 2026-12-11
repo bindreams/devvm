@@ -17,7 +17,8 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   # Test groups (crates/devvm/src/test_groups.rs) are on unless set to 0. The groups a job cannot run are off here, and
-  # each step that runs one opts back in.
+  # each step that runs one opts back in. The VM jobs' steps set every group's switch themselves, through
+  # .github/scripts/run-vm-suite.ps1.
   DEVVM_TEST_VM: "0"
   DEVVM_TEST_PYYAML: "0"
   DEVVM_TEST_OPENSSH_SFTP: "0"
@@ -25,8 +26,7 @@ env:
   DEVVM_TEST_ACP_1252: "0"
   DEVVM_TEST_EXFAT_VOLUME: "0"
   DEVVM_TEST_DISK_IMAGE: "0"
-  # The Windows guest's tests build a base from an ISO and boot it; only the vm-windows job runs them. The vm job
-  # selects `vm`, a label they carry, so it needs this off.
+  # The Windows guest's tests build a base from an ISO and boot it; only the vm-windows job runs them.
   DEVVM_TEST_WINDOWS_GUEST: "0"
   # 1 puts the VM tests' per-process directories in C:\Users, which only the Windows runner can make; 0 uses the temp
   # dir. Their shared cache (QEMU, the guest images) is in ~/.cache either way.
@@ -139,10 +139,6 @@ jobs:
     name: VM tests (windows-latest, WHPX)
     runs-on: windows-latest
     timeout-minutes: 60
-    env:
-      DEVVM_TEST_UNICODE_BASE: "1"
-      # The VM group's tests and the 1252 group's.
-      SKULD_LABELS: vm | acp_1252
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -155,21 +151,16 @@ jobs:
         with:
           key: vm
 
+      # The `vm` group's tests and the 1252 group's. The suite gives the `vm` group's consent: a hosted runner is a
+      # throwaway sandbox, with WHPX.
       - name: Test
-        run: cargo test -p devvm --lib --locked
-        env:
-          # A hosted runner is a throwaway sandbox, with WHPX.
-          DEVVM_TEST_VM: "1"
-          DEVVM_TEST_VM_CONSENT: "1"
-          DEVVM_TEST_ACP_1252: "1"
+        shell: pwsh
+        run: .github/scripts/run-vm-suite.ps1 -Suite vm -Part lib
 
-      # The same group through the real `devvm` executable; its tests carry the `vm` label only.
+      # The same group through the real `devvm` executable.
       - name: Test the devvm executable
-        run: cargo test -p devvm-cli --locked --test vm_cli
-        env:
-          SKULD_LABELS: vm
-          DEVVM_TEST_VM: "1"
-          DEVVM_TEST_VM_CONSENT: "1"
+        shell: pwsh
+        run: .github/scripts/run-vm-suite.ps1 -Suite vm -Part cli
 
   # Whether this run has to build a Windows guest: always, except for a pull request that touches nothing a Windows guest
   # is made of. (qemu.yaml filters its whole workflow by `paths`; here one job of several is filtered, so the changed
@@ -225,8 +216,6 @@ jobs:
     # Two Windows bases are built (the library's tests and the executable's each keep their own stores), and about twenty
     # instances boot one at a time besides the shared one. A hosted job ends at 360.
     timeout-minutes: 345
-    env:
-      SKULD_LABELS: windows_guest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -239,8 +228,8 @@ jobs:
         with:
           key: vm-windows
 
-      # The tests' per-process roots are below the temporary directory (DEVVM_TEST_UNICODE_BASE stays 0), so TMP and TEMP
-      # move to D:.
+      # The tests' per-process roots are below the temporary directory (the suite leaves `unicode_base` off), so TMP and
+      # TEMP move to D:.
       - name: Move the temporary directory to the D drive
         shell: pwsh
         run: |
@@ -264,15 +253,13 @@ jobs:
         # A step that hangs ends at its own limit, so the next step and the serial-log upload still run.
         timeout-minutes: 170
         # --nocapture: the base build's progress lines (the guest's markers and license read) land in the log on a pass too.
-        run: cargo test -p devvm --lib --locked -- --nocapture
+        # The suite gives the `vm` group's consent: a hosted runner is a throwaway sandbox, with WHPX.
+        shell: pwsh
+        run: .github/scripts/run-vm-suite.ps1 -Suite windows-guest -Part lib --nocapture
         env:
-          # A hosted runner is a throwaway sandbox, with WHPX.
-          DEVVM_TEST_VM: "1"
-          DEVVM_TEST_VM_CONSENT: "1"
-          DEVVM_TEST_WINDOWS_GUEST: "1"
           DEVVM_WINDOWS_ISO: D:\windows.iso
 
-      # A test process that ended at a watchdog or at the step's limit leaves its machines running.
+      # run-vm-suite.ps1 stops the machines after each part, but not when the step is killed at its limit.
       - name: Stop the machines the library tests left
         if: always()
         shell: pwsh
@@ -282,11 +269,9 @@ jobs:
       - name: Test the devvm executable
         if: ${{ !cancelled() }}
         timeout-minutes: 120
-        run: cargo test -p devvm-cli --locked --test vm_cli -- --nocapture
+        shell: pwsh
+        run: .github/scripts/run-vm-suite.ps1 -Suite windows-guest -Part cli --nocapture
         env:
-          DEVVM_TEST_VM: "1"
-          DEVVM_TEST_VM_CONSENT: "1"
-          DEVVM_TEST_WINDOWS_GUEST: "1"
           DEVVM_WINDOWS_ISO: D:\windows.iso
 
       - name: Stop the machines the executable tests left

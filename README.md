@@ -300,3 +300,65 @@ Limits:
 - devvm does not end a guest command whose client went away (a killed `devvm`, a closed reader). The command finds out
   when it next writes, as a command run by ssh without a terminal does. A command that writes nothing keeps running
   until it ends or the instance stops (`devvm stop`).
+
+## Developing devvm
+
+`dev.devvm.yaml` makes a Windows guest with devvm's source, Rust, the MSVC build tools and hardware acceleration, in
+which devvm's own VM suites run. It starts from `../win/windows.devvm.yaml`, the recipe of
+[A Windows guest](#a-windows-guest) beside the repository, so that recipe has to exist first.
+
+```sh
+devvm up dev.devvm.yaml --name dev
+devvm ssh dev -- devvm doctor
+```
+
+Measured on an AMD host: the first `up` takes about 30 minutes, 10 of them for the Windows base, and `doctor` in the
+guest reports `accelerator: whpx`. The guest has 8 CPUs, 16GiB of memory and a 160GiB disk. On the host, the instance's
+disk file does not shrink when the guest frees space: after several suite runs it was 152GiB. The layers under it take
+another 28GB.
+
+`scripts/dev-guest.py` drives the guest from the host. Run it with [uv](https://docs.astral.sh/uv/);
+`--name`, given before the subcommand, picks another instance than `dev`.
+
+`devvm up` does not update an instance that exists: it builds the image, then refuses the name. To bring the guest's
+`~/devvm` to your latest commit and install devvm from it:
+
+```sh
+uv run scripts/dev-guest.py refresh
+```
+
+Unlike `up`, it carries only what is committed. It deletes everything in the guest's `~/devvm` except `target`,
+including edits you made there. It took 47 s, most of it the install.
+
+The Linux-guest suite:
+
+```sh
+uv run scripts/dev-guest.py test vm
+```
+
+It runs `.github/scripts/run-vm-suite.ps1` in the guest: the library's tests, then the `devvm` executable's, with the
+test groups and labels of CI's `vm` job. The executable's tests run even when the library's fail, and the exit status
+is that of the first part that failed. After each part it stops every QEMU running from the tests' cache, another run's
+too, so run one suite at a time. If that stop fails, the run ends there, with the status of the first part that failed, or 1 if none did.
+
+The `unicode_base` group is always off in the guest: it puts the tests' directories in `C:\Users`, where the guest's
+unelevated user cannot make one, so they go in the temporary directory instead. The `acp_1252` tests need the guest's
+ANSI code page to be 1252, as on an English Windows; on another code page, add `--off acp_1252`. The suite took 27 and
+59 minutes in two passing runs.
+
+The Windows-guest suite needs your ISO in the guest (copying 4.8 GiB took 27 minutes):
+
+```sh
+uv run scripts/dev-guest.py copy-iso C:/isos/windows.iso
+uv run scripts/dev-guest.py test windows-guest --edition "Windows 11 IoT Enterprise LTSC 2024"
+```
+
+`--edition` is the `edition` of your `../win/windows.devvm.yaml`: leave it out if that recipe has none. If the recipe
+has a `product-key`, pass it with `--product-key`.
+
+The suite took between 2 h 28 min and 4 h 5 min in three full runs.
+
+Run the suites on an otherwise quiet PC with memory to spare. devvm waits 10 minutes for a guest to answer. With one
+inner Windows guest running, a second one answered in 2 to 4 minutes on an idle PC, and in up to 9 minutes with eight
+builds running beside it. With the PC at 77% CPU on average and the dev guest's own CPU at 96 to 99%, none of six
+answered within the 10 minutes.

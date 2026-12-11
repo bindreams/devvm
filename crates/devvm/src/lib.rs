@@ -106,6 +106,7 @@ mod test_helpers {
         ("wrap-exit", crate::test_support::wrapped_programs::exit_with),
         ("wrap-says", crate::test_support::wrapped_programs::says),
         ("wrap-bytes", crate::test_support::wrapped_programs::write_bytes),
+        ("suite-env", crate::test_groups::suites::suite_env_helper),
     ];
 
     pub fn run_if_requested() {
