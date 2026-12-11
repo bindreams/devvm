@@ -73,10 +73,7 @@ pub(super) fn configuration(
             Retained::into_super(trackpad) as Retained<VZPointingDeviceConfiguration>
         ]));
 
-        let boot = Disk {
-            path: bundle.disk(),
-            read_only: false,
-        };
+        let boot = bundle.boot_disk();
         let disks = std::iter::once(&boot)
             .chain(disks)
             .map(block_device)

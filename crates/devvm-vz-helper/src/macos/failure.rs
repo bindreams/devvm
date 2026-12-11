@@ -2,6 +2,7 @@
 
 use devvm_vz_helper::protocol::{Event, VZ_ERROR_DOMAIN};
 use objc2_foundation::NSError;
+use objc2_virtualization::VZErrorCode;
 
 #[derive(Debug)]
 pub(super) enum Failure {
@@ -23,6 +24,12 @@ impl Failure {
             code: error.code() as i64,
             message: error.localizedDescription().to_string(),
         }
+    }
+
+    /// Whether the framework refused the VM's configuration.
+    pub(super) fn is_invalid_configuration(&self) -> bool {
+        matches!(self, Failure::Ns { domain, code, .. }
+            if domain == VZ_ERROR_DOMAIN && *code == VZErrorCode::InvalidVirtualMachineConfiguration.0 as i64)
     }
 
     /// The failure, with `note` added to its message.

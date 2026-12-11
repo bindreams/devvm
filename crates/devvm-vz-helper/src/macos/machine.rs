@@ -1,10 +1,11 @@
 //! The VM of a bundle and the requests that drive it. Everything here runs on the main queue.
 
 use std::cell::{Cell, RefCell};
+use std::fs::{File, TryLockError};
 use std::path::Path;
 
 use block2::RcBlock;
-use devvm_vz_helper::args::{Run, Vm};
+use devvm_vz_helper::args::{Disk, Run, Vm};
 use devvm_vz_helper::leases::LEASES;
 use devvm_vz_helper::protocol::{Event, Provision, Request, VmState};
 use devvm_vz_helper::relay::{LeaseBaseline, Relay, SSH_PORT};
@@ -26,6 +27,8 @@ use super::{Shared, sendable};
 pub(super) struct Machine {
     events: Events,
     vm: Retained<VZVirtualMachine>,
+    /// The VM's disks at its start: the bundle's, then the extra ones.
+    disks: Vec<Disk>,
     state: Cell<State>,
     relay: RefCell<SshRelay>,
     /// The VM's delegate, which it does not retain.
@@ -82,9 +85,11 @@ impl Machine {
         let delegate = Delegate::new(events.clone(), mtm);
         // SAFETY: the delegate lives as long as the machine, which holds it.
         unsafe { vm.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+        let disks = std::iter::once(bundle.boot_disk()).chain(run.disks).collect();
         Ok(Machine {
             events,
             vm,
+            disks,
             state: Cell::new(State::Created),
             relay: RefCell::new(relay),
             _delegate: delegate,
@@ -132,7 +137,7 @@ impl Machine {
 
     fn started(&self, error: Option<&NSError>, from: ConnectionId) {
         if let Some(error) = error {
-            finish(&self.events, &Failure::ns(error).event(), 1);
+            finish(&self.events, &self.noting_disks_in_use(Failure::ns(error)).event(), 1);
         }
         let mut relay = self.relay.borrow_mut();
         match std::mem::replace(&mut *relay, SshRelay::Off) {
@@ -151,6 +156,18 @@ impl Machine {
         drop(relay);
         self.state.set(State::Running);
         self.events.answer(from, &Event::Running);
+    }
+
+    /// `failure`, and when the framework refused the configuration, a note for each disk another process holds: its
+    /// message names no disk.
+    fn noting_disks_in_use(&self, failure: Failure) -> Failure {
+        if !failure.is_invalid_configuration() {
+            return failure;
+        }
+        let in_use = self.disks.iter().filter(|disk| held_by_another(disk));
+        in_use.fold(failure, |failure, disk| {
+            failure.noted(&format!("{} is in use by another process", disk.path.display()))
+        })
     }
 
     /// Ends the process, which ends the VM's.
@@ -180,6 +197,20 @@ impl Machine {
         // SAFETY: on the VM's queue, with a new device.
         unsafe { controller.attachDevice_completionHandler(ProtocolObject::from_ref(&*device), &done) };
     }
+}
+
+/// Whether a process other than this one holds `disk`'s `flock`, which the framework takes on a disk it attaches:
+/// exclusive on a writable one, shared on a read-only one.
+fn held_by_another(disk: &Disk) -> bool {
+    let Ok(file) = File::open(&disk.path) else {
+        return false;
+    };
+    let locked = if disk.read_only {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    };
+    matches!(locked, Err(TryLockError::WouldBlock))
 }
 
 fn start_options(provision: Option<Provision>) -> Result<Retained<VZMacOSVirtualMachineStartOptions>, Failure> {

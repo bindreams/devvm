@@ -371,6 +371,8 @@ fn a_disk_another_running_vm_uses_is_refused_naming_it(
         panic!("a VM started on a disk another VM uses: {event:?}")
     };
     assert!(message.contains(&disk_arg), "{message}");
+    let own = second.disk().display().to_string();
+    assert!(!message.contains(&own), "{message}");
     assert!(!refused.exit().success());
     assert_vm_ends(&refused);
 
