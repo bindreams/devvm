@@ -712,20 +712,46 @@ fn the_native_helper_is_compiled_once_by_the_bootstrap_and_only_loaded_by_the_sc
     assert!(bootstrap.contains("Add-Type -TypeDefinition") && bootstrap.contains("-OutputAssembly"));
     assert!(bootstrap.contains(&format!("(Join-Path $scripts {})", literal(NATIVE_DLL))));
     assert_before(&bootstrap, "-OutputAssembly", "Register-ScheduledTask");
-    for name in ["eb-runner.ps1", "boot-task.ps1"] {
-        let script = rendered(name);
-        assert!(
-            !script.contains("Add-Type -TypeDefinition"),
-            "{name} compiles at every start"
-        );
-        assert!(
-            script.contains(&format!(
-                "Add-Type -LiteralPath (Join-Path $PSScriptRoot {})",
-                literal(NATIVE_DLL)
-            )),
-            "{name}"
-        );
+    let load = format!(
+        "Add-Type -LiteralPath (Join-Path $PSScriptRoot {})",
+        literal(NATIVE_DLL)
+    );
+    for inputs in [inputs(), arm64_inputs()] {
+        for name in ["eb-runner.ps1", "boot-task.ps1"] {
+            let script = rendered_with(name, &inputs);
+            for compile in ["-TypeDefinition", "-MemberDefinition"] {
+                assert!(
+                    !script.contains(compile),
+                    "{name} ({:?}) compiles at every start",
+                    inputs.arch
+                );
+            }
+            assert!(script.contains(&load), "{name}");
+            // lib.ps1 compiles its own port writer only where Devvm.dll is not loaded.
+            if let Some(first_line) = script.find("Send-Line ") {
+                assert!(
+                    at(&script, &load) < first_line,
+                    "{name} sends a marker before it loads {NATIVE_DLL}"
+                );
+            }
+        }
     }
+}
+
+/// The arm64 marker writer is in Devvm.dll. Only the first-logon script sends markers before it has compiled that, so
+/// only there does lib.ps1 compile a writer of its own.
+#[skuld::test]
+fn an_arm64_marker_goes_through_the_native_helper_once_it_is_loaded() {
+    let source = rendered_with(NATIVE_SOURCE, &arm64_inputs());
+    assert!(source.contains("public static class Serial"), "{source}");
+    let lib = rendered_with("lib.ps1", &arm64_inputs());
+    assert_before(&lib, "if ('Devvm.Serial' -as [type]) {", "[Devvm.Serial]::Write(");
+    assert_before(&lib, "[Devvm.Serial]::Write(", "} else {");
+    assert_before(&lib, "} else {", "-MemberDefinition");
+    assert!(
+        !rendered(NATIVE_SOURCE).contains("class Serial"),
+        "x64 writes COM1 with .NET's SerialPort"
+    );
 }
 
 #[skuld::test]
@@ -1603,7 +1629,7 @@ fn the_x64_definition_hash_is_unchanged() {
 
 // arm64 ===============================================================================================================
 
-fn arm64_inputs() -> AnswerInputs<'static> {
+pub(super) fn arm64_inputs() -> AnswerInputs<'static> {
     AnswerInputs {
         arch: Arch::Arm64,
         ..inputs()
@@ -1661,7 +1687,7 @@ fn an_arm64_guest_writes_its_markers_to_the_virtio_serial_port_and_never_to_com1
     let device = format!(r"\\.\Global\{VIRTIO_SERIAL_PORT}");
     let answer = answer_file(&arm64_inputs()).unwrap();
     assert!(
-        answer.contains(&format!("(echo.&amp;echo DEVVM-PROGRESS=specialize)&gt;{device} &amp;")),
+        answer.contains(&format!("(echo.&amp;echo DEVVM-PROGRESS=specialize)&gt;{device} ")),
         "{answer}"
     );
     let lib = rendered_with("lib.ps1", &arm64_inputs());
@@ -1671,6 +1697,26 @@ fn an_arm64_guest_writes_its_markers_to_the_virtio_serial_port_and_never_to_com1
         let text = String::from_utf8(file.bytes).unwrap();
         assert!(!text.contains("COM1") && !text.contains("SerialPort"), "{}", file.name);
     }
+}
+
+/// The virtio-serial port is there once PnP has started vioserial, which Setup does not promise before the specialize
+/// pass runs its commands. The marker is written again, with no cap, until the port takes it: the host's bound on the
+/// launch ends a port that never comes.
+#[skuld::test]
+fn the_arm64_specialize_marker_is_written_again_until_the_port_takes_it() {
+    let device = format!(r"\\.\Global\{VIRTIO_SERIAL_PORT}");
+    let answer = answer_file(&arm64_inputs()).unwrap();
+    let specialize = section(&answer, "pass=\"specialize\"", "<settings");
+    let command = section(specialize, "<Order>2</Order>", "</Path>");
+    assert!(command.contains("for /l %i in (0,0,1) do @("), "{command}");
+    assert!(
+        command.contains(&format!("&gt;{device} 2&gt;nul &amp;&amp; exit 0 || ")),
+        "{command}"
+    );
+    assert!(
+        !command.contains("exit /b 0"),
+        "a failed write ends the command: {command}"
+    );
 }
 
 #[skuld::test]

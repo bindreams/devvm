@@ -259,7 +259,8 @@ fn serial_name(serial: SerialPort) -> String {
 
 /// The statements of `Send-Line` that write `$line` to [`serial_device`], indented for their place in lib.ps1. COM1 is a
 /// serial port. A virtio-serial port is not, and .NET's `FileStream` opens no device by its name, so the port is
-/// opened with `CreateFileW` and the stream made from the handle.
+/// opened with `CreateFileW`: by Devvm.dll's [`native_serial`] where the script has loaded it, else by a P/Invoke of its
+/// own, which only the first-logon script needs, for the markers it sends before it compiles Devvm.dll.
 fn serial_write(serial: SerialPort) -> String {
     match serial {
         SerialPort::Uart => "$com = New-Object System.IO.Ports.SerialPort 'COM1', 115200, 'None', 8, 'One'
@@ -268,23 +269,70 @@ fn serial_write(serial: SerialPort) -> String {
         try { $com.Write(\"`n\" + $line + \"`n\") } finally { $com.Close() }"
             .to_owned(),
         SerialPort::Virtio => format!(
-            "if (-not ('DevvmSerial.Native' -as [type])) {{
-            Add-Type -Namespace DevvmSerial -Name Native -MemberDefinition '[DllImport(\"kernel32.dll\", SetLastError = true, CharSet = CharSet.Unicode)] public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr attributes, uint disposition, uint flags, IntPtr template);'
-        }}
-        # GENERIC_WRITE, no sharing, OPEN_EXISTING.
-        $handle = [DevvmSerial.Native]::CreateFileW({}, 0x40000000, 0, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
-        if ($handle.IsInvalid) {{ throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error()) }}
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes(\"`n\" + $line + \"`n\")
-        $com = $null
-        try {{
-            $com = [System.IO.FileStream]::new($handle, [System.IO.FileAccess]::Write)
-            $com.Write($bytes, 0, $bytes.Length)
-        }} finally {{
-            if ($com) {{ $com.Close() }} else {{ $handle.Dispose() }}
+            "$bytes = [System.Text.Encoding]::UTF8.GetBytes(\"`n\" + $line + \"`n\")
+        if ('Devvm.Serial' -as [type]) {{
+            [Devvm.Serial]::Write({device}, $bytes)
+        }} else {{
+            if (-not ('DevvmSerial.Native' -as [type])) {{
+                Add-Type -Namespace DevvmSerial -Name Native -MemberDefinition '[DllImport(\"kernel32.dll\", SetLastError = true, CharSet = CharSet.Unicode)] public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr attributes, uint disposition, uint flags, IntPtr template);'
+            }}
+            # GENERIC_WRITE, no sharing, OPEN_EXISTING.
+            $handle = [DevvmSerial.Native]::CreateFileW({device}, 0x40000000, 0, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
+            if ($handle.IsInvalid) {{ throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error()) }}
+            $com = $null
+            try {{
+                $com = [System.IO.FileStream]::new($handle, [System.IO.FileAccess]::Write)
+                $com.Write($bytes, 0, $bytes.Length)
+            }} finally {{
+                if ($com) {{ $com.Close() }} else {{ $handle.Dispose() }}
+            }}
         }}",
-            literal(&serial_device(serial))
+            device = literal(&serial_device(serial))
         ),
     }
+}
+
+/// What Devvm.cs adds before the end of its namespace for a guest whose markers go to `serial`: nothing for COM1, which
+/// .NET opens by name; a writer of the virtio-serial port for lib.ps1's [`serial_write`].
+fn native_serial(serial: SerialPort) -> &'static str {
+    match serial {
+        SerialPort::Uart => "",
+        SerialPort::Virtio => {
+            r#"
+    // Serial: writes bytes to a device that .NET does not open by name, such as a virtio-serial port.
+    public static class Serial
+    {
+        public static void Write(string path, byte[] bytes)
+        {
+            SafeFileHandle handle = new SafeFileHandle(Native.CreateFileW(path, Native.GenericWrite, 0, IntPtr.Zero,
+                Native.OpenExisting, 0, IntPtr.Zero), true);
+            if (handle.IsInvalid) throw Native.Fail("CreateFile of " + path);
+            using (handle)
+            using (FileStream stream = new FileStream(handle, FileAccess.Write))
+            {
+                stream.Write(bytes, 0, bytes.Length);
+            }
+        }
+    }
+"#
+        }
+    }
+}
+
+/// The specialize pass's command that sends its marker, for the answer file as XML. COM1 is there when the pass runs, and
+/// a marker it cannot take is left to the host's "no marker" error. The virtio-serial port is there once PnP has started
+/// vioserial, which Setup does not order before the pass's commands, so the write is tried again until the port takes
+/// it; the host's bound on the launch ends a wait for a port that never comes.
+fn specialize_marker(serial: SerialPort) -> String {
+    let device = serial_device(serial);
+    let command = match serial {
+        SerialPort::Uart => format!(r#"cmd.exe /c "(echo.&echo DEVVM-PROGRESS=specialize)>{device} & exit /b 0""#),
+        SerialPort::Virtio => format!(
+            r#"cmd.exe /c "for /l %i in (0,0,1) do @((echo.&echo DEVVM-PROGRESS=specialize)>{device} 2>nul && exit 0 || ping -n 2 127.0.0.1 >nul)""#
+        ),
+    };
+    // Quotes stay as they are: the x64 command's text is part of every x64 base's key.
+    quick_xml::escape::partial_escape(command.as_str()).into_owned()
 }
 
 /// The answer file's `ProductKey` element: the key, which Setup never asks for, or nothing for an evaluation edition.
@@ -304,9 +352,10 @@ pub(super) fn values(inputs: &AnswerInputs) -> Vec<(&'static str, String)> {
     let values: Vec<(&'static str, String)> = vec![
         ("ARCH", processor_architecture(inputs.arch).to_owned()),
         ("VIRTIO_ARCH", virtio_folder(inputs.arch).to_owned()),
-        ("SERIAL_DEVICE", serial_device(serial)),
+        ("SPECIALIZE_MARKER", specialize_marker(serial)),
         ("SERIAL_NAME", serial_name(serial)),
         ("SERIAL_WRITE", serial_write(serial)),
+        ("NATIVE_SERIAL", native_serial(serial).to_owned()),
         ("PASSWORD", inputs.password.to_owned()),
         ("IMAGE_INDEX", inputs.image_index.to_string()),
         ("LANGUAGE", inputs.language.to_owned()),
