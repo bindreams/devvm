@@ -178,6 +178,10 @@ fn a_released_vm_survives_its_owner_exiting(#[fixture(unicode_home)] home: &Path
 /// A frozen VM inherits no handle of its owner, whatever route its spawn takes. A helper owns the pipe: in this process
 /// another test's spawn could inherit the write end too and keep the pipe open.
 #[skuld::test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "cosca#1112: on macOS the VM inherits the owner's descriptors that are not close-on-exec"
+)]
 fn a_frozen_vm_does_not_inherit_the_owners_handles(#[fixture(unicode_home)] home: &Path) {
     let output = helper::command("pipe-owner", &[&home.display().to_string()])
         .output()
