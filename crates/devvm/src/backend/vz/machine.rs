@@ -1,0 +1,231 @@
+//! A `devvm-vz-helper` process as a `Machine`: launched frozen, resumed by a `start` over its control socket, found
+//! again by identity.
+//!
+//! The helper's output goes to `vz-helper.log` in the instance directory; it is quoted in errors when the helper has
+//! exited.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::backend::PROGRAM;
+use super::control::{Session, started};
+use crate::backend::qemu::machine::{printed_since, unreadable_log};
+use crate::backend::qemu::qmp::QmpEndpoint;
+use crate::backend::{
+    Endpoint, FileClaim, Machine, MachineExit, MachineRecord, PRINTED_NOTHING, SshEndpoint, directory_of,
+};
+use crate::contain::VmProcess;
+use crate::host::{Host, ProcessWatch};
+use crate::progress::Progress;
+use crate::{Error, ErrorKind, Result};
+
+/// What the helper wrote to its standard output and error: `vz-helper.log` in the instance directory.
+pub(super) fn helper_log(dir: &Path) -> PathBuf {
+    dir.join("vz-helper.log")
+}
+
+pub(super) struct VzMachine {
+    vm: VmProcess,
+    record: MachineRecord,
+    /// The record's claim: the file whose identity says the control socket is this machine's.
+    claim: FileClaim,
+    ssh: Vec<(Endpoint, SocketAddr)>,
+    /// The forwards this machine was launched with; the helper's relay serves them once it runs.
+    forwards: Vec<Endpoint>,
+    endpoint: QmpEndpoint,
+    /// The process, so that a session blocked on a dead helper wakes.
+    process: Arc<dyn ProcessWatch>,
+    /// Where the helper's output goes.
+    log: PathBuf,
+    /// Where this launch's output begins in `log`; 0 for an attached machine, which does not know.
+    log_from: u64,
+    host: &'static dyn Host,
+    progress: Arc<dyn Progress>,
+    /// Found with `attach`: already running, and not this process's to contain.
+    attached: bool,
+}
+
+impl VzMachine {
+    /// A machine this process just launched, frozen. `process` watches `vm`'s process.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each is a different fact about the launch; a struct would only rename them"
+    )]
+    pub(super) fn launched(
+        vm: VmProcess,
+        process: Arc<dyn ProcessWatch>,
+        record: MachineRecord,
+        claim: FileClaim,
+        forwards: Vec<Endpoint>,
+        log: PathBuf,
+        log_from: u64,
+        host: &'static dyn Host,
+        progress: Arc<dyn Progress>,
+    ) -> VzMachine {
+        VzMachine {
+            endpoint: QmpEndpoint::from_record(&record.control),
+            process,
+            log,
+            log_from,
+            vm,
+            record,
+            claim,
+            ssh: Vec::new(),
+            forwards,
+            host,
+            progress,
+            attached: false,
+        }
+    }
+
+    /// A machine that runs already, found from its record, whose `claim` is the record's.
+    pub(super) fn attached(
+        vm: VmProcess,
+        process: Arc<dyn ProcessWatch>,
+        record: MachineRecord,
+        claim: FileClaim,
+        host: &'static dyn Host,
+        progress: Arc<dyn Progress>,
+    ) -> Result<VzMachine> {
+        let log = helper_log(directory_of(&record.serial_log, "the machine's serial log")?);
+        Ok(VzMachine {
+            endpoint: QmpEndpoint::from_record(&record.control),
+            process,
+            log,
+            log_from: 0,
+            ssh: record.ssh.iter().map(|e| (e.endpoint, e.addr)).collect(),
+            forwards: record.ssh.iter().map(|e| e.endpoint).collect(),
+            vm,
+            record,
+            claim,
+            host,
+            progress,
+            attached: true,
+        })
+    }
+
+    /// Starts the VM over a new session, and returns the relay port the helper bound, if it relays.
+    fn start(&self) -> Result<Option<u16>> {
+        let mut session = Session::connect(self.host, &self.endpoint, &self.claim, &self.process, &*self.progress)?;
+        session.send(&super::control::Request::Start)?;
+        started(&mut || session.next())
+    }
+
+    /// `error` with what the helper left behind, when the error means the helper is gone (`ConnectionLost`): this waits
+    /// for the exit before it reads the log. Any other error says nothing of the process, which may be alive.
+    fn explain(&self, error: Error) -> Error {
+        if error.kind() != ErrorKind::ConnectionLost {
+            return error;
+        }
+        if let Err(wait) = self.vm.wait() {
+            return error
+                .with_step_naming(&wait, |wait| format!("waiting for {PROGRAM} to exit failed ({wait})"))
+                .with_serial_log(&self.record.serial_log);
+        }
+        let mut error = error
+            .with_context(ErrorKind::ConnectionLost, format!("{PROGRAM} exited"))
+            .with_serial_log(&self.record.serial_log);
+        let output = match printed_since(&self.log, self.log_from) {
+            Ok(text) if text.is_empty() => PRINTED_NOTHING.to_owned(),
+            Ok(text) => text,
+            Err(e) => unreadable_log(&e),
+        };
+        error.append_tail(&format!("the VZ helper's output ({})", self.log.display()), &output);
+        error
+    }
+
+    fn remove_leftovers(&self) {
+        let mut warn = |text: String| self.progress.warn(&text);
+        self.record.remove_leftovers(self.host, &mut warn);
+    }
+}
+
+impl Machine for VzMachine {
+    fn record(&self) -> MachineRecord {
+        self.record.clone()
+    }
+
+    fn ssh_endpoints(&self) -> &[(Endpoint, SocketAddr)] {
+        &self.ssh
+    }
+
+    fn serial_log(&self) -> &Path {
+        &self.record.serial_log
+    }
+
+    /// Lets the helper run, asks it to start the VM, and returns once the VM runs and the relay's loopback port is
+    /// bound. A start the helper refuses is its error (the two-VM limit is `Unavailable`); a helper that exits first
+    /// fails with its output.
+    fn resume(&mut self) -> Result<()> {
+        if self.attached {
+            return Err(Error::new(
+                ErrorKind::Internal,
+                "a machine found with attach already runs and cannot be resumed",
+            ));
+        }
+        self.vm.resume()?;
+        let relay = self.start().map_err(|e| self.explain(e))?;
+        let mut ssh = Vec::new();
+        for endpoint in &self.forwards {
+            let Some(port) = relay.filter(|_| *endpoint == Endpoint::Normal) else {
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    format!("{PROGRAM} relays no port for the {endpoint:?} endpoint"),
+                ));
+            };
+            ssh.push((*endpoint, SocketAddr::from((Ipv4Addr::LOCALHOST, port))));
+        }
+        self.record.ssh = ssh
+            .iter()
+            .map(|(endpoint, addr)| SshEndpoint {
+                endpoint: *endpoint,
+                addr: *addr,
+            })
+            .collect();
+        self.ssh = ssh;
+        Ok(())
+    }
+
+    fn release(&mut self) -> Result<()> {
+        if self.attached { Ok(()) } else { self.vm.release() }
+    }
+
+    /// The status, with what the helper printed in this launch when it failed.
+    fn try_wait(&self) -> Result<Option<MachineExit>> {
+        let Some(status) = self.vm.try_wait()? else {
+            return Ok(None);
+        };
+        let output = if status.success() {
+            String::new()
+        } else {
+            printed_since(&self.log, self.log_from).unwrap_or_else(|e| unreadable_log(&e))
+        };
+        Ok(Some(MachineExit { status, output }))
+    }
+
+    /// `NotSupported`: Virtualization.framework's stop request opens loginwindow's Shut Down dialog, which nothing
+    /// headless answers. A macOS guest is shut down from inside ([`crate::guest::Shutdown::Command`]).
+    fn shutdown(&mut self) -> Result<()> {
+        Err(Error::new(
+            ErrorKind::NotSupported,
+            "a macOS VM has no power button devvm can press; the guest shuts itself down",
+        ))
+    }
+
+    /// The helper exits once its VM has stopped. Its VM's process may hold the disks a while longer, which the next
+    /// launch waits for.
+    fn await_end(&mut self) -> Result<()> {
+        self.vm.wait()?;
+        self.remove_leftovers();
+        Ok(())
+    }
+
+    /// Kills the helper, which ends its VM. Its VM's process may hold the disks a while longer, which the next launch
+    /// waits for.
+    fn kill(&mut self) -> Result<()> {
+        self.vm.kill()?;
+        self.remove_leftovers();
+        Ok(())
+    }
+}

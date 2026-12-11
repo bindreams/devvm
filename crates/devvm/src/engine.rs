@@ -10,6 +10,7 @@ use cosca::identity::ProcessIdRecord;
 use crate::access::ssh_config::SshConfigDir;
 use crate::access::{VmExit, WatchEnd};
 use crate::backend::qemu::{QemuParts, qemu_parts};
+use crate::backend::vz::vz_parts;
 use crate::backend::{Backends, MachineRecord};
 use crate::config::ConfigFile;
 use crate::contain::VmProcess;
@@ -124,7 +125,11 @@ impl Engine {
         let host = host::current();
         let fetcher = Arc::new(Fetcher::new(dirs.downloads(), transport, progress.clone()));
         let config = Arc::new(ConfigFile::new(&dirs));
-        let QemuParts { by_guest, guests, .. } = qemu_parts(&dirs, config.clone(), fetcher, host, progress.clone());
+        let QemuParts { mut by_guest, guests } =
+            qemu_parts(&dirs, config.clone(), fetcher.clone(), host, progress.clone());
+        if host.runs_macos_guests() {
+            by_guest.extend(vz_parts(&dirs, config.clone(), fetcher, host, progress.clone()));
+        }
         let engine = Engine::with_parts(EngineParts {
             dirs,
             host,

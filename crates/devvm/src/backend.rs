@@ -55,9 +55,10 @@ pub(crate) trait Backend: Send + Sync {
     fn sweep(&self, warn: &mut dyn FnMut(String));
 
     /// What `devvm doctor` asks about this backend: one line per piece the backend needs, in the order to show them. A
-    /// line is a [`Check`] that passes or fails; none of them fails the call. A failing line is also what
-    /// `availability` reports, so a backend states what is missing once. Nothing is downloaded or started. `detail`
-    /// says what a passing line may spend to say what it found; whether it passes does not depend on it.
+    /// line is a [`Check`] that passes or fails; none of them fails the call. A failing [`Detail::Brief`] line is also
+    /// what `availability` reports, so a backend states what is missing once. Nothing is downloaded or started.
+    /// `detail` says what a passing line may spend to say what it found; whether it passes does not depend on it. A
+    /// backend whose guests a host may lack while it runs others (macOS guests) gives no `Brief` lines.
     fn checks(&self, detail: Detail) -> Vec<Check>;
 
     /// Whether this backend can save a running machine's memory.
@@ -67,7 +68,8 @@ pub(crate) trait Backend: Send + Sync {
 /// What a passing [`Check`] may spend to say what it found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Detail {
-    /// Nothing that costs more than a look: what `availability` asks.
+    /// Nothing that costs more than a look: what `availability` asks, only of the pieces without which the host runs no
+    /// VMs.
     Brief,
     /// Everything the line can say, a hash of a large file included: what `devvm doctor` prints.
     Full,

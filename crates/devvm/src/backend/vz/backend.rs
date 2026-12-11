@@ -1,0 +1,269 @@
+//! The VZ backend: launches `devvm-vz-helper` frozen from a `MachineSpec`, one helper per macOS VM, and finds it again
+//! from a record. The helper's run directory names, its claim and the sweep are QEMU's ([`QmpEndpoint`]).
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::checks::{macos_27, vz_checks};
+use super::install::LazyHelper;
+use super::machine::{VzMachine, helper_log};
+use super::storage::{AUX, DISK, VzStorage};
+use crate::backend::qemu::backend::{abandon_launch, log_length};
+use crate::backend::qemu::qmp::{QmpEndpoint, Reservation};
+use crate::backend::qemu::sweep::sweep_run_dir;
+use crate::backend::{
+    Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, MediaFormat, MediaKind, Storage,
+    check_machine_spec, directory_of,
+};
+use crate::contain::{VmCommand, VmProcess};
+use crate::host::{Hold, Host, ProcessWatch};
+use crate::progress::Progress;
+use crate::{Arch, Error, ErrorKind, Network, Result};
+
+#[cfg(test)]
+#[path = "backend_tests.rs"]
+mod backend_tests;
+
+/// The helper, as errors name it.
+pub(super) const PROGRAM: &str = "the VZ helper";
+
+pub(crate) struct VzBackend {
+    helper: Arc<LazyHelper>,
+    storage: Arc<VzStorage>,
+    host: &'static dyn Host,
+    /// Where control sockets go (`Dirs::run`), as for QEMU, whose sweep covers both.
+    run: Result<PathBuf>,
+    progress: Arc<dyn Progress>,
+}
+
+impl VzBackend {
+    pub(crate) fn new(
+        helper: Arc<LazyHelper>,
+        storage: Arc<VzStorage>,
+        host: &'static dyn Host,
+        run: Result<PathBuf>,
+        progress: Arc<dyn Progress>,
+    ) -> VzBackend {
+        VzBackend {
+            helper,
+            storage,
+            host,
+            run,
+            progress,
+        }
+    }
+
+    fn run(&self) -> Result<&Path> {
+        self.run.as_deref().map_err(Error::clone)
+    }
+
+    /// Everything of a launch after its names are reserved, up to the frozen helper and its watch.
+    fn start(
+        &self,
+        spec: &MachineSpec,
+        helper: &Path,
+        endpoint: &QmpEndpoint,
+        hold: Box<dyn Hold>,
+        started: &mut Option<VmProcess>,
+    ) -> Result<(Started, Arc<dyn ProcessWatch>)> {
+        let command = VmCommand {
+            args: helper_args(spec, endpoint.path())?,
+            clear_env: false,
+            env: Vec::new(),
+            cwd: Some(spec.dir.clone()),
+            hold: Some(hold),
+        };
+        // Every launch in a directory appends to its log: this one's output begins where the file ends now.
+        let log = helper_log(&spec.dir);
+        let log_from = log_length(&log)?;
+        let vm = started.insert(VmProcess::spawn_frozen(
+            self.host,
+            helper,
+            command,
+            spec.lifetime,
+            &log,
+        )?);
+        let process = vm.record()?;
+        let watch = self.host.watch_process(vm.id())?;
+        Ok((Started { process, log, log_from }, watch))
+    }
+}
+
+/// What a successful `start` knows of the process.
+struct Started {
+    process: cosca::identity::ProcessIdRecord,
+    log: PathBuf,
+    /// Where this launch's output begins in `log`.
+    log_from: u64,
+}
+
+/// The contract of a VZ launch on `spec`, checked before anything starts: `NotSupported` naming what the helper cannot
+/// run. The helper runs an arm64 macOS VM from the bundle that holds `disk`, with NAT, raw disks only, and SSH relayed
+/// to the guest's port 22.
+pub(super) fn check_vz_spec(spec: &MachineSpec) -> Result<()> {
+    check_machine_spec(spec)?;
+    let refuse = |what: String| Err(Error::new(ErrorKind::NotSupported, what));
+    if spec.arch != Arch::Arm64 {
+        return refuse(format!("macOS guests are arm64, not {}", spec.arch.as_str()));
+    }
+    if spec.network == Network::None {
+        return refuse(
+            "macOS guests do not support network: none yet (https://github.com/bindreams/devvm/issues/251)".to_owned(),
+        );
+    }
+    if spec.forwards.contains(&Endpoint::Elevated) {
+        return refuse("a macOS guest has no elevated SSH endpoint: it elevates with sudo".to_owned());
+    }
+    if spec.firmware.is_some() {
+        return refuse("a macOS guest boots from its own NVRAM; it takes no firmware".to_owned());
+    }
+    for media in &spec.media {
+        if media.kind != MediaKind::Disk || media.format != MediaFormat::Raw {
+            return refuse(format!(
+                "a macOS guest takes only raw disks, not {} as a {:?} of format {}",
+                media.path.display(),
+                media.kind,
+                media.format.name()
+            ));
+        }
+    }
+    if spec.disk.file_name() != Some(DISK.as_ref()) {
+        return Err(Error::new(
+            ErrorKind::Internal,
+            format!(
+                "a macOS guest's disk is its bundle's {DISK}, not {}",
+                spec.disk.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The helper's command line for `spec`, controlled through `control`: the disk's directory is the bundle.
+pub(super) fn helper_args(spec: &MachineSpec, control: &Path) -> Result<Vec<OsString>> {
+    let bundle = directory_of(&spec.disk, "the instance disk")?;
+    let mut args: Vec<OsString> = vec![
+        "--control".into(),
+        control.into(),
+        "--bundle".into(),
+        bundle.into(),
+        "--cpus".into(),
+        spec.cpus.to_string().into(),
+        "--memory".into(),
+        (spec.memory >> 20).to_string().into(),
+        "--serial-log".into(),
+        spec.serial_log.clone().into(),
+        "run".into(),
+    ];
+    if !spec.forwards.is_empty() {
+        args.push("--relay".into());
+    }
+    for media in &spec.media {
+        // The helper reads a trailing `,ro` as read-only; devvm names no file that way.
+        debug_assert!(!media.path.as_os_str().as_encoded_bytes().ends_with(b",ro"));
+        let mut disk: OsString = media.path.clone().into();
+        if media.readonly {
+            disk.push(",ro");
+        }
+        args.extend(["--disk".into(), disk]);
+    }
+    Ok(args)
+}
+
+impl Backend for VzBackend {
+    /// Starts the helper frozen, in the instance directory, with this process's environment. Its output goes to
+    /// `<instance>/vz-helper.log`. Refused first, starting nothing: what the helper cannot run ([`check_vz_spec`]),
+    /// and a host older than macOS 27 (`Unavailable`). Before the helper starts, the launch waits, with no time limit,
+    /// for any VM that used the bundle's disks or the media to let go of them: a helper's VM may outlive it. Resolving
+    /// the helper here is the only place a launch can download it.
+    fn launch(&self, spec: &MachineSpec) -> Result<Box<dyn Machine>> {
+        check_vz_spec(spec)?;
+        macos_27(&self.host.macos_version()).map_err(|missing| Error::new(ErrorKind::Unavailable, missing))?;
+        let run = self.run()?;
+        QmpEndpoint::prepare_run_dir(self.host, run)?;
+        let helper = self.helper.get()?;
+        let aux = directory_of(&spec.disk, "the instance disk")?.join(AUX);
+        let mut disks = vec![spec.disk.as_path(), aux.as_path()];
+        disks.extend(spec.media.iter().map(|media| media.path.as_path()));
+        self.storage.wait_until_released(&disks)?;
+        let Reservation { endpoint, claim, hold } = QmpEndpoint::reserve(self.host, run, &*self.progress)?;
+        let mut vm = None;
+        match self.start(spec, &helper, &endpoint, hold, &mut vm) {
+            Ok((started, watch)) => {
+                let record = MachineRecord {
+                    process: started.process,
+                    control: endpoint.path().display().to_string(),
+                    ssh: Vec::new(),
+                    serial_log: spec.serial_log.clone(),
+                    leftovers: endpoint.launch_files().to_vec(),
+                    claim: Some(claim.clone()),
+                    no_reboot: spec.profile.no_reboot,
+                };
+                Ok(Box::new(VzMachine::launched(
+                    vm.expect("a started launch has its process"),
+                    watch,
+                    record,
+                    claim,
+                    spec.forwards.clone(),
+                    started.log,
+                    started.log_from,
+                    self.host,
+                    self.progress.clone(),
+                )))
+            }
+            Err(error) => Err(abandon_launch(
+                self.host,
+                &*self.progress,
+                vm.as_mut(),
+                &endpoint,
+                &claim,
+                error,
+                PROGRAM,
+            )),
+        }
+    }
+
+    /// A record without a claim is refused: a session is only made against a machine's own files, which the claim says.
+    fn attach(&self, record: &MachineRecord) -> Result<Box<dyn Machine>> {
+        let Some(claim) = record.claim.clone() else {
+            return Err(Error::new(
+                ErrorKind::Internal,
+                format!("the record of the machine at {} has no claim file", record.control),
+            ));
+        };
+        let Some(vm) = VmProcess::attach(&record.process)? else {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                format!("no machine is running as process {}", record.process.pid),
+            ));
+        };
+        let watch = self.host.watch_process(vm.id())?;
+        Ok(Box::new(VzMachine::attached(
+            vm,
+            watch,
+            record.clone(),
+            claim,
+            self.host,
+            self.progress.clone(),
+        )?))
+    }
+
+    fn storage(&self) -> &dyn Storage {
+        &*self.storage
+    }
+
+    /// The run directory QEMU's machines share, swept as QEMU's sweep does: both name their launches alike.
+    fn sweep(&self, warn: &mut dyn FnMut(String)) {
+        sweep_run_dir(self.host, self.run(), warn);
+    }
+
+    fn checks(&self, detail: Detail) -> Vec<Check> {
+        vz_checks(&self.helper, self.host, detail)
+    }
+
+    /// The helper does not save a running machine's memory.
+    fn can_save_memory(&self) -> bool {
+        false
+    }
+}

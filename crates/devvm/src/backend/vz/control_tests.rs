@@ -3,7 +3,7 @@
 
 use devvm_vz_helper::protocol as helper;
 
-use super::{Event, Request, error_of};
+use super::{Event, Request, TWO_VM_LIMIT, error_of, started};
 use crate::ErrorKind;
 
 #[skuld::test]
@@ -98,5 +98,59 @@ fn the_vm_limit_is_unavailable_with_the_two_vm_message_and_any_other_failure_is_
         let error = error_of(vz_code, message);
         assert_eq!(error.kind(), kind, "{error}");
         assert!(error.message().contains(says), "{vz_code:?}: {error}");
+    }
+}
+
+/// The answers `events` lists, one per read, then the end of the connection.
+fn reading(events: Vec<Event>) -> impl FnMut() -> crate::Result<Option<Event>> {
+    let mut events = events.into_iter();
+    move || Ok(events.next())
+}
+
+#[skuld::test]
+fn a_start_ends_at_running_with_the_relay_port_the_helper_sent_before_it() {
+    let cases = [
+        (vec![Event::Relay { port: 50022 }, Event::Running], Some(50022)),
+        (vec![Event::Running], None),
+    ];
+    for (events, relay) in cases {
+        assert_eq!(started(&mut reading(events.clone())).unwrap(), relay, "{events:?}");
+    }
+}
+
+#[skuld::test]
+fn a_start_that_does_not_reach_running_fails_as_what_ended_it() {
+    let cases = [
+        (
+            vec![
+                Event::Relay { port: 1 },
+                Event::Error {
+                    vz_code: Some(6),
+                    message: "limit".to_owned(),
+                },
+            ],
+            ErrorKind::Unavailable,
+            TWO_VM_LIMIT,
+        ),
+        (
+            vec![Event::Error {
+                vz_code: None,
+                message: "no hw.json".to_owned(),
+            }],
+            ErrorKind::Io,
+            "no hw.json",
+        ),
+        (vec![], ErrorKind::ConnectionLost, "before the VM ran"),
+        (
+            vec![Event::Relay { port: 1 }],
+            ErrorKind::ConnectionLost,
+            "before the VM ran",
+        ),
+        (vec![Event::Stopped], ErrorKind::Internal, "Stopped"),
+    ];
+    for (events, kind, says) in cases {
+        let error = started(&mut reading(events.clone())).expect_err("no start");
+        assert_eq!(error.kind(), kind, "{events:?}: {error}");
+        assert!(error.message().contains(says), "{events:?}: {error}");
     }
 }
