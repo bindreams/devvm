@@ -1,5 +1,4 @@
 use std::io::Write;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -19,7 +18,7 @@ use crate::exit::{ExitStatus, ExitWidth};
 use crate::progress::NullProgress;
 use crate::test_support::callers::in_every_caller_context;
 use crate::test_support::fixtures::{ChannelProgress, unicode_home};
-use crate::test_support::sshd::{FAST_KEEPALIVE as FAST, Rig, TestSshd};
+use crate::test_support::sshd::{FAST_KEEPALIVE as FAST, Rig, TestSshd, refused_addr};
 use crate::{Error, ErrorKind, Result};
 
 fn finished(session: &SshSession, command: &str) -> (ExitStatus, Vec<u8>, Vec<u8>) {
@@ -32,12 +31,6 @@ fn fingerprint(public: &str) -> String {
         .unwrap()
         .fingerprint(HashAlg::Sha256)
         .to_string()
-}
-
-/// An address nothing listens on.
-fn refused_addr() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
 }
 
 // Streams =============================================================================================================

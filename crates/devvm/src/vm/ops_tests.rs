@@ -6,19 +6,21 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use cosca::identity::{ProcessId, ProcessIdRecord};
 use secrecy::ExposeSecret;
 
 use crate::access::VmExit;
 use crate::backend::MachineRecord;
 use crate::backend::table::table_tests::as_qemu;
 use crate::engine::engine_tests::{
-    EngineFixture, engine_fixture, engine_with_bound, instance_in, is_there, memory, record_machine, running_machine,
-    stub_fixture, watch_with, watched, write_conf,
+    EngineFixture, engine_fixture, engine_with_bound, gone_process, instance_in, is_there, memory, record_machine,
+    running_machine, stub_fixture, watch_with, watched, write_conf,
 };
 use crate::engine::keys::ensure_keys;
 use crate::exit::ExitStatus;
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::host::TestHost;
+use crate::test_support::sshd::refused_addr;
 use crate::test_support::stub_backend::{Attach, StubBackend};
 use crate::vm::Guest;
 use crate::{Command, ErrorKind, Instance};
@@ -392,6 +394,71 @@ fn stop_fails_naming_the_status_of_a_failed_shutdown_command_and_leaves_the_mach
     assert!(error.message().contains("exit 3"), "names the command: {error}");
     assert!(!stub.calls().contains(&"await_end".to_owned()), "{:?}", stub.calls());
     assert!(recorded(&instance).is_some(), "the machine is still recorded");
+}
+
+/// `shut_down_by` with the machine's SSH endpoint where nothing listens, its process `process`.
+fn unreachable_by(home: &Path, process: ProcessIdRecord) -> (EngineFixture, Arc<StubBackend>, Instance) {
+    let (fx, stub, instance) = shut_down_by(home, "exit 0");
+    let mut machine = running_machine(home, refused_addr());
+    machine.process = process;
+    record_machine(instance.dir(), &machine);
+    (fx, stub, instance)
+}
+
+#[skuld::test]
+fn stop_of_a_running_guest_whose_ssh_cannot_be_reached_fails_and_leaves_the_machine(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (fx, stub, instance) = unreachable_by(home, ProcessId::current().to_record().unwrap());
+
+    let error = instance.stop().expect_err("the guest was never told to shut down");
+
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    assert!(fx.server.commands().is_empty(), "{:?}", fx.server.commands());
+    assert!(!stub.calls().contains(&"await_end".to_owned()), "{:?}", stub.calls());
+    assert!(recorded(&instance).is_some(), "the machine is still recorded");
+}
+
+#[skuld::test]
+fn stop_of_a_guest_whose_ssh_cannot_be_reached_after_its_process_exited_ends_it(#[fixture(unicode_home)] home: &Path) {
+    let (_fx, stub, instance) = unreachable_by(home, gone_process());
+
+    instance.stop().unwrap();
+
+    assert_eq!(
+        stub.calls().last().map(String::as_str),
+        Some("await_end"),
+        "{:?}",
+        stub.calls()
+    );
+    assert!(recorded(&instance).is_none(), "the ended machine is no longer recorded");
+}
+
+#[skuld::test]
+fn stop_fails_with_the_error_of_a_shutdown_command_that_ended_without_a_status_and_leaves_the_machine(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (_fx, stub, instance) = shut_down_by(home, "close-no-status");
+
+    let error = instance.stop().expect_err("the command did not say it ran");
+
+    assert_eq!(error.kind(), ErrorKind::NoExitStatus, "{error}");
+    assert!(!stub.calls().contains(&"await_end".to_owned()), "{:?}", stub.calls());
+    assert!(recorded(&instance).is_some(), "the machine is still recorded");
+}
+
+#[skuld::test]
+fn stop_of_a_machine_that_ends_right_after_it_was_found_shuts_it_down(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, instance) = shut_down_by(home, "exit 0");
+    stub.answer(Attach::RunningOnce);
+
+    instance.stop().unwrap();
+
+    assert_eq!(fx.server.commands(), ["exit 0"]);
+    assert!(
+        recorded(&instance).is_none(),
+        "the stopped machine is no longer recorded"
+    );
 }
 
 // Copy ================================================================================================================

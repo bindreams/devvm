@@ -14,6 +14,8 @@ use crate::{Error, ErrorKind, Result};
 pub enum Attach {
     /// A machine, whatever process the record names.
     Running,
+    /// A machine at this call, then `Gone`: a VM that ends right after it was found.
+    RunningOnce,
     /// `NotFound`: no such machine runs.
     Gone,
     /// This error.
@@ -88,8 +90,14 @@ impl Backend for StubBackend {
 
     fn attach(&self, rec: &MachineRecord) -> Result<Box<dyn Machine>> {
         self.calls.lock().unwrap().push("attach".to_owned());
-        match self.attach.lock().unwrap().clone() {
-            Attach::Running => Ok(Box::new(StubMachine {
+        let mut attach = self.attach.lock().unwrap();
+        let answer = attach.clone();
+        if let Attach::RunningOnce = answer {
+            *attach = Attach::Gone;
+        }
+        drop(attach);
+        match answer {
+            Attach::Running | Attach::RunningOnce => Ok(Box::new(StubMachine {
                 record: rec.clone(),
                 fails: *self.stop_fails.lock().unwrap(),
                 calls: self.calls.clone(),

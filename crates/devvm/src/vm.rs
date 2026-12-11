@@ -171,10 +171,7 @@ impl Instance {
         // A machine the backend does not find is not running: the record is stale.
         if let Some(mut running) = dir.find_or_await_gone(&op, &**backend, machine)? {
             let guest = self.engine.guests().os(record.guest)?;
-            ops::shut_down(&*guest, &mut *running, &mut |command| {
-                let (_, session) = ops::reach(&self.engine, dir, &record, &op)?;
-                ops::run(&*guest, &session, command)
-            })?;
+            ops::shut_down(&self.engine, dir, &op, &*guest, &mut *running)?;
         }
         dir.retire_machine(&op, machine, self.engine.host(), warn)
     }
