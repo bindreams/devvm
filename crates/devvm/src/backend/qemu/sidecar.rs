@@ -1,13 +1,6 @@
-//! devvm's own QEMU build: found in the cache, or downloaded, extracted and published once.
-//!
-//! On disk, under `Dirs::qemu()`:
-//!
-//! - `<version>-<12 hex of the zip sha256>/`: a published install (`bin/`, `share/`). It exists only once complete,
-//!   because it is published by one rename of a finished extraction directory;
-//! - `.extract-<random>/`: an extraction in progress; only a killed extraction leaves one behind;
-//! - `.extract.lock`: one OS lock around extraction and publication.
+//! devvm's own QEMU build: found in the cache under `Dirs::qemu()`, or downloaded, extracted and published once
+//! ([`pinned`]). A published install holds `bin/` and `share/`.
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,9 +11,9 @@ use super::args::ArchFiles;
 use crate::config::Config;
 use crate::host::{Host, SystemDirs};
 use crate::lazy::Lazy;
-use crate::progress::{Progress, Total};
+use crate::progress::Progress;
 use crate::store::fetch::{Artifact, Fetcher};
-use crate::store::lock::{FileLock, Mode};
+use crate::store::pinned::{self, PinnedZip};
 use crate::{Arch, Dirs, Error, ErrorKind, Result, Sha256};
 
 #[cfg(test)]
@@ -59,22 +52,20 @@ impl ManifestEntry {
             hash: self.sha256.into(),
         }
     }
-}
 
-#[derive(Deserialize)]
-struct Manifest {
-    targets: BTreeMap<String, ManifestEntry>,
+    fn pinned(&self) -> PinnedZip<'_> {
+        PinnedZip {
+            program: "QEMU",
+            version: &self.qemu_version,
+            url: &self.url,
+            sha256: self.sha256,
+        }
+    }
 }
 
 /// The pinned build for `triple`; `Unavailable` naming the triple when devvm publishes none.
 pub(crate) fn manifest_entry(triple: &str) -> Result<ManifestEntry> {
-    let mut manifest: Manifest = toml::from_str(MANIFEST).map_err(|e| {
-        Error::new(
-            ErrorKind::Internal,
-            format!("the embedded qemu-manifest.toml is invalid: {e}"),
-        )
-    })?;
-    manifest.targets.remove(triple).ok_or_else(|| {
+    pinned::manifest_table(MANIFEST, "qemu-manifest.toml", triple)?.ok_or_else(|| {
         Error::new(
             ErrorKind::Unavailable,
             format!("devvm publishes no QEMU build for {triple}; set qemu.path in the configuration to use your own"),
@@ -207,13 +198,6 @@ impl Source {
         self.entry.as_ref().map_err(Error::clone)
     }
 
-    /// `<qemu>/<version>-<12 hex of the zip sha256>`.
-    fn published(&self, entry: &ManifestEntry) -> PathBuf {
-        self.dirs
-            .qemu()
-            .join(format!("{}-{}", entry.qemu_version, &entry.sha256.to_string()[..12]))
-    }
-
     fn install_at(&self, root: &Path, entry: &ManifestEntry) -> QemuInstall {
         QemuInstall {
             bin: root.join("bin"),
@@ -233,71 +217,34 @@ impl Source {
 
     fn download(&self) -> Result<QemuInstall> {
         let entry = self.entry()?;
-        let published = self.published(entry);
-        if published.is_dir() {
-            return Ok(self.install_at(&published, entry));
-        }
-        let zip = self.fetcher.fetch(&entry.artifact())?;
-
-        let qemu = self.dirs.qemu();
-        std::fs::create_dir_all(&qemu)
-            .map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", qemu.display()), e))?;
-        let mut lock = FileLock::open(&qemu.join(".extract.lock"))?;
-        lock.lock(Mode::Exclusive, "another devvm process to extract QEMU", &mut |m| {
-            self.progress.message(m)
-        })?;
-        // No extraction runs without the lock, so every `.extract-*` directory is a killed extraction's leftover.
-        remove_stale_extractions(&qemu)?;
-        if published.is_dir() {
-            return Ok(self.install_at(&published, entry));
-        }
-
-        let task = self
-            .progress
-            .task(format!("extracting QEMU {}", entry.qemu_version), Total::Unknown);
-        let staging = tempfile::Builder::new()
-            .prefix(".extract-")
-            .tempdir_in(&qemu)
-            .map_err(|e| {
-                Error::io(
-                    ErrorKind::Io,
-                    format!("cannot create a directory in {}", qemu.display()),
-                    e,
-                )
-            })?;
-        extract(self.host, &zip, staging.path())?;
-        let install = self.install_at(staging.path(), entry);
-        require_tools(&install.bin, ARCHIVE_TOOLS, ErrorKind::Store)?;
-        require_firmware(&install.share, ARCHIVE_FIRMWARE, ErrorKind::Store)?;
-        for tool in VERSIONED_TOOLS {
-            let printed = (self.verify)(&install, tool)?;
-            if !printed.contains(&entry.qemu_version) {
-                return Err(Error::new(
-                    ErrorKind::Store,
-                    format!(
-                        "{tool} in {} should be QEMU {} but printed {:?}",
-                        entry.url,
-                        entry.qemu_version,
-                        printed.trim()
-                    ),
-                ));
-            }
-        }
-        // Publishing happens only under the extraction lock, after the re-check above: nobody else has published it.
-        debug_assert!(
-            !published.is_dir(),
-            "{} appeared under the extraction lock",
-            published.display()
-        );
-        std::fs::rename(staging.path(), &published).map_err(|e| {
-            Error::io(
-                ErrorKind::Io,
-                format!("cannot publish QEMU as {}", published.display()),
-                e,
-            )
-        })?;
-        task.finish();
-        Ok(self.install_at(&published, entry))
+        let root = pinned::install(
+            self.host,
+            &self.fetcher,
+            &*self.progress,
+            &self.dirs.qemu(),
+            &entry.pinned(),
+            &|extracted| {
+                let install = self.install_at(extracted, entry);
+                require_tools(&install.bin, ARCHIVE_TOOLS, ErrorKind::Store)?;
+                require_firmware(&install.share, ARCHIVE_FIRMWARE, ErrorKind::Store)?;
+                for tool in VERSIONED_TOOLS {
+                    let printed = (self.verify)(&install, tool)?;
+                    if !printed.contains(&entry.qemu_version) {
+                        return Err(Error::new(
+                            ErrorKind::Store,
+                            format!(
+                                "{tool} in {} should be QEMU {} but printed {:?}",
+                                entry.url,
+                                entry.qemu_version,
+                                printed.trim()
+                            ),
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(self.install_at(&root, entry))
     }
 }
 
@@ -373,90 +320,6 @@ fn require_firmware(share: &Path, firmware: &[&str], kind: ErrorKind) -> Result<
                 format!("QEMU is incomplete: {} is missing", path.display()),
             ));
         }
-    }
-    Ok(())
-}
-
-fn remove_stale_extractions(qemu: &Path) -> Result<()> {
-    let read =
-        std::fs::read_dir(qemu).map_err(|e| Error::io(ErrorKind::Io, format!("cannot list {}", qemu.display()), e))?;
-    for entry in read {
-        let entry = entry.map_err(|e| Error::io(ErrorKind::Io, format!("cannot list {}", qemu.display()), e))?;
-        if entry.file_name().to_string_lossy().starts_with(".extract-") {
-            std::fs::remove_dir_all(entry.path()).map_err(|e| {
-                Error::io(
-                    ErrorKind::Io,
-                    format!("cannot remove the abandoned extraction {}", entry.path().display()),
-                    e,
-                )
-            })?;
-        }
-    }
-    Ok(())
-}
-
-/// Unpacks `zip` into `dest`, each file with the permission bits its entry records (`0644` when it records none) less the
-/// umask. An entry that would land outside `dest`, a symbolic link, and two entries of one name are refused; an entry
-/// landing on a file already extracted (a name differing only in case, on a case-insensitive volume) fails.
-fn extract(host: &dyn Host, zip: &Path, dest: &Path) -> Result<()> {
-    let store = |what: String, source: &dyn std::fmt::Display| {
-        Error::new(
-            ErrorKind::Store,
-            format!("cannot extract {}: {what}: {source}", zip.display()),
-        )
-    };
-    let file =
-        std::fs::File::open(zip).map_err(|e| Error::io(ErrorKind::Io, format!("cannot open {}", zip.display()), e))?;
-    let mut archive =
-        zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| store("not a zip archive".to_owned(), &e))?;
-    // The archive lists one entry per name, so a second of a name would otherwise be dropped unseen.
-    if archive.has_duplicate_names() {
-        return Err(Error::new(
-            ErrorKind::Store,
-            format!("{} holds two entries of one name", zip.display()),
-        ));
-    }
-    for index in 0..archive.len() {
-        let mut entry = archive
-            .by_index(index)
-            .map_err(|e| store(format!("entry {index}"), &e))?;
-        let name = String::from_utf8_lossy(entry.name_raw()).into_owned();
-        let Some(relative) = entry.enclosed_name() else {
-            return Err(Error::new(
-                ErrorKind::Store,
-                format!(
-                    "{} holds the entry {name:?}, which is outside the extraction directory",
-                    zip.display()
-                ),
-            ));
-        };
-        if entry.is_symlink() {
-            return Err(Error::new(
-                ErrorKind::Store,
-                format!("{} holds the symbolic link {name:?}", zip.display()),
-            ));
-        }
-        let target = dest.join(relative);
-        if entry.is_dir() {
-            std::fs::create_dir_all(&target)
-                .map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", target.display()), e))?;
-            continue;
-        }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", parent.display()), e))?;
-        }
-        let mode = entry.unix_mode().map_or(0o644, |mode| mode & 0o777);
-        let mut out = host
-            .create_new_with_mode(&target, mode)
-            .map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", target.display()), e))?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| {
-            Error::io(
-                ErrorKind::Io,
-                format!("cannot extract {name:?} to {}", target.display()),
-                e,
-            )
-        })?;
     }
     Ok(())
 }
