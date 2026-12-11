@@ -1,5 +1,5 @@
-//! What the tests ask the OS about a process they did not write. The VM tests need WHPX, so they fail on this host before
-//! they ask; these answers only keep the suite compiling.
+//! What the tests ask the OS about a process they did not write. This host has no accelerator devvm uses, so the VM tests
+//! fail before they ask; these answers only keep the suite compiling.
 
 pub struct Watch;
 
