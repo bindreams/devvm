@@ -77,7 +77,8 @@ pub(crate) trait Hold: Send + fmt::Debug {
     /// The first half of giving the hold to a process, before `cmd` spawns it; [`Hold::share_with`] is the second, once
     /// it exists. The process then keeps the hold after this one is dropped, until it exits, and no other process gets
     /// it. Off Windows the held file goes to the child as descriptor 3 and stays close-on-exec here. Windows does
-    /// nothing: a handle made inheritable for a child's spawn is inherited by any process spawned meanwhile.
+    /// nothing: a handle made inheritable for a child's spawn is inherited by any process spawned meanwhile by a spawn
+    /// outside cosca's lock (std's, as devvm's sidecar tools and ssh are).
     fn pass_to_spawn(&self, cmd: &mut cosca::Command) -> io::Result<()>;
 
     /// The second half of giving the hold to `process`, which [`Hold::pass_to_spawn`] spawned. Windows puts a
