@@ -160,7 +160,7 @@ fn record_names_the_attached_process() {
 #[skuld::test]
 fn a_host_that_cannot_freeze_a_process_is_not_supported_naming_the_host() {
     let refusal = cosca::error::Error::Unsupported {
-        // What cosca 0.11 refuses `spawn_suspended_with(SuspendMode::StartSuspended)` with on Linux.
+        // What cosca refuses `spawn_suspended_with(SuspendMode::StartSuspended)` with on Linux.
         op: "spawn_suspended_with(SuspendMode::StartSuspended)".into(),
         platform: "plan9",
         detail: "no gate before exec".into(),

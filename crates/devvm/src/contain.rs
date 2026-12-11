@@ -150,7 +150,7 @@ impl VmProcess {
     /// The process is always contained and is apart from devvm's terminal (the host's detach). Stdin is null, and
     /// stdout and stderr are appended to the file `log`, which is created. Windows: it inherits none of this process's
     /// handles or pipes. macOS: it inherits every descriptor of this process that is not close-on-exec (those this
-    /// process inherited, or that non-Rust code opened) until cosca#1112 closes them.
+    /// process inherited, or that non-Rust code opened).
     ///
     /// If this process dies while the VM is frozen, the VM never runs. Windows: its job kills it, or, inside another
     /// cosca process's tree (`Delegated`), that process does. macOS: it stays frozen, in a session of its own, until it
@@ -158,12 +158,9 @@ impl VmProcess {
     /// Both lifetimes start alike; `release` is what lets an `OutlivesOwner` VM outlive its owner.
     ///
     /// `program` is the absolute path of the executable, and argv[0]; `command` gives the rest of the arguments, the
-    /// environment and the working directory. Naming the executable is what gives Windows' handle guarantee: cosca's
-    /// `routes_to_raw_backend` sends a Windows command that names one to its raw backend, which hands the child only
-    /// the handles listed for it. Any other command goes through `std`, which has the child inherit every inheritable
-    /// handle of this process.
+    /// environment and the working directory. Naming the executable is what gives Windows' handle guarantee.
     ///
-    /// Windows and macOS: cosca holds the process before its first instruction. Linux gets `NotSupported`.
+    /// Linux gets `NotSupported`.
     pub(crate) fn spawn_frozen(
         host: &dyn Host,
         program: &Path,
