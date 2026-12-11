@@ -11,7 +11,6 @@ use super::machine::{VzMachine, helper_log};
 use super::storage::{AUX, DISK, VzStorage};
 use crate::backend::qemu::backend::{abandon_launch, log_length};
 use crate::backend::qemu::qmp::{QmpEndpoint, Reservation};
-use crate::backend::qemu::sweep::sweep_run_dir;
 use crate::backend::{
     Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, MediaFormat, MediaKind, Storage,
     check_machine_spec, directory_of,
@@ -253,10 +252,9 @@ impl Backend for VzBackend {
         &*self.storage
     }
 
-    /// The run directory QEMU's machines share, swept as QEMU's sweep does: both name their launches alike.
-    fn sweep(&self, warn: &mut dyn FnMut(String)) {
-        sweep_run_dir(self.host, self.run(), warn);
-    }
+    /// Nothing: the helper's files are in the run directory QEMU's machines share, which the QEMU backend sweeps (every
+    /// engine has it; the sweep covers both backends' launches, which are named alike). One sweep per reap.
+    fn sweep(&self, _warn: &mut dyn FnMut(String)) {}
 
     fn checks(&self, detail: Detail) -> Vec<Check> {
         vz_checks(&self.helper, self.host, detail)
