@@ -6,7 +6,7 @@ use std::process::ExitStatus;
 pub enum Watch {}
 
 impl Watch {
-    /// This host watches no process.
+    /// This host watches no process: `Ok(None)`, which a launch refuses.
     pub fn new(_pid: u32) -> std::io::Result<Option<Watch>> {
         Ok(None)
     }

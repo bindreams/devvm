@@ -60,7 +60,8 @@ struct Watches {
 }
 
 impl Watches {
-    /// Panics when the launched process cannot be watched, or the watch is on another process than the record's.
+    /// Panics when the launched process cannot be watched (or this host watches none), or the watch is on another
+    /// process than the record's.
     fn launched(&self, id: InstanceId, record: &MachineRecord) {
         self.endpoints
             .lock()
@@ -70,7 +71,7 @@ impl Watches {
         let pid = record.process.pid;
         let Some(watch) = Watch::new(pid).unwrap_or_else(|e| panic!("cannot watch the launched QEMU {pid}: {e}"))
         else {
-            return;
+            panic!("this host cannot watch a process, so the VM suite cannot tell how a machine ended");
         };
         // A watch stays on the process it was armed on, so the record's identity, checked after arming, is the watched
         // process's.
@@ -84,7 +85,7 @@ impl Watches {
     }
 
     /// Waits for the process of `id`'s last launch to exit and returns how it ended; `None` when `id` was not launched
-    /// here or this host watches no process. The wait holds no lock, so a slow exit does not stall other launches.
+    /// here. The wait holds no lock, so a slow exit does not stall other launches.
     fn exit_status(&self, id: InstanceId) -> Option<ExitStatus> {
         let watch = self.processes.lock().unwrap().get(&id).cloned();
         watch.map(|watch| watch.exit_status())
