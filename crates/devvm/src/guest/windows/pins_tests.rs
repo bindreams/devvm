@@ -60,7 +60,6 @@ fn pins_for_arm64_name_the_arm64_assets() {
         tools.powershell.url,
         "https://github.com/PowerShell/PowerShell/releases/download/v7.7.0/PowerShell-7.7.0-win-arm64.zip"
     );
-    // The first release with an arm64 build.
     assert_eq!(
         tools.ssh_broker.url,
         "https://github.com/bindreams/ssh-broker/releases/download/v0.2.1/ssh-broker-aarch64-pc-windows-msvc.exe"

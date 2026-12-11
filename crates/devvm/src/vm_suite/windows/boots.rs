@@ -51,10 +51,9 @@ pub(super) fn restart(engine: &Arc<Engine>, up: &Up, kind: Restart) {
 
 /// What ssh-broker prints, with status 255, when its agent ends before it answers a command.
 const AGENT_ENDED: &str = "the agent ended before it answered";
-/// What ssh-broker 0.2.1 (the arm64 guest's) prints, with status 254, where 0.2.0 exits 254 silently: the connection
-/// broke before the exit status came.
+/// What ssh-broker prints, with status 254, when the connection to the agent breaks before the exit status.
 const AGENT_CONNECTION_FAILED: &str = "the connection to the agent failed";
-/// What ssh-broker 0.2.1 prints, with status 255, when the agent closes the connection without the exit status.
+/// What ssh-broker prints, with status 255, when the agent closes the connection without the exit status.
 const AGENT_CLOSED: &str = "the agent closed the connection without sending an exit status";
 
 /// The guest restarts itself, and the wait is the one that follows a reset: it ends when the guest says another boot id
@@ -64,7 +63,7 @@ fn restart_in_place(engine: &Arc<Engine>, instance: &Instance) {
     let restart = Command::new(["shutdown", "/r", "/f", "/t", "0"]);
     match ran(instance, "shutdown /r", &restart) {
         Ok(output) => {
-            // The restart can break the shim's agent connection, which it reports as a 254 or 255, silent or saying so.
+            // The restart can break the shim's agent connection.
             let said = |text: &str| output.stderr_lossy().contains(text);
             let agent_broke = match output.status {
                 ExitStatus::Code(254) => output.stderr.is_empty() || said(AGENT_CONNECTION_FAILED),

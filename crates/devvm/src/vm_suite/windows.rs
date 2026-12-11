@@ -303,7 +303,7 @@ fn the_specialize_pass_writes_a_progress_marker_to_the_serial_port(#[fixture(win
     let statuses = base.progress.statuses();
     assert!(
         statuses.iter().any(|status| status.ends_with(": specialize")),
-        "the specialize pass wrote no marker; stop: COM1 is not writable there: {statuses:?}"
+        "the specialize pass wrote no marker; stop: the serial port is not writable there: {statuses:?}"
     );
 }
 
@@ -324,8 +324,8 @@ fn the_answer_disk_logs_fit_the_spare_room(#[fixture(windows_base)] base: &Windo
 
 // The guest ===========================================================================================================
 
-/// The base is built for the host's architecture (plan Task 10: on an Apple-silicon host, Windows 11 arm64), and its
-/// guest answers over SSH, elevated, from tools built for that architecture.
+/// The base is built for the host's architecture (on Apple silicon, Windows 11 arm64); its guest answers over SSH,
+/// elevated, from tools of that architecture.
 #[skuld::test]
 fn the_base_of_the_hosts_architecture_builds_and_answers_ssh_elevated(
     #[fixture(shared_windows_guest)] guest: &SharedWindowsGuest,

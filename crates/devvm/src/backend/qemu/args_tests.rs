@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use super::{AHCI_PORTS, LaunchPaths, XHCI_DEVICES, build_args, escape_option_value, guest_port};
+use super::{AHCI_PORTS, LaunchPaths, build_args, escape_option_value, guest_port};
 use crate::backend::fake::fake_spec;
 use crate::backend::{
     DeviceProfile, DiskBus, Endpoint, Firmware, MachineSpec, Media, MediaFormat, MediaKind, NetModel, SerialPort,
@@ -828,7 +828,7 @@ fn as_many_cdroms_as_ahci_ports_fit_and_one_more_is_refused() {
     assert!(error.message().contains(&format!("cd{AHCI_PORTS}.iso")), "{error}");
 }
 
-/// The install CD and the driver CD of a Windows arm64 build, as measured on `virt` under HVF.
+/// The install CD and the driver CD of a Windows arm64 build.
 #[skuld::test]
 fn an_arm64_cdrom_is_a_usb_cd_on_the_one_xhci_controller_beside_the_usb_disks() {
     let mut spec = spec();
@@ -868,29 +868,26 @@ fn an_arm64_cdrom_is_a_usb_cd_on_the_one_xhci_controller_beside_the_usb_disks() 
     );
 }
 
-/// USB CDs and USB disks share the xHCI controller, whose device count is measured (QEMU 11.1.2): the 40th fails the
+/// USB CDs and USB disks share the xHCI controller, which takes 39 USB media with QEMU 11.1.2: the 40th fails the
 /// launch.
 #[skuld::test]
 fn as_many_usb_media_as_the_xhci_controller_takes_fit_and_one_more_is_refused() {
     let mut spec = spec();
     spec.arch = Arch::Arm64;
     spec.accel = Accel::Hvf;
-    spec.media = cdroms(XHCI_DEVICES - 1);
+    spec.media = cdroms(38);
     spec.media.push(usb("inst/answer.img", None, false));
     let args = args(&spec, &paths());
     let usb_devices = values_of(&args, "-device")
         .into_iter()
         .filter(|device| device.starts_with("usb-storage"))
         .count();
-    assert_eq!(usb_devices, XHCI_DEVICES);
+    assert_eq!(usb_devices, 39);
 
     spec.media.push(usb("inst/one-more.img", None, false));
     let error = build_args(&spec, &paths()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Usage, "{error}");
-    assert!(
-        error.message().contains(&format!("at most {XHCI_DEVICES} USB media")),
-        "{error}"
-    );
+    assert!(error.message().contains("at most 39 USB media"), "{error}");
     assert!(error.message().contains("one-more.img"), "{error}");
 }
 

@@ -597,8 +597,8 @@ pub(crate) struct DeviceProfile {
 pub(crate) enum SerialPort {
     /// The machine's own UART: COM1 on `q35`, the PL011 on `virt`.
     Uart,
-    /// A virtio-serial port named [`VIRTIO_SERIAL_PORT`], for a guest that has no driver giving the UART a name it can
-    /// open. The UART is then not logged.
+    /// A virtio-serial port named [`VIRTIO_SERIAL_PORT`], for a guest whose UART has no openable name; the UART is then
+    /// not logged.
     Virtio,
 }
 
@@ -612,12 +612,12 @@ pub(crate) enum DiskBus {
     Nvme,
 }
 
-/// The display adapter. Whichever it is, the machine has no display window (`-display none`).
+/// The display adapter. Either way the machine has no display window (`-display none`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Video {
     None,
     Vga,
-    /// A framebuffer the firmware sets up in guest memory: the display an arm64 machine's firmware and guests drive.
+    /// A framebuffer the firmware sets up in guest memory.
     Ramfb,
 }
 

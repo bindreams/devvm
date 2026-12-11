@@ -27,6 +27,10 @@ mod templates_tests;
 #[path = "templates_pwsh_tests.rs"]
 mod templates_pwsh_tests;
 
+#[cfg(all(test, windows))]
+#[path = "templates_windows_tests.rs"]
+mod templates_windows_tests;
+
 /// The guest's data directory: shared by SYSTEM and `user`, so its ACL is explicit (the first-logon script sets it).
 pub(super) const DEVVM_DIR: &str = r"C:\ProgramData\devvm";
 /// The time zone of every base: the guest's clock is the host's UTC clock.
@@ -64,6 +68,9 @@ pub(super) const NATIVE_DLL: &str = "Devvm.dll";
 
 /// The template Setup reads as its answer file.
 pub(super) const ANSWER_FILE: &str = "Autounattend.xml";
+
+/// The PowerShell `Send-Line` writes a virtio-serial port with: a fragment of lib.ps1, not a file of the answer disk.
+const VIRTIO_SEND: &str = include_str!("templates/lib_virtio_send.ps1");
 
 /// The answer disk's files, by the name they have there.
 pub(super) const TEMPLATES: &[(&str, &str)] = &[
@@ -233,15 +240,7 @@ fn virtio_folder(arch: Arch) -> &'static str {
     }
 }
 
-/// The answer file's name for `arch`, in each component's `processorArchitecture`.
-fn processor_architecture(arch: Arch) -> &'static str {
-    match arch {
-        Arch::Amd64 => "amd64",
-        Arch::Arm64 => "arm64",
-    }
-}
-
-/// The device the guest's markers are written to: the port whose output the guest's device profile logs.
+/// The device path the guest writes its markers to.
 fn serial_device(serial: SerialPort) -> String {
     match serial {
         SerialPort::Uart => r"\\.\COM1".to_owned(),
@@ -249,7 +248,7 @@ fn serial_device(serial: SerialPort) -> String {
     }
 }
 
-/// The port as lib.ps1's comment names it.
+/// The port's name in lib.ps1's header comment.
 fn serial_name(serial: SerialPort) -> String {
     match serial {
         SerialPort::Uart => "COM1".to_owned(),
@@ -257,10 +256,10 @@ fn serial_name(serial: SerialPort) -> String {
     }
 }
 
-/// The statements of `Send-Line` that write `$line` to [`serial_device`], indented for their place in lib.ps1. COM1 is a
-/// serial port. A virtio-serial port is not, and .NET's `FileStream` opens no device by its name, so the port is
-/// opened with `CreateFileW`: by Devvm.dll's [`native_serial`] where the script has loaded it, else by a P/Invoke of its
-/// own, which only the first-logon script needs, for the markers it sends before it compiles Devvm.dll.
+/// The statements of `Send-Line` that write `$line` to [`serial_device`], indented for their place in lib.ps1. A
+/// virtio-serial port is not a COM port and .NET's `FileStream` cannot open it by name, so it is opened with
+/// `CreateFileW`: through Devvm.dll's [`native_serial`], or, in the first-logon script before Devvm.dll is compiled, a
+/// P/Invoke of its own.
 fn serial_write(serial: SerialPort) -> String {
     match serial {
         SerialPort::Uart => "$com = New-Object System.IO.Ports.SerialPort 'COM1', 115200, 'None', 8, 'One'
@@ -268,27 +267,14 @@ fn serial_write(serial: SerialPort) -> String {
         $com.Open()
         try { $com.Write(\"`n\" + $line + \"`n\") } finally { $com.Close() }"
             .to_owned(),
-        SerialPort::Virtio => format!(
-            "$bytes = [System.Text.Encoding]::UTF8.GetBytes(\"`n\" + $line + \"`n\")
-        if ('Devvm.Serial' -as [type]) {{
-            [Devvm.Serial]::Write({device}, $bytes)
-        }} else {{
-            if (-not ('DevvmSerial.Native' -as [type])) {{
-                Add-Type -Namespace DevvmSerial -Name Native -MemberDefinition '[DllImport(\"kernel32.dll\", SetLastError = true, CharSet = CharSet.Unicode)] public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr attributes, uint disposition, uint flags, IntPtr template);'
-            }}
-            # GENERIC_WRITE, no sharing, OPEN_EXISTING.
-            $handle = [DevvmSerial.Native]::CreateFileW({device}, 0x40000000, 0, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
-            if ($handle.IsInvalid) {{ throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error()) }}
-            $com = $null
-            try {{
-                $com = [System.IO.FileStream]::new($handle, [System.IO.FileAccess]::Write)
-                $com.Write($bytes, 0, $bytes.Length)
-            }} finally {{
-                if ($com) {{ $com.Close() }} else {{ $handle.Dispose() }}
-            }}
-        }}",
-            device = literal(&serial_device(serial))
-        ),
+        SerialPort::Virtio => render(
+            "lib_virtio_send.ps1",
+            VIRTIO_SEND,
+            &[("SERIAL_DEVICE", serial_device(serial))],
+        )
+        .expect("the virtio-serial writer renders (checked by a test)")
+        .trim_end_matches('\n')
+        .to_owned(),
     }
 }
 
@@ -297,32 +283,14 @@ fn serial_write(serial: SerialPort) -> String {
 fn native_serial(serial: SerialPort) -> &'static str {
     match serial {
         SerialPort::Uart => "",
-        SerialPort::Virtio => {
-            r#"
-    // Serial: writes bytes to a device that .NET does not open by name, such as a virtio-serial port.
-    public static class Serial
-    {
-        public static void Write(string path, byte[] bytes)
-        {
-            SafeFileHandle handle = new SafeFileHandle(Native.CreateFileW(path, Native.GenericWrite, 0, IntPtr.Zero,
-                Native.OpenExisting, 0, IntPtr.Zero), true);
-            if (handle.IsInvalid) throw Native.Fail("CreateFile of " + path);
-            using (handle)
-            using (FileStream stream = new FileStream(handle, FileAccess.Write))
-            {
-                stream.Write(bytes, 0, bytes.Length);
-            }
-        }
-    }
-"#
-        }
+        SerialPort::Virtio => include_str!("templates/Devvm.Serial.cs"),
     }
 }
 
-/// The specialize pass's command that sends its marker, for the answer file as XML. COM1 is there when the pass runs, and
-/// a marker it cannot take is left to the host's "no marker" error. The virtio-serial port is there once PnP has started
-/// vioserial, which Setup does not order before the pass's commands, so the write is tried again until the port takes
-/// it; the host's bound on the launch ends a wait for a port that never comes.
+/// The specialize pass's command that sends its marker, for the answer file as XML. COM1 exists when the pass runs; a
+/// marker it cannot take surfaces as the host's "no marker" error. The virtio-serial port exists only once PnP has
+/// started vioserial, which Setup does not order before these commands, so the write retries until the port takes it
+/// (the launch's bound ends a wait for a port that never comes).
 fn specialize_marker(serial: SerialPort) -> String {
     let device = serial_device(serial);
     let command = match serial {
@@ -350,7 +318,7 @@ pub(super) fn values(inputs: &AnswerInputs) -> Vec<(&'static str, String)> {
     let tools = tools(inputs.arch);
     let serial = WindowsGuest.device_profile(inputs.arch).serial;
     let values: Vec<(&'static str, String)> = vec![
-        ("ARCH", processor_architecture(inputs.arch).to_owned()),
+        ("ARCH", inputs.arch.as_str().to_owned()),
         ("VIRTIO_ARCH", virtio_folder(inputs.arch).to_owned()),
         ("SPECIALIZE_MARKER", specialize_marker(serial)),
         ("SERIAL_NAME", serial_name(serial)),

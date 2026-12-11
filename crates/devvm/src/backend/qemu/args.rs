@@ -266,8 +266,8 @@ fn system_disk_device(bus: DiskBus, boot_index: u32, args: &mut Args) -> String 
 /// The one USB controller every [`MediaKind::UsbDisk`], and every CD-ROM on [`CdromBus::Usb`], sits on.
 const XHCI: &str = "qemu-xhci,id=xhci";
 
-/// The `usb-storage` devices [`XHCI`] takes, as measured with QEMU 11.1.2: 3 on its own ports, the rest behind the hubs
-/// QEMU chains on the last free port. The 40th fails the launch ("a bus with no free ports").
+/// The `usb-storage` devices [`XHCI`] takes, measured with QEMU 11.1.2; the 40th fails the launch ("a bus with no free
+/// ports").
 const XHCI_DEVICES: usize = 39;
 
 /// q35's built-in AHCI controller is the bus `ide`: [`AHCI_PORTS`] ports, one unit each.

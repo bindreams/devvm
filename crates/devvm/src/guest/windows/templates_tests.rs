@@ -738,8 +738,7 @@ fn the_native_helper_is_compiled_once_by_the_bootstrap_and_only_loaded_by_the_sc
     }
 }
 
-/// The arm64 marker writer is in Devvm.dll. Only the first-logon script sends markers before it has compiled that, so
-/// only there does lib.ps1 compile a writer of its own.
+/// Only the first-logon script, which sends markers before Devvm.dll exists, carries its own port writer.
 #[skuld::test]
 fn an_arm64_marker_goes_through_the_native_helper_once_it_is_loaded() {
     let source = rendered_with(NATIVE_SOURCE, &arm64_inputs());
@@ -1508,16 +1507,15 @@ fn copy(files: &[SeedFile]) -> Vec<SeedFile> {
         .collect()
 }
 
-#[skuld::test]
-fn the_definition_hash_changes_with_each_file_and_each_pin() {
+fn every_file_and_pin_changes_the_hash_of(arch: Arch) {
     let version = WindowsGuest.semantics_version();
-    let files = answer_disk_files(&probe_inputs(Arch::Amd64)).unwrap();
-    let pins = all(Arch::Amd64);
+    let files = answer_disk_files(&probe_inputs(arch)).unwrap();
+    let pins = all(arch);
     let base = definition_hash_of(&files, &pins, version);
     assert_eq!(base, definition_hash_of(&files, &pins, version), "a pure function");
     assert_eq!(
         base,
-        definition_hash(Arch::Amd64),
+        definition_hash(arch),
         "the builder's hash is that of the rendered templates and the pins"
     );
 
@@ -1559,11 +1557,11 @@ fn the_definition_hash_changes_with_each_file_and_each_pin() {
                 sha256: pins[at].sha256,
             },
         ] {
-            let mut pins: Vec<&Pin> = pins.to_vec();
-            pins[at] = &changed;
+            let mut swapped: Vec<&Pin> = pins.to_vec();
+            swapped[at] = &changed;
             assert_ne!(
                 base,
-                definition_hash_of(&files, &pins, version),
+                definition_hash_of(&files, &swapped, version),
                 "the pin {}",
                 pins[at].what
             );
@@ -1582,11 +1580,16 @@ fn the_definition_hash_changes_with_each_file_and_each_pin() {
 }
 
 #[skuld::test]
-fn the_definition_hash_changes_with_every_value_the_templates_substitute_but_the_password() {
+fn the_definition_hash_changes_with_each_file_and_each_pin() {
+    every_file_and_pin_changes_the_hash_of(Arch::Amd64);
+    every_file_and_pin_changes_the_hash_of(Arch::Arm64);
+}
+
+fn every_value_but_the_password_changes_the_hash_of(arch: Arch) {
     let version = WindowsGuest.semantics_version();
-    let probe = probe_inputs(Arch::Amd64);
-    let base = definition_hash(Arch::Amd64);
-    let pins = all(Arch::Amd64);
+    let probe = probe_inputs(arch);
+    let base = definition_hash(arch);
+    let pins = all(arch);
     for (name, value) in values(&probe) {
         if name == "PASSWORD" {
             continue;
@@ -1596,6 +1599,12 @@ fn the_definition_hash_changes_with_every_value_the_templates_substitute_but_the
         let files = disk_files(TEMPLATES, &changed).unwrap();
         assert_ne!(base, definition_hash_of(&files, &pins, version), "{name}");
     }
+}
+
+#[skuld::test]
+fn the_definition_hash_changes_with_every_value_the_templates_substitute_but_the_password() {
+    every_value_but_the_password_changes_the_hash_of(Arch::Amd64);
+    every_value_but_the_password_changes_the_hash_of(Arch::Arm64);
 }
 
 #[skuld::test]
@@ -1621,7 +1630,7 @@ fn the_definition_hash_of_known_parts_is_pinned() {
 
 #[skuld::test]
 fn the_x64_definition_hash_is_unchanged() {
-    // The value before arm64 guests existed: an upgrade must not rebuild any existing Windows base.
+    // Pinned: changing it rebuilds every existing x64 Windows base.
     assert_eq!(
         hex::encode(definition_hash(Arch::Amd64)),
         "57d48e0c424f60bb3ee27a7a86af7b9dfa72101ddad04070aebc26aee07dc0f3"
@@ -1681,8 +1690,7 @@ fn an_arm64_answer_disk_names_arm64_components_and_the_arm64_driver_folders_and_
     }
 }
 
-/// The arm64 guest's UART is the PL011, which Windows gives no COM name: its markers go to the virtio-serial port its
-/// device profile logs instead.
+/// An arm64 guest's markers go to the virtio-serial port, not COM1.
 #[skuld::test]
 fn an_arm64_guest_writes_its_markers_to_the_virtio_serial_port_and_never_to_com1() {
     let device = format!(r"\\.\Global\{VIRTIO_SERIAL_PORT}");
@@ -1700,9 +1708,7 @@ fn an_arm64_guest_writes_its_markers_to_the_virtio_serial_port_and_never_to_com1
     }
 }
 
-/// The virtio-serial port is there once PnP has started vioserial, which Setup does not promise before the specialize
-/// pass runs its commands. The marker is written again, with no cap, until the port takes it: the host's bound on the
-/// launch ends a port that never comes.
+/// The specialize marker is rewritten, uncapped, until the virtio-serial port takes it.
 #[skuld::test]
 fn the_arm64_specialize_marker_is_written_again_until_the_port_takes_it() {
     let device = format!(r"\\.\Global\{VIRTIO_SERIAL_PORT}");
