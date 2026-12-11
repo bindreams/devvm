@@ -50,7 +50,7 @@ struct Served {
 #[derive(PartialEq, Eq)]
 enum QueueOutcome {
     Queued,
-    /// It did not fit, and its connection is dropped, which is logged.
+    /// It did not fit, and its connection is dropped.
     Dropped,
     /// No connection takes it: none is served, or the helper is finishing.
     Nowhere,
@@ -80,10 +80,8 @@ pub(super) fn listen(socket: &Path) -> std::io::Result<(Listener, Events)> {
 impl Events {
     /// Queues `event` for connection `to`, if it is still served.
     pub(super) fn answer(&self, to: ConnectionId, event: &Event) {
-        let mut state = self.0.state.lock().unwrap();
-        if state.queue(Some(to), event) != QueueOutcome::Nowhere {
-            self.0.wake();
-        }
+        let outcome = self.0.state.lock().unwrap().queue(Some(to), event);
+        self.0.queued(outcome);
     }
 
     /// Answers the request from connection `to` with an error.
@@ -106,9 +104,9 @@ impl Events {
             return;
         }
         state.percent = Some(percent);
-        if state.queue(None, &Event::Progress { fraction }) != QueueOutcome::Nowhere {
-            self.0.wake();
-        }
+        let outcome = state.queue(None, &Event::Progress { fraction });
+        drop(state);
+        self.0.queued(outcome);
     }
 
     /// Removes the socket, so no client finds it once the helper ends.
@@ -135,9 +133,6 @@ impl State {
         if !served.connection.queue(&event.to_line()) {
             QueueOutcome::Nowhere
         } else if served.connection.dropped() {
-            eprintln!(
-                "devvm-vz-helper: dropped the control connection: an event exceeds its {CONNECTION_BOUND}-byte bound"
-            );
             QueueOutcome::Dropped
         } else {
             QueueOutcome::Queued
@@ -145,7 +140,32 @@ impl State {
     }
 }
 
+impl QueueOutcome {
+    /// Logs a dropped connection. Called without the state lock.
+    fn report(&self) {
+        if *self == QueueOutcome::Dropped {
+            log(format_args!(
+                "dropped the control connection: an event does not fit in its {CONNECTION_BOUND}-byte bound"
+            ));
+        }
+    }
+}
+
+/// Writes `line` to stderr, ignoring a failure, where `eprintln!` would panic.
+fn log(line: std::fmt::Arguments) {
+    let _ = writeln!(std::io::stderr(), "devvm-vz-helper: {line}");
+}
+
 impl Control {
+    /// Logs `outcome`, and wakes the serving thread for an event that went to its connection. Called without the state
+    /// lock.
+    fn queued(&self, outcome: QueueOutcome) {
+        outcome.report();
+        if outcome != QueueOutcome::Nowhere {
+            self.wake();
+        }
+    }
+
     fn wake(&self) {
         match (&self.wake).write(&[0]) {
             Ok(_) => {}
@@ -211,11 +231,13 @@ impl Control {
             scan = end;
         }
         served.connection.received(start, inbound.len() - start);
-        // It had room before the read, so it was not dropped then.
-        if served.connection.dropped() {
-            eprintln!(
-                "devvm-vz-helper: dropped the control connection: a request line reached its {CONNECTION_BOUND}-byte bound"
-            );
+        // It had room before the read: a drop now is this read's.
+        let dropped = served.connection.dropped();
+        drop(state);
+        if dropped {
+            log(format_args!(
+                "dropped the control connection: a request line reached its {CONNECTION_BOUND}-byte bound"
+            ));
         }
         Ok(ReadOutcome::Lines(lengths))
     }
@@ -280,6 +302,9 @@ pub(super) fn finish(events: &Events, event: &Event, code: i32) -> ! {
     let mut state = control.state.lock().unwrap();
     events.remove_socket();
     let outcome = state.queue(None, event);
+    state.finishing = true;
+    drop(state);
+    outcome.report();
     match event {
         Event::Error { message, .. } => eprintln!("devvm-vz-helper: {message}"),
         _ if outcome != QueueOutcome::Queued => {
@@ -287,11 +312,10 @@ pub(super) fn finish(events: &Events, event: &Event, code: i32) -> ! {
         }
         _ => {}
     }
-    state.finishing = true;
     control.wake();
     let _flushed = control
         .flushed
-        .wait_while(state, |state| {
+        .wait_while(control.state.lock().unwrap(), |state| {
             state.served.as_ref().is_some_and(|served| !served.connection.flushed())
         })
         .unwrap();
@@ -358,7 +382,15 @@ fn connection(
         if read && socket & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let lengths = match events.0.read(id, stream, &mut inbound)? {
                 ReadOutcome::Lines(lengths) => lengths,
-                ReadOutcome::Ended => return Ok(()),
+                ReadOutcome::Ended => {
+                    if !inbound.is_empty() {
+                        log(format_args!(
+                            "the control connection ended inside a request line: {} bytes discarded",
+                            inbound.len()
+                        ));
+                    }
+                    return Ok(());
+                }
             };
             let mut start = 0;
             for bytes in lengths {
