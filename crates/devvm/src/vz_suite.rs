@@ -25,7 +25,7 @@ use crate::progress::Progress;
 use crate::store::layers::layers_tests::{key, request};
 use crate::store::layers::{Built, ChainLease, LayerStore};
 use crate::test_groups::macos_vms::{
-    has_open, open_serial_log, pid_of, record_used, refuse_other_macos_vms, vm_processes, wait_for_earlier_vms,
+    open_serial_log, pid_of, record_used, refuse_other_macos_vms, vm_processes, wait_for_earlier_vms,
 };
 use crate::test_groups::{Group, MACOS_BUNDLE_VAR, vz_group};
 use crate::test_harness::VZ;
@@ -564,18 +564,15 @@ fn a_lookup_during_a_start_neither_waits_nor_fails_the_start(
     let (ended, vm) = launch_with_vm(&target, &spec);
     let _ended = KillsOnDrop(&ended);
     let held = Stopped::new(vm);
-    let waits = let_go_when_waited(said, &ended.serial_log, vm);
     kill_helper(&ended);
 
-    let mut next = backend.launch(&spec).unwrap();
-    let next_record = next.record();
-    let _next = KillsOnDrop(&next_record);
-    let starting = std::thread::spawn(move || {
-        let started = next.resume();
-        (next, started)
+    let starting = std::thread::spawn({
+        let backend = backend.clone();
+        move || start(&*backend, &spec)
     });
-    // The new helper opens the serial log, then waits for its lock, which the stopped VM process holds.
-    wait_until_open(next_record.process.pid, &spec.serial_log, &starting);
+    // The start waits for the stopped VM process, which holds the serial log.
+    says_it_waits(&said, &ended.serial_log);
+    let waits = let_go_when_waited(said, &ended.serial_log, vm);
     let found = backend.find(&ended).unwrap();
     progress.message(LOOKED);
     drop(held);
@@ -587,10 +584,68 @@ fn a_lookup_during_a_start_neither_waits_nor_fails_the_start(
     next.kill().unwrap();
 }
 
+/// A start while another process holds the machine's serial log, with no record that names its VM (the user cleared it
+/// by hand), says it waits for that VM and starts once the lock is released.
+#[skuld::test]
+fn a_start_while_another_process_holds_the_serial_log_says_it_waits_and_starts_once_it_is_released(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(inputs)] inputs: &Inputs,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (progress, said) = ChannelProgress::new();
+    let target = VzTarget::over(inputs, &inputs.bundle, None, progress.clone());
+    let world = contract::world(&target, home);
+    let spec = contract::prepared(&target, &world, home, 0);
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&spec.serial_log)
+        .unwrap();
+    held.lock().unwrap();
+
+    let serial_log = spec.serial_log.clone();
+    let backend = target.backend();
+    let starting = std::thread::spawn(move || {
+        let started = start(&*backend, &spec);
+        progress.message(LAUNCHED);
+        started
+    });
+    says_it_waits(&said, &serial_log);
+    drop(held);
+    let (mut machine, started) = starting.join().unwrap();
+
+    started.expect("the start failed");
+    machine.kill().unwrap();
+}
+
 // Helpers =============================================================================================================
 
 /// What a test says once its lookup has returned; it ends [`let_go_when_waited`]'s watch.
 const LOOKED: &str = "the test's lookup returned";
+
+/// What a test says once its start has launched the machine: a start that never waits says nothing else first.
+const LAUNCHED: &str = "the test's start launched the machine";
+
+/// Launches the machine of `spec` and resumes it, as a start does. The machine is returned whether or not it resumed.
+fn start(backend: &dyn Backend, spec: &MachineSpec) -> (Box<dyn Machine>, crate::Result<()>) {
+    let mut machine = backend.launch(spec).unwrap();
+    let started = machine.resume();
+    (machine, started)
+}
+
+/// Returns once devvm `said` it waits for the VM that writes `serial_log`, and fails the test if the start went on
+/// ([`LAUNCHED`]) without saying so.
+fn says_it_waits(said: &Receiver<String>, serial_log: &Path) {
+    let serial_log = serial_log.display().to_string();
+    for text in said {
+        assert_ne!(text, LAUNCHED, "the start went on without waiting for the VM that writes {serial_log}");
+        if text.starts_with("waiting for") && text.contains(&serial_log) {
+            return;
+        }
+    }
+    panic!("devvm never said it waits for the VM that writes {serial_log}");
+}
 
 /// Launches the machine of `spec` elsewhere, so that its helper is not this process's child and a signal ends it.
 /// Returns its record and its VM's process.
@@ -629,14 +684,3 @@ fn let_go_when_waited(said: Receiver<String>, serial_log: &Path, vm: u32) -> Joi
         waited
     })
 }
-
-/// Returns once process `pid` has `file` open, or `starting` has finished. No event announces an open file, so this
-/// looks every [`PACE`], with no time limit.
-fn wait_until_open<T>(pid: u32, file: &Path, starting: &JoinHandle<T>) {
-    while !starting.is_finished() && !has_open(pid, file) {
-        std::thread::sleep(PACE);
-    }
-}
-
-/// The pause between two looks at a process's open files.
-const PACE: Duration = Duration::from_millis(200);
