@@ -1,7 +1,7 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::file::{CreateError, create_new};
+use crate::file::{CreateError, create_new, discard};
 
 /// The names in `dir`, sorted.
 fn names(dir: &Path) -> Vec<String> {
@@ -78,4 +78,35 @@ fn a_file_that_cannot_be_flushed_or_removed_is_named_left_in_the_error() {
         matches!(&error, CreateError::Left { sync, .. } if sync.to_string() == "flush failed"),
         "{error}"
     );
+}
+
+#[skuld::test]
+fn a_staged_file_that_cannot_be_removed_is_named_left_in_the_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap().into_temp_path();
+    let staged_path = staged.to_path_buf();
+    // Removing a file fails where a directory stands in its place.
+    std::fs::remove_file(&staged_path).unwrap();
+    std::fs::create_dir(&staged_path).unwrap();
+
+    let error = discard(staged, std::io::Error::other("write failed"));
+    assert!(
+        matches!(&error, CreateError::Staged { error, staged, .. }
+            if error.to_string() == "write failed" && *staged == staged_path),
+        "{error}"
+    );
+    assert!(staged_path.is_dir(), "the leftover the error names is gone");
+}
+
+#[skuld::test]
+fn a_staged_file_is_removed_and_the_error_says_nothing_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap().into_temp_path();
+
+    let error = discard(staged, std::io::Error::other("write failed"));
+    assert!(
+        matches!(&error, CreateError::Io(e) if e.to_string() == "write failed"),
+        "{error}"
+    );
+    assert!(names(dir.path()).is_empty());
 }
