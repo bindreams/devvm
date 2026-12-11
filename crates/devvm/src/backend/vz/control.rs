@@ -67,7 +67,10 @@ impl Event {
         serde_json::from_str(line).map_err(|e| {
             Error::new(
                 ErrorKind::Internal,
-                format!("the VZ helper sent a line that is not an event ({e}): {}", line.trim_end()),
+                format!(
+                    "the VZ helper sent a line that is not an event ({e}): {}",
+                    line.trim_end()
+                ),
             )
         })
     }

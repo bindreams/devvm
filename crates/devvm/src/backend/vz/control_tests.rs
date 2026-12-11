@@ -14,7 +14,10 @@ fn every_request_devvm_sends_is_the_line_the_helper_reads() {
     ];
     for (ours, theirs) in cases {
         let line = ours.to_line();
-        assert!(line.ends_with('\n') && !line[..line.len() - 1].contains('\n'), "{line:?}");
+        assert!(
+            line.ends_with('\n') && !line[..line.len() - 1].contains('\n'),
+            "{line:?}"
+        );
         let read: helper::Request = serde_json::from_str(&line).unwrap();
         assert_eq!(read, theirs, "{line:?}");
     }
