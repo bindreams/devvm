@@ -405,6 +405,11 @@ impl Backend for FakeBackend {
         }))
     }
 
+    /// Nothing to wait for: the fake machine's process is the whole machine.
+    fn await_gone(&self, _record: &MachineRecord) -> Result<()> {
+        Ok(())
+    }
+
     fn storage(&self) -> &dyn Storage {
         &self.storage
     }

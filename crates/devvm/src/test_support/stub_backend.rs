@@ -75,7 +75,7 @@ impl StubBackend {
         *self.stop_fails.lock().unwrap() = true;
     }
 
-    /// `attach`, `shutdown`, `await_end` and `kill` calls so far, in order.
+    /// `attach`, `await_gone`, `shutdown`, `await_end` and `kill` calls so far, in order.
     pub fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
@@ -99,6 +99,12 @@ impl Backend for StubBackend {
             Attach::Fails(kind) => Err(Error::new(kind, "the stub backend cannot look")),
             Attach::FailsWith(error) => Err(error),
         }
+    }
+
+    /// Counted; the stub's machines are gone once `attach` says so.
+    fn await_gone(&self, _rec: &MachineRecord) -> Result<()> {
+        self.calls.lock().unwrap().push("await_gone".to_owned());
+        Ok(())
     }
 
     fn storage(&self) -> &dyn Storage {

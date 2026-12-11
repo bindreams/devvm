@@ -37,6 +37,10 @@ impl Backend for EndpointsAfterResume {
         }))
     }
 
+    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
+        self.0.await_gone(rec)
+    }
+
     fn storage(&self) -> &dyn Storage {
         self.0.storage()
     }
@@ -204,6 +208,10 @@ impl Backend for DeletesLeftoversOnResume {
 
     fn attach(&self, rec: &MachineRecord) -> crate::Result<Box<dyn Machine>> {
         self.0.attach(rec)
+    }
+
+    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
+        self.0.await_gone(rec)
     }
 
     fn storage(&self) -> &dyn Storage {

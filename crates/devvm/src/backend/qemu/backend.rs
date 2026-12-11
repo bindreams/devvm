@@ -223,6 +223,11 @@ impl Backend for QemuBackend {
         )?))
     }
 
+    /// Nothing to wait for: QEMU's process is the whole machine.
+    fn await_gone(&self, _record: &MachineRecord) -> Result<()> {
+        Ok(())
+    }
+
     fn storage(&self) -> &dyn Storage {
         &*self.storage
     }

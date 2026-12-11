@@ -425,7 +425,7 @@ fn a_build_whose_machine_may_still_run_keeps_its_directory_and_record_until_a_sw
 fn a_build_that_ends_removes_the_files_its_dead_machine_left_with_the_directory(#[fixture(unicode_home)] home: &Path) {
     let stub = StubBackend::new(Attach::Gone);
     let progress = memory();
-    let engine = engine_with_stub(home, progress.clone(), stub);
+    let engine = engine_with_stub(home, progress.clone(), stub.clone());
     let build = BuildDir::create(&engine).unwrap();
     let (hex, dir) = (name_of(&build), build.path().to_path_buf());
     let machine = dead_machine(leftovers(home));
@@ -433,6 +433,7 @@ fn a_build_that_ends_removes_the_files_its_dead_machine_left_with_the_directory(
 
     drop(build);
 
+    assert_eq!(stub.calls(), ["attach", "await_gone"]);
     for file in &machine.leftovers {
         assert!(!is_there(file), "{} goes with the dead machine", file.display());
     }

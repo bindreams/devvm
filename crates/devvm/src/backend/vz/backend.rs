@@ -219,7 +219,7 @@ impl Backend for VzBackend {
     }
 
     /// A record without a claim is refused: a session is only made against a machine's own files, which the claim says.
-    /// `NotFound` once the helper and its VM's process have exited ([`wait_for_vm_end`]).
+    /// `NotFound` once the helper has exited, though its VM's process may still be ending ([`Backend::await_gone`]).
     fn attach(&self, record: &MachineRecord) -> Result<Box<dyn Machine>> {
         let Some(claim) = record.claim.clone() else {
             return Err(Error::new(
@@ -228,7 +228,6 @@ impl Backend for VzBackend {
             ));
         };
         let Some(vm) = VmProcess::attach(&record.process)? else {
-            wait_for_vm_end(self.host, &*self.progress, &record.serial_log)?;
             return Err(Error::new(
                 ErrorKind::NotFound,
                 format!("no machine is running as process {}", record.process.pid),
@@ -243,6 +242,11 @@ impl Backend for VzBackend {
             self.host,
             self.progress.clone(),
         )?))
+    }
+
+    /// Waits for the VM's process, which outlives the helper ([`wait_for_vm_end`]).
+    fn await_gone(&self, record: &MachineRecord) -> Result<()> {
+        wait_for_vm_end(self.host, &*self.progress, &record.serial_log)
     }
 
     fn storage(&self) -> &dyn Storage {

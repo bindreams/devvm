@@ -618,6 +618,19 @@ fn list_asks_the_backend_whether_a_recorded_machine_runs(#[fixture(unicode_home)
     assert_eq!(state(&fx), InstanceState::Stopped);
 }
 
+/// A lookup: the machine's end is the business of whoever holds the instance's op lock.
+#[skuld::test]
+fn list_of_an_instance_whose_machine_is_gone_waits_for_nothing(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Gone);
+    let dir = instance_in(&fx, "foo", home);
+    record_machine(&dir, &dead_machine(Vec::new()));
+
+    let infos = fx.engine.list(ListFilter::All).unwrap();
+
+    assert_eq!(infos[0].state, InstanceState::Stopped);
+    assert_eq!(stub.calls(), ["attach"]);
+}
+
 #[skuld::test]
 fn list_asks_the_backend_of_each_instances_guest_kind(#[fixture(unicode_home)] home: &Path) {
     for kind in [GuestKind::Linux, GuestKind::Windows] {

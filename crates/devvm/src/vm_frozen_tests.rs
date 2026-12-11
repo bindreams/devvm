@@ -456,6 +456,10 @@ impl Backend for LateRecords {
         self.0.attach(rec)
     }
 
+    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
+        self.0.await_gone(rec)
+    }
+
     fn storage(&self) -> &dyn Storage {
         self.0.storage()
     }
@@ -684,6 +688,10 @@ impl Backend for Spied {
         self.inner.attach(rec)
     }
 
+    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
+        self.inner.await_gone(rec)
+    }
+
     fn storage(&self) -> &dyn Storage {
         self.inner.storage()
     }
@@ -792,6 +800,10 @@ impl Backend for NotesOpLock {
 
     fn attach(&self, rec: &MachineRecord) -> crate::Result<Box<dyn Machine>> {
         self.inner.attach(rec)
+    }
+
+    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
+        self.inner.await_gone(rec)
     }
 
     fn storage(&self) -> &dyn Storage {

@@ -169,7 +169,7 @@ impl Instance {
                 .map_err(EndMachineError::into_error);
         };
         // A machine the backend does not find is not running: the record is stale.
-        if let Some(mut running) = dir.find_machine(&**backend, machine)? {
+        if let Some(mut running) = dir.find_or_await_gone(&op, &**backend, machine)? {
             let guest = self.engine.guests().os(record.guest)?;
             ops::shut_down(&*guest, &mut *running, &mut |command| {
                 let (_, session) = ops::reach(&self.engine, dir, &record, &op)?;

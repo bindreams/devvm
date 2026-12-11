@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use cosca::identity::{Liveness, ProcessId};
 
-use crate::backend::{Backend, EndError, Machine, MachineRecord, end_machine};
+use crate::backend::{Backend, EndError, Machine, MachineRecord, end_machine, find_or_await_gone};
 use crate::host::{Host, remove_tree};
 use crate::instance::locks::{Locks, Probe};
 use crate::instance::name::InstanceName;
@@ -320,14 +320,27 @@ impl InstanceDir {
         Ok(record)
     }
 
-    /// `backend.find(machine)` for this instance's machine. A `process-record` error gets the step that gets out: the
-    /// VM cannot be told to run or not, so the person stops it by hand and clears the `machine` field of the record.
+    /// `backend.find(machine)` for this instance's machine: a lookup, which never waits for the machine's end. A
+    /// `process-record` error gets the step that gets out: the VM cannot be told to run or not, so the person stops it
+    /// by hand and clears the `machine` field of the record.
     pub(crate) fn find_machine(
         &self,
         backend: &dyn Backend,
         machine: &MachineRecord,
     ) -> Result<Option<Box<dyn Machine>>> {
         backend.find(machine).map_err(|e| self.with_record_step(e))
+    }
+
+    /// [`find_or_await_gone`] for this instance's machine, under its op lock: `None` once the machine has ended. Errors
+    /// as [`InstanceDir::find_machine`]'s.
+    pub(crate) fn find_or_await_gone(
+        &self,
+        op: &OpExclusive,
+        backend: &dyn Backend,
+        machine: &MachineRecord,
+    ) -> Result<Option<Box<dyn Machine>>> {
+        self.check(op)?;
+        find_or_await_gone(backend, machine).map_err(|e| self.with_record_step(e))
     }
 
     /// `e`, the failure of a look for this instance's machine, with the step that gets out of a `process-record` error.
@@ -343,7 +356,7 @@ impl InstanceDir {
 
     /// The machine named by `machine` is dead: deletes what it left outside the instance directory (a file that
     /// cannot be deleted goes to `warn`) and clears the record that names it. Call it only once the machine is proven
-    /// dead, by a kill or by the backend not finding it.
+    /// dead, by a kill, an end awaited, or [`InstanceDir::find_or_await_gone`] not finding it.
     pub(crate) fn retire_machine(
         &self,
         op: &OpExclusive,

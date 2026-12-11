@@ -34,8 +34,14 @@ pub(crate) trait Backend: Send + Sync {
     fn launch(&self, spec: &MachineSpec) -> Result<Box<dyn Machine>>;
 
     /// Finds a machine started by another process (or an earlier run) from its record. `NotFound` when it is not
-    /// running. This is how every process finds a machine again, whatever a machine is in this backend.
+    /// running. This is how every process finds a machine again, whatever a machine is in this backend. It never waits
+    /// for a machine's end: a lookup holds no lock of the machine's.
     fn attach(&self, rec: &MachineRecord) -> Result<Box<dyn Machine>>;
+
+    /// Returns once the machine `rec` names, which `attach` did not find, has let go of all it held (its disks, its
+    /// place in a host's limit of VMs). A backend whose machine outlives the process `attach` looks for waits for the
+    /// rest, with no time limit. Only the holder of the machine's lock calls it ([`find_or_await_gone`]).
+    fn await_gone(&self, rec: &MachineRecord) -> Result<()>;
 
     /// `attach`, with `None` for a machine that is not running.
     fn find(&self, rec: &MachineRecord) -> Result<Option<Box<dyn Machine>>> {
@@ -418,21 +424,32 @@ impl MachineRecord {
 /// Why [`end_machine`] left a machine as it was.
 #[derive(Debug)]
 pub(crate) enum EndError {
-    /// The backend cannot tell whether the machine runs.
+    /// The backend cannot tell whether the machine runs, or cannot wait for its end.
     Find(Error),
     /// The machine runs, and the kill failed.
     Kill(Error),
 }
 
+/// `backend.find(record)` for the holder of the machine's lock (an instance's exclusive op lock, a build's directory):
+/// `None` only once the machine has ended ([`Backend::await_gone`]), so the holder may reuse what it held.
+pub(crate) fn find_or_await_gone(backend: &dyn Backend, record: &MachineRecord) -> Result<Option<Box<dyn Machine>>> {
+    let found = backend.find(record)?;
+    if found.is_none() {
+        backend.await_gone(record)?;
+    }
+    Ok(found)
+}
+
 /// Ends the machine `record` names, whose owner is gone: kills it if `backend` finds it running, then deletes its
-/// `leftovers` (a file that cannot be deleted goes to `warn`). Nothing is deleted while the machine may still run.
+/// `leftovers` (a file that cannot be deleted goes to `warn`). Nothing is deleted while the machine may still run. The
+/// caller holds the machine's lock ([`find_or_await_gone`]).
 pub(crate) fn end_machine(
     backend: &dyn Backend,
     record: &MachineRecord,
     host: &dyn Host,
     warn: &mut dyn FnMut(String),
 ) -> std::result::Result<(), EndError> {
-    if let Some(mut running) = backend.find(record).map_err(EndError::Find)? {
+    if let Some(mut running) = find_or_await_gone(backend, record).map_err(EndError::Find)? {
         running.kill().map_err(EndError::Kill)?;
     }
     record.remove_leftovers(host, warn);

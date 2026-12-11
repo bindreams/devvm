@@ -452,13 +452,14 @@ fn an_instance_that_never_started_is_unavailable_naming_it(#[fixture(unicode_hom
 
 #[skuld::test]
 fn a_recorded_machine_the_backend_cannot_find_is_unavailable(#[fixture(unicode_home)] home: &Path) {
-    let (fx, _, _) = stub_fixture(home, Attach::Gone);
+    let (fx, stub, _) = stub_fixture(home, Attach::Gone);
     let instance = running_instance(&fx, home);
 
     let error = instance.run(&Command::new(["echo"])).expect_err("the record is stale");
 
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert!(error.message().contains("foo"), "{error}");
+    assert_eq!(stub.calls(), ["attach"], "a lookup waits for no machine's end");
 }
 
 // The ssh_config of a running instance ================================================================================

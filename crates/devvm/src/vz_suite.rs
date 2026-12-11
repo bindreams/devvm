@@ -97,6 +97,10 @@ impl Backend for Recording {
         self.inner.attach(rec)
     }
 
+    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
+        self.inner.await_gone(rec)
+    }
+
     fn storage(&self) -> &dyn Storage {
         self.inner.storage()
     }
