@@ -7,8 +7,7 @@ use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, Video};
 use crate::guest::windows::WindowsGuest;
 use crate::guest::windows::builder::WindowsBuilder;
 use crate::guest::{
-    BaseBuilder, GuestOs, Guests, Readiness, SEED_IMAGE, SeedMedia, SeedSpec, Shutdown, missing, posix,
-    unknown_setting,
+    BaseBuilder, GuestOs, Guests, Readiness, SEED_IMAGE, SeedMedia, SeedSpec, Shutdown, missing, posix, unknown_setting,
 };
 use crate::host::{Host, names};
 use crate::media::write_cidata_image;

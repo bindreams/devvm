@@ -23,6 +23,7 @@ pub(crate) mod contract;
 pub(crate) mod fake;
 pub(crate) mod qemu;
 pub(crate) mod table;
+pub(crate) mod vz;
 
 pub(crate) use table::Backends;
 

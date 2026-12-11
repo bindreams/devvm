@@ -41,6 +41,7 @@ fn configure(dirs: &Dirs, qemu_path: &Path) {
         dirs,
         &Config {
             qemu_path: Some(qemu_path.to_path_buf()),
+            ..Config::default()
         },
     );
 }

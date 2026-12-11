@@ -31,15 +31,27 @@ fn qemu_path_is_read() {
 }
 
 #[skuld::test]
+fn vz_helper_path_is_read_beside_qemu_path() {
+    let config = Config::parse(
+        "qemu: { path: /opt/q/bin }\nvz_helper: { path: /opt/vz/devvm-vz-helper }",
+        origin(),
+    )
+    .unwrap();
+    assert_eq!(config.qemu_path, Some(PathBuf::from("/opt/q/bin")));
+    assert_eq!(config.vz_helper_path, Some(PathBuf::from("/opt/vz/devvm-vz-helper")));
+}
+
+#[skuld::test]
 fn empty_and_comment_only_files_are_the_default_config() {
     assert_eq!(Config::parse("", origin()).unwrap(), Config::default());
     assert_eq!(Config::parse("# nothing yet\n", origin()).unwrap(), Config::default());
     assert_eq!(Config::parse("qemu: {}", origin()).unwrap(), Config::default());
+    assert_eq!(Config::parse("vz_helper: {}", origin()).unwrap(), Config::default());
 }
 
 #[skuld::test]
 fn unknown_key_is_an_error_naming_it_and_the_file() {
-    for text in ["qemuu: 1", "qemu: { pth: x }"] {
+    for text in ["qemuu: 1", "qemu: { pth: x }", "vz_helper: { pth: x }"] {
         let error = Config::parse(text, origin()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Config);
         assert!(error.message().contains("cfg/config.yaml"), "{error}");

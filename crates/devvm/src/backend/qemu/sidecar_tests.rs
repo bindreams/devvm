@@ -169,6 +169,7 @@ impl World {
         self.source_with(
             Config {
                 qemu_path: Some(qemu_path),
+                ..Config::default()
             },
             verified(&self.asked),
         )
@@ -1024,6 +1025,7 @@ fn the_source_reads_config_yaml_from_its_dirs_on_first_use(#[fixture(unicode_hom
         &world.dirs,
         &Config {
             qemu_path: Some(tools.clone()),
+            ..Config::default()
         },
     );
 

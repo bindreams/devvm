@@ -24,7 +24,7 @@ use crate::store::layers::ChainLease;
 use crate::test_groups::{Group, vm_group};
 use crate::test_support::fixtures::MemoryProgress;
 use crate::test_support::fixtures::stderr_progress;
-use crate::test_support::qemu_dir::{QEMU_DIR_VAR, config_text, qemu_path_from_env};
+use crate::test_support::qemu_dir::{QEMU_DIR_VAR, config_text, qemu_path_from_env, vz_helper_path_from_env};
 use crate::test_support::roots;
 use crate::{Arch, Dirs, ErrorKind};
 
@@ -36,7 +36,7 @@ pub fn write_config(dirs: &Dirs, config: &Config) {
     std::fs::create_dir_all(&dirs.config).expect("the config directory");
     std::fs::write(
         dirs.config.join("config.yaml"),
-        config_text(config.qemu_path.as_deref()),
+        config_text(config.qemu_path.as_deref(), config.vz_helper_path.as_deref()),
     )
     .expect("config.yaml");
 }
@@ -46,6 +46,7 @@ pub fn write_config(dirs: &Dirs, config: &Config) {
 pub fn qemu_sidecar(#[fixture(vm_group)] _group: &Group) -> Result<Arc<QemuInstall>, String> {
     let config = Config {
         qemu_path: qemu_path_from_env(),
+        vz_helper_path: vz_helper_path_from_env(),
     };
     // The cache is the tests' shared one, which `vm_cli` uses too, so the download is shared and the user's own cache is
     // untouched; the configuration is this process's own.
@@ -283,6 +284,7 @@ pub fn lazy_at(bin: &Path) -> Arc<LazyInstall> {
         &dirs,
         &Config {
             qemu_path: Some(bin.to_path_buf()),
+            vz_helper_path: None,
         },
     );
     let progress = stderr_progress();

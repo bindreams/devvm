@@ -1,5 +1,5 @@
-use crate::guest::{GuestOs, Shutdown};
 use crate::guest::macos::MacosGuest;
+use crate::guest::{GuestOs, Shutdown};
 use crate::recipe::{Setting, Shell, UacMode};
 use crate::{Command, ErrorKind, RunAs};
 

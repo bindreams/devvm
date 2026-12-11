@@ -29,6 +29,7 @@ use crate::test_harness::GUEST;
 use crate::test_support::fixtures::UNICODE_DIR;
 use crate::test_support::fixtures::stderr_progress;
 use crate::test_support::qemu::{qemu_sidecar, socket_dir, write_config};
+use crate::test_support::qemu_dir::vz_helper_path_from_env;
 use crate::{BuildOptions, Command, Dirs, Error, ExitStatus, Guest, Image, Instance, RunAs, StartOptions, Vm};
 
 use crate::test_support::roots::{USERS, XdgRoots};
@@ -154,6 +155,7 @@ pub(super) fn engine_reporting_to(
         dirs,
         &Config {
             qemu_path: Some(install.bin.clone()),
+            vz_helper_path: vz_helper_path_from_env(),
         },
     );
     let transport = HttpTransport::new().expect("an HTTP client");

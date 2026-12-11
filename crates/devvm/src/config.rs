@@ -15,17 +15,21 @@ mod config_tests;
 pub struct Config {
     /// Use this QEMU instead of devvm's own build.
     pub qemu_path: Option<PathBuf>,
+    /// Use this `devvm-vz-helper` executable instead of devvm's own build.
+    pub vz_helper_path: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Raw {
-    qemu: Option<RawQemu>,
+    qemu: Option<RawPath>,
+    vz_helper: Option<RawPath>,
 }
 
+/// A section that names a program devvm runs instead of its own build.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawQemu {
+struct RawPath {
     path: Option<PathBuf>,
 }
 
@@ -46,8 +50,12 @@ impl Config {
         let raw: Option<Raw> = yaml_serde::from_str(text).map_err(|e| {
             Error::new(ErrorKind::Config, format!("invalid config {}: {e}", origin.display())).with_source(e)
         })?;
+        let Some(raw) = raw else {
+            return Ok(Config::default());
+        };
         Ok(Config {
-            qemu_path: raw.and_then(|raw| raw.qemu).and_then(|qemu| qemu.path),
+            qemu_path: raw.qemu.and_then(|qemu| qemu.path),
+            vz_helper_path: raw.vz_helper.and_then(|helper| helper.path),
         })
     }
 }

@@ -291,9 +291,17 @@ fn stop_of_a_guest_shut_down_from_inside_runs_its_command_then_waits_for_the_mac
     instance.stop().unwrap();
 
     assert_eq!(fx.server.commands(), ["exit 0"]);
-    assert_eq!(stub.calls().last().map(String::as_str), Some("await_end"), "{:?}", stub.calls());
+    assert_eq!(
+        stub.calls().last().map(String::as_str),
+        Some("await_end"),
+        "{:?}",
+        stub.calls()
+    );
     assert!(!stub.calls().contains(&"shutdown".to_owned()), "{:?}", stub.calls());
-    assert!(recorded(&instance).is_none(), "the stopped machine is no longer recorded");
+    assert!(
+        recorded(&instance).is_none(),
+        "the stopped machine is no longer recorded"
+    );
 }
 
 #[skuld::test]
@@ -305,7 +313,12 @@ fn stop_takes_a_connection_lost_under_the_shutdown_command_as_the_shutdown_under
     instance.stop().unwrap();
 
     assert_eq!(fx.server.commands(), ["drop-connection"]);
-    assert_eq!(stub.calls().last().map(String::as_str), Some("await_end"), "{:?}", stub.calls());
+    assert_eq!(
+        stub.calls().last().map(String::as_str),
+        Some("await_end"),
+        "{:?}",
+        stub.calls()
+    );
 }
 
 #[skuld::test]
