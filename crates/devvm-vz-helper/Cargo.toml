@@ -30,7 +30,7 @@ notify = { version = "8", default-features = false, features = ["macos_fsevent"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.1"
-tempfile = "3"
+tempfile = "3.20"
 
 # Virtualization.framework. Pinned to a madsmtm/objc2 commit until a release has `VZMacGuestProvisioningOptions`
 # (crates.io 0.3.2 does not); every objc2 crate comes from that commit, so their types are one set.
