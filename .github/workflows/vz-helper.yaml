@@ -2,7 +2,8 @@ name: VZ helper
 
 # Builds devvm-vz-helper for aarch64-apple-darwin, signs it ad hoc with the virtualization entitlement, and zips it with
 # its licences. draft-release-vz-helper.yaml calls it, then drafts a release from its artifacts. The helper's VM tests
-# need nested virtualization, which hosted Mac runners lack: they run on a developer Mac (DEVVM_TEST_VZ).
+# need nested virtualization, which hosted Mac runners lack: they run on a developer Mac (DEVVM_TEST_VZ), and against a
+# draft's binary before it is published (draft-release-vz-helper.yaml, step 2).
 
 on:
   pull_request:
@@ -175,8 +176,7 @@ jobs:
           {
             echo "devvm-vz-helper ${version}: runs macOS VMs for devvm under Virtualization.framework on Apple-silicon Macs."
             echo
-            echo "Signed ad hoc with \`com.apple.security.virtualization\`. devvm downloads it on first use and checks it"
-            echo "against the sha256 in its \`vz-helper-manifest.toml\`."
+            echo "Signed ad hoc with \`com.apple.security.virtualization\`."
           } > "${out}/notes.md"
 
       - name: Upload the manifest and the notes

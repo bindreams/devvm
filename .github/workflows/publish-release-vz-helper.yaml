@@ -1,6 +1,7 @@
 name: Publish Release (vz-helper)
 
-# Step 2 of the vz-helper track: verify the draft that draft-release-vz-helper.yaml created, again, then make it public.
+# Step 3 of the vz-helper track: verify the draft that draft-release-vz-helper.yaml created, again, then make it public.
+# Dispatch it only after the VM tests passed against the draft's binary (step 2, in draft-release-vz-helper.yaml).
 
 on:
   workflow_dispatch:
