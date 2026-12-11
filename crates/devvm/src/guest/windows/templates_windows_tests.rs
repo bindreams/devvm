@@ -4,6 +4,8 @@ use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
 use super::specialize_marker;
 use crate::backend::{SerialPort, VIRTIO_SERIAL_PORT};
 
@@ -43,7 +45,9 @@ fn the_arm64_specialize_command_retries_while_the_port_is_missing_and_ends_once_
     let caller = std::env::var_os("PATH").unwrap();
     let path =
         std::env::join_paths(std::iter::once(dir.path().to_path_buf()).chain(std::env::split_paths(&caller))).unwrap();
+    // A console of its own: its `chcp` must not change the console the tests and the terminal share.
     let mut child = Command::new("cmd.exe")
+        .creation_flags(CREATE_NO_WINDOW)
         .raw_arg(arguments)
         .env("PATH", path)
         .stdin(Stdio::null())
