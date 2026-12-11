@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::backend::qemu::args::ArchFiles;
 use crate::backend::qemu::sidecar::QemuInstall;
 use crate::backend::qemu::storage::{DISK, QCOW2, QemuStorage, VARS};
 use crate::backend::{DEFAULT_DISK, Patch, QCOW2_MAX_SIZE, Storage};
@@ -37,7 +38,7 @@ fn layer_from(world: &Env, storage: &QemuStorage, seed: u8, source: &Path) -> Ch
     world
         .store
         .build(&request(key(seed)), None, |staging| {
-            storage.import_base(source, Arch::Amd64, staging.dir)?;
+            storage.import_base(source, Arch::host(), staging.dir)?;
             Ok(Built::default())
         })
         .unwrap()
@@ -372,7 +373,7 @@ fn import_base_copies_qcow2_and_converts_raw(
     let copied = world
         .store
         .build(&request(key(4)), None, |staging| {
-            storage.import_base(&qcow2, Arch::Amd64, staging.dir)?;
+            storage.import_base(&qcow2, Arch::host(), staging.dir)?;
             Ok(Built::default())
         })
         .unwrap();
@@ -385,7 +386,7 @@ fn import_base_copies_qcow2_and_converts_raw(
     let converted = world
         .store
         .build(&request(key(5)), None, |staging| {
-            storage.import_base(&raw, Arch::Amd64, staging.dir)?;
+            storage.import_base(&raw, Arch::host(), staging.dir)?;
             Ok(Built::default())
         })
         .unwrap();
@@ -424,7 +425,7 @@ fn import_base_refuses_a_base_no_instance_disk_could_cover(
     world
         .store
         .build(&request(key(6)), None, |staging| {
-            let error = storage.import_base(&source, Arch::Amd64, staging.dir).unwrap_err();
+            let error = storage.import_base(&source, Arch::host(), staging.dir).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Recipe, "{error}");
             assert!(error.message().contains(source.to_str().unwrap()), "{error}");
             assert!(error.message().contains(&(1u64 << 51).to_string()), "{error}");
@@ -539,7 +540,7 @@ fn import_base_refuses_a_qcow2_with_a_backing_file(
     let error = world
         .store
         .build(&request(key(8)), None, |staging| {
-            storage.import_base(&overlay, Arch::Amd64, staging.dir)?;
+            storage.import_base(&overlay, Arch::host(), staging.dir)?;
             Ok(Built::default())
         })
         .err()
@@ -586,7 +587,7 @@ fn a_blank_disk_has_the_virtual_size_and_a_vars_copy(
     let layer = world
         .store
         .build(&request(key(1)), None, |staging| {
-            storage.create_blank_disk(size, Arch::Amd64, staging.dir)?;
+            storage.create_blank_disk(size, Arch::host(), staging.dir)?;
             Ok(Built::default())
         })
         .unwrap();
@@ -597,7 +598,7 @@ fn a_blank_disk_has_the_virtual_size_and_a_vars_copy(
     assert!(info.get("backing-filename").is_none(), "{info}");
     assert_eq!(
         std::fs::read(layer.tip().dir().path().join(VARS)).unwrap(),
-        std::fs::read(install.share.join("edk2-i386-vars.fd")).unwrap()
+        std::fs::read(install.share.join(ArchFiles::of(Arch::host()).vars)).unwrap()
     );
     assert!(
         read_through(install, &disk_of(&layer), home)
@@ -630,7 +631,7 @@ fn a_blank_disk_of_the_largest_size_or_an_unaligned_one_has_the_size_qemu_img_ma
         let layer = world
             .store
             .build(&request(key(n as u8 + 1)), None, |staging| {
-                storage.create_blank_disk(size, Arch::Amd64, staging.dir)?;
+                storage.create_blank_disk(size, Arch::host(), staging.dir)?;
                 Ok(Built::default())
             })
             .unwrap();

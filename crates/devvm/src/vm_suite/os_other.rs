@@ -1,22 +1,17 @@
-//! What the tests ask the OS about a process they did not write. The VM tests need WHPX, so they fail on this host before
-//! they ask; these answers only keep the suite compiling.
+//! What the tests ask the OS about a process they did not write. This host has no accelerator devvm uses, so the VM tests
+//! fail before they ask; these answers only keep the suite compiling.
 
-pub struct Watch;
+use std::process::ExitStatus;
+
+pub enum Watch {}
 
 impl Watch {
-    pub fn new(_pid: u32) -> Option<Watch> {
-        None
+    /// This host watches no process: `Ok(None)`, which a launch refuses.
+    pub fn new(_pid: u32) -> std::io::Result<Option<Watch>> {
+        Ok(None)
     }
 
-    pub fn exit_code(&self) -> Option<u32> {
-        None
+    pub fn exit_status(&self) -> ExitStatus {
+        match *self {}
     }
-}
-
-pub fn windows_of(_pid: u32) -> usize {
-    0
-}
-
-pub fn children_of(_pid: u32) -> Vec<String> {
-    Vec::new()
 }

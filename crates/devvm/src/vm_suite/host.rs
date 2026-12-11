@@ -1,26 +1,14 @@
-//! The Windows host against the real hypervisor platform.
+//! The host against its real hypervisor.
 
 use crate::Arch;
-use crate::host::{self, Accel};
+use crate::host;
 use crate::test_groups::{Group, vm_group};
 
 #[skuld::test]
-fn whpx_probe_reports_present_on_a_whpx_host(#[fixture(vm_group)] _group: &Group) {
-    match host::current().accelerator(Arch::Amd64) {
-        Ok(accel) => assert_eq!(accel, Accel::Whpx),
-        Err(unavailable) => panic!(
-            "this host has no WHPX, which the VM tests need: {unavailable}; {}",
-            vm_group::OPT_OUT
-        ),
-    }
-}
-
-#[skuld::test]
 fn guest_reset_is_available_on_this_host(#[fixture(vm_group)] _group: &Group) {
-    if let Err(unavailable) = host::current().guest_reset(Arch::Amd64) {
+    if let Err(unavailable) = host::current().guest_reset(Arch::host()) {
         panic!(
-            "this host cannot reset a running guest (WHvResetPartition), which the reboot tests need: \
-             {unavailable}; {}",
+            "this host cannot reset a running guest, which the reboot tests need: {unavailable}; {}",
             vm_group::OPT_OUT
         );
     }

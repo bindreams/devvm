@@ -39,6 +39,8 @@ use home::{Home, stdout_lines};
 use socket_path::SOCKET_PATH_MAX;
 #[path = "../../devvm/src/test_support/name_folding.rs"]
 mod name_folding;
+#[path = "../../devvm/src/test_support/qemu_dir.rs"]
+mod qemu_dir;
 #[path = "../../devvm/src/test_support/roots.rs"]
 mod roots;
 use roots::XdgRoots;
@@ -133,8 +135,18 @@ fn cli_env(#[fixture(vm_group)] _group: &Group) -> Result<CliEnv, String> {
     for dir in [&project, &scratch] {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
     }
+    let home = Home::at(&roots.top, cache, &run);
+    let config = home.config_file();
+    std::fs::create_dir_all(config.parent().unwrap())
+        .and_then(|()| {
+            std::fs::write(
+                &config,
+                qemu_dir::config_text(qemu_dir::qemu_path_from_env().as_deref()),
+            )
+        })
+        .map_err(|e| format!("cannot write {}: {e}", config.display()))?;
     let cli = Cli {
-        home: Arc::new(Home::at(&roots.top, cache, &run)),
+        home: Arc::new(home),
         project,
         scratch,
     };
@@ -605,8 +617,8 @@ fn line_of<'a>(lines: &'a [String], name: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no line for {name}: {lines:?}"))
 }
 
-/// On the host the VM tests run on, every check passes, and the QEMU line gives the version and the hash of the build
-/// devvm downloads.
+/// On the host the VM tests run on, every check passes, and the QEMU line names the build with a SHA-256: the one
+/// `qemu_dir::QEMU_DIR_VAR` names, or else the one devvm downloads.
 #[skuld::test]
 fn doctor_reports_accelerator_qemu_version_hash_and_free_space_each_with_pass_or_fail(
     #[fixture(cli_env)] env: &CliEnv,
@@ -630,7 +642,16 @@ fn doctor_reports_accelerator_qemu_version_hash_and_free_space_each_with_pass_or
         assert!(line.starts_with("pass "), "{line}");
     }
     let qemu = line_of(&lines, "qemu");
-    assert!(qemu.starts_with("pass qemu: QEMU "), "{qemu}");
+    match qemu_dir::qemu_path_from_env() {
+        Some(bin) => {
+            let named = format!("pass qemu: QEMU in {}, ", bin.display());
+            assert!(qemu.starts_with(&named), "{qemu} is not the build in {}", bin.display());
+        }
+        None => assert!(
+            qemu.starts_with("pass qemu: QEMU ") && qemu.ends_with(", downloaded on first use if not cached"),
+            "{qemu} is not the downloaded build"
+        ),
+    }
     let hash = qemu.split("sha256 ").nth(1).expect("a hash").split(',').next().unwrap();
     assert!(
         hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),

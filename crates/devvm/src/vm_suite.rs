@@ -22,6 +22,9 @@ mod windows;
 #[cfg(windows)]
 #[path = "vm_suite/os_windows.rs"]
 mod os;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "vm_suite/os_macos.rs"]
+mod os;
+#[cfg(not(any(windows, target_os = "macos")))]
 #[path = "vm_suite/os_other.rs"]
 mod os;
