@@ -242,6 +242,8 @@ impl Vm {
 }
 
 impl Drop for Vm {
+    /// Kills the machine and removes the instance. The kill returns once the VM has ended, waiting with no time limit
+    /// ([`Machine::kill`]): a macOS VM's process may outlive its helper.
     fn drop(&mut self) {
         let Some(instance) = self.instance.as_ref() else {
             return;
