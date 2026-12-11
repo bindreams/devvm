@@ -433,10 +433,12 @@ fn a_failed_install_reports_its_error_and_removes_what_it_made(
 
 // The control socket, with no VM ======================================================================================
 
-/// A helper that has made no VM: an install not yet started, of a restore image that does not exist. It needs no
-/// signature.
+/// The mode of a helper that makes no VM: an install not yet started, of a restore image that does not exist. It needs
+/// no signature.
+const IDLE: &[&str] = &["install", "--ipsw", "/nonexistent/macos.ipsw"];
+
 fn idle_helper(bundle: &Bundle) -> Helper {
-    Helper::spawn(&binary(), bundle, &["install", "--ipsw", "/nonexistent/macos.ipsw"])
+    Helper::spawn(&binary(), bundle, IDLE)
 }
 
 /// The failure bound of an idle helper's answer.
@@ -509,6 +511,24 @@ fn a_client_that_ends_inside_a_request_line_has_it_discarded_and_the_next_one_ca
         stderr.contains("the control connection ended inside a request line: 6 bytes discarded"),
         "{stderr}"
     );
+}
+
+#[skuld::test]
+fn a_helper_that_cannot_write_its_stderr_still_ends_with_its_last_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = Bundle {
+        dir: dir.path().to_owned(),
+    };
+    // A pipe nobody reads: each write to it fails.
+    let (unread, stderr) = std::io::pipe().unwrap();
+    drop(unread);
+    let mut helper = Helper::spawn_with_stderr(&binary(), &bundle, IDLE, Some(stderr.into()));
+    // The helper logs that it cannot remove its socket as it ends.
+    std::fs::remove_file(bundle.control()).unwrap();
+    helper.send(&Request::Kill);
+
+    assert_eq!(helper.next(ANSWER_BOUND, "killing the helper"), Event::Stopped);
+    assert!(helper.exit().success());
 }
 
 #[skuld::test]

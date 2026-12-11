@@ -69,7 +69,7 @@ pub struct Helper {
     stream: UnixStream,
     /// The connection's events, read from the first [`Helper::next`] on.
     events: Option<EventReader>,
-    /// Copies the helper's stderr to the test's as it comes, and keeps it.
+    /// Copies the helper's stderr to the test's as it comes, and keeps it; `None` once taken, or if it went elsewhere.
     stderr: Option<JoinHandle<String>>,
     disks: Disks,
 }
@@ -78,6 +78,11 @@ impl Helper {
     /// Starts the helper `binary` on `bundle` with 4 CPUs and 8 GiB in `mode` (`install ...` or `run ...`), and
     /// connects to it.
     pub fn spawn(binary: &Path, bundle: &Bundle, mode: &[&str]) -> Helper {
+        Helper::spawn_with_stderr(binary, bundle, mode, None)
+    }
+
+    /// [`Helper::spawn`], with the helper's stderr going to `stderr`, if given, instead of the test's.
+    pub fn spawn_with_stderr(binary: &Path, bundle: &Bundle, mode: &[&str], stderr: Option<Stdio>) -> Helper {
         let mut argv: Vec<OsString> = vec![
             "devvm-vz-helper".into(),
             "--control".into(),
@@ -97,10 +102,10 @@ impl Helper {
         let mut child = Command::new(binary)
             .args(&argv[1..])
             .stdin(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(stderr.unwrap_or_else(Stdio::piped))
             .spawn()
             .expect("the helper starts");
-        let stderr = tee(child.stderr.take().unwrap());
+        let stderr = child.stderr.take().map(tee);
         // The helper listens before it reads the bundle; until then the socket does not exist. Its exit ends the wait.
         let stream = loop {
             match UnixStream::connect(bundle.control()) {
@@ -108,7 +113,9 @@ impl Helper {
                 Err(_) => {
                     if let Some(status) = child.try_wait().unwrap() {
                         // Its stderr, copied whole before the test fails.
-                        let _ = stderr.join();
+                        if let Some(stderr) = stderr {
+                            let _ = stderr.join();
+                        }
                         panic!(
                             "the helper exited ({status}) before it listened on {}",
                             bundle.control().display()
@@ -122,7 +129,7 @@ impl Helper {
             child,
             stream,
             events: None,
-            stderr: Some(stderr),
+            stderr,
             disks,
         }
     }
@@ -185,7 +192,11 @@ impl Helper {
 
     /// What the helper wrote to stderr, once it has exited and its stderr has ended.
     pub fn stderr(&mut self) -> String {
-        self.stderr.take().expect("stderr is taken once").join().unwrap()
+        self.stderr
+            .take()
+            .expect("stderr is taken once, from a helper whose stderr the test reads")
+            .join()
+            .unwrap()
     }
 
     /// Kills the helper process (SIGKILL) and waits for its exit. Its VM is not asked to stop.
