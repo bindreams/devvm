@@ -146,7 +146,7 @@ struct SchemaOnly {
     schema: u64,
 }
 
-fn guest_parse(text: &str) -> std::result::Result<GuestKind, String> {
+pub(crate) fn guest_parse(text: &str) -> std::result::Result<GuestKind, String> {
     [GuestKind::Linux, GuestKind::Windows, GuestKind::Macos]
         .into_iter()
         .find(|kind| kind.as_str() == text)

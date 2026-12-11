@@ -308,15 +308,18 @@ impl InstanceDir {
         backend: &dyn Backend,
         machine: &MachineRecord,
     ) -> Result<Option<Box<dyn Machine>>> {
-        backend.find(machine).map_err(|e| {
-            if e.kind() != ErrorKind::ProcessRecord {
-                return e;
-            }
-            e.with_step(format_args!(
-                "stop the VM by hand if it still runs, then clear the `machine` field in {}",
-                self.path.join(RECORD_FILE).display()
-            ))
-        })
+        backend.find(machine).map_err(|e| self.with_record_step(e))
+    }
+
+    /// `e`, the failure of a look for this instance's machine, with the step that gets out of a `process-record` error.
+    pub(crate) fn with_record_step(&self, e: Error) -> Error {
+        if e.kind() != ErrorKind::ProcessRecord {
+            return e;
+        }
+        e.with_step(format_args!(
+            "stop the VM by hand if it still runs, then clear the `machine` field in {}",
+            self.path.join(RECORD_FILE).display()
+        ))
     }
 
     /// The machine named by `machine` is dead: deletes what it left outside the instance directory (a file that

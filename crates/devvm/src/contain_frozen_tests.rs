@@ -8,11 +8,11 @@ use cosca::identity::ProcessIdRecord;
 
 use crate::backend::fake::{ask_to_crash, ask_to_exit};
 use crate::contain::{Lifetime, VmProcess};
+use crate::host::HoldOutcome;
 use crate::test_support::fake_vm::{self, STARTED, await_port, connect_when_up, first_record, frozen};
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::helper;
 use crate::test_support::host::RecordingHost;
-use crate::host::HoldOutcome;
 use crate::{ErrorKind, host};
 
 pub(super) fn owner(name: &str, home: &Path) -> std::process::Child {
@@ -45,7 +45,9 @@ fn a_vm_the_hosts_detach_refuses_never_runs(#[fixture(unicode_home)] home: &Path
 
     assert_eq!(error.kind(), ErrorKind::Io, "{error}");
     assert!(
-        error.message().starts_with("cannot start the VM: cosca contained its process ")
+        error
+            .message()
+            .starts_with("cannot start the VM: cosca contained its process ")
             && error.message().ends_with(", not by cgroup v2"),
         "{error}"
     );

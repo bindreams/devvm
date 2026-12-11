@@ -28,7 +28,7 @@ use crate::store::layers::{Clock, LayerStore, SystemClock};
 use crate::{Dirs, Error, ErrorKind, GuestKind, Instance, Result};
 
 mod build;
-mod build_dir;
+pub(crate) mod build_dir;
 mod checks;
 pub(crate) mod keys;
 pub(crate) mod ready;

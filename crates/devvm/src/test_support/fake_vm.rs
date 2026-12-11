@@ -80,7 +80,12 @@ pub fn spawn_frozen_holding(
     spawn_command(host, state_dir, lifetime, Some(hold))
 }
 
-fn spawn_command(host: &dyn Host, state_dir: &Path, lifetime: Lifetime, hold: Option<Box<dyn Hold>>) -> Result<VmProcess> {
+fn spawn_command(
+    host: &dyn Host,
+    state_dir: &Path,
+    lifetime: Lifetime,
+    hold: Option<Box<dyn Hold>>,
+) -> Result<VmProcess> {
     let command = VmCommand {
         args: vec![state_dir.into()],
         clear_env: false,

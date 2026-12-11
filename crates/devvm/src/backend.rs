@@ -407,6 +407,30 @@ impl MachineRecord {
     }
 }
 
+/// Why [`end_machine`] left a machine as it was.
+#[derive(Debug)]
+pub(crate) enum EndError {
+    /// The backend cannot tell whether the machine runs.
+    Find(Error),
+    /// The machine runs, and the kill failed.
+    Kill(Error),
+}
+
+/// Ends the machine `record` names, whose owner is gone: kills it if `backend` finds it running, then deletes its
+/// `leftovers` (a file that cannot be deleted goes to `warn`). Nothing is deleted while the machine may still run.
+pub(crate) fn end_machine(
+    backend: &dyn Backend,
+    record: &MachineRecord,
+    host: &dyn Host,
+    warn: &mut dyn FnMut(String),
+) -> std::result::Result<(), EndError> {
+    if let Some(mut running) = backend.find(record).map_err(EndError::Find)? {
+        running.kill().map_err(EndError::Kill)?;
+    }
+    record.remove_leftovers(host, warn);
+    Ok(())
+}
+
 /// Deletes `paths`, the files of a dead machine, best effort. They go only while the caller holds `claim`'s file, the
 /// one the launch made, and it is still that file: a machine that is alive holds it, so its files are never deleted,
 /// and a stale record can never delete the files of a later launch that drew the same name. The claim goes last, so

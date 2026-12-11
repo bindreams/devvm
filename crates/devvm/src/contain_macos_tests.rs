@@ -177,19 +177,14 @@ fn a_vm_started_inside_another_contained_tree_is_accepted(#[fixture(unicode_home
     let mut outer = helper::cosca_command("release-owner", &[&home.display().to_string()]);
     outer
         .contain()
-        .fd(
-            cosca::Fd::STDOUT,
-            cosca::Stdio::from_file(File::create(&out).unwrap()),
-        )
+        .fd(cosca::Fd::STDOUT, cosca::Stdio::from_file(File::create(&out).unwrap()))
         .unwrap();
     let outer = outer.spawn().expect("the outer tree's root should start");
     assert!(outer.wait().unwrap().success(), "the owner started its VM");
     let line = std::fs::read_to_string(&out).unwrap();
     let record = serde_json::from_str(line.trim_end()).unwrap();
 
-    let mut vm = VmProcess::attach(&record)
-        .unwrap()
-        .expect("the VM runs");
+    let mut vm = VmProcess::attach(&record).unwrap().expect("the VM runs");
     assert!(connect_when_up(&vm, await_port(&vm, home)).starts_with("up "));
     vm.kill().unwrap();
     // Dropping the outer root kills what is left of its tree, so it goes after the VM was asked for.

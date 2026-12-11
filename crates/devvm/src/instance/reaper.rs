@@ -19,6 +19,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::backend::{EndError, end_machine};
 use crate::host::remove_tree;
 use crate::instance::locks::Probe;
 use crate::instance::quarantine::{Placed, classify};
@@ -277,37 +278,24 @@ impl Registry {
                     return;
                 }
             };
-            match dir.find_machine(&**backend, machine) {
-                Ok(Some(mut running)) => {
-                    if let Err(e) = running.kill() {
-                        report.warn(
-                            self,
-                            format!(
-                                "cannot stop the VM of instance {name}: {}; it is left for the next devvm command",
-                                e.message()
-                            ),
-                        );
-                        return;
-                    }
-                }
-                // Not running, or the pid now belongs to another process: nothing of ours to kill.
-                Ok(None) => {}
-                Err(e) => {
-                    report.warn(
-                        self,
-                        format!(
-                            "cannot check the VM of instance {name}: {}; it is left for the next devvm command",
-                            e.message()
-                        ),
-                    );
-                    return;
-                }
-            }
-            // The machine is dead, so what it left outside the instance directory can go.
-            let retired = dir.retire_machine(&op, machine, self.host(), &mut |text| {
+            let ended = end_machine(&**backend, machine, self.host(), &mut |text| {
                 report.warn(self, format!("instance {name}: {text}"))
             });
-            if let Err(e) = retired {
+            if let Err(failure) = ended {
+                let (what, e) = match failure {
+                    EndError::Find(e) => ("check", dir.with_record_step(e)),
+                    EndError::Kill(e) => ("stop", e),
+                };
+                report.warn(
+                    self,
+                    format!(
+                        "cannot {what} the VM of instance {name}: {}; it is left for the next devvm command",
+                        e.message()
+                    ),
+                );
+                return;
+            }
+            if let Err(e) = dir.update(&op, &mut |record| record.machine = None) {
                 report.warn(self, format!("cannot update instance {name}: {}", e.message()));
             }
         }
