@@ -85,9 +85,10 @@ pub(super) fn copy_out(
 
 /// Ends `machine` gracefully, as `guest` is shut down ([`GuestOs::shutdown`]), and returns once its process has exited:
 /// by the power button, or by the guest's own command, run through `run`, then a wait with no time limit for the
-/// machine's end. A command whose connection is lost after it reached the guest, or that a signal ended (the guest
-/// ends its processes as it goes down), has started the shutdown. Another status than 0 is `unavailable`, naming the
-/// command and the status; it and a command that never reached the guest leave the machine running.
+/// machine's end. A command whose connection is lost after it reached the guest, or that TERM or HUP ended without a
+/// core dump (how a guest going down ends its processes), has started the shutdown. Another status than 0 is
+/// `unavailable`, naming the command and the status; it and a command that never reached the guest leave the machine
+/// running.
 pub(super) fn shut_down(
     guest: &dyn GuestOs,
     machine: &mut dyn Machine,
@@ -98,7 +99,7 @@ pub(super) fn shut_down(
         Shutdown::Command(command) => command,
     };
     match run(&command) {
-        Ok(output) if matches!(output.status, ExitStatus::Code(0) | ExitStatus::Signal { .. }) => {}
+        Ok(output) if output.status == ExitStatus::Code(0) || is_going_down(&output.status) => {}
         Ok(output) => {
             return Err(Error::new(
                 ErrorKind::Unavailable,
@@ -114,6 +115,12 @@ pub(super) fn shut_down(
         Err(e) => return Err(e),
     }
     machine.await_end()
+}
+
+/// Whether `status` is a signal a guest sends its processes as it goes down. A crash (another signal, a core dump) is
+/// not.
+fn is_going_down(status: &ExitStatus) -> bool {
+    matches!(status, ExitStatus::Signal { name, core_dumped: false } if name == "TERM" || name == "HUP")
 }
 
 /// The machine of `dir`, named by its `record` (read under `op`), and a new connection to it: a single attempt, so a
