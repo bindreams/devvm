@@ -90,6 +90,31 @@ fn dropping_a_frozen_vm_kills_it_and_it_never_ran(#[fixture(unicode_home)] home:
     assert!(!home.join(STARTED).exists(), "a dropped frozen VM never ran");
 }
 
+/// On macOS no job kills a contained VM: the owner's drop does, and returns once it is gone.
+fn dropping_a_running_vm_kills_it(home: &Path, lifetime: Lifetime) {
+    let mut vm = frozen(home, lifetime);
+    vm.resume().unwrap();
+    await_port(&vm, home);
+    let record = vm.record().unwrap();
+
+    drop(vm);
+
+    assert!(
+        VmProcess::attach(&record).unwrap().is_none(),
+        "the dropped VM still runs"
+    );
+}
+
+#[skuld::test]
+fn dropping_a_running_vm_that_dies_with_its_owner_kills_it(#[fixture(unicode_home)] home: &Path) {
+    dropping_a_running_vm_kills_it(home, Lifetime::DiesWithOwner);
+}
+
+#[skuld::test]
+fn dropping_a_running_vm_that_may_outlive_its_owner_before_its_release_kills_it(#[fixture(unicode_home)] home: &Path) {
+    dropping_a_running_vm_kills_it(home, Lifetime::OutlivesOwner);
+}
+
 #[skuld::test]
 fn a_failed_resume_leaves_no_process(#[fixture(unicode_home)] home: &Path) {
     let mut vm = frozen(home, Lifetime::OutlivesOwner);
