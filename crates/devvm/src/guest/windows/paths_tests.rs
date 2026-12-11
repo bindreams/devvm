@@ -46,7 +46,8 @@ fn a_windows_user_path_undoes_sftp_path() {
     }
     // What the server reports is what the user would type.
     assert_eq!(user_path("/C:/Users/user"), "C:/Users/user");
-    assert_eq!(user_path("/C:"), "C:");
+    // `/C:` is the drive's root, `C:/`; `C:` alone is its current directory.
+    assert_eq!(user_path("/C:"), "C:/");
 }
 
 #[skuld::test]

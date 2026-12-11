@@ -151,7 +151,7 @@ fn launch_machine(
         network: record.network,
         disk: dir.disk(),
         media: vec![seed.media],
-        profile: guest.device_profile(),
+        profile: guest.device_profile(record.arch),
         firmware: None,
         forwards: vec![Endpoint::Normal],
         serial_log: dir.serial_log(),

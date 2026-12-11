@@ -15,7 +15,7 @@ use crate::recipe::Source;
 use crate::recipe::hash::{Framer, LayerKey};
 use crate::store::fetch::{Artifact, Fetcher};
 use crate::store::layers::{Generation, LayerDir, LayerMeta};
-use crate::{Error, ErrorKind, Result};
+use crate::{Arch, Error, ErrorKind, Result};
 
 #[cfg(test)]
 #[path = "builder_tests.rs"]
@@ -67,7 +67,7 @@ impl BaseBuilder for LinuxBuilder {
         })
     }
 
-    fn definition_hash(&self) -> [u8; 32] {
+    fn definition_hash(&self, _arch: Arch) -> [u8; 32] {
         // The seed of a fixed instance: any change to the templates or to the shape of the cloud-config changes it.
         let probe = probe_spec();
         let files = seed::seed_files(&probe).expect("the seed templates serialize");

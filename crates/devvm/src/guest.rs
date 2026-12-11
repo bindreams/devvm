@@ -57,7 +57,8 @@ pub(crate) trait GuestOs: Send + Sync {
     }
     /// Bumped whenever `wrap`, `user:`, `cwd:` or elevation behavior changes; part of every layer key.
     fn semantics_version(&self) -> u32;
-    fn device_profile(&self) -> DeviceProfile;
+    /// The devices of a machine of `arch` that runs this guest.
+    fn device_profile(&self, arch: Arch) -> DeviceProfile;
     /// Blocks until the guest's boot has finished. An unfinished or failed boot is an error; a boot that finished
     /// with recoverable problems is [`Readiness::Degraded`], for the caller to report. A `connection-lost` error is the
     /// caller's to retry on a new connection while the VM lives and the boot bound has not passed: a guest may restart
@@ -141,8 +142,8 @@ pub(crate) enum Readiness {
 pub(crate) trait BaseBuilder: Send + Sync {
     /// Builds the root layer from `src` into `staging`; the returned record contributes its expiry.
     fn build_base(&self, src: &Source, ctx: &BuildCtx, staging: &LayerDir) -> Result<LayerMeta>;
-    /// Hash of the build definition (templates, configs, pins); part of every root layer key.
-    fn definition_hash(&self) -> [u8; 32];
+    /// Hash of the definition of a base for guests of `arch` (templates, configs, pins); part of every root layer key.
+    fn definition_hash(&self, arch: Arch) -> [u8; 32];
 }
 
 /// The guest implementations a build knows.

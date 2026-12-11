@@ -21,7 +21,7 @@ use crate::backend::qemu::sidecar::QemuInstall;
 use crate::backend::qemu::storage::QemuStorage;
 use crate::backend::{
     Backend, Check, Detail, DeviceProfile, DiskBus, Endpoint, FileClaim, Firmware, Machine, MachineRecord, MachineSpec,
-    Media, MediaKind, NetModel, Storage, Video,
+    Media, MediaKind, NetModel, SerialPort, Storage, Video,
 };
 use crate::contain::{Lifetime, VmProcess};
 use crate::engine::Engine;
@@ -152,6 +152,7 @@ fn spec_in(dir: &Path, id: InstanceId, lifetime: Lifetime) -> MachineSpec {
             disk: DiskBus::Virtio,
             net: NetModel::Virtio,
             video: Video::None,
+            serial: SerialPort::Uart,
             no_reboot: false,
         },
         firmware: None,
@@ -376,7 +377,7 @@ fn guest_spec_in(dir: &Path, id: InstanceId, lifetime: Lifetime, keys: &Instance
         cpus: GUEST_CPUS,
         memory: GUEST_MEMORY,
         media: vec![seed.media],
-        profile: LinuxGuest.device_profile(),
+        profile: LinuxGuest.device_profile(Arch::host()),
         ..spec_in(dir, id, lifetime)
     }
 }

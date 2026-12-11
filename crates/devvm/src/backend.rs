@@ -587,9 +587,23 @@ pub(crate) struct DeviceProfile {
     pub disk: DiskBus,
     pub net: NetModel,
     pub video: Video,
+    pub serial: SerialPort,
     /// Do not reboot after a guest-initiated reset (installs).
     pub no_reboot: bool,
 }
+
+/// The port whose output is the machine's serial log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SerialPort {
+    /// The machine's own UART: COM1 on `q35`, the PL011 on `virt`.
+    Uart,
+    /// A virtio-serial port named [`VIRTIO_SERIAL_PORT`], for a guest whose UART has no openable name; the UART is then
+    /// not logged.
+    Virtio,
+}
+
+/// The name of the [`SerialPort::Virtio`] port, by which the guest opens it.
+pub(crate) const VIRTIO_SERIAL_PORT: &str = "org.devvm.serial";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DiskBus {
@@ -603,6 +617,8 @@ pub(crate) enum DiskBus {
 pub(crate) enum Video {
     None,
     Vga,
+    /// A framebuffer the firmware sets up in guest memory.
+    Ramfb,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

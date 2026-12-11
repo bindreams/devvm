@@ -12,7 +12,7 @@ use crate::test_groups::{Group, WINDOWS_ISO_VAR, windows_guest};
 use crate::test_support::fixtures::{MemoryProgress, iso_fixture, unicode_home};
 use crate::test_support::host::TestHost;
 use crate::text::escape_controls;
-use crate::{Dirs, ErrorKind, Result, Sha256};
+use crate::{Arch, Dirs, ErrorKind, Result, Sha256};
 
 #[cfg(windows)]
 #[path = "iso_windows_tests.rs"]
@@ -31,7 +31,15 @@ fn copy_of(home: &Path, name: &str, edit: impl FnOnce(&Path)) -> PathBuf {
 
 fn key(home: &Path, iso: &Path, edition: Option<&str>) -> Result<IsoRoot> {
     let memo = IsoMemo::new(&Dirs::under(home));
-    key_iso(&TestHost, &memo, iso, edition, None, &MemoryProgress::default())
+    key_iso(
+        &TestHost,
+        &memo,
+        iso,
+        edition,
+        None,
+        Arch::Amd64,
+        &MemoryProgress::default(),
+    )
 }
 
 /// The ISO fixture `name` keyed and prepared: what a build does with it.
@@ -250,7 +258,15 @@ fn a_keyed_iso_root_has_the_key_its_image_is_installed_with(#[fixture(unicode_ho
         copy_of(home, "single-image.iso", |_| {}),
     );
     let root = |iso: &Path, edition: Option<&str>, key: Option<&ProductKey>| {
-        key_iso(&TestHost, &memo, iso, edition, key, &MemoryProgress::default())
+        key_iso(
+            &TestHost,
+            &memo,
+            iso,
+            edition,
+            key,
+            Arch::Amd64,
+            &MemoryProgress::default(),
+        )
     };
     let given = ProductKey::parse(KEY).unwrap();
     let ltsc = Some("Windows 11 IoT Enterprise LTSC 2024");
@@ -373,7 +389,16 @@ fn what_a_build_installs_carries_the_image_its_key_and_its_evaluation_flag_from_
         copy_of(home, "single-image.iso", |_| {}),
     );
     let install = |iso: &Path, edition: Option<&str>, key: Option<&ProductKey>| {
-        let root = key_iso(&TestHost, &memo, iso, edition, key, &MemoryProgress::default()).unwrap();
+        let root = key_iso(
+            &TestHost,
+            &memo,
+            iso,
+            edition,
+            key,
+            Arch::Amd64,
+            &MemoryProgress::default(),
+        )
+        .unwrap();
         read_install_iso(root).unwrap()
     };
     let given = ProductKey::parse(KEY).unwrap();
@@ -411,8 +436,8 @@ fn a_root_keyed_from_the_memo_prepares_the_same_boot_patch_as_one_keyed_by_readi
     let memo = IsoMemo::new(&Dirs::under(home));
     let progress = MemoryProgress::default();
     let patch = |root: IsoRoot| read_install_iso(root).unwrap().boot_patches().to_vec();
-    let read = patch(key_iso(&TestHost, &memo, &iso, None, None, &progress).unwrap());
-    let remembered = patch(key_iso(&TestHost, &memo, &iso, None, None, &progress).unwrap());
+    let read = patch(key_iso(&TestHost, &memo, &iso, None, None, Arch::Amd64, &progress).unwrap());
+    let remembered = patch(key_iso(&TestHost, &memo, &iso, None, None, Arch::Amd64, &progress).unwrap());
     assert_eq!(read, remembered);
     assert_eq!(progress.tasks_begun("hashing "), 1);
 }
@@ -527,21 +552,36 @@ fn two_images_with_one_name_are_refused_listing_the_indexes() {
         image_of(2, "Other", WimArch::X64),
         image_of(3, "Same", WimArch::X64),
     ];
-    let error = select_image(&images, Some("Same")).unwrap_err();
+    let error = select_image(&images, Some("Same"), Arch::Amd64).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Recipe);
     assert!(error.message().contains("images 1, 3"), "{error}");
-    assert_eq!(select_image(&images, Some("Other")).unwrap().index, 2);
+    assert_eq!(select_image(&images, Some("Other"), Arch::Amd64).unwrap().index, 2);
 }
 
 #[skuld::test]
-fn an_arm64_image_is_refused_naming_arch_and_the_x64_scope() {
-    let images = [image_of(1, "Arm", WimArch::Arm64), image_of(2, "Intel", WimArch::X64)];
-    let error = select_image(&images, Some("Arm")).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::NotSupported);
-    assert!(error.message().contains("arm64 (ARCH 12)"), "{error}");
-    assert!(error.message().contains("x64 Windows guests only"), "{error}");
-    assert_eq!(select_image(&images, Some("Intel")).unwrap().index, 2);
-    let error = select_image(&images[..1], None).unwrap_err();
+fn an_arm64_iso_is_accepted_and_an_x86_one_refused() {
+    let images = [
+        image_of(1, "Arm", WimArch::Arm64),
+        image_of(2, "Intel", WimArch::X64),
+        image_of(3, "Old", WimArch::X86),
+    ];
+    assert_eq!(select_image(&images, Some("Arm"), Arch::Arm64).unwrap().index, 1);
+    assert_eq!(select_image(&images, Some("Intel"), Arch::Amd64).unwrap().index, 2);
+    for (edition, arch, named) in [
+        ("Intel", Arch::Arm64, "x64 (ARCH 9)"),
+        ("Arm", Arch::Amd64, "arm64 (ARCH 12)"),
+        ("Old", Arch::Amd64, "x86 (ARCH 0)"),
+        ("Old", Arch::Arm64, "x86 (ARCH 0)"),
+    ] {
+        let error = select_image(&images, Some(edition), arch).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotSupported, "{error}");
+        assert!(error.message().contains(named), "{error}");
+        assert!(
+            error.message().contains(&format!("{} guest", arch.as_str())),
+            "names the guest it would be: {error}"
+        );
+    }
+    let error = select_image(&images[1..2], None, Arch::Arm64).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::NotSupported);
 }
 
@@ -557,19 +597,19 @@ fn refusals_naming(name: &str) -> Vec<(&'static str, crate::Error)> {
     vec![
         (
             "several editions",
-            select_image(&[twin(1), other.clone()], None).unwrap_err(),
+            select_image(&[twin(1), other.clone()], None, Arch::Amd64).unwrap_err(),
         ),
         (
             "no such edition",
-            select_image(&[twin(1), other.clone()], Some("Nope")).unwrap_err(),
+            select_image(&[twin(1), other.clone()], Some("Nope"), Arch::Amd64).unwrap_err(),
         ),
         (
             "several images of one name",
-            select_image(&[twin(1), twin(2)], Some(name)).unwrap_err(),
+            select_image(&[twin(1), twin(2)], Some(name), Arch::Amd64).unwrap_err(),
         ),
         (
-            "not x64",
-            select_image(&[image_of(1, name, WimArch::Arm64)], None).unwrap_err(),
+            "not the guest's architecture",
+            select_image(&[image_of(1, name, WimArch::Arm64)], None, Arch::Amd64).unwrap_err(),
         ),
         (
             "evaluation with a key",
