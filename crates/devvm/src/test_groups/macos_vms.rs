@@ -27,7 +27,7 @@ fn runs_macos(pid: u32) -> bool {
 }
 
 /// The processes Virtualization.framework runs the host's VMs in, of any guest, as `<pid> <command>` lines.
-fn vm_processes() -> Vec<String> {
+pub fn vm_processes() -> Vec<String> {
     let output = Command::new("pgrep")
         .args(["-lf", "com.apple.Virtualization.VirtualMachine"])
         .output()
@@ -40,7 +40,7 @@ fn vm_processes() -> Vec<String> {
 }
 
 /// The pid of a `<pid> <command>` line.
-fn pid_of(line: &str) -> u32 {
+pub fn pid_of(line: &str) -> u32 {
     line.split_once(' ').map_or(line, |(pid, _)| pid).parse().unwrap()
 }
 

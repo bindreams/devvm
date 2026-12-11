@@ -20,6 +20,10 @@ use crate::host::{Host, ProcessWatch};
 use crate::progress::Progress;
 use crate::{Error, ErrorKind, Result};
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "machine_macos_tests.rs"]
+mod machine_macos_tests;
+
 /// What the helper wrote to its standard output and error: `vz-helper.log` in the instance directory.
 pub(super) fn helper_log(dir: &Path) -> PathBuf {
     dir.join("vz-helper.log")

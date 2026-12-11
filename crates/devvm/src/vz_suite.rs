@@ -21,10 +21,11 @@ use crate::host;
 use crate::instance::record::InstanceId;
 use crate::store::layers::layers_tests::{key, request};
 use crate::store::layers::{Built, ChainLease, LayerStore};
-use crate::test_groups::macos_vms::{record_used, refuse_other_macos_vms, wait_for_earlier_vms};
+use crate::test_groups::macos_vms::{pid_of, record_used, refuse_other_macos_vms, vm_processes, wait_for_earlier_vms};
 use crate::test_groups::{Group, MACOS_BUNDLE_VAR, vz_group};
 use crate::test_harness::VZ;
-use crate::test_support::fixtures::unicode_home;
+use crate::progress::Progress;
+use crate::test_support::fixtures::{ChannelProgress, stderr_progress, unicode_home};
 use crate::test_support::qemu::{ScratchRun, scratch_run};
 use crate::test_support::qemu_dir::{VZ_HELPER_VAR, vz_helper_path_from_env};
 use crate::test_support::vz::{backend_over, spec_in};
@@ -130,7 +131,7 @@ struct VzTarget {
 impl VzTarget {
     /// Machines that boot the installed bundle.
     fn new(inputs: &Inputs) -> VzTarget {
-        VzTarget::over(inputs, &inputs.bundle, None)
+        VzTarget::over(inputs, &inputs.bundle, None, stderr_progress())
     }
 
     /// Machines over a layer of three small files under `root`, which boots nothing: for the properties of storage,
@@ -141,14 +142,14 @@ impl VzTarget {
         for name in [DISK, AUX, HARDWARE] {
             std::fs::write(bundle.join(name), name).unwrap();
         }
-        VzTarget::over(inputs, &bundle, Some(1 << 20))
+        VzTarget::over(inputs, &bundle, Some(1 << 20), stderr_progress())
     }
 
-    fn over(inputs: &Inputs, bundle: &Path, disk_size: Option<u64>) -> VzTarget {
+    fn over(inputs: &Inputs, bundle: &Path, disk_size: Option<u64>, progress: Arc<dyn Progress>) -> VzTarget {
         let run = scratch_run();
         VzTarget {
             backend: Arc::new(Recording {
-                inner: backend_over(&inputs.helper, run.path()),
+                inner: backend_over(&inputs.helper, run.path(), progress),
             }),
             helper: inputs.helper.clone(),
             bundle: bundle.to_path_buf(),
@@ -395,4 +396,137 @@ fn a_killed_helper_is_found_dead_by_record_and_its_leftovers_removed(
     record.remove_leftovers(host::current(), &mut |warning| warnings.push(warning));
     assert!(warnings.is_empty(), "{warnings:?}");
     contract::assert_no_leftovers(&target, &before, "removing a dead machine's leftovers");
+}
+
+// The end of a machine ================================================================================================
+
+/// How a test ends a machine.
+#[derive(Clone, Copy)]
+enum End {
+    /// `Machine::kill`.
+    Kill,
+    /// The helper is killed by a signal, then `Machine::await_end`.
+    AwaitEnd,
+    /// The helper is killed by a signal, then `Backend::attach` finds no machine.
+    Attach,
+}
+
+/// A process held stopped (`SIGSTOP`) and let go (`SIGCONT`) when this drops, if not before.
+struct Stopped(u32);
+
+impl Stopped {
+    fn new(pid: u32) -> Stopped {
+        signal("STOP", pid);
+        Stopped(pid)
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        signal("CONT", self.0);
+    }
+}
+
+fn signal(name: &str, pid: u32) {
+    let status = Command::new("kill")
+        .args([format!("-{name}"), pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "kill -{name} {pid}: {status}");
+}
+
+/// The pids of the framework's VM processes.
+fn vm_pids() -> Vec<u32> {
+    vm_processes().iter().map(|line| pid_of(line)).collect()
+}
+
+/// The end of a machine returns once its VM's process has exited, which a stopped (`SIGSTOP`) VM process does only once
+/// let go: a third macOS VM started right after the end starts. The test lets the process go when devvm says it waits
+/// for it.
+fn the_end_of_a_machine_waits_for_its_vm_process(inputs: &Inputs, home: &Path, end: End) {
+    let (progress, said) = ChannelProgress::new();
+    let target = VzTarget::over(inputs, &inputs.bundle, None, progress);
+    let world = contract::world(&target, home);
+    let specs: Vec<MachineSpec> = (0..3).map(|n| contract::prepared(&target, &world, home, n)).collect();
+    let backend = target.backend();
+
+    let before = vm_pids();
+    // Launched elsewhere, so that the helper is not this process's child and a signal ends it for every `End`.
+    let record = target.launch_elsewhere(&specs[0]).unwrap();
+    let _first = KillsOnDrop(&record);
+    let new: Vec<u32> = vm_pids().into_iter().filter(|pid| !before.contains(pid)).collect();
+    let [vm] = new[..] else {
+        panic!("not one new VM process for the first machine: {new:?}")
+    };
+    let mut second = backend.launch(&specs[1]).unwrap();
+    let second_record = second.record();
+    let _second = KillsOnDrop(&second_record);
+    second.resume().unwrap();
+
+    let _held = Stopped::new(vm);
+    let serial_log = record.serial_log.display().to_string();
+    std::thread::spawn(move || {
+        for text in said {
+            if text.starts_with("waiting for") && text.contains(&serial_log) {
+                signal("CONT", vm);
+                return;
+            }
+        }
+    });
+    let kill_helper = || {
+        let helper = VmProcess::attach(&record.process)
+            .unwrap()
+            .expect("the first helper runs");
+        signal("KILL", record.process.pid);
+        helper.wait().unwrap();
+    };
+    match end {
+        End::Kill => backend.attach(&record).unwrap().kill().unwrap(),
+        End::AwaitEnd => {
+            let mut first = backend.attach(&record).unwrap();
+            kill_helper();
+            first.await_end().unwrap();
+        }
+        End::Attach => {
+            kill_helper();
+            let error = backend.attach(&record).err().expect("the helper is dead");
+            assert_eq!(error.kind(), ErrorKind::NotFound, "{error}");
+        }
+    }
+
+    let mut third = backend.launch(&specs[2]).unwrap();
+    let third_record = third.record();
+    let _third = KillsOnDrop(&third_record);
+    third
+        .resume()
+        .expect("a macOS VM started right after another's end, with one more running");
+    third.kill().unwrap();
+    second.kill().unwrap();
+}
+
+#[skuld::test]
+fn kill_returns_once_the_vm_process_has_exited_so_another_vm_can_start(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(inputs)] inputs: &Inputs,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    the_end_of_a_machine_waits_for_its_vm_process(inputs, home, End::Kill);
+}
+
+#[skuld::test]
+fn await_end_returns_once_the_vm_process_has_exited_so_another_vm_can_start(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(inputs)] inputs: &Inputs,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    the_end_of_a_machine_waits_for_its_vm_process(inputs, home, End::AwaitEnd);
+}
+
+#[skuld::test]
+fn attach_finds_no_machine_once_the_vm_process_has_exited_so_another_vm_can_start(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(inputs)] inputs: &Inputs,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    the_end_of_a_machine_waits_for_its_vm_process(inputs, home, End::Attach);
 }

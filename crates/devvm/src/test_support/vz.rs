@@ -9,13 +9,13 @@ use crate::backend::{DeviceProfile, DiskBus, Endpoint, MachineSpec, NetModel, Vi
 use crate::contain::Lifetime;
 use crate::host::{self, Accel};
 use crate::instance::record::InstanceId;
+use crate::progress::Progress;
 use crate::test_support::fixtures::stderr_progress;
 use crate::test_support::qemu::helper_at;
 use crate::{Arch, Network};
 
-/// A VZ backend that runs the helper at `helper` and keeps its control sockets in `run`.
-pub fn backend_over(helper: &Path, run: &Path) -> VzBackend {
-    let progress = stderr_progress();
+/// A VZ backend that runs the helper at `helper`, keeps its control sockets in `run` and tells `progress`.
+pub fn backend_over(helper: &Path, run: &Path, progress: Arc<dyn Progress>) -> VzBackend {
     VzBackend::new(
         helper_at(helper),
         Arc::new(VzStorage::new(host::current(), progress.clone())),
@@ -55,7 +55,7 @@ pub fn spec_in(dir: &Path, id: InstanceId, lifetime: Lifetime) -> MachineSpec {
 /// the test.
 pub(crate) fn vz_launcher(args: &[String]) {
     use crate::backend::Backend;
-    let backend = backend_over(Path::new(&args[0]), Path::new(&args[3]));
+    let backend = backend_over(Path::new(&args[0]), Path::new(&args[3]), stderr_progress());
     let id = args[2].parse().expect("the instance id");
     let spec = spec_in(Path::new(&args[1]), id, Lifetime::OutlivesOwner);
     let mut machine = backend.launch(&spec).expect("the machine should launch");
