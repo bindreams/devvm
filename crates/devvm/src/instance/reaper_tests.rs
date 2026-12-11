@@ -309,6 +309,34 @@ fn a_launch_that_did_not_finish_on_an_instance_another_command_works_on_waits_fo
     assert!(dir.record().unwrap().machine.is_none());
 }
 
+/// The reap read the mark, then the launch handed its machine over before the reap took the op lock: the reap reads the
+/// record again under the lock and leaves the machine alone.
+#[skuld::test]
+fn a_launch_that_finished_before_the_reap_took_the_op_lock_keeps_its_machine(#[fixture(unicode_home)] home: &Path) {
+    let stub = StubBackend::new(Attach::Running);
+    let fx = fixture_with(home, as_qemu(stub.clone()));
+    let dir = create(&fx, Some("foo")).make_ownerless(&mut || Ok(())).unwrap();
+    let op = dir.op_exclusive().unwrap();
+    let seen = dir
+        .update(&op, &mut |record| {
+            record.machine = Some(unfinished(record_tests::machine()))
+        })
+        .unwrap();
+    let handed_over = dir
+        .update(&op, &mut |record| {
+            record.machine = Some(launched(record_tests::machine()))
+        })
+        .unwrap();
+    drop(op);
+    let mut report = ReapReport::default();
+
+    fx.registry.end_unfinished_launch("foo", &seen, &mut report);
+
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+    assert_eq!(dir.record().unwrap(), handed_over);
+}
+
 #[skuld::test]
 fn a_launch_that_did_not_finish_whose_machine_cannot_be_killed_keeps_its_record(#[fixture(unicode_home)] home: &Path) {
     let stub = StubBackend::new(Attach::Running);
