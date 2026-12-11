@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::mac::MacAddress;
-use crate::relay::{EARLY_BOUND, LeaseBaseline, LeaseWatch, Relay, Upward, UpwardState};
+use crate::relay::{CarryOutcome, EARLY_BOUND, LeaseBaseline, LeaseWatch, Relay, Upward, UpwardState};
 
 /// The failure bound of a read that waits on the OS reporting a change to the lease file.
 const NOTIFY_BOUND: Duration = Duration::from_secs(60);
@@ -202,6 +202,52 @@ fn a_connection_whose_early_bytes_cannot_reach_the_guest_is_ended() {
 
     assert!(!upward.relay_to(guest, &relayed));
     assert_ended_before_the_lease(&mut client, "whose early bytes the guest did not take");
+}
+
+/// Reads the client of `relayed` as the relay does while the guest has no lease, until that ends; how it ended, and
+/// whether it woke the connection's wait for the lease.
+fn carry_before_the_lease(relayed: TcpStream) -> (CarryOutcome, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = LeaseWatch::new(LeaseBaseline::read(&leases_file(dir.path()), guest_mac()).unwrap());
+    let outcome = Upward::new().carry(relayed, &watch);
+    let woken = *watch.wakes.lock().unwrap() > 0;
+    (outcome, woken)
+}
+
+#[skuld::test]
+fn a_client_that_hangs_up_before_the_lease_ends_its_wait_with_nothing_to_report() {
+    let (client, relayed) = connected_pair();
+    client.shutdown(Shutdown::Write).unwrap();
+    let (outcome, woken) = carry_before_the_lease(relayed);
+    assert!(matches!(outcome, CarryOutcome::Ended), "{outcome:?}");
+    assert!(woken);
+}
+
+#[skuld::test]
+fn a_client_that_sends_more_than_the_relay_holds_before_the_lease_is_reported_and_ends_its_wait() {
+    let (mut client, relayed) = connected_pair();
+    // Ends once the relay has closed its side, if the write is still under way then.
+    let sender = std::thread::spawn(move || {
+        let _ = client.write_all(&vec![0; EARLY_BOUND + 1]);
+    });
+    let (outcome, woken) = carry_before_the_lease(relayed);
+    assert!(matches!(outcome, CarryOutcome::Overflowed), "{outcome:?}");
+    assert!(woken);
+    sender.join().unwrap();
+}
+
+#[skuld::test]
+fn a_client_that_resets_before_the_lease_is_reported_and_ends_its_wait() {
+    let (client, relayed) = connected_pair();
+    // A close with a zero linger time resets the connection.
+    socket2::SockRef::from(&client).set_linger(Some(Duration::ZERO)).unwrap();
+    drop(client);
+    let (outcome, woken) = carry_before_the_lease(relayed);
+    assert!(
+        matches!(&outcome, CarryOutcome::Unreadable(e) if e.kind() == ErrorKind::ConnectionReset),
+        "{outcome:?}"
+    );
+    assert!(woken);
 }
 
 #[skuld::test]

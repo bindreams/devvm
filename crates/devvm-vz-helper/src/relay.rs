@@ -2,9 +2,9 @@
 //! address comes from the DHCP lease file by the guest's MAC, from a lease that has not expired and was not already there
 //! before the VM started. A connection that arrives before the guest has such a lease waits for it, and the lease file
 //! is read again each time the OS reports a change to its directory. The wait has no bound of its own: devvm's
-//! readiness wait, which holds the connection, is its failure bound. It ends when the client hangs up, or sends more
-//! than [`EARLY_BOUND`] bytes, before then. What the client sent before goes to the guest first, and a client that
-//! ended its sending side is relayed if the guest already has a lease.
+//! readiness wait, which holds the connection, is its failure bound. A client that hangs up, or sends more than
+//! [`EARLY_BOUND`] bytes, before the guest is reachable ends it. What the client sent before goes to the guest first,
+//! and a client that ended its sending side is relayed if the guest already has a lease.
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -22,7 +22,7 @@ use crate::mac::MacAddress;
 #[path = "relay_tests.rs"]
 mod relay_tests;
 
-/// The most bytes the relay holds of what a client sends before the guest has a lease.
+/// The most bytes the relay holds of what a client sends before the guest is reachable.
 const EARLY_BOUND: usize = 64 << 10;
 
 /// The guest's SSH port.
@@ -90,7 +90,7 @@ fn serve(client: TcpStream, lease: &Arc<LeaseWatch>, guest_port: u16) {
     let reading = match client.try_clone().and_then(|reader| {
         let upward = upward.clone();
         let lease = lease.clone();
-        std::thread::Builder::new().spawn(move || upward.carry(reader, &lease))
+        std::thread::Builder::new().spawn(move || log_carried(upward.carry(reader, &lease)))
     }) {
         Ok(reading) => reading,
         Err(e) => return eprintln!("relay: cannot serve a connection: {e}"),
@@ -126,6 +126,19 @@ fn serve(client: TcpStream, lease: &Arc<LeaseWatch>, guest_port: u16) {
     }
     pipe(guest_reader, client);
     let _ = reading.join();
+}
+
+/// Logs why the client's direction of a connection ended, unless it ended as connections do.
+fn log_carried(outcome: CarryOutcome) {
+    let why = match outcome {
+        CarryOutcome::Ended => return,
+        CarryOutcome::Overflowed => {
+            format!("the client sent more than {EARLY_BOUND} bytes before the guest was reachable")
+        }
+        CarryOutcome::Unreadable(e) => format!("cannot read the client: {e}"),
+    };
+    // Not `eprintln!`, which panics if stderr cannot be written.
+    let _ = writeln!(io::stderr(), "relay: {why}");
 }
 
 /// Ends a connection before it is relayed, logging `why`. The thread reading the client sees the end at its next read,
@@ -208,9 +221,8 @@ impl Upward {
     }
 
     /// Reads `client` until the connection ends: into the early bytes until the guest is reachable, then to the guest.
-    /// The end of the client's sending side, a failed read or too many early bytes before then wake `lease`'s waits;
-    /// the last two are logged.
-    fn carry(&self, mut client: TcpStream, lease: &LeaseWatch) {
+    /// The end of the client's sending side, a failed read or too many early bytes before then wake `lease`'s waits.
+    fn carry(&self, mut client: TcpStream, lease: &LeaseWatch) -> CarryOutcome {
         let mut chunk = [0; 8192];
         loop {
             let read = match client.read(&mut chunk) {
@@ -220,35 +232,51 @@ impl Upward {
             let mut state = self.0.lock().unwrap();
             match std::mem::replace(&mut *state, UpwardState::Over) {
                 UpwardState::Waiting(mut early) => {
-                    match read {
-                        Ok(0) => *state = UpwardState::Sent(early),
+                    let outcome = match read {
+                        Ok(0) => {
+                            *state = UpwardState::Sent(early);
+                            CarryOutcome::Ended
+                        }
                         Ok(n) if early.len() + n <= EARLY_BOUND => {
                             early.extend_from_slice(&chunk[..n]);
                             *state = UpwardState::Waiting(early);
                             continue;
                         }
-                        Ok(_) => eprintln!(
-                            "relay: the client sent more than {EARLY_BOUND} bytes before the guest had a lease"
-                        ),
-                        Err(e) => eprintln!("relay: cannot read the client: {e}"),
-                    }
+                        Ok(_) => CarryOutcome::Overflowed,
+                        Err(e) => CarryOutcome::Unreadable(e),
+                    };
                     drop(state);
-                    return lease.wake();
+                    lease.wake();
+                    return outcome;
                 }
                 UpwardState::Relaying(guest) => {
                     drop(state);
                     return match read {
-                        Ok(n) => pipe((&chunk[..n]).chain(client), guest),
+                        Ok(n) => {
+                            pipe((&chunk[..n]).chain(client), guest);
+                            CarryOutcome::Ended
+                        }
                         Err(e) => {
-                            eprintln!("relay: {e}");
                             let _ = guest.shutdown(Shutdown::Write);
+                            CarryOutcome::Unreadable(e)
                         }
                     };
                 }
-                UpwardState::Sent(_) | UpwardState::Over => return,
+                UpwardState::Sent(_) | UpwardState::Over => return CarryOutcome::Ended,
             }
         }
     }
+}
+
+/// How [`Upward::carry`] ended.
+#[derive(Debug)]
+enum CarryOutcome {
+    /// The client ended its sending side, or the connection ended, before it was relayed or after.
+    Ended,
+    /// The client sent more than [`EARLY_BOUND`] bytes before the guest was reachable.
+    Overflowed,
+    /// Reading the client failed.
+    Unreadable(io::Error),
 }
 
 /// The lease file and the guest's MAC, with the end of the guest's lease as the file held it before its VM started: a
