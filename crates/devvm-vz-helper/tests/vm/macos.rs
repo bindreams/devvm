@@ -37,10 +37,8 @@ const PASSWORD: &str = "devvm-test";
 // Fixtures ============================================================================================================
 
 /// Held by every test that boots a VM: macOS allows two running macOS VMs, so the suite runs one test at a time and
-/// starts each once the VMs of earlier tests have let go of their disks. A VM's process ends soon after, so it no
-/// longer counts toward the limit (measured, M5 Pro, macOS 27.2.1): 34 to 47 ms after letting go of `disk.img` when its
-/// guest shuts down, before the helper's `stopped` (3 of 3); and within 35 ms of its helper's exit when killed, also
-/// before it opened its disks (10 of 10).
+/// starts each once the VMs of earlier tests have let go of their disks. A VM's process ends within tens of
+/// milliseconds of letting go, and then no longer counts toward the limit (measured, macOS 27.2.1).
 struct Slot;
 
 #[skuld::fixture(scope = test, serial = VZ, labels = [VZ])]
@@ -217,9 +215,8 @@ fn a_bundle_started_again_relays_ssh_again(
 }
 
 /// The kill comes before the start completes. The VM's process opens no disk at first, so the released disks do not show
-/// that the framework made one, nor that one made has ended. Measured (M5 Pro, macOS 27.2.1): with `start` and `kill` in
-/// one write, as here, no VM process was seen (5 of 5); killed once its process appeared and before it opened its disks,
-/// the process ended within 16 ms of the helper's exit (5 of 5).
+/// that the framework made one, nor that one made has ended. With `start` and `kill` in one write, as here, no VM process
+/// has been seen to start.
 #[skuld::test]
 fn killing_a_vm_while_it_starts_reports_stopped_and_releases_its_disks(
     #[fixture(vz_slot)] _slot: &Slot,
@@ -436,10 +433,12 @@ fn a_failed_install_reports_its_error_and_removes_what_it_made(
 
 // The control socket, with no VM ======================================================================================
 
-/// A helper that has made no VM: an install not yet started, of a restore image that does not exist. It needs no
-/// signature.
+/// The mode of a helper that makes no VM: an install not yet started, of a restore image that does not exist. It needs
+/// no signature.
+const IDLE: &[&str] = &["install", "--ipsw", "/nonexistent/macos.ipsw"];
+
 fn idle_helper(bundle: &Bundle) -> Helper {
-    Helper::spawn(&binary(), bundle, &["install", "--ipsw", "/nonexistent/macos.ipsw"])
+    Helper::spawn(&binary(), bundle, IDLE)
 }
 
 /// The failure bound of an idle helper's answer.
@@ -462,6 +461,73 @@ fn a_client_that_stops_reading_is_dropped_and_the_next_one_can_kill_the_helper()
     // The first connection's answers went nowhere: the next one's first event answers its kill.
     let first = EventReader::new(next).next(ANSWER_BOUND, "awaiting kill's answer");
     assert_eq!(first, Some(Event::Stopped));
+    assert!(helper.exit().success());
+    let stderr = helper.stderr();
+    assert!(
+        stderr.contains("dropped the control connection: an event does not fit in its"),
+        "{stderr}"
+    );
+}
+
+#[skuld::test]
+fn a_client_whose_request_line_fills_the_bound_is_dropped_and_the_next_one_can_kill_the_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = Bundle {
+        dir: dir.path().to_owned(),
+    };
+    let mut helper = idle_helper(&bundle);
+    let mut next = UnixStream::connect(bundle.control()).unwrap();
+    next.write_all(b"{\"op\":\"kill\"}\n").unwrap();
+    // One line with no end: the helper reads all of it before it closes the connection.
+    helper.send_bytes(&vec![b' '; CONNECTION_BOUND]).unwrap();
+
+    let first = EventReader::new(next).next(ANSWER_BOUND, "awaiting kill's answer");
+    assert_eq!(first, Some(Event::Stopped));
+    assert!(helper.exit().success());
+    let stderr = helper.stderr();
+    assert!(
+        stderr.contains("dropped the control connection: a request line reached"),
+        "{stderr}"
+    );
+}
+
+#[skuld::test]
+fn a_client_that_ends_inside_a_request_line_has_it_discarded_and_the_next_one_can_kill_the_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = Bundle {
+        dir: dir.path().to_owned(),
+    };
+    let mut helper = idle_helper(&bundle);
+    let mut next = UnixStream::connect(bundle.control()).unwrap();
+    next.write_all(b"{\"op\":\"kill\"}\n").unwrap();
+    helper.send_bytes(b"{\"op\":").unwrap();
+    helper.end_sending();
+
+    let first = EventReader::new(next).next(ANSWER_BOUND, "awaiting kill's answer");
+    assert_eq!(first, Some(Event::Stopped));
+    assert!(helper.exit().success());
+    let stderr = helper.stderr();
+    assert!(
+        stderr.contains("the control connection ended inside a request line: 6 bytes discarded"),
+        "{stderr}"
+    );
+}
+
+#[skuld::test]
+fn a_helper_that_cannot_write_its_stderr_still_ends_with_its_last_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = Bundle {
+        dir: dir.path().to_owned(),
+    };
+    // A pipe nobody reads: each write to it fails.
+    let (unread, stderr) = std::io::pipe().unwrap();
+    drop(unread);
+    let mut helper = Helper::spawn_with_stderr(&binary(), &bundle, IDLE, Some(stderr.into()));
+    // The helper logs that it cannot remove its socket as it ends.
+    std::fs::remove_file(bundle.control()).unwrap();
+    helper.send(&Request::Kill);
+
+    assert_eq!(helper.next(ANSWER_BOUND, "killing the helper"), Event::Stopped);
     assert!(helper.exit().success());
 }
 

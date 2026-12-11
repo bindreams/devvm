@@ -2,9 +2,9 @@
 //! address comes from the DHCP lease file by the guest's MAC, from a lease that has not expired and was not already there
 //! before the VM started. A connection that arrives before the guest has such a lease waits for it, and the lease file
 //! is read again each time the OS reports a change to its directory. The wait has no bound of its own: devvm's
-//! readiness wait, which holds the connection, is its failure bound. It ends when the client hangs up, or sends more
-//! than [`EARLY_BOUND`] bytes, before then. What the client sent before goes to the guest first, and a client that
-//! ended its sending side is relayed if the guest already has a lease.
+//! readiness wait, which holds the connection, is its failure bound. A client that hangs up, or sends more than
+//! [`EARLY_BOUND`] bytes, before the guest is reachable ends it. What the client sent before goes to the guest first,
+//! and a client that ended its sending side is relayed if the guest already has a lease.
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -22,7 +22,7 @@ use crate::mac::MacAddress;
 #[path = "relay_tests.rs"]
 mod relay_tests;
 
-/// The most bytes the relay holds of what a client sends before the guest has a lease.
+/// The most bytes the relay holds of what a client sends before the guest is reachable.
 const EARLY_BOUND: usize = 64 << 10;
 
 /// The guest's SSH port.
@@ -47,7 +47,7 @@ impl Relay {
         let on_change = lease.clone();
         let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
             if let Err(e) = result {
-                eprintln!("relay: watching the lease file failed: {e}");
+                crate::log!("relay: watching the lease file failed: {e}");
             }
             on_change.wake();
         })
@@ -64,7 +64,7 @@ impl Relay {
                 let lease = lease.clone();
                 // A connection that gets no thread is closed with the closure that holds it.
                 if let Err(e) = std::thread::Builder::new().spawn(move || serve(client, &lease, guest_port)) {
-                    eprintln!("relay: cannot serve a connection: {e}");
+                    crate::log!("relay: cannot serve a connection: {e}");
                 }
             }
         })?;
@@ -90,10 +90,10 @@ fn serve(client: TcpStream, lease: &Arc<LeaseWatch>, guest_port: u16) {
     let reading = match client.try_clone().and_then(|reader| {
         let upward = upward.clone();
         let lease = lease.clone();
-        std::thread::Builder::new().spawn(move || upward.carry(reader, &lease))
+        std::thread::Builder::new().spawn(move || log_carried(upward.carry(reader, &lease)))
     }) {
         Ok(reading) => reading,
-        Err(e) => return eprintln!("relay: cannot serve a connection: {e}"),
+        Err(e) => return crate::log!("relay: cannot serve a connection: {e}"),
     };
     let address = match lease.wait(|| upward.ended()) {
         Ok(Some(address)) => address,
@@ -128,13 +128,25 @@ fn serve(client: TcpStream, lease: &Arc<LeaseWatch>, guest_port: u16) {
     let _ = reading.join();
 }
 
+/// Logs why the client's direction of a connection ended, unless it ended as connections do.
+fn log_carried(outcome: CarryOutcome) {
+    let why = match outcome {
+        CarryOutcome::Ended => return,
+        CarryOutcome::Overflowed => {
+            format!("the client sent more than {EARLY_BOUND} bytes before the guest was reachable")
+        }
+        CarryOutcome::Unreadable(e) => format!("cannot read the client: {e}"),
+    };
+    crate::log!("relay: {why}");
+}
+
 /// Ends a connection before it is relayed, logging `why`. The thread reading the client sees the end at its next read,
 /// which closing the client's socket brings.
 fn end(upward: &Upward, client: &TcpStream, why: Option<&str>) {
     upward.end();
     let _ = client.shutdown(Shutdown::Both);
     if let Some(why) = why {
-        eprintln!("relay: {why}");
+        crate::log!("relay: {why}");
     }
 }
 
@@ -148,7 +160,7 @@ fn pipe(mut from: impl Read, mut to: TcpStream) {
             io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
         )
     {
-        eprintln!("relay: {e}");
+        crate::log!("relay: {e}");
     }
 }
 
@@ -209,7 +221,7 @@ impl Upward {
 
     /// Reads `client` until the connection ends: into the early bytes until the guest is reachable, then to the guest.
     /// The end of the client's sending side, a failed read or too many early bytes before then wake `lease`'s waits.
-    fn carry(&self, mut client: TcpStream, lease: &LeaseWatch) {
+    fn carry(&self, mut client: TcpStream, lease: &LeaseWatch) -> CarryOutcome {
         let mut chunk = [0; 8192];
         loop {
             let read = match client.read(&mut chunk) {
@@ -219,32 +231,51 @@ impl Upward {
             let mut state = self.0.lock().unwrap();
             match std::mem::replace(&mut *state, UpwardState::Over) {
                 UpwardState::Waiting(mut early) => {
-                    match read {
-                        Ok(0) => *state = UpwardState::Sent(early),
+                    let outcome = match read {
+                        Ok(0) => {
+                            *state = UpwardState::Sent(early);
+                            CarryOutcome::Ended
+                        }
                         Ok(n) if early.len() + n <= EARLY_BOUND => {
                             early.extend_from_slice(&chunk[..n]);
                             *state = UpwardState::Waiting(early);
                             continue;
                         }
-                        Ok(_) | Err(_) => {}
-                    }
+                        Ok(_) => CarryOutcome::Overflowed,
+                        Err(e) => CarryOutcome::Unreadable(e),
+                    };
                     drop(state);
-                    return lease.wake();
+                    lease.wake();
+                    return outcome;
                 }
                 UpwardState::Relaying(guest) => {
                     drop(state);
                     return match read {
-                        Ok(n) => pipe((&chunk[..n]).chain(client), guest),
+                        Ok(n) => {
+                            pipe((&chunk[..n]).chain(client), guest);
+                            CarryOutcome::Ended
+                        }
                         Err(e) => {
-                            eprintln!("relay: {e}");
                             let _ = guest.shutdown(Shutdown::Write);
+                            CarryOutcome::Unreadable(e)
                         }
                     };
                 }
-                UpwardState::Sent(_) | UpwardState::Over => return,
+                UpwardState::Sent(_) | UpwardState::Over => return CarryOutcome::Ended,
             }
         }
     }
+}
+
+/// How [`Upward::carry`] ended.
+#[derive(Debug)]
+enum CarryOutcome {
+    /// The client ended its sending side, or the connection ended, before it was relayed or after.
+    Ended,
+    /// The client sent more than [`EARLY_BOUND`] bytes before the guest was reachable.
+    Overflowed,
+    /// Reading the client failed.
+    Unreadable(io::Error),
 }
 
 /// The lease file and the guest's MAC, with the end of the guest's lease as the file held it before its VM started: a

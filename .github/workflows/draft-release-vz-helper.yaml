@@ -1,8 +1,12 @@
 name: Draft Release (vz-helper)
 
 # Step 1 of the vz-helper track: build and test devvm-vz-helper at the version in crates/devvm-vz-helper/Cargo.toml,
-# create a draft release from the tested bytes, and verify the draft's assets. Then dispatch
-# publish-release-vz-helper.yaml.
+# create a draft release from the tested bytes, and verify the draft's assets.
+#
+# Step 2, by hand: run the helper's VM tests against the draft's binary on an Apple-silicon Mac on macOS 27. The run's
+# step summary gives the commands (`before-publish` below).
+#
+# Step 3, once they pass: dispatch publish-release-vz-helper.yaml.
 
 on:
   workflow_dispatch:
@@ -51,6 +55,16 @@ jobs:
       sha256sums: ${{ needs.vz-helper.outputs.sha256sums }}
       attest: |
         vz-helper-*.zip
+      before-publish: |
+        Run the helper's VM tests against the draft's binary on an Apple-silicon Mac on macOS 27, in a checkout of
+        `${{ github.sha }}`:
+
+        ```sh
+        gh release download ${{ needs.vz-helper.outputs.tag }} -R ${{ github.repository }} -p 'vz-helper-*.zip' -D <dir>
+        unzip <dir>/vz-helper-*.zip -d <dir>
+        DEVVM_VZ_HELPER=<dir>/bin/devvm-vz-helper DEVVM_MACOS_IPSW=<macOS 27 IPSW> DEVVM_TEST_VZ=1 DEVVM_TEST_VZ_CONSENT=1 \
+          cargo test -p devvm-vz-helper --test vm --locked
+        ```
       summary-file: vz-helper-manifest.toml
       summary-intro: >-
         After Publish Release (vz-helper) succeeds, put this table into crates/devvm/vz-helper-manifest.toml, replacing

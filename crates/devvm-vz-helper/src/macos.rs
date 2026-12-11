@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use devvm_vz_helper::args::{self, Args};
+use devvm_vz_helper::log;
 use devvm_vz_helper::protocol::Request;
 use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::MainThreadMarker;
@@ -35,7 +36,7 @@ pub fn main() -> ExitCode {
     let (listener, events) = match control::listen(&args.control) {
         Ok(listening) => listening,
         Err(e) => {
-            eprintln!("devvm-vz-helper: cannot listen on {}: {e}", args.control.display());
+            log!("devvm-vz-helper: cannot listen on {}: {e}", args.control.display());
             return ExitCode::from(1);
         }
     };
@@ -45,7 +46,7 @@ pub fn main() -> ExitCode {
             Ok(machine) => Mode::Run(share(machine, mtm)),
             Err(failure) => {
                 events.remove_socket();
-                eprintln!("devvm-vz-helper: {failure}");
+                log!("devvm-vz-helper: {failure}");
                 return ExitCode::from(1);
             }
         },
@@ -65,7 +66,7 @@ pub fn main() -> ExitCode {
     });
     if let Err(e) = served {
         events.remove_socket();
-        eprintln!("devvm-vz-helper: cannot serve {}: {e}", args.control.display());
+        log!("devvm-vz-helper: cannot serve {}: {e}", args.control.display());
         return ExitCode::from(1);
     }
     // The main run loop drains the main queue on the main thread, as the framework's main-thread-only calls need.

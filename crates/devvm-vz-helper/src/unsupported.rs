@@ -3,6 +3,6 @@
 use std::process::ExitCode;
 
 pub fn main() -> ExitCode {
-    eprintln!("devvm-vz-helper runs on Apple-silicon Macs only");
+    devvm_vz_helper::log!("devvm-vz-helper runs on Apple-silicon Macs only");
     ExitCode::from(2)
 }

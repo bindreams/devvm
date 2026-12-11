@@ -47,6 +47,11 @@ on:
         required: false
         type: string
         default: ""
+      before-publish:
+        description: "Markdown: a step to take by hand once the Verify job succeeds, shown before the dispatch instruction"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -161,6 +166,7 @@ jobs:
           TRACK: ${{ inputs.track }}
           SUMMARY_FILE: ${{ inputs.summary-file }}
           SUMMARY_INTRO: ${{ inputs.summary-intro }}
+          BEFORE_PUBLISH: ${{ inputs.before-publish }}
         run: |
           set -euo pipefail
           git push origin "${GITHUB_SHA}:refs/tags/${TAG}"
@@ -176,7 +182,16 @@ jobs:
           {
             echo "Draft release: ${url}"
             echo
-            echo "After the Verify job succeeds, review the draft and dispatch \"Publish Release (${TRACK})\" from main with the tag \`${TAG}\`."
+            dispatch="dispatch \"Publish Release (${TRACK})\" from main with the tag \`${TAG}\`."
+            if [[ -n "$BEFORE_PUBLISH" ]]; then
+              echo "After the Verify job succeeds:"
+              echo
+              echo "$BEFORE_PUBLISH"
+              echo
+              echo "Then review the draft and ${dispatch}"
+            else
+              echo "After the Verify job succeeds, review the draft and ${dispatch}"
+            fi
             if [[ -n "$SUMMARY_FILE" ]]; then
               echo
               echo "$SUMMARY_INTRO"

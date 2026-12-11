@@ -2,12 +2,14 @@
 
 use std::ffi::OsString;
 use std::fs::{File, TryLockError};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -67,6 +69,8 @@ pub struct Helper {
     stream: UnixStream,
     /// The connection's events, read from the first [`Helper::next`] on.
     events: Option<EventReader>,
+    /// Copies the helper's stderr to the test's as it comes, and keeps it; `None` once taken, or if it went elsewhere.
+    stderr: Option<JoinHandle<String>>,
     disks: Disks,
 }
 
@@ -74,6 +78,11 @@ impl Helper {
     /// Starts the helper `binary` on `bundle` with 4 CPUs and 8 GiB in `mode` (`install ...` or `run ...`), and
     /// connects to it.
     pub fn spawn(binary: &Path, bundle: &Bundle, mode: &[&str]) -> Helper {
+        Helper::spawn_with_stderr(binary, bundle, mode, None)
+    }
+
+    /// [`Helper::spawn`], with the helper's stderr going to `stderr`, if given, instead of the test's.
+    pub fn spawn_with_stderr(binary: &Path, bundle: &Bundle, mode: &[&str], stderr: Option<Stdio>) -> Helper {
         let mut argv: Vec<OsString> = vec![
             "devvm-vz-helper".into(),
             "--control".into(),
@@ -93,14 +102,20 @@ impl Helper {
         let mut child = Command::new(binary)
             .args(&argv[1..])
             .stdin(Stdio::null())
+            .stderr(stderr.unwrap_or_else(Stdio::piped))
             .spawn()
             .expect("the helper starts");
+        let stderr = child.stderr.take().map(tee);
         // The helper listens before it reads the bundle; until then the socket does not exist. Its exit ends the wait.
         let stream = loop {
             match UnixStream::connect(bundle.control()) {
                 Ok(stream) => break stream,
                 Err(_) => {
                     if let Some(status) = child.try_wait().unwrap() {
+                        // Its stderr, copied whole before the test fails.
+                        if let Some(stderr) = stderr {
+                            let _ = stderr.join();
+                        }
                         panic!(
                             "the helper exited ({status}) before it listened on {}",
                             bundle.control().display()
@@ -114,6 +129,7 @@ impl Helper {
             child,
             stream,
             events: None,
+            stderr,
             disks,
         }
     }
@@ -149,6 +165,11 @@ impl Helper {
         self.stream.write_all(bytes)
     }
 
+    /// Ends the sending side of the control connection.
+    pub fn end_sending(&self) {
+        self.stream.shutdown(Shutdown::Write).unwrap();
+    }
+
     /// The next event. `bound` is the failure bound of the external event awaited, named by `awaiting`.
     pub fn next(&mut self, bound: Duration, awaiting: &str) -> Event {
         let stream = &self.stream;
@@ -167,6 +188,15 @@ impl Helper {
     /// Waits for the helper's exit, which follows its last event.
     pub fn exit(&mut self) -> ExitStatus {
         self.child.wait().unwrap()
+    }
+
+    /// What the helper wrote to stderr, once it has exited and its stderr has ended.
+    pub fn stderr(&mut self) -> String {
+        self.stderr
+            .take()
+            .expect("stderr is taken once, from a helper whose stderr the test reads")
+            .join()
+            .unwrap()
     }
 
     /// Kills the helper process (SIGKILL) and waits for its exit. Its VM is not asked to stop.
@@ -197,6 +227,9 @@ impl Drop for Helper {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(stderr) = self.stderr.take() {
+            let _ = stderr.join();
+        }
         if let Err(e) = self.disks.open_new() {
             eprintln!("{e}");
         }
@@ -244,6 +277,21 @@ impl Disks {
         });
         failed
     }
+}
+
+/// Copies `from` to the test's stderr line by line, on a thread of its own that ends with `from`; what it copied.
+fn tee(from: impl Read + Send + 'static) -> JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut from = BufReader::new(from);
+        let (mut copied, mut line) = (String::new(), Vec::new());
+        while from.read_until(b'\n', &mut line).unwrap() > 0 {
+            let text = String::from_utf8_lossy(&line);
+            eprint!("{text}");
+            copied.push_str(&text);
+            line.clear();
+        }
+        copied
+    })
 }
 
 /// `requests` as protocol lines.
