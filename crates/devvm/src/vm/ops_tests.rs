@@ -341,6 +341,45 @@ fn stop_takes_a_shutdown_command_ended_by_a_signal_as_the_shutdown_under_way(#[f
 }
 
 #[skuld::test]
+fn stop_takes_a_shutdown_command_hung_up_on_as_the_shutdown_under_way(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, instance) = shut_down_by(home, "signal HUP");
+
+    instance.stop().unwrap();
+
+    assert_eq!(fx.server.commands(), ["signal HUP"]);
+    assert_eq!(
+        stub.calls().last().map(String::as_str),
+        Some("await_end"),
+        "{:?}",
+        stub.calls()
+    );
+}
+
+/// A crash is not the guest going down: the command failed, and the machine still runs.
+fn assert_stop_fails_naming(home: &Path, command: &str, named: &str) {
+    let (_fx, stub, instance) = shut_down_by(home, command);
+
+    let error = instance.stop().expect_err("the shutdown command crashed");
+
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+    assert!(error.message().contains(named), "{error}");
+    assert!(!stub.calls().contains(&"await_end".to_owned()), "{:?}", stub.calls());
+    assert!(recorded(&instance).is_some(), "the machine is still recorded");
+}
+
+#[skuld::test]
+fn stop_fails_naming_a_signal_the_guest_does_not_send_as_it_goes_down_and_leaves_the_machine(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    assert_stop_fails_naming(home, "signal SEGV", "signal SEGV");
+}
+
+#[skuld::test]
+fn stop_fails_naming_a_shutdown_command_that_dumped_core_and_leaves_the_machine(#[fixture(unicode_home)] home: &Path) {
+    assert_stop_fails_naming(home, "signal TERM core", "signal TERM");
+}
+
+#[skuld::test]
 fn stop_fails_naming_the_status_of_a_failed_shutdown_command_and_leaves_the_machine(
     #[fixture(unicode_home)] home: &Path,
 ) {
