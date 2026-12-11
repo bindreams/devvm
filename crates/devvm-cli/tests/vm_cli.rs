@@ -39,10 +39,10 @@ use home::{Home, stdout_lines};
 use socket_path::SOCKET_PATH_MAX;
 #[path = "../../devvm/src/test_support/name_folding.rs"]
 mod name_folding;
-#[path = "../../devvm/src/test_support/roots.rs"]
-mod roots;
 #[path = "../../devvm/src/test_support/qemu_dir.rs"]
 mod qemu_dir;
+#[path = "../../devvm/src/test_support/roots.rs"]
+mod roots;
 use roots::XdgRoots;
 #[path = "../../devvm/src/vm_suite/exec/cases.rs"]
 mod cases;
@@ -138,7 +138,12 @@ fn cli_env(#[fixture(vm_group)] _group: &Group) -> Result<CliEnv, String> {
     let home = Home::at(&roots.top, cache, &run);
     let config = home.config_file();
     std::fs::create_dir_all(config.parent().unwrap())
-        .and_then(|()| std::fs::write(&config, qemu_dir::config_text(qemu_dir::qemu_path_from_env().as_deref())))
+        .and_then(|()| {
+            std::fs::write(
+                &config,
+                qemu_dir::config_text(qemu_dir::qemu_path_from_env().as_deref()),
+            )
+        })
         .map_err(|e| format!("cannot write {}: {e}", config.display()))?;
     let cli = Cli {
         home: Arc::new(home),

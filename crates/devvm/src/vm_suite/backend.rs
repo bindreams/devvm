@@ -221,7 +221,9 @@ impl ContractTarget for QemuTarget {
     fn parent_layer(&self, store: &LayerStore) -> ChainLease {
         store
             .build(&request(key(1)), None, |staging| {
-                self.backend.storage().create_blank_disk(1 << 20, Arch::host(), staging.dir)?;
+                self.backend
+                    .storage()
+                    .create_blank_disk(1 << 20, Arch::host(), staging.dir)?;
                 Ok(Built::default())
             })
             .unwrap()
