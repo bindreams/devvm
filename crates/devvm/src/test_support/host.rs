@@ -450,7 +450,9 @@ impl RecordingHost {
         }
     }
 
-    /// A host whose `detach` detaches as the real one does and then says a VM must be contained by `containment`.
+    /// A host whose `detach` detaches as the real one does and then says a VM must be contained by `containment`. Only
+    /// the frozen-spawn tests use it.
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn requiring_containment(containment: cosca::Containment) -> RecordingHost {
         RecordingHost {
             detach_requires: Some(containment),
