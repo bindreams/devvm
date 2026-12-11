@@ -69,7 +69,10 @@ impl Watches {
         // process's.
         let recorded = VmProcess::attach(&record.process)
             .unwrap_or_else(|e| panic!("cannot check the identity of the launched QEMU {pid}: {e}"));
-        assert!(recorded.is_some(), "the launched QEMU {pid} ended before it was watched");
+        assert!(
+            recorded.is_some(),
+            "the launched QEMU {pid} ended before it was watched"
+        );
         self.processes.lock().unwrap().insert(id, Arc::new(watch));
         self.endpoints
             .lock()
@@ -837,7 +840,10 @@ fn vm_qemu_a_running_machine_leaves_no_leftovers_after_kill(
         .watches
         .exit_status(spec.id)
         .expect("the machine's process was watched");
-    assert!(!target.ended_gracefully(&spec), "a kill is not a graceful end: {status}");
+    assert!(
+        !target.ended_gracefully(&spec),
+        "a kill is not a graceful end: {status}"
+    );
 }
 
 #[skuld::test]
@@ -924,7 +930,10 @@ fn vm_qemu_a_system_reset_that_reaches_a_no_reboot_qemu_reports_no_reboot_and_th
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert!(error.message().contains("no-reboot"), "{error}");
     assert!(!is_running(&record), "QEMU exits at its reset under -no-reboot");
-    let status = target.watches.exit_status(spec.id).expect("the machine's process was watched");
+    let status = target
+        .watches
+        .exit_status(spec.id)
+        .expect("the machine's process was watched");
     assert!(status.success(), "and exits normally: {status}");
 }
 
