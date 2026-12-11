@@ -22,6 +22,7 @@ pub mod other_account;
 #[cfg(windows)]
 pub mod private_files;
 pub mod qemu;
+pub mod qemu_dir;
 pub mod refusing;
 #[cfg(unix)]
 pub mod root;
