@@ -1,6 +1,5 @@
-"""The macOS part of accept.py: QMP over a Unix socket, and QEMU children with nothing on PATH but the system's."""
+"""The macOS part of accept.py: QMP over a Unix socket, and QEMU children with nothing on PATH but the zip's `bin`."""
 
-import os
 import shutil
 import socket
 import tempfile
@@ -17,11 +16,10 @@ def deps_args(pin: dict[str, str]) -> list[str]:
     return ["--min-macos", pin["DARWIN_MIN_MACOS"]]
 
 
-def child_env() -> dict[str, str]:
-    """The environment of QEMU children: PATH of the system directories only and no DYLD_* variable, so no Homebrew
-    library or tool helps."""
-    env = {name: value for name, value in os.environ.items() if not name.startswith("DYLD_")}
-    return {**env, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+def child_env(bin_dir: Path) -> dict[str, str]:
+    """The environment of QEMU children, the one devvm gives QEMU on macOS (sidecar.rs `QemuInstall::environment`):
+    PATH of the zip's `bin` and nothing else."""
+    return {"PATH": str(bin_dir)}
 
 
 def apply_modes(archive, root: Path):

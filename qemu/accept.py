@@ -3,15 +3,20 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Acceptance checks for the QEMU release zip: `accept.py <zip> <work-dir>`, on Windows or macOS.
+"""Acceptance checks for the QEMU release zip, on Windows or macOS.
 
 Extracts the zip into `<work-dir>/unicode-é Ж 世 😀/qemu zip` (spaces, non-ASCII characters and a surrogate pair in
-every path), with the permission bits its entries record, and runs every check with QEMU children on a reduced PATH
-(accept_windows.py: System32 and the Windows directory; accept_macos.py: the system directories). Prints one `ok:` or
-`FAIL:` line per check and exits non-zero if any failed. On Windows, meant for a runner whose ANSI code page is not
-UTF-8: the first check fails on 65001, since the rest would then prove nothing.
+every path), with the permission bits its entries record, and runs every check with QEMU children in a reduced
+environment and an empty working directory. Prints one `ok:` or `FAIL:` line per check and exits non-zero if any
+failed. On Windows, meant for a runner whose ANSI code page is not UTF-8: the first check fails on 65001, since the rest
+would then prove nothing.
+
+`--accel` adds a check that boots the host's own emulator under the host's accelerator (hvf, whpx) instead of TCG, with
+devvm's default CPU count and memory, until its firmware reaches the boot manager. It needs a machine with the
+hypervisor, which GitHub-hosted runners lack.
 """
 
+import argparse
 import itertools
 import json
 import os
@@ -19,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import zipfile
 from pathlib import Path, PurePath
@@ -60,10 +66,14 @@ class Zip:
         with zipfile.ZipFile(archive) as z:
             z.extractall(self.root)
             platform.apply_modes(z, self.root)
-        self.env = platform.child_env()
-        self.original_env = dict(os.environ)
         self.bin = self.root / "bin"
+        self.env = platform.child_env(self.bin)
+        self.original_env = dict(os.environ)
         self.share = self.root / "share"
+
+    def empty_cwd(self) -> tempfile.TemporaryDirectory:
+        """A fresh, empty working directory for one QEMU child, as devvm gives each (backend.rs `qemu-cwd`)."""
+        return tempfile.TemporaryDirectory(prefix="qemu cwd ", dir=self.user_dir)
 
     def tool(self, name: str) -> Path:
         return self.bin / f"{name}{platform.EXE}"
@@ -71,7 +81,10 @@ class Zip:
     def run(self, argv, **kwargs) -> subprocess.CompletedProcess:
         """Run a QEMU tool; fail with its output if it exits non-zero."""
         try:
-            done = subprocess.run([str(a) for a in argv], env=self.env, capture_output=True, timeout=RUN_BOUND, **kwargs)
+            with self.empty_cwd() as cwd:
+                done = subprocess.run(
+                    [str(a) for a in argv], env=self.env, cwd=cwd, capture_output=True, timeout=RUN_BOUND, **kwargs
+                )
         except subprocess.TimeoutExpired:
             raise AssertionError(f"{argv[0]} did not finish within {RUN_BOUND}s and was killed") from None
         stdout = done.stdout.decode("utf-8", errors="replace")
@@ -126,14 +139,14 @@ class Qmp:
 
     ids = itertools.count()
 
-    def __init__(self, argv, env, log_path: Path):
+    def __init__(self, argv, env, cwd: str, log_path: Path):
         self.log_path = log_path
         self.log = open(log_path, "wb")
         self.endpoint = platform.Endpoint(f"devvm-accept-{os.getpid()}-{next(self.ids)}")
         self.expired = False
         self.proc = subprocess.Popen(
             [*(str(a) for a in argv), "-chardev", self.endpoint.chardev(), "-mon", "chardev=qmp,mode=control"],
-            stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT, env=env,
+            stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT, env=env, cwd=cwd,
         )  # fmt: skip
         self.watchdog = threading.Timer(QEMU_BOUND, self.expire)
         self.watchdog.daemon = True
@@ -216,15 +229,37 @@ class Qmp:
         return code
 
 
-def firmware_and_drive_open(z: Zip, system: str, machine: list, code: str, vars_template: str):
-    log = z.user_dir / f"serial {system}.log"
-    vars_copy = z.user_dir / f"vars {system}.fd"
+# Per emulator: the machine as devvm starts it (args.rs `build_args`), and its edk2 code and vars template in share/.
+FIRMWARE = {
+    "qemu-system-x86_64": (["-machine", "q35", "-cpu", "max"], "edk2-x86_64-code.fd", "edk2-i386-vars.fd"),
+    "qemu-system-aarch64": (
+        ["-machine", "virt,gic-version=3", "-cpu", "max"], "edk2-aarch64-code.fd", "edk2-arm-vars.fd"
+    ),
+}
+
+
+# devvm's default `-smp` and `-m` (vm/image.rs `DEFAULT_CPUS`, `DEFAULT_MEMORY`).
+DEVVM_SIZE = ["-smp", "2", "-m", "4096"]
+
+# What edk2 prints on the serial port once its boot manager tries a boot option, past platform and device set-up.
+BOOT_MANAGER = b"BdsDxe: "
+
+
+def firmware_and_drive_open(z: Zip, system: str, accel: str, boot: bool = False):
+    """Start `system` frozen under `accel` with its firmware, a drive and a NIC, and quit it over QMP.
+
+    With `boot`: at devvm's size, resumed until the firmware's serial output shows it reached the boot manager.
+    """
+    machine, code, vars_template = FIRMWARE[system]
+    name = f"{system} {accel}"
+    log = z.user_dir / f"serial {name}.log"
+    vars_copy = z.user_dir / f"vars {name}.fd"
     shutil.copyfile(z.share / vars_template, vars_copy)
     overlay = z.user_dir / "overlay image.qcow2"
     if not overlay.exists():
         z.run([z.tool("qemu-img"), "create", "-f", "qcow2", overlay, "1M"])
     argv = [
-        z.tool(system), *machine, "-accel", "tcg", "-m", "256", "-S",
+        z.tool(system), *machine, "-accel", accel, *(DEVVM_SIZE if boot else ["-m", "256"]), "-S",
         "-display", "none", "-monitor", "none", "-parallel", "none",
         "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={z.share / code}",
         "-drive", f"if=pflash,format=raw,unit=1,file={vars_copy}",
@@ -233,34 +268,52 @@ def firmware_and_drive_open(z: Zip, system: str, machine: list, code: str, vars_
         "-nic", "user",
         "-serial", f"file:{log}",
     ]  # fmt: skip
-    session = Qmp(argv, z.env, z.user_dir / f"stderr {system}.txt")
-    quit_acknowledged = False
-    try:
-        greeting = session.receive()
-        assert "QMP" in greeting, f"first message is not a QMP greeting: {greeting}"
-        assert "return" in session.command("qmp_capabilities")
-        status = session.command("query-status")["return"]
-        assert status["running"] is False, f"query-status: {status}"
-        assert "return" in session.command("quit")
-        quit_acknowledged = True
-    finally:
-        code_ = session.close(quit_acknowledged)
+    with z.empty_cwd() as cwd:
+        session = Qmp(argv, z.env, cwd, z.user_dir / f"stderr {name}.txt")
+        quit_acknowledged = False
+        try:
+            greeting = session.receive()
+            assert "QMP" in greeting, f"first message is not a QMP greeting: {greeting}"
+            assert "return" in session.command("qmp_capabilities")
+            status = session.command("query-status")["return"]
+            assert status["running"] is False, f"query-status: {status}"
+            if boot:
+                assert "return" in session.command("cont")
+                reach_boot_manager(session, log)
+            assert "return" in session.command("quit")
+            quit_acknowledged = True
+        finally:
+            code_ = session.close(quit_acknowledged)
     assert code_ == 0, f"{system} exited {code_}; output: {session.log_text()}"
     assert log.exists(), f"{log} was not created"
 
 
+def reach_boot_manager(session: Qmp, log: Path):
+    """Wait until the serial log shows `BOOT_MANAGER`; fail if the guest stops or QEMU exits first."""
+    # Re-checks until the firmware gets there; the watchdog bounds a guest that never does.
+    while BOOT_MANAGER not in log.read_bytes():
+        status = session.command("query-status")["return"]
+        assert status["running"], f"the guest stopped ({status['status']}); output: {session.log_text()}"
+        try:
+            session.proc.wait(timeout=0.05)
+        except subprocess.TimeoutExpired:
+            continue
+        raise session.explain("show the firmware's boot manager on the serial port")
+
+
 @check
 def firmware_and_drive_open_x86_64(z: Zip):
-    firmware_and_drive_open(
-        z, "qemu-system-x86_64", ["-machine", "q35"], "edk2-x86_64-code.fd", "edk2-i386-vars.fd"
-    )
+    firmware_and_drive_open(z, "qemu-system-x86_64", "tcg")
 
 
 @check
 def firmware_and_drive_open_aarch64(z: Zip):
-    firmware_and_drive_open(
-        z, "qemu-system-aarch64", ["-machine", "virt", "-cpu", "max"], "edk2-aarch64-code.fd", "edk2-arm-vars.fd"
-    )
+    firmware_and_drive_open(z, "qemu-system-aarch64", "tcg")
+
+
+def firmware_and_drive_open_accelerated(z: Zip):
+    """`--accel` only: with no other accelerator to fall back to, QEMU exits if the host's cannot run the guest."""
+    firmware_and_drive_open(z, platform.NATIVE, platform.ACCEL, boot=True)
 
 
 @check
@@ -281,14 +334,19 @@ def dependencies_and_manifest(z: Zip):
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
-        print(__doc__, file=sys.stderr)
-        return 2
-    # Line-buffered: stdout is a pipe in CI, and a check that hangs must still have printed its name.
+    # Before argparse, which prints the non-ASCII docstring. Line-buffered: stdout is a pipe in CI, and a check that
+    # hangs must still have printed its name.
     sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace", line_buffering=True)
-    z = Zip(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--accel", action="store_true", help=f"also boot {platform.NATIVE} under {platform.ACCEL}")
+    parser.add_argument("zip", type=Path)
+    parser.add_argument("work", type=Path, metavar="work-dir")
+    args = parser.parse_args()
+    z = Zip(args.zip.resolve(), args.work.resolve())
+    checks = [*CHECKS, firmware_and_drive_open_accelerated] if args.accel else CHECKS
     failed = 0
-    for func in CHECKS:
+    for func in checks:
         print(f"run: {func.__name__}")
         try:
             func(z)
