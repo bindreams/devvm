@@ -240,7 +240,9 @@ fn a_client_that_sends_more_than_the_relay_holds_before_the_lease_is_reported_an
 fn a_client_that_resets_before_the_lease_is_reported_and_ends_its_wait() {
     let (client, relayed) = connected_pair();
     // A close with a zero linger time resets the connection.
-    socket2::SockRef::from(&client).set_linger(Some(Duration::ZERO)).unwrap();
+    socket2::SockRef::from(&client)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
     drop(client);
     let (outcome, woken) = carry_before_the_lease(relayed);
     assert!(

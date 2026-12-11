@@ -87,7 +87,8 @@ impl Bundle {
         };
         let text = serde_json::to_string(&file).expect("hw.json serializes");
         let path = self.hardware_file();
-        create_new(&path, text.as_bytes(), std::fs::File::sync_all, sync_dir).map_err(|e| io_failure("cannot create", &path, e))
+        create_new(&path, text.as_bytes(), std::fs::File::sync_all, sync_dir)
+            .map_err(|e| io_failure("cannot create", &path, e))
     }
 
     /// The bundle's machine identifier, made and kept if the bundle has none.
@@ -121,7 +122,8 @@ impl Bundle {
         // SAFETY: a plain property read.
         let bytes = unsafe { id.dataRepresentation() }.to_vec();
         let path = self.machine_id_file();
-        create_new(&path, &bytes, std::fs::File::sync_all, sync_dir).map_err(|e| io_failure("cannot create", &path, e))?;
+        create_new(&path, &bytes, std::fs::File::sync_all, sync_dir)
+            .map_err(|e| io_failure("cannot create", &path, e))?;
         Ok(MachineId {
             id,
             mac: MacAddress::from_machine_id(&bytes),
