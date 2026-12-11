@@ -114,7 +114,7 @@ pub fn wait_for_locks(logs: &[(PathBuf, File)]) -> Result<(), String> {
             }
             Err(TryLockError::Error(e)) => return Err(cannot(e)),
         }
-        // The file may stay open with the caller, and a helper refuses a serial log another process holds locked.
+        // The file may stay open with the caller, and a helper waits while another process holds its serial log locked.
         file.unlock().map_err(cannot)?;
     }
     Ok(())

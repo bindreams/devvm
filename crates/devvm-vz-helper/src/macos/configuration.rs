@@ -2,7 +2,8 @@
 //! NAT networking with the machine's MAC, the serial port to the log file, a USB controller for hot-plugged disks, and
 //! a Mac display that no window shows.
 
-use std::fs::{OpenOptions, TryLockError};
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::os::fd::IntoRawFd;
 use std::path::Path;
 
@@ -120,7 +121,8 @@ pub(super) fn configuration(
 
 /// The serial log at `path`, emptied, as a handle on a file this process holds locked (`flock`). The VM's process gets the
 /// same open file and holds the lock with it until it exits: the lock is free once both processes have exited, which
-/// is how devvm waits for the end of a VM. A lock held by another is refused.
+/// is how devvm waits for the end of a VM. A lock held by another (the VM process of an earlier helper, still ending)
+/// is waited for, with no time limit.
 fn serial_log(path: &Path) -> Result<Retained<NSFileHandle>, Failure> {
     let file = OpenOptions::new()
         .write(true)
@@ -128,15 +130,12 @@ fn serial_log(path: &Path) -> Result<Retained<NSFileHandle>, Failure> {
         .truncate(false)
         .open(path)
         .map_err(|e| io_failure("cannot open", path, e))?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            return Err(Failure::Helper(format!(
-                "another process holds {} locked",
-                path.display()
-            )));
+    loop {
+        match file.lock() {
+            Ok(()) => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_failure("cannot lock", path, e)),
         }
-        Err(TryLockError::Error(e)) => return Err(io_failure("cannot lock", path, e)),
     }
     // Emptied only once locked: a log another process holds is left as it is.
     file.set_len(0).map_err(|e| io_failure("cannot empty", path, e))?;

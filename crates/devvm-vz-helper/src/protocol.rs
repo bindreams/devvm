@@ -24,7 +24,8 @@
 //! The helper holds `--serial-log` with an exclusive lock (`flock`) from before its VM is made until it exits, and hands
 //! that open file to the VM's process, which holds the lock until it exits. However the helper ends (`stopped`,
 //! `installed`, `error` or a signal), a blocking `flock` on the serial log returns once both processes have exited;
-//! devvm takes one before it counts a VM as ended. A helper whose serial log another process holds locked fails.
+//! devvm takes one before it counts a VM as ended. A helper whose serial log another process holds locked waits until
+//! it is free, with no time limit.
 
 use std::path::PathBuf;
 
