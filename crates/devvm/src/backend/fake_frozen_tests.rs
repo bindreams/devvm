@@ -103,6 +103,10 @@ impl Machine for Strict {
         self.inner.shutdown()
     }
 
+    fn await_end(&mut self) -> crate::Result<()> {
+        self.inner.await_end()
+    }
+
     fn kill(&mut self) -> crate::Result<()> {
         self.inner.kill()
     }
@@ -254,6 +258,10 @@ impl Machine for Deleting {
 
     fn shutdown(&mut self) -> crate::Result<()> {
         self.0.shutdown()
+    }
+
+    fn await_end(&mut self) -> crate::Result<()> {
+        self.0.await_end()
     }
 
     fn kill(&mut self) -> crate::Result<()> {

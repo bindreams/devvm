@@ -321,10 +321,10 @@ impl Vm {
         f(&self.on_session(&op, &session, SshSession::sftp)?)
     }
 
-    /// Shuts the guest down and returns once its process has exited, under the exclusive op lock. The VM is not
-    /// running afterwards, and the handle can no longer run anything. A shutdown that fails leaves the machine for
-    /// the drop to kill: it is never forced here. A guest that acknowledges the request and never powers off is waited
-    /// for without end.
+    /// Shuts the guest down ([`ops::shut_down`]) and returns once its process has exited, under the exclusive op lock.
+    /// The VM is not running afterwards, and the handle can no longer run anything. A shutdown that fails leaves the
+    /// machine for the drop to kill: it is never forced here. A guest that acknowledges the request and never powers off
+    /// is waited for without end.
     pub(crate) fn shutdown(&self) -> Result<()> {
         let instance = self.instance();
         let dir = instance.dir();
@@ -333,9 +333,14 @@ impl Vm {
         let Some(machine) = slot.as_mut() else {
             return Err(Error::new(ErrorKind::Internal, "this VM is no longer running"));
         };
-        // A connection to a guest that powers down is of no further use.
+        // A connection to a guest that shuts down is of no further use.
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        machine.shutdown()?;
+        let record = read_record(&instance.engine, dir, &op)?;
+        let guest = instance.engine.guests().os(record.guest)?;
+        ops::shut_down(&*guest, &mut **machine, &mut |command| {
+            let (_, session) = ops::reach(&instance.engine, dir, &record, &op)?;
+            ops::run(&*guest, &session, command)
+        })?;
         let dead = slot.take().expect("the machine was just shut down").record();
         dir.retire_machine(&op, &dead, instance.engine.host(), &mut warn_for(&instance.engine, dir))
     }

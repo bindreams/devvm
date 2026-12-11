@@ -3,7 +3,7 @@
 
 use std::io::Write;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use secrecy::ExposeSecret;
@@ -19,7 +19,7 @@ use crate::engine::keys::ensure_keys;
 use crate::exit::ExitStatus;
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::host::TestHost;
-use crate::test_support::stub_backend::Attach;
+use crate::test_support::stub_backend::{Attach, StubBackend};
 use crate::vm::Guest;
 use crate::{Command, ErrorKind, Instance};
 
@@ -270,6 +270,57 @@ fn exec_ends_with_connection_lost_when_the_vm_process_exits(#[fixture(unicode_ho
     let error = result.expect_err("the VM exited under the command");
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert!(error.message().contains("the VM process exited"), "{error}");
+}
+
+// Stop ================================================================================================================
+
+/// `running_instance` on the stub's machine, whose guest shuts down by running `command`, a script of the test server.
+fn shut_down_by(home: &Path, command: &str) -> (EngineFixture, Arc<StubBackend>, Instance) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Running);
+    fx.guests.shuts_down_by(command);
+    let instance = running_instance(&fx, home);
+    (fx, stub, instance)
+}
+
+#[skuld::test]
+fn stop_of_a_guest_shut_down_from_inside_runs_its_command_then_waits_for_the_machine_to_end(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (fx, stub, instance) = shut_down_by(home, "exit 0");
+
+    instance.stop().unwrap();
+
+    assert_eq!(fx.server.commands(), ["exit 0"]);
+    assert_eq!(stub.calls().last().map(String::as_str), Some("await_end"), "{:?}", stub.calls());
+    assert!(!stub.calls().contains(&"shutdown".to_owned()), "{:?}", stub.calls());
+    assert!(recorded(&instance).is_none(), "the stopped machine is no longer recorded");
+}
+
+#[skuld::test]
+fn stop_takes_a_connection_lost_under_the_shutdown_command_as_the_shutdown_under_way(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (fx, stub, instance) = shut_down_by(home, "drop-connection");
+
+    instance.stop().unwrap();
+
+    assert_eq!(fx.server.commands(), ["drop-connection"]);
+    assert_eq!(stub.calls().last().map(String::as_str), Some("await_end"), "{:?}", stub.calls());
+}
+
+#[skuld::test]
+fn stop_fails_naming_the_status_of_a_failed_shutdown_command_and_leaves_the_machine(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (_fx, stub, instance) = shut_down_by(home, "exit 3");
+
+    let error = instance.stop().expect_err("the guest refused to shut down");
+
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+    assert!(error.message().contains("exit code 3"), "{error}");
+    assert!(error.message().contains("exit 3"), "names the command: {error}");
+    assert!(!stub.calls().contains(&"await_end".to_owned()), "{:?}", stub.calls());
+    assert!(recorded(&instance).is_some(), "the machine is still recorded");
 }
 
 // Copy ================================================================================================================

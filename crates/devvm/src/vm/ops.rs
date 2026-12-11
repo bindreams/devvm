@@ -4,12 +4,13 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::access::{ExecEnd, Keepalive, SshSession};
+use crate::access::{ExecEnd, Keepalive, SshSession, is_not_started};
+use crate::backend::Machine;
 use crate::engine::Engine;
 use crate::engine::keys::{Running, read_record, running_of};
 use crate::engine::ready::{read_boot_id, reconnect_after_reset};
 use crate::exit::{ExitStatus, Output};
-use crate::guest::GuestOs;
+use crate::guest::{GuestOs, Shutdown};
 use crate::instance::dir::{InstanceDir, OpExclusive, OpHeld};
 use crate::instance::record::InstanceRecord;
 use crate::{Command, Error, ErrorKind, Result};
@@ -80,6 +81,39 @@ pub(super) fn copy_out(
     session
         .sftp()?
         .copy_out(src, dest, engine.host(), guest, engine.progress().as_ref())
+}
+
+/// Ends `machine` gracefully, as `guest` is shut down ([`GuestOs::shutdown`]), and returns once its process has exited:
+/// by the power button, or by the guest's own command, run through `run`, then a wait with no time limit for the
+/// machine's end. A command whose connection is lost after it reached the guest has started the shutdown. A status
+/// other than 0 is `unavailable`, naming the command and the status; it and a command that never reached the guest
+/// leave the machine running.
+pub(super) fn shut_down(
+    guest: &dyn GuestOs,
+    machine: &mut dyn Machine,
+    run: &mut dyn FnMut(&Command) -> Result<Output>,
+) -> Result<()> {
+    let command = match guest.shutdown() {
+        Shutdown::PowerButton => return machine.shutdown(),
+        Shutdown::Command(command) => command,
+    };
+    match run(&command) {
+        Ok(output) if output.status == ExitStatus::Code(0) => {}
+        Ok(output) => {
+            return Err(Error::new(
+                ErrorKind::Unavailable,
+                format!(
+                    "the guest's shutdown command `{}` ended with {}: {}",
+                    command.argv.join(" "),
+                    output.status.describe(),
+                    output.stderr_lossy().trim()
+                ),
+            ));
+        }
+        Err(e) if e.kind() == ErrorKind::ConnectionLost && !is_not_started(&e) => {}
+        Err(e) => return Err(e),
+    }
+    machine.await_end()
 }
 
 /// The machine of `dir`, named by its `record` (read under `op`), and a new connection to it: a single attempt, so a

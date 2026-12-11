@@ -547,6 +547,10 @@ impl Machine for FakeMachine {
             ));
         }
         ask_to_exit(self.endpoint()?)?;
+        self.await_end()
+    }
+
+    fn await_end(&mut self) -> Result<()> {
         self.vm.wait()?;
         self.remove_leftovers()
     }

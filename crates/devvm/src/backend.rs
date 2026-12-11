@@ -349,8 +349,14 @@ pub(crate) trait Machine: Send {
     /// process cannot read, and for one that is not resumed.
     fn try_wait(&self) -> Result<Option<MachineExit>>;
 
-    /// Graceful shutdown; returns after the process has exited and its `leftovers` are deleted.
+    /// Presses the guest's power button; returns after the process has exited and its `leftovers` are deleted.
+    /// `NotSupported` for a machine that has no power button. A guest that shuts down by a command of its own
+    /// ([`GuestOs::shutdown`](crate::guest::GuestOs::shutdown)) is ended by [`Machine::await_end`] instead.
     fn shutdown(&mut self) -> Result<()>;
+
+    /// Waits, with no time limit, for the VM process to exit once the guest was told from inside to shut down; returns
+    /// after its `leftovers` are deleted.
+    fn await_end(&mut self) -> Result<()>;
 
     /// Kills the machine; returns after the process has exited and its `leftovers` are deleted. A frozen machine never
     /// runs.

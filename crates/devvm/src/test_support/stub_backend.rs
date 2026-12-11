@@ -70,12 +70,12 @@ impl StubBackend {
         *self.attach.lock().unwrap() = attach;
     }
 
-    /// From now on `shutdown` and `kill` of the machines found fail (and are still counted).
+    /// From now on `shutdown`, `await_end` and `kill` of the machines found fail (and are still counted).
     pub fn fail_stops(&self) {
         *self.stop_fails.lock().unwrap() = true;
     }
 
-    /// `attach`, `shutdown` and `kill` calls so far, in order.
+    /// `attach`, `shutdown`, `await_end` and `kill` calls so far, in order.
     pub fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
@@ -171,6 +171,10 @@ impl Machine for StubMachine {
 
     fn shutdown(&mut self) -> Result<()> {
         self.stop("shutdown")
+    }
+
+    fn await_end(&mut self) -> Result<()> {
+        self.stop("await_end")
     }
 
     fn kill(&mut self) -> Result<()> {

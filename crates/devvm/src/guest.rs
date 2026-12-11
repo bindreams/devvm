@@ -41,6 +41,8 @@ pub(crate) trait GuestOs: Send + Sync {
     fn boot_id_command(&self) -> Command;
     /// A command that returns once every write the guest has accepted is on its disk.
     fn flush_command(&self) -> Command;
+    /// How the guest is shut down gracefully.
+    fn shutdown(&self) -> Shutdown;
     /// The final string the guest's shell executes for `cmd`. A command no shell string can carry is a `usage` error
     /// naming the cause: an empty argv or working directory, a NUL byte, or a string longer than the guest takes.
     fn wrap(&self, cmd: &Command) -> Result<String>;
@@ -128,6 +130,16 @@ pub(crate) fn windows_root(path: &str) -> Result<(String, &str)> {
         }
     }
     Ok(posix_root(path))
+}
+
+/// How a guest is shut down gracefully.
+#[derive(Clone, Debug)]
+pub(crate) enum Shutdown {
+    /// By its VM's power button ([`Machine::shutdown`](crate::backend::Machine::shutdown)).
+    PowerButton,
+    /// By this command, run in the guest; the VM then ends by itself
+    /// ([`Machine::await_end`](crate::backend::Machine::await_end)).
+    Command(Command),
 }
 
 /// How a finished boot went.

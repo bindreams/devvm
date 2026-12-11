@@ -338,6 +338,10 @@ impl Machine for QemuMachine {
         self.require_resumed("shut the VM down")?;
         self.power_down()?;
         // The session, and with it the lock, is gone before the files are deleted.
+        self.await_end()
+    }
+
+    fn await_end(&mut self) -> Result<()> {
         self.vm.wait()?;
         self.remove_leftovers();
         Ok(())

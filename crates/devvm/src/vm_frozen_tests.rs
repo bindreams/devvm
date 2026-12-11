@@ -511,6 +511,10 @@ impl Machine for LateMachine {
         self.inner.shutdown()
     }
 
+    fn await_end(&mut self) -> crate::Result<()> {
+        self.inner.await_end()
+    }
+
     fn kill(&mut self) -> crate::Result<()> {
         self.inner.kill()
     }
@@ -747,6 +751,10 @@ impl Machine for SpiedMachine {
         self.inner.shutdown()
     }
 
+    fn await_end(&mut self) -> crate::Result<()> {
+        self.inner.await_end()
+    }
+
     fn kill(&mut self) -> crate::Result<()> {
         self.kills.fetch_add(1, Ordering::SeqCst);
         if self.fail_kill {
@@ -851,6 +859,10 @@ impl Machine for NotesOpLockMachine {
 
     fn shutdown(&mut self) -> crate::Result<()> {
         self.inner.shutdown()
+    }
+
+    fn await_end(&mut self) -> crate::Result<()> {
+        self.inner.await_end()
     }
 
     fn kill(&mut self) -> crate::Result<()> {

@@ -3,7 +3,7 @@
 use crate::access::SshSession;
 use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, Video};
 use crate::guest::posix::{self, LineLimit};
-use crate::guest::{GuestOs, Readiness, SEED_IMAGE, SeedMedia, SeedSpec, unknown_setting};
+use crate::guest::{GuestOs, Readiness, SEED_IMAGE, SeedMedia, SeedSpec, Shutdown, unknown_setting};
 use crate::host::{Host, names};
 use crate::media::write_cidata_image;
 use crate::recipe::{Setting, Shell};
@@ -76,18 +76,16 @@ function run(argv) {
 /// A macOS guest installed from an IPSW, reached as `user` over SSH.
 pub(crate) struct MacosGuest;
 
-impl MacosGuest {
-    /// Shuts the guest down from inside: Virtualization.framework's stop request only opens loginwindow's Shut Down
+impl GuestOs for MacosGuest {
+    /// From inside: the power button (Virtualization.framework's stop request) only opens loginwindow's Shut Down
     /// dialog, which nothing headless answers.
-    pub(crate) fn shutdown_command(&self) -> Command {
-        Command {
+    fn shutdown(&self) -> Shutdown {
+        Shutdown::Command(Command {
             run_as: RunAs::Elevated,
             ..Command::new(["shutdown", "-h", "now"])
-        }
+        })
     }
-}
 
-impl GuestOs for MacosGuest {
     fn instance_seed(&self, host: &dyn Host, spec: &SeedSpec) -> Result<SeedMedia> {
         let media = write_cidata_image(
             host,
