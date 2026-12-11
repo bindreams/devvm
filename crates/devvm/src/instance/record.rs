@@ -21,12 +21,12 @@ use crate::{Arch, Error, ErrorKind, GuestKind, Network, Result};
 
 #[cfg(test)]
 #[path = "record_tests.rs"]
-mod record_tests;
+pub(crate) mod record_tests;
 
 /// The schema of `record.json`, `owner.json` and `holder.json` this devvm writes and reads. Every change to what these
 /// files store bumps it. A record of any other schema is refused, and before 1.0 a record from another build is not
 /// migrated.
-pub(crate) const SCHEMA: u64 = 1;
+pub(crate) const SCHEMA: u64 = 2;
 
 pub(crate) const RECORD_FILE: &str = "record.json";
 const MARKER_FILE: &str = "owner.json";
@@ -106,7 +106,25 @@ pub(crate) struct InstanceRecord {
     pub cpus: u32,
     pub memory: u64,
     pub network: Network,
-    pub machine: Option<MachineRecord>,
+    pub machine: Option<RecordedMachine>,
+}
+
+/// The machine an instance record names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RecordedMachine {
+    #[serde(flatten)]
+    pub machine: MachineRecord,
+    /// The launch recorded the machine before resuming it and has not yet recorded it running. Its launcher holds the
+    /// instance's op lock until then, so a command that takes that lock and still finds this set knows the launcher
+    /// died: the machine never ran for anyone, and the command ends it.
+    pub launch_unfinished: bool,
+}
+
+impl RecordedMachine {
+    /// The machine, once its launch has finished; `None` while it has not.
+    pub(crate) fn launched(&self) -> Option<&MachineRecord> {
+        (!self.launch_unfinished).then_some(&self.machine)
+    }
 }
 
 /// What reading a record found.
@@ -137,7 +155,7 @@ struct Wire {
     cpus: u32,
     memory: u64,
     network: String,
-    machine: Option<MachineRecord>,
+    machine: Option<RecordedMachine>,
 }
 
 /// Reads only `schema`, so a file written by a newer devvm is recognized whatever else it holds.

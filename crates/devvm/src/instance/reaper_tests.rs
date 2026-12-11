@@ -12,6 +12,7 @@ use crate::instance::dir::InstanceDir;
 use crate::instance::locks::Probe;
 use crate::instance::name::InstanceName;
 use crate::instance::reaper::{Entries, ReapReport};
+use crate::instance::record::record_tests::{self, launched, unfinished};
 use crate::instance::record::{InstanceId, InstanceRecord, MarkerRead, Owner, RecordRead, read_marker};
 use crate::instance::registry::registry_tests::{Fixture, create, create_guest, fixture, fixture_with, lock_files};
 use crate::store::layers::layers_tests::names;
@@ -46,7 +47,7 @@ fn machine_leaving(sleeper: &Sleeper, leftovers: Vec<PathBuf>) -> MachineRecord 
 fn set_machine(dir: &InstanceDir, machine: MachineRecord) {
     let op = dir.op_exclusive().unwrap();
     dir.update(&op, &mut |record: &mut InstanceRecord| {
-        record.machine = Some(machine.clone())
+        record.machine = Some(launched(machine.clone()))
     })
     .unwrap();
 }
@@ -155,7 +156,7 @@ fn an_instance_whose_vm_cannot_be_killed_is_left_for_the_next_pass(#[fixture(uni
     let dir = fx.registry.open(&InstanceName::parse("foo").unwrap()).unwrap();
     assert_eq!(
         dir.record().unwrap().machine,
-        Some(machine),
+        Some(launched(machine)),
         "the record still names the VM"
     );
 }
@@ -259,6 +260,76 @@ fn an_ownerless_instance_is_never_reaped(#[fixture(unicode_home)] home: &Path) {
     assert!(dir.record().is_ok());
     assert!(alive(&machine(&sleeper)));
     assert_eq!(lock_files(&fx).len(), 2, "its lock files stay");
+}
+
+/// Its launcher held the op lock until the launch finished, so the machine of a launch that did not finish is one the
+/// launcher died with. The reap ends it and clears the record, whoever owns the instance; the instance stays, stopped.
+#[skuld::test]
+fn a_machine_whose_launch_did_not_finish_is_ended_and_its_record_cleared(#[fixture(unicode_home)] home: &Path) {
+    let stub = StubBackend::new(Attach::Running);
+    let fx = fixture_with(home, as_qemu(stub.clone()));
+    let dir = create(&fx, Some("foo")).make_ownerless(&mut || Ok(())).unwrap();
+    let op = dir.op_exclusive().unwrap();
+    dir.update(&op, &mut |record| {
+        record.machine = Some(unfinished(record_tests::machine()))
+    })
+    .unwrap();
+    drop(op);
+
+    let report = fx.registry.reap();
+
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert!(report.reaped.is_empty());
+    assert_eq!(stub.calls(), ["attach", "kill"]);
+    assert!(dir.record().unwrap().machine.is_none());
+    assert_eq!(names(&root(&fx)), ["foo"]);
+}
+
+#[skuld::test]
+fn a_launch_that_did_not_finish_on_an_instance_another_command_works_on_waits_for_the_next_pass(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let stub = StubBackend::new(Attach::Running);
+    let fx = fixture_with(home, as_qemu(stub.clone()));
+    let dir = create(&fx, Some("foo")).make_ownerless(&mut || Ok(())).unwrap();
+    let recorded = unfinished(record_tests::machine());
+    let op = dir.op_exclusive().unwrap();
+    dir.update(&op, &mut |record| record.machine = Some(recorded.clone()))
+        .unwrap();
+
+    let report = fx.registry.reap();
+
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+    assert_eq!(dir.record().unwrap().machine, Some(recorded));
+    drop(op);
+    fx.registry.reap();
+    assert_eq!(stub.calls(), ["attach", "kill"]);
+    assert!(dir.record().unwrap().machine.is_none());
+}
+
+#[skuld::test]
+fn a_launch_that_did_not_finish_whose_machine_cannot_be_killed_keeps_its_record(#[fixture(unicode_home)] home: &Path) {
+    let stub = StubBackend::new(Attach::Running);
+    stub.fail_stops();
+    let fx = fixture_with(home, as_qemu(stub.clone()));
+    let dir = create(&fx, Some("foo")).make_ownerless(&mut || Ok(())).unwrap();
+    let recorded = unfinished(record_tests::machine());
+    let op = dir.op_exclusive().unwrap();
+    dir.update(&op, &mut |record| record.machine = Some(recorded.clone()))
+        .unwrap();
+    drop(op);
+
+    let report = fx.registry.reap();
+
+    let [warning] = &report.warnings[..] else {
+        panic!("{:?}", report.warnings);
+    };
+    assert!(
+        warning.contains("cannot stop the VM of instance foo") && warning.contains("refuses to kill"),
+        "{warning}"
+    );
+    assert_eq!(dir.record().unwrap().machine, Some(recorded));
 }
 
 #[skuld::test]
@@ -454,7 +525,7 @@ fn a_record_or_marker_from_a_newer_devvm_is_left_alone_with_a_warning(#[fixture(
         set_machine(owned.dir(), machine(&sleeper));
         drop(owned);
         let path = root(&fx).join(name).join(file);
-        std::fs::write(&path, r#"{"schema": 2, "from": "the future"}"#).unwrap();
+        std::fs::write(&path, r#"{"schema": 3, "from": "the future"}"#).unwrap();
 
         let report = fx.registry.reap();
         assert_eq!(report.warnings.len(), 1, "{name}: {report:?}");
@@ -465,7 +536,7 @@ fn a_record_or_marker_from_a_newer_devvm_is_left_alone_with_a_warning(#[fixture(
         );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            r#"{"schema": 2, "from": "the future"}"#
+            r#"{"schema": 3, "from": "the future"}"#
         );
         assert!(root(&fx).join(name).join("disk.img").is_file());
         assert!(alive(&machine(&sleeper)), "{name}: nothing is killed");

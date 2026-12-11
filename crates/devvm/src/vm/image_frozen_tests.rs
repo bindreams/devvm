@@ -47,7 +47,12 @@ fn image_start_makes_an_owned_instance_with_a_running_vm(#[fixture(unicode_home)
     assert!(!infos[0].ownerless);
     let dir = vm.instance().dir();
     assert!(matches!(dir.marker().unwrap(), MarkerRead::Valid(m) if m.owner == Owner::Process));
-    let machine = dir.record().unwrap().machine.expect("the record names the machine");
+    let machine = dir
+        .record()
+        .unwrap()
+        .machine
+        .expect("the record names the machine")
+        .machine;
     assert!(running(&machine));
     assert_eq!(fx.fake.launches(), 1);
 }
@@ -75,7 +80,7 @@ fn image_start_keeps_the_session_that_found_the_guest_ready(#[fixture(unicode_ho
 fn a_vm_runs_commands_copies_files_and_reboots_over_its_session(#[fixture(unicode_home)] home: &Path) {
     let (fx, _) = memory_fixture(home);
     let vm = image_of(&fx.engine).start(&StartOptions::default()).unwrap();
-    let machine = vm.instance().dir().record().unwrap().machine.unwrap();
+    let machine = vm.instance().dir().record().unwrap().machine.unwrap().machine;
 
     assert_eq!(
         vm.run(&Command::new(["echo", "hi"])).unwrap().stdout,
@@ -93,7 +98,7 @@ fn a_vm_runs_commands_copies_files_and_reboots_over_its_session(#[fixture(unicod
 
     assert_eq!(fx.fake.resets(), 1);
     assert_eq!(fx.fake.launches(), 1, "a reboot launches nothing");
-    assert_eq!(vm.instance().dir().record().unwrap().machine.unwrap(), machine);
+    assert_eq!(vm.instance().dir().record().unwrap().machine.unwrap().machine, machine);
     assert_eq!(
         vm.run(&Command::new(["echo", "again"])).unwrap().stdout,
         b"again
@@ -106,7 +111,7 @@ fn a_vm_runs_commands_copies_files_and_reboots_over_its_session(#[fixture(unicod
 fn vm_drop_kills_the_machine_and_removes_the_instance(#[fixture(unicode_home)] home: &Path) {
     let (fx, _) = memory_fixture(home);
     let vm = image_of(&fx.engine).start(&StartOptions::default()).unwrap();
-    let machine = vm.instance().dir().record().unwrap().machine.unwrap();
+    let machine = vm.instance().dir().record().unwrap().machine.unwrap().machine;
 
     drop(vm);
 
@@ -118,7 +123,7 @@ fn vm_drop_kills_the_machine_and_removes_the_instance(#[fixture(unicode_home)] h
 fn vm_drop_deletes_the_leftovers_of_the_machine(#[fixture(unicode_home)] home: &Path) {
     let fx = leaking_fixture(home, Arc::new(MemoryProgress::default()));
     let vm = image_of(&fx.engine).start(&StartOptions::default()).unwrap();
-    let leftovers = vm.instance().dir().record().unwrap().machine.unwrap().leftovers;
+    let leftovers = vm.instance().dir().record().unwrap().machine.unwrap().machine.leftovers;
     assert!(!leftovers.is_empty() && leftovers.iter().all(|path| path.exists()));
 
     drop(vm);
@@ -151,7 +156,7 @@ fn vm_drop_never_fails_when_the_instance_is_busy_and_the_next_reap_finishes_it(#
     let (fx, progress) = memory_fixture(home);
     let vm = image_of(&fx.engine).start(&StartOptions::default()).unwrap();
     let name = vm.name().to_owned();
-    let machine = vm.instance().dir().record().unwrap().machine.unwrap();
+    let machine = vm.instance().dir().record().unwrap().machine.unwrap().machine;
     let other = Instance::open_in(&fx.engine, &name).unwrap();
     let busy = other.dir().op_exclusive().unwrap();
 
@@ -258,7 +263,7 @@ fn an_ownerless_instance_survives_the_cli_and_only_remove_deletes_it(#[fixture(u
 fn a_vm_that_dies_with_its_owner_cannot_be_handed_over(#[fixture(unicode_home)] home: &Path) {
     let (fx, _) = memory_fixture(home);
     let vm = image_of(&fx.engine).start(&StartOptions::default()).unwrap();
-    let machine = vm.instance().dir().record().unwrap().machine.unwrap();
+    let machine = vm.instance().dir().record().unwrap().machine.unwrap().machine;
 
     let error = vm.hand_over(&mut || {}).err().expect("release is refused");
 
@@ -300,7 +305,8 @@ fn up_hands_over_only_after_readiness(#[fixture(unicode_home)] home: &Path) {
         .record()
         .unwrap()
         .machine
-        .expect("the record names the machine");
+        .expect("the record names the machine")
+        .machine;
     assert!(running(&machine));
     instance.remove().unwrap();
     nothing_is_left(&fx);

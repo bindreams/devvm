@@ -11,7 +11,8 @@ use crate::engine::keys::{ensure_keys, keys_dir, read_record, target_for};
 use crate::engine::ready::connect_ready;
 use crate::engine::{Engine, LaunchStep};
 use crate::guest::{GuestOs, SeedKeys, SeedSpec};
-use crate::instance::dir::{InstanceDir, OpExclusive};
+use crate::instance::dir::{EndMachineError, InstanceDir, OpExclusive};
+use crate::instance::record::RecordedMachine;
 use crate::vm::{remove_leftovers, warn_for};
 use crate::{Error, ErrorKind, Result};
 
@@ -28,13 +29,14 @@ pub(crate) struct Started {
 /// Launches the machine of `dir` unless it already runs (`None`), and waits until the guest answers. The machine comes
 /// back resumed and still contained, with the session that found the guest ready.
 ///
-/// Until the caller releases the machine, it dies with this process, by host:
-/// - Windows: a devvm killed after the launch returns leaves no VM running. One killed inside the launch, between
-///   cosca creating the frozen process and putting it into its job, leaves a frozen process nothing kills and nothing
-///   records.
-/// - macOS: a devvm killed before the resume leaves the VM frozen; it never runs. Killed before the record, nothing
-///   records it and nothing kills it; after, `remove` (and, for an owned instance, the next devvm command's reap)
-///   kills it by its record. Killed after the resume, the VM runs on until then.
+/// What a devvm killed before the caller releases the machine leaves, by host:
+/// - Windows: the machine dies with it. A devvm killed inside the launch, between cosca creating the frozen process
+///   and putting it into its job, leaves a frozen process nothing kills and nothing records.
+/// - macOS: nothing kills the machine. Killed before the resume, it stays frozen and never runs. Killed before the
+///   first record, nothing records it and nothing kills it. Killed between that record and the record of the running
+///   machine, the record says the launch did not finish, and the next devvm command ends the machine by it: the
+///   instance is stopped. Killed later, the machine runs on, recorded as running; an owned instance's until the next
+///   devvm command reaps it.
 ///
 /// A failure at any step after the resume kills the machine and clears its record.
 pub(super) fn launch(
@@ -76,12 +78,26 @@ fn launch_machine(
 ) -> Result<Option<Launched>> {
     let record = read_record(engine, dir, op)?;
     let backend = engine.backends().for_guest(record.guest)?;
-    if let Some(machine) = &record.machine {
-        if dir.find_machine(&**backend, machine)?.is_some() {
-            return Ok(None);
+    if let Some(recorded) = &record.machine {
+        match recorded.launched() {
+            Some(machine) => {
+                if dir.find_machine(&**backend, machine)?.is_some() {
+                    return Ok(None);
+                }
+                // A stale record: the machine is dead, so its leftovers go.
+                dir.retire_machine(op, machine, engine.host(), &mut warn_for(engine, dir))?;
+            }
+            // Its launcher held this lock until the launch finished, so it died: the machine never ran for anyone.
+            None => dir
+                .end_machine(
+                    op,
+                    &**backend,
+                    &recorded.machine,
+                    engine.host(),
+                    &mut warn_for(engine, dir),
+                )
+                .map_err(EndMachineError::into_error)?,
         }
-        // A stale record: the machine is dead, so its leftovers go.
-        dir.retire_machine(op, machine, engine.host(), &mut warn_for(engine, dir))?;
     }
 
     let guest = engine.guests().os(record.guest)?;
@@ -126,7 +142,11 @@ fn launch_machine(
     let mut machine = backend.launch(&spec)?;
     let machine_record = machine.record();
     engine.hooks().reached(LaunchStep::Spawned, &machine_record);
-    if let Err(e) = dir.update(op, &mut |record| record.machine = Some(machine_record.clone())) {
+    let unfinished = RecordedMachine {
+        machine: machine_record.clone(),
+        launch_unfinished: true,
+    };
+    if let Err(e) = dir.update(op, &mut |record| record.machine = Some(unfinished.clone())) {
         // Not recorded, so nothing could find it again: it must not run.
         return Err(match kill_unrecorded(engine, dir, &mut *machine) {
             Ok(()) => e,
@@ -140,7 +160,11 @@ fn launch_machine(
     // A machine may learn its endpoints only by running, so its record is written once more.
     let running_record = machine.record();
     engine.hooks().reached(LaunchStep::Resumed, &running_record);
-    if let Err(e) = dir.update(op, &mut |record| record.machine = Some(running_record.clone())) {
+    let launched = RecordedMachine {
+        machine: running_record.clone(),
+        launch_unfinished: false,
+    };
+    if let Err(e) = dir.update(op, &mut |record| record.machine = Some(launched.clone())) {
         return Err(abandon(engine, dir, op, &mut *machine, e));
     }
     Ok(Some(Launched {

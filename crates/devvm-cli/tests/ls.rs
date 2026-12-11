@@ -163,7 +163,8 @@ fn seed_a_machine(home: &Home, name: &str) {
     "ssh": [],
     "serial_log": "serial.log",
     "leftovers": [],
-    "no_reboot": false
+    "no_reboot": false,
+    "launch_unfinished": false
   }"#,
     );
     std::fs::write(path, record).unwrap();

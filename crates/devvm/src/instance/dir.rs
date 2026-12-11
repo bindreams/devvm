@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use cosca::identity::{Liveness, ProcessId};
 
-use crate::backend::{Backend, Machine, MachineRecord};
+use crate::backend::{Backend, EndError, Machine, MachineRecord, end_machine};
 use crate::host::{Host, remove_tree};
 use crate::instance::locks::{Locks, Probe};
 use crate::instance::name::InstanceName;
@@ -31,6 +31,25 @@ pub(crate) struct InstanceDir {
     path: PathBuf,
     locks: Arc<Locks>,
     progress: Arc<dyn Progress>,
+}
+
+/// Why [`InstanceDir::end_machine`] did not finish.
+#[derive(Debug)]
+pub(crate) enum EndMachineError {
+    /// The machine is left as it was, and so is the record that names it. A `process-record` `Find` has the step that
+    /// gets out.
+    End(EndError),
+    /// The machine is ended, and the record still names it.
+    Clear(Error),
+}
+
+impl EndMachineError {
+    /// The error, for a caller that tells none of the failures apart.
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            EndMachineError::End(EndError::Find(e) | EndError::Kill(e)) | EndMachineError::Clear(e) => e,
+        }
+    }
 }
 
 /// Proof of the exclusive op lock of one instance, needed to change its record or remove it.
@@ -312,7 +331,7 @@ impl InstanceDir {
     }
 
     /// `e`, the failure of a look for this instance's machine, with the step that gets out of a `process-record` error.
-    pub(crate) fn with_record_step(&self, e: Error) -> Error {
+    fn with_record_step(&self, e: Error) -> Error {
         if e.kind() != ErrorKind::ProcessRecord {
             return e;
         }
@@ -333,6 +352,29 @@ impl InstanceDir {
         warn: &mut dyn FnMut(String),
     ) -> Result<()> {
         machine.remove_leftovers(host, warn);
+        self.clear_machine(op)
+    }
+
+    /// Ends this instance's machine `machine`, whatever its state ([`end_machine`]), and clears the record that names
+    /// it. A machine left as it was keeps its record.
+    pub(crate) fn end_machine(
+        &self,
+        op: &OpExclusive,
+        backend: &dyn Backend,
+        machine: &MachineRecord,
+        host: &dyn Host,
+        warn: &mut dyn FnMut(String),
+    ) -> std::result::Result<(), EndMachineError> {
+        end_machine(backend, machine, host, warn).map_err(|e| {
+            EndMachineError::End(match e {
+                EndError::Find(e) => EndError::Find(self.with_record_step(e)),
+                kill @ EndError::Kill(_) => kill,
+            })
+        })?;
+        self.clear_machine(op).map_err(EndMachineError::Clear)
+    }
+
+    fn clear_machine(&self, op: &OpExclusive) -> Result<()> {
         self.update(op, &mut |record| record.machine = None).map(drop)
     }
 

@@ -1,11 +1,12 @@
-//! A `devvm start` killed inside the launch on macOS. Nothing kills its VM: it stays as the kill left it, frozen or
-//! running, and `remove` ends it by its record.
+//! A `devvm start` killed inside the launch on macOS. Nothing kills its VM then: it stays as the kill left it, frozen or
+//! running. Unrecorded, nothing of devvm's can end it; recorded, the next devvm command ends it by its record.
 
 use std::path::Path;
 
-use super::vm_frozen_tests::{assert_answers_as, killed_at, memory_fixture, recorded, running};
+use super::vm_frozen_tests::{
+    a_later_command_ends_a_launch_killed_at, assert_answers_as, killed_at, memory_fixture, recorded, running,
+};
 use crate::Instance;
-use crate::backend::MachineRecord;
 use crate::contain::VmProcess;
 use crate::contain::contain_macos_tests::is_stopped;
 use crate::engine::LaunchStep;
@@ -33,36 +34,27 @@ fn a_cli_killed_after_the_spawn_leaves_an_unrecorded_vm_that_never_runs(#[fixtur
 }
 
 #[skuld::test]
-fn a_cli_killed_after_the_record_leaves_a_vm_that_never_runs_and_remove_ends_it(#[fixture(unicode_home)] home: &Path) {
+fn a_cli_killed_after_the_record_leaves_a_vm_that_never_runs_and_a_later_command_ends_it(
+    #[fixture(unicode_home)] home: &Path,
+) {
     let fx = memory_fixture(home);
     let dir = instance_in(&fx, "foo", home);
     let (_cli, machine) = killed_at(&fx, home, LaunchStep::Recorded);
 
     assert!(is_stopped(machine.process.pid), "the VM is still frozen");
     assert!(!dir.path().join(STARTED).exists(), "the VM never ran");
-    assert_eq!(dir.record().unwrap().machine, Some(machine.clone()));
-
-    Instance::open_in(&fx.engine, "foo").unwrap().remove().unwrap();
-    assert!(!running(&machine), "remove ends the VM by its record");
+    a_later_command_ends_a_launch_killed_at(&fx, &dir, &machine, LaunchStep::Recorded);
 }
 
 #[skuld::test]
-fn a_cli_killed_after_the_resume_leaves_its_vm_running_and_remove_ends_it(#[fixture(unicode_home)] home: &Path) {
+fn a_cli_killed_after_the_resume_leaves_its_vm_running_until_a_later_command_ends_it(
+    #[fixture(unicode_home)] home: &Path,
+) {
     let fx = memory_fixture(home);
     let dir = instance_in(&fx, "foo", home);
     let (_cli, machine) = killed_at(&fx, home, LaunchStep::Resumed);
 
     assert!(running(&machine) && !is_stopped(machine.process.pid), "the VM runs on");
     assert_answers_as(&machine);
-    // The endpoints are recorded after the `Resumed` step, so a CLI killed there left the record from before.
-    assert_eq!(
-        dir.record().unwrap().machine,
-        Some(MachineRecord {
-            ssh: Vec::new(),
-            ..machine.clone()
-        })
-    );
-
-    Instance::open_in(&fx.engine, "foo").unwrap().remove().unwrap();
-    assert!(!running(&machine), "remove ends the VM by its record");
+    a_later_command_ends_a_launch_killed_at(&fx, &dir, &machine, LaunchStep::Resumed);
 }

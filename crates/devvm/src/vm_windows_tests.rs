@@ -5,13 +5,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::vm_frozen_tests::{Spied, assert_answers_as, killed_at, memory_fixture, recorded, running, wait_until_dead};
+use super::vm_frozen_tests::{
+    Spied, a_later_command_ends_a_launch_killed_at, killed_at, memory_fixture, recorded, running, wait_until_dead,
+};
 use crate::backend::MachineRecord;
 use crate::engine::engine_tests::{engine_fixture_from, engine_fixture_with, instance_in, leaking_backend};
 use crate::engine::{LaunchHooks, LaunchStep};
 use crate::test_support::fake_vm::{STARTED, answer, started_port};
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
-use crate::{ErrorKind, Instance, InstanceState, ListFilter};
+use crate::{ErrorKind, Instance};
 
 /// Holds `record.json` open without sharing from the `step` on, so that no record read or write succeeds.
 struct HoldsRecordFrom {
@@ -182,31 +184,7 @@ fn a_cli_killed_at(step: LaunchStep, home: &Path) {
             "a VM killed before the resume never ran"
         );
     }
-    let record = dir.record().unwrap().machine;
-    match step {
-        LaunchStep::Spawned => assert!(record.is_none(), "nothing was recorded yet"),
-        LaunchStep::Recorded => assert_eq!(record, Some(machine)),
-        // The endpoints are recorded after the `Resumed` step, so a CLI killed there left the record from before.
-        LaunchStep::Resumed => assert_eq!(
-            record,
-            Some(MachineRecord {
-                ssh: Vec::new(),
-                ..machine
-            })
-        ),
-    }
-    assert_eq!(
-        fx.engine.list(ListFilter::All).unwrap()[0].state,
-        InstanceState::Stopped
-    );
-
-    let instance = Instance::open_in(&fx.engine, "foo").unwrap();
-    instance.start().expect("a later start launches again");
-    assert_eq!(fx.fake.launches(), 1);
-    let restarted = recorded(&instance).unwrap();
-    assert!(running(&restarted));
-    assert_answers_as(&restarted);
-    instance.remove().unwrap();
+    a_later_command_ends_a_launch_killed_at(&fx, &dir, &machine, step);
 }
 
 #[skuld::test]

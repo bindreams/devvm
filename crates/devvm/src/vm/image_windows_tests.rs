@@ -37,7 +37,8 @@ fn up_asks_the_guest_while_the_vm_is_in_its_kill_on_close_job_and_hands_over_out
         .record()
         .unwrap()
         .machine
-        .expect("the record names the machine");
+        .expect("the record names the machine")
+        .machine;
     assert!(running(&machine));
     assert!(answer(started_port(&path)).contains("kill-on-close=false"));
     instance.remove().unwrap();

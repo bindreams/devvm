@@ -19,6 +19,8 @@ use crate::engine::engine_tests::{
 use crate::engine::keys::read_target;
 use crate::engine::{LaunchHooks, LaunchStep};
 use crate::host::symlink_metadata_if_present;
+use crate::instance::dir::InstanceDir;
+use crate::instance::record::record_tests::{launched, unfinished};
 use crate::instance::record::{InstanceRecord, RecordRead};
 use crate::instance::registry::registry_tests::lock_files_in;
 use crate::progress::NullProgress;
@@ -36,7 +38,12 @@ pub(super) fn memory_fixture(home: &Path) -> EngineFixture {
 }
 
 pub(super) fn recorded(instance: &Instance) -> Option<MachineRecord> {
-    instance.dir().record().unwrap().machine
+    instance
+        .dir()
+        .record()
+        .unwrap()
+        .machine
+        .map(|recorded| recorded.machine)
 }
 
 pub(super) fn running(machine: &MachineRecord) -> bool {
@@ -319,6 +326,68 @@ pub(super) fn killed_at(fx: &EngineFixture, home: &Path, step: LaunchStep) -> (C
     (cli, machine)
 }
 
+/// What a `devvm start` killed at `step` with `machine` launched left in the record of `dir`, then the next devvm
+/// command: it ends the machine, the instance is stopped, and a start launches again.
+pub(super) fn a_later_command_ends_a_launch_killed_at(
+    fx: &EngineFixture,
+    dir: &InstanceDir,
+    machine: &MachineRecord,
+    step: LaunchStep,
+) {
+    let record = dir.record().unwrap().machine;
+    match step {
+        LaunchStep::Spawned => assert!(record.is_none(), "nothing was recorded yet"),
+        LaunchStep::Recorded => assert_eq!(record, Some(unfinished(machine.clone()))),
+        // The endpoints are recorded after the `Resumed` step, so a CLI killed there left the record from before.
+        LaunchStep::Resumed => assert_eq!(
+            record,
+            Some(unfinished(MachineRecord {
+                ssh: Vec::new(),
+                ..machine.clone()
+            }))
+        ),
+    }
+
+    fx.engine.reap();
+
+    assert!(!running(machine), "no VM of the killed start runs");
+    assert!(
+        dir.record().unwrap().machine.is_none(),
+        "{:?}",
+        dir.record().unwrap().machine
+    );
+    assert_eq!(
+        fx.engine.list(ListFilter::All).unwrap()[0].state,
+        InstanceState::Stopped
+    );
+    let instance = Instance::open_in(&fx.engine, "foo").unwrap();
+    instance.start().expect("a later start launches again");
+    assert_eq!(fx.fake.launches(), 1);
+    let restarted = recorded(&instance).unwrap();
+    assert!(running(&restarted));
+    assert_answers_as(&restarted);
+    instance.remove().unwrap();
+}
+
+/// A start that finds the record of a launch that did not finish, with no reap before it, ends that machine and
+/// launches again: the reap skips an instance another command is working on.
+#[skuld::test]
+fn start_ends_a_machine_whose_launch_did_not_finish_and_launches_again(#[fixture(unicode_home)] home: &Path) {
+    let fx = memory_fixture(home);
+    instance_in(&fx, "foo", home);
+    let (_cli, machine) = killed_at(&fx, home, LaunchStep::Recorded);
+
+    let instance = Instance::open_in(&fx.engine, "foo").unwrap();
+    instance.start().unwrap();
+
+    assert!(!running(&machine), "the machine of the unfinished launch is ended");
+    assert_eq!(fx.fake.launches(), 1);
+    let restarted = recorded(&instance).unwrap();
+    assert_ne!(restarted.process, machine.process);
+    assert_answers_as(&restarted);
+    instance.remove().unwrap();
+}
+
 #[skuld::test]
 fn a_stopped_instance_on_a_superseded_generation_survives_gc_and_starts(#[fixture(unicode_home)] home: &Path) {
     let fx = memory_fixture(home);
@@ -456,7 +525,7 @@ impl LaunchHooks for SeesRecord {
     fn reached(&self, step: LaunchStep, _machine: &MachineRecord) {
         let dir = self.instance_dir.get().expect("the test set the directory");
         let qmp = match InstanceRecord::read(dir).unwrap() {
-            RecordRead::Valid(record) => record.machine.map(|m| m.control).unwrap_or_default(),
+            RecordRead::Valid(record) => record.machine.map(|m| m.machine.control).unwrap_or_default(),
             _ => panic!("no readable record"),
         };
         self.seen.lock().unwrap().push((step, qmp));
@@ -545,7 +614,8 @@ fn start_over_a_stale_record_deletes_the_old_machines_leftovers(#[fixture(unicod
     };
     sleeper.finish();
     let op = dir.op_exclusive().unwrap();
-    dir.update(&op, &mut |r| r.machine = Some(stale.clone())).unwrap();
+    dir.update(&op, &mut |r| r.machine = Some(launched(stale.clone())))
+        .unwrap();
     drop(op);
 
     let instance = Instance::open_in(&fx.engine, "foo").unwrap();

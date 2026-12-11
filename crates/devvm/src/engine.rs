@@ -19,7 +19,7 @@ use crate::instance::dir::InstanceDir;
 use crate::instance::expiry::warn_if_expired;
 use crate::instance::info::{InstanceInfo, InstanceState};
 use crate::instance::name::InstanceName;
-use crate::instance::record::{MarkerRead, Owner, RecordRead};
+use crate::instance::record::{MarkerRead, Owner, RecordRead, RecordedMachine};
 use crate::instance::registry::Registry;
 use crate::lazy::Lazy;
 use crate::progress::{LineProgress, Look, Progress};
@@ -295,7 +295,11 @@ impl Engine {
             infos.push(InstanceInfo {
                 name: record.name.as_str().to_owned(),
                 hostname: record.id.hostname(),
-                state: self.state_of(record.guest, &record.machine, &dir),
+                state: self.state_of(
+                    record.guest,
+                    record.machine.as_ref().and_then(RecordedMachine::launched),
+                    &dir,
+                ),
                 guest: record.guest,
                 arch: record.arch,
                 created: record.created,
@@ -307,7 +311,7 @@ impl Engine {
         Ok(infos)
     }
 
-    fn state_of(&self, guest: GuestKind, machine: &Option<MachineRecord>, dir: &InstanceDir) -> InstanceState {
+    fn state_of(&self, guest: GuestKind, machine: Option<&MachineRecord>, dir: &InstanceDir) -> InstanceState {
         let Some(machine) = machine else {
             return InstanceState::Stopped;
         };

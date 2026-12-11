@@ -10,7 +10,10 @@
 //!    - a record or marker from a newer devvm, or one that cannot be read for another reason: warn and leave it alone;
 //!    - a record or marker that is absent, torn or hand-edited: move the directory to quarantine, under the owner and
 //!      op locks when the instance id is known;
-//!    - otherwise: take the owner lock without waiting (held: skip), re-read the marker (`none`: skip), take the op lock
+//!    - a record naming a machine whose launch did not finish: take the op lock without waiting (busy: skip), re-read
+//!      the record, kill that VM through its identity and clear the record. Its launcher held the op lock until the
+//!      launch finished, so it is gone. The instance stays, stopped, whoever owns it;
+//!    - then: take the owner lock without waiting (held: skip), re-read the marker (`none`: skip), take the op lock
 //!      without waiting (busy: skip), kill the recorded VM through its identity, then remove the instance.
 //! 4. Lock files whose owner lock is free and that no directory (placed, `.new` or `.dead`) belongs to are deleted.
 //! 5. The backend sweeps what machines left outside the instance directories (`Backend::sweep`). Those files are not
@@ -19,8 +22,10 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::backend::{EndError, end_machine};
+use crate::GuestKind;
+use crate::backend::{EndError, MachineRecord};
 use crate::host::remove_tree;
+use crate::instance::dir::{EndMachineError, InstanceDir, OpExclusive};
 use crate::instance::locks::Probe;
 use crate::instance::quarantine::{Placed, classify};
 use crate::instance::record::{InstanceId, InstanceRecord, MarkerRead, Owner, RecordRead};
@@ -202,8 +207,45 @@ impl Registry {
             return;
         };
         match classify(name, record, marker) {
-            Placed::Readable(record) => self.reap_owned(name, path, *record, report),
+            Placed::Readable(record) => {
+                self.end_unfinished_launch(name, &record, report);
+                self.reap_owned(name, path, *record, report);
+            }
             Placed::Unreadable { why, id } => self.quarantine(name, path, id, &why, report),
+        }
+    }
+
+    /// A readable instance whose record names a machine whose launch did not finish: ends that machine and clears the
+    /// record, unless another command works on the instance.
+    fn end_unfinished_launch(&self, name: &str, record: &InstanceRecord, report: &mut ReapReport) {
+        if !record
+            .machine
+            .as_ref()
+            .is_some_and(|recorded| recorded.launch_unfinished)
+        {
+            return;
+        }
+        let dir = self.handle(record.id, record.name.clone());
+        let op = match dir.try_op_exclusive() {
+            Ok(Some(op)) => op,
+            // Busy: the next devvm command retries.
+            Ok(None) => return,
+            Err(e) if e.kind() == ErrorKind::NotFound => return,
+            Err(e) => {
+                report.warn(self, format!("cannot lock instance {name}: {}", e.message()));
+                return;
+            }
+        };
+        // Read again under the lock: the launch may have finished since the first read.
+        let record = match dir.record() {
+            Ok(record) => record,
+            Err(e) => {
+                report.warn(self, format!("cannot read instance {name}: {}", e.message()));
+                return;
+            }
+        };
+        if let Some(recorded) = record.machine.filter(|recorded| recorded.launch_unfinished) {
+            self.end_machine_of(name, &dir, &op, record.guest, &recorded.machine, report);
         }
     }
 
@@ -264,46 +306,61 @@ impl Registry {
                 return;
             }
         };
-        if let Some(machine) = &record.machine {
-            let backend = match self.backends().for_guest(record.guest) {
-                Ok(backend) => backend,
-                Err(e) => {
-                    report.warn(
-                        self,
-                        format!(
-                            "cannot stop the VM of instance {name}: {}; it is left for the next devvm command",
-                            e.message()
-                        ),
-                    );
-                    return;
-                }
-            };
-            let ended = end_machine(&**backend, machine, self.host(), &mut |text| {
-                report.warn(self, format!("instance {name}: {text}"))
-            });
-            if let Err(failure) = ended {
-                let (what, e) = match failure {
-                    EndError::Find(e) => ("check", dir.with_record_step(e)),
-                    EndError::Kill(e) => ("stop", e),
-                };
-                report.warn(
-                    self,
-                    format!(
-                        "cannot {what} the VM of instance {name}: {}; it is left for the next devvm command",
-                        e.message()
-                    ),
-                );
-                return;
-            }
-            if let Err(e) = dir.update(&op, &mut |record| record.machine = None) {
-                report.warn(self, format!("cannot update instance {name}: {}", e.message()));
-            }
+        if let Some(recorded) = &record.machine
+            && !self.end_machine_of(name, &dir, &op, record.guest, &recorded.machine, report)
+        {
+            return;
         }
         match dir.destroy(op) {
             Ok(()) => report.reaped.push(name.to_owned()),
             Err(e) => report.warn(self, format!("cannot remove instance {name}: {}", e.message())),
         }
         drop(owner_lock);
+    }
+
+    /// Ends `machine`, the machine of the instance `name`, and clears the record that names it
+    /// ([`InstanceDir::end_machine`]). Whether the machine is ended: one that may still run is left for the next devvm
+    /// command, with a warning.
+    fn end_machine_of(
+        &self,
+        name: &str,
+        dir: &InstanceDir,
+        op: &OpExclusive,
+        guest: GuestKind,
+        machine: &MachineRecord,
+        report: &mut ReapReport,
+    ) -> bool {
+        let left = |what: &str, e: Error| {
+            format!(
+                "cannot {what} the VM of instance {name}: {}; it is left for the next devvm command",
+                e.message()
+            )
+        };
+        let backend = match self.backends().for_guest(guest) {
+            Ok(backend) => backend,
+            Err(e) => {
+                report.warn(self, left("stop", e));
+                return false;
+            }
+        };
+        let ended = dir.end_machine(op, &**backend, machine, self.host(), &mut |text| {
+            report.warn(self, format!("instance {name}: {text}"))
+        });
+        match ended {
+            Ok(()) => true,
+            Err(EndMachineError::End(EndError::Find(e))) => {
+                report.warn(self, left("check", e));
+                false
+            }
+            Err(EndMachineError::End(EndError::Kill(e))) => {
+                report.warn(self, left("stop", e));
+                false
+            }
+            Err(EndMachineError::Clear(e)) => {
+                report.warn(self, format!("cannot update instance {name}: {}", e.message()));
+                true
+            }
+        }
     }
 
     // Lock files ------------------------------------------------------------------------------------------------------

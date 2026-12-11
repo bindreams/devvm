@@ -617,7 +617,7 @@ fn a_holder_record_of_a_newer_schema_leaves_the_text_and_the_wait(#[fixture(unic
     let fx = fixture(home);
     let dir = create(&fx, Some("foo")).make_ownerless(&mut || Ok(())).unwrap();
     let holder = dir.op_exclusive().unwrap();
-    std::fs::write(dir.path().join(HOLDER_FILE), r#"{"schema":2}"#).unwrap();
+    std::fs::write(dir.path().join(HOLDER_FILE), r#"{"schema":3}"#).unwrap();
     let (progress, messages) = ChannelProgress::new();
     let waiter = another_command(&fx, &dir, progress);
 
