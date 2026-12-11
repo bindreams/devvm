@@ -167,7 +167,7 @@ pub(super) fn file_url(path: &Path) -> Result<Retained<NSURL>, Failure> {
     Ok(NSURL::fileURLWithPath(&NSString::from_str(text)))
 }
 
-fn io_failure(what: &str, path: &Path, error: impl std::fmt::Display) -> Failure {
+pub(super) fn io_failure(what: &str, path: &Path, error: impl std::fmt::Display) -> Failure {
     Failure::Helper(format!("{what} {}: {error}", path.display()))
 }
 

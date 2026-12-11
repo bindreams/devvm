@@ -18,10 +18,13 @@
 //!
 //! `kill` answers `stopped` and ends the helper (status 0) in every state but an install in progress, where it removes
 //! the files the install made, answers `error` and ends the helper with status 1. Either end ends the VM: it runs in a
-//! process of Virtualization.framework's that ends with the helper. That process may outlive the helper's last event,
-//! and holds an exclusive lock (`flock`) on `disk.img`, `aux.img` and every disk it was given while it uses them.
-//! However the helper ends (`stopped`, `installed`, `error` or a signal), devvm takes a blocking `flock` on each before
-//! it uses it again.
+//! process of Virtualization.framework's that ends with the helper, and may outlive the helper's last event and the
+//! helper itself. Until it has exited it counts toward the host's limit of two macOS VMs.
+//!
+//! The helper holds `--serial-log` with an exclusive lock (`flock`) from before its VM is made until it exits, and hands
+//! that open file to the VM's process, which holds the lock until it exits. However the helper ends (`stopped`,
+//! `installed`, `error` or a signal), a blocking `flock` on the serial log returns once both processes have exited;
+//! devvm takes one before it counts a VM as ended. A helper whose serial log another process holds locked fails.
 
 use std::path::PathBuf;
 

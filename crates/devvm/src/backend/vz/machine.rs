@@ -18,6 +18,7 @@ use crate::backend::{
 use crate::contain::VmProcess;
 use crate::host::{Host, ProcessWatch};
 use crate::progress::Progress;
+use crate::store::lock::{FileLock, Mode};
 use crate::{Error, ErrorKind, Result};
 
 #[cfg(all(test, target_os = "macos"))]
@@ -27,6 +28,20 @@ mod machine_macos_tests;
 /// What the helper wrote to its standard output and error: `vz-helper.log` in the instance directory.
 pub(super) fn helper_log(dir: &Path) -> PathBuf {
     dir.join("vz-helper.log")
+}
+
+/// Waits, with no time limit, until the VM that writes `serial_log` has ended: its helper and the framework's VM process
+/// hold the file locked until each exits (the helper's protocol), and that process counts toward the host's limit of
+/// two macOS VMs until then. A file that is not there was never a VM's.
+pub(super) fn wait_for_vm_end(host: &'static dyn Host, progress: &dyn Progress, serial_log: &Path) -> Result<()> {
+    if let Some(mut lock) = FileLock::open_existing_with_host(host, serial_log)? {
+        lock.lock(
+            Mode::Exclusive,
+            &format!("the VM that writes {} to end", serial_log.display()),
+            &mut |message| progress.message(message),
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) struct VzMachine {
@@ -112,7 +127,8 @@ impl VzMachine {
     /// Starts the VM over a new session, and returns the relay port the helper bound, if it relays. A connect that fails
     /// is explained only once the helper has exited: a live one (another launch's claim) is not waited for.
     fn start(&self) -> Result<Option<u16>> {
-        let mut session = match Session::connect(self.host, &self.endpoint, &self.claim, &self.process, &*self.progress) {
+        let connected = Session::connect(self.host, &self.endpoint, &self.claim, &self.process, &*self.progress);
+        let mut session = match connected {
             Ok(session) => session,
             Err(e) if self.process.has_exited()? => return Err(self.explain(e)),
             Err(e) => return Err(e),
@@ -225,18 +241,19 @@ impl Machine for VzMachine {
         ))
     }
 
-    /// The helper exits once its VM has stopped. Its VM's process may hold the disks a while longer, which the next
-    /// launch waits for.
+    /// The helper exits once its VM has stopped; this returns once its VM's process has exited too
+    /// ([`wait_for_vm_end`]).
     fn await_end(&mut self) -> Result<()> {
         self.vm.wait()?;
+        wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log)?;
         self.remove_leftovers();
         Ok(())
     }
 
-    /// Kills the helper, which ends its VM. Its VM's process may hold the disks a while longer, which the next launch
-    /// waits for.
+    /// Kills the helper, which ends its VM, and returns once its VM's process has exited too ([`wait_for_vm_end`]).
     fn kill(&mut self) -> Result<()> {
         self.vm.kill()?;
+        wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log)?;
         self.remove_leftovers();
         Ok(())
     }

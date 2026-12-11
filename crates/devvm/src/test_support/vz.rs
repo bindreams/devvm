@@ -18,7 +18,7 @@ use crate::{Arch, Network};
 pub fn backend_over(helper: &Path, run: &Path, progress: Arc<dyn Progress>) -> VzBackend {
     VzBackend::new(
         helper_at(helper),
-        Arc::new(VzStorage::new(host::current(), progress.clone())),
+        Arc::new(VzStorage::new(host::current())),
         host::current(),
         Ok(run.to_path_buf()),
         progress,

@@ -1,10 +1,11 @@
 //! The macOS VMs on the host, for the suites that boot them: devvm's VZ suite and the helper's own (which includes this
 //! file by `#[path]`). macOS allows two running macOS VMs, so a suite refuses other programs' and waits for its own
-//! earlier VMs to let go of their disks before it starts more.
+//! earlier VMs to end before it starts more: a VM's helper and its VM process hold the VM's serial log locked until
+//! each exits (the helper's protocol).
 
-use std::fs::{File, TryLockError};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -54,33 +55,42 @@ fn runs(pid: u32) -> bool {
         .success()
 }
 
-/// The disks of the VMs of this suite's helpers, opened, that no wait has found released yet.
-static USED_DISKS: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
+/// The serial logs of the VMs of this suite's helpers, opened, that no wait has found released yet.
+static USED_LOGS: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
 
-fn used_disks() -> MutexGuard<'static, Vec<(PathBuf, File)>> {
-    USED_DISKS.lock().unwrap_or_else(PoisonError::into_inner)
+fn used_logs() -> MutexGuard<'static, Vec<(PathBuf, File)>> {
+    USED_LOGS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Adds the opened `disks` of a VM that has ended or is ending to those [`wait_for_earlier_vms`] waits for.
-pub fn record_used(disks: &mut Vec<(PathBuf, File)>) {
-    used_disks().append(disks);
+/// Adds the opened serial `logs` of VMs that have ended or are ending to those [`wait_for_earlier_vms`] waits for.
+pub fn record_used(logs: &mut Vec<(PathBuf, File)>) {
+    used_logs().append(logs);
 }
 
-/// Waits, with no bound, until the VMs of earlier tests have let go of their disks, as devvm does before it uses one
-/// again.
+/// Opens the serial log at `path` for a wait on its VM, creating it if the helper has not yet.
+pub fn open_serial_log(path: &Path) -> (PathBuf, File) {
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .unwrap_or_else(|e| panic!("cannot open {}: {e}", path.display()));
+    (path.to_path_buf(), file)
+}
+
+/// Waits, with no bound, until the VMs of earlier tests have ended, as devvm does before it counts a VM as ended.
 pub fn wait_for_earlier_vms() -> Result<(), String> {
-    wait_for_locks(&std::mem::take(&mut *used_disks()))
+    wait_for_locks(&std::mem::take(&mut *used_logs()))
 }
 
-/// Takes and releases an exclusive lock on each of `disks`, waiting with no bound while another process holds one, and
-/// says once per disk what it waits for.
-pub fn wait_for_locks(disks: &[(PathBuf, File)]) -> Result<(), String> {
-    for (path, file) in disks {
+/// Takes and releases an exclusive lock on each of the serial `logs`, waiting with no bound while another process holds
+/// one, and says once per log what it waits for.
+pub fn wait_for_locks(logs: &[(PathBuf, File)]) -> Result<(), String> {
+    for (path, file) in logs {
         let cannot = |e: std::io::Error| format!("cannot lock {}: {e}", path.display());
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                eprintln!("waiting for a VM to let go of {}", path.display());
+                eprintln!("waiting for the VM that writes {} to end", path.display());
                 loop {
                     match file.lock() {
                         Ok(()) => break,
@@ -91,15 +101,14 @@ pub fn wait_for_locks(disks: &[(PathBuf, File)]) -> Result<(), String> {
             }
             Err(TryLockError::Error(e)) => return Err(cannot(e)),
         }
-        // Every open of the file this one was cloned from, or into, shares the lock: release it explicitly.
+        // The file may stay open with the caller, and a helper refuses a serial log another process holds locked.
         file.unlock().map_err(cannot)?;
     }
     Ok(())
 }
 
 /// Refuses another program's macOS VM, which counts toward the host's limit of two, by name; a VM of another guest is
-/// left alone. Only before this suite's first VM: after it, a VM process of this suite's that has let go of its disks
-/// and not yet ended looks the same.
+/// left alone. Only before this suite's first VM: after it, a VM process of this suite's that is ending looks the same.
 pub fn refuse_other_macos_vms() -> Result<(), String> {
     let theirs: Vec<String> = vm_processes()
         .into_iter()

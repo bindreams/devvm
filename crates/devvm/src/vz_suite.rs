@@ -5,9 +5,8 @@
 //!
 //! macOS shuts a macOS guest down only from inside, so the properties of `Machine::shutdown` do not run here.
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use crate::ErrorKind;
@@ -19,12 +18,14 @@ use crate::backend::{Backend, Check, Detail, Machine, MachineRecord, MachineSpec
 use crate::contain::{Lifetime, VmProcess};
 use crate::host;
 use crate::instance::record::InstanceId;
+use crate::progress::Progress;
 use crate::store::layers::layers_tests::{key, request};
 use crate::store::layers::{Built, ChainLease, LayerStore};
-use crate::test_groups::macos_vms::{pid_of, record_used, refuse_other_macos_vms, vm_processes, wait_for_earlier_vms};
+use crate::test_groups::macos_vms::{
+    open_serial_log, pid_of, record_used, refuse_other_macos_vms, vm_processes, wait_for_earlier_vms,
+};
 use crate::test_groups::{Group, MACOS_BUNDLE_VAR, vz_group};
 use crate::test_harness::VZ;
-use crate::progress::Progress;
 use crate::test_support::fixtures::{ChannelProgress, stderr_progress, unicode_home};
 use crate::test_support::qemu::{ScratchRun, scratch_run};
 use crate::test_support::qemu_dir::{VZ_HELPER_VAR, vz_helper_path_from_env};
@@ -36,7 +37,7 @@ skuld::default_labels!(VZ);
 // Fixtures ============================================================================================================
 
 /// Held by every test: macOS allows two running macOS VMs, so the suite runs one test at a time and starts each once
-/// the VMs of earlier tests have let go of their disks.
+/// the VMs of earlier tests have ended.
 struct Slot;
 
 #[skuld::fixture(scope = test, serial = VZ, labels = [VZ])]
@@ -72,27 +73,20 @@ fn inputs(#[fixture(vz_group)] _group: &Group) -> Result<Inputs, String> {
 
 // The target ==========================================================================================================
 
-/// A [`VzBackend`] that hands the disks of every machine launched through it to `vz_slot`'s wait.
+/// A [`VzBackend`] that hands the serial log of every machine launched through it to `vz_slot`'s wait.
 struct Recording {
     inner: VzBackend,
 }
 
-/// Opens the disks of the machine of `spec` for `vz_slot` to wait on: its VM may hold them after the test.
-fn record_disks(spec: &MachineSpec) {
-    let mut disks = [spec.disk.clone(), spec.dir.join(AUX)]
-        .into_iter()
-        .map(|path| {
-            let file = File::open(&path).unwrap_or_else(|e| panic!("cannot open {}: {e}", path.display()));
-            (path, file)
-        })
-        .collect();
-    record_used(&mut disks);
+/// Opens the serial log of the machine of `spec` for `vz_slot` to wait on: its VM may outlive the test.
+fn record_serial_log(spec: &MachineSpec) {
+    record_used(&mut vec![open_serial_log(&spec.serial_log)]);
 }
 
 impl Backend for Recording {
     fn launch(&self, spec: &MachineSpec) -> crate::Result<Box<dyn Machine>> {
         let machine = self.inner.launch(spec)?;
-        record_disks(spec);
+        record_serial_log(spec);
         Ok(machine)
     }
 
@@ -196,7 +190,7 @@ impl ContractTarget for VzTarget {
         let output = crate::test_support::helper::command("vz-launcher", &args)
             .output()
             .expect("the launcher should run");
-        record_disks(spec);
+        record_serial_log(spec);
         assert!(
             output.status.success(),
             "the launcher failed: {}",
@@ -402,7 +396,7 @@ fn a_killed_helper_is_found_dead_by_record_and_its_leftovers_removed(
 
 /// How a test ends a machine.
 #[derive(Clone, Copy)]
-enum End {
+enum EndPath {
     /// `Machine::kill`.
     Kill,
     /// The helper is killed by a signal, then `Machine::await_end`.
@@ -411,7 +405,7 @@ enum End {
     Attach,
 }
 
-/// A process held stopped (`SIGSTOP`) and let go (`SIGCONT`) when this drops, if not before.
+/// A process held stopped (`SIGSTOP`) and let go (`SIGCONT`) when this drops, if not before and if it still runs.
 struct Stopped(u32);
 
 impl Stopped {
@@ -423,7 +417,10 @@ impl Stopped {
 
 impl Drop for Stopped {
     fn drop(&mut self) {
-        signal("CONT", self.0);
+        let _ = Command::new("kill")
+            .args(["-CONT".to_owned(), self.0.to_string()])
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
@@ -443,7 +440,7 @@ fn vm_pids() -> Vec<u32> {
 /// The end of a machine returns once its VM's process has exited, which a stopped (`SIGSTOP`) VM process does only once
 /// let go: a third macOS VM started right after the end starts. The test lets the process go when devvm says it waits
 /// for it.
-fn the_end_of_a_machine_waits_for_its_vm_process(inputs: &Inputs, home: &Path, end: End) {
+fn the_end_of_a_machine_waits_for_its_vm_process(inputs: &Inputs, home: &Path, end: EndPath) {
     let (progress, said) = ChannelProgress::new();
     let target = VzTarget::over(inputs, &inputs.bundle, None, progress);
     let world = contract::world(&target, home);
@@ -481,13 +478,13 @@ fn the_end_of_a_machine_waits_for_its_vm_process(inputs: &Inputs, home: &Path, e
         helper.wait().unwrap();
     };
     match end {
-        End::Kill => backend.attach(&record).unwrap().kill().unwrap(),
-        End::AwaitEnd => {
+        EndPath::Kill => backend.attach(&record).unwrap().kill().unwrap(),
+        EndPath::AwaitEnd => {
             let mut first = backend.attach(&record).unwrap();
             kill_helper();
             first.await_end().unwrap();
         }
-        End::Attach => {
+        EndPath::Attach => {
             kill_helper();
             let error = backend.attach(&record).err().expect("the helper is dead");
             assert_eq!(error.kind(), ErrorKind::NotFound, "{error}");
@@ -510,7 +507,7 @@ fn kill_returns_once_the_vm_process_has_exited_so_another_vm_can_start(
     #[fixture(inputs)] inputs: &Inputs,
     #[fixture(unicode_home)] home: &Path,
 ) {
-    the_end_of_a_machine_waits_for_its_vm_process(inputs, home, End::Kill);
+    the_end_of_a_machine_waits_for_its_vm_process(inputs, home, EndPath::Kill);
 }
 
 #[skuld::test]
@@ -519,7 +516,7 @@ fn await_end_returns_once_the_vm_process_has_exited_so_another_vm_can_start(
     #[fixture(inputs)] inputs: &Inputs,
     #[fixture(unicode_home)] home: &Path,
 ) {
-    the_end_of_a_machine_waits_for_its_vm_process(inputs, home, End::AwaitEnd);
+    the_end_of_a_machine_waits_for_its_vm_process(inputs, home, EndPath::AwaitEnd);
 }
 
 #[skuld::test]
@@ -528,5 +525,5 @@ fn attach_finds_no_machine_once_the_vm_process_has_exited_so_another_vm_can_star
     #[fixture(inputs)] inputs: &Inputs,
     #[fixture(unicode_home)] home: &Path,
 ) {
-    the_end_of_a_machine_waits_for_its_vm_process(inputs, home, End::Attach);
+    the_end_of_a_machine_waits_for_its_vm_process(inputs, home, EndPath::Attach);
 }

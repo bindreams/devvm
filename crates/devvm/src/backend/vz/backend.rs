@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use super::checks::{macos_27, vz_checks};
 use super::install::LazyHelper;
-use super::machine::{VzMachine, helper_log};
-use super::storage::{AUX, DISK, VzStorage};
+use super::machine::{VzMachine, helper_log, wait_for_vm_end};
+use super::storage::{DISK, VzStorage};
 use crate::backend::qemu::backend::{abandon_launch, log_length};
 use crate::backend::qemu::qmp::{QmpEndpoint, Reservation};
 use crate::backend::{
@@ -173,19 +173,14 @@ pub(super) fn helper_args(spec: &MachineSpec, control: &Path) -> Result<Vec<OsSt
 impl Backend for VzBackend {
     /// Starts the helper frozen, in the instance directory, with this process's environment. Its output goes to
     /// `<instance>/vz-helper.log`. Refused first, starting nothing: what the helper cannot run ([`check_vz_spec`]),
-    /// and a host older than macOS 27 (`Unavailable`). Before the helper starts, the launch waits, with no time limit,
-    /// for any VM that used the bundle's disks or the media to let go of them: a helper's VM may outlive it. Resolving
-    /// the helper here is the only place a launch can download it.
+    /// and a host older than macOS 27 (`Unavailable`). Resolving the helper here is the only place a launch can
+    /// download it.
     fn launch(&self, spec: &MachineSpec) -> Result<Box<dyn Machine>> {
         check_vz_spec(spec)?;
         macos_27(&self.host.macos_version()).map_err(|missing| Error::new(ErrorKind::Unavailable, missing))?;
         let run = self.run()?;
         QmpEndpoint::prepare_run_dir(self.host, run)?;
         let helper = self.helper.get()?;
-        let aux = directory_of(&spec.disk, "the instance disk")?.join(AUX);
-        let mut disks = vec![spec.disk.as_path(), aux.as_path()];
-        disks.extend(spec.media.iter().map(|media| media.path.as_path()));
-        self.storage.wait_until_released(&disks)?;
         let Reservation { endpoint, claim, hold } = QmpEndpoint::reserve(self.host, run, &*self.progress)?;
         let mut vm = None;
         match self.start(spec, &helper, &endpoint, hold, &mut vm) {
@@ -224,6 +219,7 @@ impl Backend for VzBackend {
     }
 
     /// A record without a claim is refused: a session is only made against a machine's own files, which the claim says.
+    /// `NotFound` once the helper and its VM's process have exited ([`wait_for_vm_end`]).
     fn attach(&self, record: &MachineRecord) -> Result<Box<dyn Machine>> {
         let Some(claim) = record.claim.clone() else {
             return Err(Error::new(
@@ -232,6 +228,7 @@ impl Backend for VzBackend {
             ));
         };
         let Some(vm) = VmProcess::attach(&record.process)? else {
+            wait_for_vm_end(self.host, &*self.progress, &record.serial_log)?;
             return Err(Error::new(
                 ErrorKind::NotFound,
                 format!("no machine is running as process {}", record.process.pid),

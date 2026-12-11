@@ -6,14 +6,14 @@ use super::VzStorage;
 use crate::backend::{Patch, Storage};
 use crate::store::layers::Built;
 use crate::store::layers::layers_tests::{env, key, request};
-use crate::test_support::fixtures::{stderr_progress, unicode_home};
+use crate::test_support::fixtures::unicode_home;
 use crate::{Arch, ErrorKind, host};
 
 #[skuld::test]
 fn macos_layers_come_only_from_the_builder_so_imports_overlays_and_blank_disks_are_not_supported(
     #[fixture(unicode_home)] home: &Path,
 ) {
-    let storage = VzStorage::new(host::current(), stderr_progress());
+    let storage = VzStorage::new(host::current());
     let image = home.join("image.raw");
     std::fs::write(&image, vec![0; 4096]).unwrap();
     let into = home.join("overlay.qcow2");

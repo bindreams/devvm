@@ -6,13 +6,13 @@ use super::{AUX, DISK, HARDWARE, VzStorage};
 use crate::backend::{DEFAULT_DISK, Storage};
 use crate::store::layers::layers_tests::{env, key, request};
 use crate::store::layers::{Built, ChainLease};
-use crate::test_support::fixtures::{stderr_progress, unicode_home};
+use crate::test_support::fixtures::unicode_home;
 use crate::{ErrorKind, host};
 
 const LAYER_DISK: u64 = 1 << 20;
 
 fn storage() -> VzStorage {
-    VzStorage::new(host::current(), stderr_progress())
+    VzStorage::new(host::current())
 }
 
 /// A layer as the builder leaves one: a raw disk of [`LAYER_DISK`] bytes, the NVRAM and the hardware model.

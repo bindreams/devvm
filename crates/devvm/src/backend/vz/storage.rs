@@ -2,13 +2,10 @@
 //! and an instance directory is the helper's bundle, holding clones of the three.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use crate::backend::{DEFAULT_DISK, Patch, Storage, directory_of};
 use crate::host::Host;
-use crate::progress::Progress;
 use crate::store::layers::LayerDir;
-use crate::store::lock::{FileLock, Mode};
 use crate::{Arch, Error, ErrorKind, Result};
 
 #[cfg(test)]
@@ -28,12 +25,11 @@ pub(crate) const HARDWARE: &str = "hw.json";
 
 pub(crate) struct VzStorage {
     host: &'static dyn Host,
-    progress: Arc<dyn Progress>,
 }
 
 impl VzStorage {
-    pub(crate) fn new(host: &'static dyn Host, progress: Arc<dyn Progress>) -> VzStorage {
-        VzStorage { host, progress }
+    pub(crate) fn new(host: &'static dyn Host) -> VzStorage {
+        VzStorage { host }
     }
 }
 
@@ -54,21 +50,6 @@ fn sector_size(size: u64) -> Option<u64> {
 }
 
 impl VzStorage {
-    /// Waits, with no time limit, until no process holds `paths` (that exist) locked: the VM of a helper holds its
-    /// disks with `flock` and may outlive the helper's last event, so this is the one wait before a disk is used again.
-    pub(crate) fn wait_until_released(&self, paths: &[&Path]) -> Result<()> {
-        for path in paths {
-            if let Some(mut lock) = FileLock::open_existing_with_host(self.host, path)? {
-                lock.lock(
-                    Mode::Exclusive,
-                    &format!("the VM that used {} to let go of it", path.display()),
-                    &mut |message| self.progress.message(message),
-                )?;
-            }
-        }
-        Ok(())
-    }
-
     /// Clones `LAYER_FILES` from `from` into `to`. What a failure leaves is in the caller's directory, which the caller
     /// removes.
     fn clone_bundle(&self, from: &Path, to: &Path) -> Result<()> {
@@ -141,11 +122,10 @@ impl Storage for VzStorage {
         Ok(())
     }
 
-    /// Clones the instance's disk, NVRAM and hardware model into `staging`, once no VM holds them.
+    /// Clones the instance's disk, NVRAM and hardware model into `staging`. The instance's machine has ended: its end
+    /// returns once the VM's process has exited.
     fn commit_layer(&self, instance_disk: &Path, staging: &LayerDir) -> Result<()> {
-        let dir = directory_of(instance_disk, "the instance disk")?;
-        self.wait_until_released(&[instance_disk, &dir.join(AUX)])?;
-        self.clone_bundle(dir, staging.path())
+        self.clone_bundle(directory_of(instance_disk, "the instance disk")?, staging.path())
     }
 
     fn import_base(&self, _image: &Path, _arch: Arch, _staging: &LayerDir) -> Result<()> {

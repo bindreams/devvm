@@ -37,8 +37,8 @@ const PASSWORD: &str = "devvm-test";
 // Fixtures ============================================================================================================
 
 /// Held by every test that boots a VM: macOS allows two running macOS VMs, so the suite runs one test at a time and
-/// starts each once the VMs of earlier tests have let go of their disks. A VM's process ends within tens of
-/// milliseconds of letting go, and then no longer counts toward the limit (measured, macOS 27.2.1).
+/// starts each once the VMs of earlier tests have ended. A VM's process holds the serial log locked until it exits, and
+/// a VM whose lock is free no longer counts toward the limit (measured, macOS 27.2.1).
 struct Slot;
 
 #[skuld::fixture(scope = test, serial = VZ, labels = [VZ])]
@@ -105,7 +105,7 @@ fn installed(
         return Err(format!("the install ended ({status}) with {:?}", events.last()));
     }
     // The clones copy the disk.
-    helper.wait_until_released()?;
+    helper.wait_for_vm_end()?;
     Ok(Installed { root, events })
 }
 
@@ -147,14 +147,14 @@ fn start_relayed(helper: &mut Helper, provision: Option<Provision>) -> Guest {
     Guest::new(port, PASSWORD)
 }
 
-/// Waits for the VM of `helper`, which has ended, to let go of its disks.
+/// Waits for the VM of `helper`, which has ended, to exit.
 fn assert_vm_ends(helper: &Helper) {
-    let disks = helper.disks();
+    let serial_log = helper.serial_log();
     let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || sender.send(wait_for_locks(&disks)));
+    std::thread::spawn(move || sender.send(wait_for_locks(&serial_log)));
     match receiver.recv_timeout(VM_END_BOUND) {
-        Ok(released) => released.unwrap(),
-        Err(e) => panic!("the VM held its disks {VM_END_BOUND:?} after its helper ended: {e}"),
+        Ok(ended) => ended.unwrap(),
+        Err(e) => panic!("the VM ran {VM_END_BOUND:?} after its helper ended: {e}"),
     }
 }
 
@@ -203,7 +203,7 @@ fn a_bundle_started_again_relays_ssh_again(
     guest.run(&guest.as_root("shutdown -h now"));
     assert_eq!(helper.next(VM_BOUND, "the guest shutting down"), Event::Stopped);
     assert!(helper.exit().success());
-    helper.wait_until_released().unwrap();
+    helper.wait_for_vm_end().unwrap();
 
     let mut helper = Helper::spawn(&signed.binary, &bundle, &["run", "--relay"]);
     let guest = start_relayed(&mut helper, None);
@@ -214,11 +214,9 @@ fn a_bundle_started_again_relays_ssh_again(
     assert!(helper.exit().success());
 }
 
-/// The kill comes before the start completes. The VM's process opens no disk at first, so the released disks do not show
-/// that the framework made one, nor that one made has ended. With `start` and `kill` in one write, as here, no VM process
-/// has been seen to start.
+/// The kill comes before the start completes.
 #[skuld::test]
-fn killing_a_vm_while_it_starts_reports_stopped_and_releases_its_disks(
+fn killing_a_vm_while_it_starts_reports_stopped_and_its_vm_ends(
     #[fixture(vz_slot)] _slot: &Slot,
     #[fixture(signed)] signed: &Signed,
     #[fixture(installed)] installed: &Installed,
