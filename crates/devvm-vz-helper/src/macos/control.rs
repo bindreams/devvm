@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use devvm_vz_helper::accept::next_connection;
 use devvm_vz_helper::connection::Connection;
-use devvm_vz_helper::protocol::{Event, Fraction, Request};
+use devvm_vz_helper::protocol::{CONNECTION_BOUND, Event, Fraction, Request};
 
 /// Where events go.
 #[derive(Clone)]
@@ -50,7 +50,7 @@ struct Served {
 #[derive(PartialEq, Eq)]
 enum QueueOutcome {
     Queued,
-    /// It did not fit, and its connection is dropped.
+    /// It did not fit, and its connection is dropped, which is logged.
     Dropped,
     /// No connection takes it: none is served, or the helper is finishing.
     Nowhere,
@@ -135,6 +135,9 @@ impl State {
         if !served.connection.queue(&event.to_line()) {
             QueueOutcome::Nowhere
         } else if served.connection.dropped() {
+            eprintln!(
+                "devvm-vz-helper: dropped the control connection: an event exceeds its {CONNECTION_BOUND}-byte bound"
+            );
             QueueOutcome::Dropped
         } else {
             QueueOutcome::Queued
@@ -208,6 +211,12 @@ impl Control {
             scan = end;
         }
         served.connection.received(start, inbound.len() - start);
+        // It had room before the read, so it was not dropped then.
+        if served.connection.dropped() {
+            eprintln!(
+                "devvm-vz-helper: dropped the control connection: a request line reached its {CONNECTION_BOUND}-byte bound"
+            );
+        }
         Ok(ReadOutcome::Lines(lengths))
     }
 

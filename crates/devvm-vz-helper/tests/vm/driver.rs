@@ -2,12 +2,13 @@
 
 use std::ffi::OsString;
 use std::fs::{File, TryLockError};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -67,6 +68,8 @@ pub struct Helper {
     stream: UnixStream,
     /// The connection's events, read from the first [`Helper::next`] on.
     events: Option<EventReader>,
+    /// Copies the helper's stderr to the test's as it comes, and keeps it.
+    stderr: Option<JoinHandle<String>>,
     disks: Disks,
 }
 
@@ -93,8 +96,10 @@ impl Helper {
         let mut child = Command::new(binary)
             .args(&argv[1..])
             .stdin(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("the helper starts");
+        let stderr = tee(child.stderr.take().unwrap());
         // The helper listens before it reads the bundle; until then the socket does not exist. Its exit ends the wait.
         let stream = loop {
             match UnixStream::connect(bundle.control()) {
@@ -114,6 +119,7 @@ impl Helper {
             child,
             stream,
             events: None,
+            stderr: Some(stderr),
             disks,
         }
     }
@@ -167,6 +173,11 @@ impl Helper {
     /// Waits for the helper's exit, which follows its last event.
     pub fn exit(&mut self) -> ExitStatus {
         self.child.wait().unwrap()
+    }
+
+    /// What the helper wrote to stderr, once it has exited and its stderr has ended.
+    pub fn stderr(&mut self) -> String {
+        self.stderr.take().expect("stderr is taken once").join().unwrap()
     }
 
     /// Kills the helper process (SIGKILL) and waits for its exit. Its VM is not asked to stop.
@@ -244,6 +255,21 @@ impl Disks {
         });
         failed
     }
+}
+
+/// Copies `from` to the test's stderr line by line, on a thread of its own that ends with `from`; what it copied.
+fn tee(from: impl Read + Send + 'static) -> JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut from = BufReader::new(from);
+        let (mut copied, mut line) = (String::new(), Vec::new());
+        while from.read_until(b'\n', &mut line).unwrap() > 0 {
+            let text = String::from_utf8_lossy(&line);
+            eprint!("{text}");
+            copied.push_str(&text);
+            line.clear();
+        }
+        copied
+    })
 }
 
 /// `requests` as protocol lines.
