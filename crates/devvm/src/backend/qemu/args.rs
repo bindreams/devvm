@@ -180,9 +180,21 @@ pub(crate) fn build_args(spec: &MachineSpec, paths: &LaunchPaths) -> Result<Vec<
     let system_disk = system_disk_device(spec.profile.disk, disk_boot_index, &mut args);
     args.pair("-device", system_disk);
     let cdrom_bus = CdromBus::of(spec.arch);
-    if media.iter().any(|medium| {
+    let on_usb = |medium: &Media| {
         medium.kind == MediaKind::UsbDisk || (medium.kind == MediaKind::Cdrom && cdrom_bus == CdromBus::Usb)
-    }) {
+    };
+    let usb_media: Vec<&&Media> = media.iter().filter(|medium| on_usb(medium)).collect();
+    if let Some(over) = usb_media.get(XHCI_DEVICES) {
+        return Err(Error::new(
+            ErrorKind::Usage,
+            format!(
+                "{} is USB medium number {}: the machine's USB controller takes at most {XHCI_DEVICES} USB media",
+                over.path.display(),
+                XHCI_DEVICES + 1
+            ),
+        ));
+    }
+    if !usb_media.is_empty() {
         args.pair("-device", XHCI);
     }
     let mut cdroms = 0;
@@ -253,6 +265,10 @@ fn system_disk_device(bus: DiskBus, boot_index: u32, args: &mut Args) -> String 
 
 /// The one USB controller every [`MediaKind::UsbDisk`], and every CD-ROM on [`CdromBus::Usb`], sits on.
 const XHCI: &str = "qemu-xhci,id=xhci";
+
+/// The `usb-storage` devices [`XHCI`] takes, as measured with QEMU 11.1.2: 3 on its own ports, the rest behind the hubs
+/// QEMU chains on the last free port. The 40th fails the launch ("a bus with no free ports").
+const XHCI_DEVICES: usize = 39;
 
 /// q35's built-in AHCI controller is the bus `ide`: [`AHCI_PORTS`] ports, one unit each.
 const AHCI_PORTS: usize = 6;
