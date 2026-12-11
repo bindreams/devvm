@@ -148,11 +148,11 @@ impl VzMachine {
         }
         if let Err(wait) = self.vm.wait() {
             return error
-                .with_step_naming(&wait, |wait| format!("waiting for {PROGRAM} to exit failed ({wait})"))
+                .with_step_naming(&wait, |wait| format!("waiting for the {PROGRAM} to exit failed ({wait})"))
                 .with_serial_log(&self.record.serial_log);
         }
         let mut error = error
-            .with_context(ErrorKind::ConnectionLost, format!("{PROGRAM} exited"))
+            .with_context(ErrorKind::ConnectionLost, format!("the {PROGRAM} exited"))
             .with_serial_log(&self.record.serial_log);
         let output = match printed_since(&self.log, self.log_from) {
             Ok(text) if text.is_empty() => PRINTED_NOTHING.to_owned(),
@@ -199,7 +199,7 @@ impl Machine for VzMachine {
             let Some(port) = relay.filter(|_| *endpoint == Endpoint::Normal) else {
                 return Err(Error::new(
                     ErrorKind::Internal,
-                    format!("{PROGRAM} relays no port for the {endpoint:?} endpoint"),
+                    format!("the {PROGRAM} relays no port for the {endpoint:?} endpoint"),
                 ));
             };
             ssh.push((*endpoint, SocketAddr::from((Ipv4Addr::LOCALHOST, port))));

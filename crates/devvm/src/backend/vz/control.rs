@@ -132,7 +132,7 @@ impl Session {
                 Error::io(
                     kind,
                     format!(
-                        "cannot send {request:?} to {PROGRAM}'s socket {}",
+                        "cannot send {request:?} to the {PROGRAM}'s socket {}",
                         self.endpoint.path().display()
                     ),
                     e,
@@ -150,7 +150,7 @@ impl Session {
             Err(e) => {
                 return Err(Error::io(
                     ErrorKind::Io,
-                    format!("cannot read from {PROGRAM}'s socket {}", self.endpoint.path().display()),
+                    format!("cannot read from the {PROGRAM}'s socket {}", self.endpoint.path().display()),
                     e,
                 ));
             }
@@ -175,13 +175,13 @@ pub(crate) fn started(next: &mut dyn FnMut() -> Result<Option<Event>>) -> Result
             Some(other) => {
                 return Err(Error::new(
                     ErrorKind::Internal,
-                    format!("{PROGRAM} answered start with {other:?}"),
+                    format!("the {PROGRAM} answered start with {other:?}"),
                 ));
             }
             None => {
                 return Err(Error::new(
                     ErrorKind::ConnectionLost,
-                    format!("{PROGRAM} closed its control socket before the VM ran"),
+                    format!("the {PROGRAM} closed its control socket before the VM ran"),
                 ));
             }
         }

@@ -24,8 +24,8 @@ use crate::{Arch, Error, ErrorKind, Network, Result};
 #[path = "backend_tests.rs"]
 mod backend_tests;
 
-/// The helper, as errors name it.
-pub(super) const PROGRAM: &str = "the VZ helper";
+/// The helper, as errors name it, each with its own article.
+pub(super) const PROGRAM: &str = "VZ helper";
 
 pub(crate) struct VzBackend {
     helper: Arc<LazyHelper>,
