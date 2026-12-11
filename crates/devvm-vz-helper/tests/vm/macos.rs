@@ -462,7 +462,7 @@ fn a_client_that_stops_reading_is_dropped_and_the_next_one_can_kill_the_helper()
     assert!(helper.exit().success());
     let stderr = helper.stderr();
     assert!(
-        stderr.contains("dropped the control connection: an event exceeds"),
+        stderr.contains("dropped the control connection: an event does not fit in its"),
         "{stderr}"
     );
 }
@@ -485,6 +485,28 @@ fn a_client_whose_request_line_fills_the_bound_is_dropped_and_the_next_one_can_k
     let stderr = helper.stderr();
     assert!(
         stderr.contains("dropped the control connection: a request line reached"),
+        "{stderr}"
+    );
+}
+
+#[skuld::test]
+fn a_client_that_ends_inside_a_request_line_has_it_discarded_and_the_next_one_can_kill_the_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = Bundle {
+        dir: dir.path().to_owned(),
+    };
+    let mut helper = idle_helper(&bundle);
+    let mut next = UnixStream::connect(bundle.control()).unwrap();
+    next.write_all(b"{\"op\":\"kill\"}\n").unwrap();
+    helper.send_bytes(b"{\"op\":").unwrap();
+    helper.end_sending();
+
+    let first = EventReader::new(next).next(ANSWER_BOUND, "awaiting kill's answer");
+    assert_eq!(first, Some(Event::Stopped));
+    assert!(helper.exit().success());
+    let stderr = helper.stderr();
+    assert!(
+        stderr.contains("the control connection ended inside a request line: 6 bytes discarded"),
         "{stderr}"
     );
 }

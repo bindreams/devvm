@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -106,6 +107,8 @@ impl Helper {
                 Ok(stream) => break stream,
                 Err(_) => {
                     if let Some(status) = child.try_wait().unwrap() {
+                        // Its stderr, copied whole before the test fails.
+                        let _ = stderr.join();
                         panic!(
                             "the helper exited ({status}) before it listened on {}",
                             bundle.control().display()
@@ -153,6 +156,11 @@ impl Helper {
     /// Sends `bytes` as they are, in one write; fails once the helper has closed the connection.
     pub fn send_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.stream.write_all(bytes)
+    }
+
+    /// Ends the sending side of the control connection.
+    pub fn end_sending(&self) {
+        self.stream.shutdown(Shutdown::Write).unwrap();
     }
 
     /// The next event. `bound` is the failure bound of the external event awaited, named by `awaiting`.
@@ -208,6 +216,9 @@ impl Drop for Helper {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(stderr) = self.stderr.take() {
+            let _ = stderr.join();
+        }
         if let Err(e) = self.disks.open_new() {
             eprintln!("{e}");
         }
