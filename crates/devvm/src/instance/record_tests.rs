@@ -121,7 +121,7 @@ const GOLDEN: &str = r#"{
       "pid": 4242,
       "token": "133000000000000000"
     },
-    "qmp": "/run/devvm-ab.sock",
+    "control": "/run/devvm-ab.sock",
     "ssh": [
       {
         "endpoint": "normal",
@@ -235,19 +235,6 @@ fn record_json_is_stable(#[fixture(unicode_home)] home: &Path) {
     assert_eq!(written, GOLDEN);
     std::fs::write(home.join("record.json"), GOLDEN).unwrap();
     assert_eq!(read_valid(home), record(PathBuf::from("/work/project")));
-}
-
-/// Released versions wrote the control socket as `qmp`; those records must still read.
-#[skuld::test]
-fn a_record_written_with_qmp_reads_into_control(#[fixture(unicode_home)] home: &Path) {
-    std::fs::write(home.join("record.json"), GOLDEN).unwrap();
-
-    let machine = read_valid(home)
-        .machine
-        .expect("the golden record has a machine")
-        .machine;
-
-    assert_eq!(machine.control, "/run/devvm-ab.sock");
 }
 
 #[skuld::test]

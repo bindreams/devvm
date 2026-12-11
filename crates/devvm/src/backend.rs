@@ -375,8 +375,7 @@ pub(crate) struct SshEndpoint {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MachineRecord {
     pub process: ProcessIdRecord,
-    /// Where the machine's control channel listens. `qmp` on disk, so records from released versions still read.
-    #[serde(rename = "qmp")]
+    /// Where the machine's control channel listens.
     pub control: String,
     pub ssh: Vec<SshEndpoint>,
     /// The machine's serial console log, named in boot-failure errors by a machine found with `Backend::attach`.
