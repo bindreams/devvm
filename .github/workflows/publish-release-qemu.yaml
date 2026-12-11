@@ -1,7 +1,8 @@
 name: Publish Release (qemu)
 
 # Step 2 of the qemu track: verify the draft that draft-release-qemu.yaml created, again, then make it public. Each
-# dispatch is the owner's approval of one release.
+# dispatch is the owner's approval of one release, given after `qemu/accept.py --accel` passed on a Mac against the
+# draft's darwin zip (the draft run's summary has the commands).
 
 on:
   workflow_dispatch:

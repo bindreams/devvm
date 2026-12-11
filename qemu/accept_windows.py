@@ -15,8 +15,8 @@ def deps_args(pin: dict[str, str]) -> list[str]:
     return []
 
 
-def child_env() -> dict[str, str]:
-    """The environment of QEMU children: PATH of System32 and the Windows directory only."""
+def child_env(bin_dir) -> dict[str, str]:
+    """The environment of QEMU children: PATH of System32 and the Windows directory only. `bin_dir` is unused."""
     system_root = os.environ["SystemRoot"]
     return {**os.environ, "PATH": f"{system_root}\\System32;{system_root}"}
 

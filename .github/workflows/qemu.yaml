@@ -366,8 +366,9 @@ jobs:
           uv run --script qemu/accept.py "$zip" "${RUNNER_TEMP}/accept"
 
   # A plain job on the build's runner, whose macOS is the lowest the build supports. Homebrew is installed on the image,
-  # so the isolation proof is the static dependency walk (macho_deps.py check) and QEMU children running with the system
-  # PATH, not the machine.
+  # so the isolation proof is the static dependency walk (macho_deps.py check) and QEMU children running with devvm's
+  # environment (PATH of the zip's bin alone), not the machine. The runner has no HVF: the release procedure runs
+  # `accept.py --accel` on a Mac (draft-release-qemu.yaml).
   test-macos:
     name: Test (macos)
     needs: [macos-runner, build-macos]

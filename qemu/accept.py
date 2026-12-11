@@ -3,15 +3,19 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Acceptance checks for the QEMU release zip: `accept.py <zip> <work-dir>`, on Windows or macOS.
+"""Acceptance checks for the QEMU release zip: `accept.py [--accel] <zip> <work-dir>`, on Windows or macOS.
 
 Extracts the zip into `<work-dir>/unicode-é Ж 世 😀/qemu zip` (spaces, non-ASCII characters and a surrogate pair in
-every path), with the permission bits its entries record, and runs every check with QEMU children on a reduced PATH
-(accept_windows.py: System32 and the Windows directory; accept_macos.py: the system directories). Prints one `ok:` or
-`FAIL:` line per check and exits non-zero if any failed. On Windows, meant for a runner whose ANSI code page is not
-UTF-8: the first check fails on 65001, since the rest would then prove nothing.
+every path), with the permission bits its entries record, and runs every check with QEMU children in a reduced
+environment (accept_windows.py: PATH of System32 and the Windows directory; accept_macos.py: devvm's, PATH of the zip's
+`bin` alone). Prints one `ok:` or `FAIL:` line per check and exits non-zero if any failed. On Windows, meant for a
+runner whose ANSI code page is not UTF-8: the first check fails on 65001, since the rest would then prove nothing.
+
+`--accel` adds a check that starts the host's own emulator under the host's accelerator (hvf, whpx) instead of TCG. It
+needs a machine with the hypervisor, which GitHub-hosted runners lack: the QEMU release procedure runs it on a Mac.
 """
 
+import argparse
 import itertools
 import json
 import os
@@ -60,9 +64,9 @@ class Zip:
         with zipfile.ZipFile(archive) as z:
             z.extractall(self.root)
             platform.apply_modes(z, self.root)
-        self.env = platform.child_env()
-        self.original_env = dict(os.environ)
         self.bin = self.root / "bin"
+        self.env = platform.child_env(self.bin)
+        self.original_env = dict(os.environ)
         self.share = self.root / "share"
 
     def tool(self, name: str) -> Path:
@@ -216,15 +220,27 @@ class Qmp:
         return code
 
 
-def firmware_and_drive_open(z: Zip, system: str, machine: list, code: str, vars_template: str):
-    log = z.user_dir / f"serial {system}.log"
-    vars_copy = z.user_dir / f"vars {system}.fd"
+# Per emulator: the machine as devvm starts it (args.rs `build_args`), and its edk2 code and vars template in share/.
+FIRMWARE = {
+    "qemu-system-x86_64": (["-machine", "q35", "-cpu", "max"], "edk2-x86_64-code.fd", "edk2-i386-vars.fd"),
+    "qemu-system-aarch64": (
+        ["-machine", "virt,gic-version=3", "-cpu", "max"], "edk2-aarch64-code.fd", "edk2-arm-vars.fd"
+    ),
+}
+
+
+def firmware_and_drive_open(z: Zip, system: str, accel: str):
+    """Start `system` frozen under `accel` with its firmware, a drive and a NIC, and quit it over QMP."""
+    machine, code, vars_template = FIRMWARE[system]
+    name = f"{system} {accel}"
+    log = z.user_dir / f"serial {name}.log"
+    vars_copy = z.user_dir / f"vars {name}.fd"
     shutil.copyfile(z.share / vars_template, vars_copy)
     overlay = z.user_dir / "overlay image.qcow2"
     if not overlay.exists():
         z.run([z.tool("qemu-img"), "create", "-f", "qcow2", overlay, "1M"])
     argv = [
-        z.tool(system), *machine, "-accel", "tcg", "-m", "256", "-S",
+        z.tool(system), *machine, "-accel", accel, "-m", "256", "-S",
         "-display", "none", "-monitor", "none", "-parallel", "none",
         "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={z.share / code}",
         "-drive", f"if=pflash,format=raw,unit=1,file={vars_copy}",
@@ -233,7 +249,7 @@ def firmware_and_drive_open(z: Zip, system: str, machine: list, code: str, vars_
         "-nic", "user",
         "-serial", f"file:{log}",
     ]  # fmt: skip
-    session = Qmp(argv, z.env, z.user_dir / f"stderr {system}.txt")
+    session = Qmp(argv, z.env, z.user_dir / f"stderr {name}.txt")
     quit_acknowledged = False
     try:
         greeting = session.receive()
@@ -251,16 +267,17 @@ def firmware_and_drive_open(z: Zip, system: str, machine: list, code: str, vars_
 
 @check
 def firmware_and_drive_open_x86_64(z: Zip):
-    firmware_and_drive_open(
-        z, "qemu-system-x86_64", ["-machine", "q35"], "edk2-x86_64-code.fd", "edk2-i386-vars.fd"
-    )
+    firmware_and_drive_open(z, "qemu-system-x86_64", "tcg")
 
 
 @check
 def firmware_and_drive_open_aarch64(z: Zip):
-    firmware_and_drive_open(
-        z, "qemu-system-aarch64", ["-machine", "virt", "-cpu", "max"], "edk2-aarch64-code.fd", "edk2-arm-vars.fd"
-    )
+    firmware_and_drive_open(z, "qemu-system-aarch64", "tcg")
+
+
+def firmware_and_drive_open_accelerated(z: Zip):
+    """`--accel` only: with no other accelerator to fall back to, QEMU exits if the host's cannot start the VM."""
+    firmware_and_drive_open(z, platform.NATIVE, platform.ACCEL)
 
 
 @check
@@ -281,14 +298,17 @@ def dependencies_and_manifest(z: Zip):
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
-        print(__doc__, file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--accel", action="store_true", help=f"also run {platform.NATIVE} under {platform.ACCEL}")
+    parser.add_argument("zip", type=Path)
+    parser.add_argument("work", type=Path, metavar="work-dir")
+    args = parser.parse_args()
     # Line-buffered: stdout is a pipe in CI, and a check that hangs must still have printed its name.
     sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace", line_buffering=True)
-    z = Zip(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+    z = Zip(args.zip.resolve(), args.work.resolve())
+    checks = [*CHECKS, firmware_and_drive_open_accelerated] if args.accel else CHECKS
     failed = 0
-    for func in CHECKS:
+    for func in checks:
         print(f"run: {func.__name__}")
         try:
             func(z)

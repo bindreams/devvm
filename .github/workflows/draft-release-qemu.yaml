@@ -1,7 +1,9 @@
 name: Draft Release (qemu)
 
 # Step 1 of the qemu track: build and test the QEMU pinned in qemu/pin.env, create a draft release from the tested
-# bytes, and verify the draft's assets. The owner reviews the draft, then dispatches publish-release-qemu.yaml.
+# bytes, and verify the draft's assets. The owner reviews the draft and, on a Mac (hosted runners have no HVF), runs the
+# acceptance checks under HVF against the draft's darwin zip, as the run summary says; then dispatches
+# publish-release-qemu.yaml.
 
 on:
   workflow_dispatch:
@@ -53,6 +55,10 @@ jobs:
         ${{ needs.qemu.outputs.tag }}-build-scripts.tar.gz
       summary-file: qemu-manifest.toml
       summary-intro: >-
+        Before dispatching Publish Release (qemu), on a Mac with uv, in a checkout of the tag
+        `${{ needs.qemu.outputs.tag }}`: `gh release download ${{ needs.qemu.outputs.tag }} -R ${{ github.repository }}
+        -p '*-aarch64-apple-darwin.zip' -D <dir>`, then `uv run --script qemu/accept.py --accel
+        <dir>/${{ needs.qemu.outputs.tag }}-aarch64-apple-darwin.zip <work-dir>`; every check must print `ok:`.
         After Publish Release (qemu) succeeds, put these tables into crates/devvm/qemu-manifest.toml, replacing the
         tables of the same targets, and commit it. These are the targets in qemu/pin.env QEMU_MANIFEST_TARGETS; the
         other targets' tables keep the earlier release they name.
