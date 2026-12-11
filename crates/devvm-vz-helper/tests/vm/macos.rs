@@ -348,6 +348,38 @@ fn extra_disks_reach_the_guest_and_a_read_only_one_refuses_writes(
     assert_eq!(&std::fs::read(&read_only).unwrap()[..12], b"devvm-before");
 }
 
+/// devvm passes the helper's error on as it is, so the refusal names the disk.
+#[skuld::test]
+fn a_disk_another_running_vm_uses_is_refused_naming_it(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(signed)] signed: &Signed,
+    #[fixture(installed)] installed: &Installed,
+) {
+    let first = installed.clone_as("shares-first");
+    let second = installed.clone_as("shares-second");
+    let disk = first.dir.join("shared.img");
+    std::fs::File::create(&disk).unwrap().set_len(32 << 20).unwrap();
+    let disk_arg = disk.display().to_string();
+    let mut running = Helper::spawn(&signed.binary, &first, &["run", "--disk", &disk_arg]);
+    running.send(&Request::Start { provision: None });
+    assert_eq!(running.next(VM_BOUND, "starting the first VM"), Event::Running);
+
+    let mut refused = Helper::spawn(&signed.binary, &second, &["run", "--disk", &disk_arg]);
+    refused.send(&Request::Start { provision: None });
+    let event = refused.next(VM_BOUND, "starting a VM on a disk another VM uses");
+    let Event::Error { message, .. } = &event else {
+        panic!("a VM started on a disk another VM uses: {event:?}")
+    };
+    assert!(message.contains(&disk_arg), "{message}");
+    assert!(!refused.exit().success());
+    assert_vm_ends(&refused);
+
+    running.send(&Request::Kill);
+    assert_eq!(running.next(VM_BOUND, "killing the first VM"), Event::Stopped);
+    assert!(running.exit().success());
+    assert_vm_ends(&running);
+}
+
 #[skuld::test]
 fn a_usb_disk_attached_to_a_running_vm_appears_in_the_guest(
     #[fixture(vz_slot)] _slot: &Slot,
