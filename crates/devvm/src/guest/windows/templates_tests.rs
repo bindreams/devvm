@@ -745,9 +745,10 @@ fn an_arm64_marker_goes_through_the_native_helper_once_it_is_loaded() {
     let source = rendered_with(NATIVE_SOURCE, &arm64_inputs());
     assert!(source.contains("public static class Serial"), "{source}");
     let lib = rendered_with("lib.ps1", &arm64_inputs());
-    assert_before(&lib, "if ('Devvm.Serial' -as [type]) {", "[Devvm.Serial]::Write(");
-    assert_before(&lib, "[Devvm.Serial]::Write(", "} else {");
-    assert_before(&lib, "} else {", "-MemberDefinition");
+    let send = section(&lib, "function Send-Line", "\n}");
+    assert_before(send, "if ('Devvm.Serial' -as [type]) {", "[Devvm.Serial]::Write(");
+    assert_before(send, "[Devvm.Serial]::Write(", "} else {");
+    assert_before(send, "} else {", "-MemberDefinition");
     assert!(
         !rendered(NATIVE_SOURCE).contains("class Serial"),
         "x64 writes COM1 with .NET's SerialPort"
