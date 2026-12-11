@@ -271,7 +271,7 @@ impl ContractTarget for QemuTarget {
             .lock()
             .unwrap()
             .get(&spec.id)
-            .and_then(Watch::exit_code)
+            .map(Watch::exit_code)
             .is_some_and(|code| code == 0)
     }
 
@@ -840,13 +840,9 @@ fn vm_qemu_a_running_machine_leaves_no_leftovers_after_kill(
     machine.kill().unwrap();
 
     assert_eq!(target.leftover_files(), Vec::<PathBuf>::new(), "kill left files");
-    // `ended_gracefully` is false for a process nobody watched, so the exit code must have been seen.
+    // `ended_gracefully` is false for a process nobody watched too: the index fails unless this one was.
     let code = target.watches.processes.lock().unwrap()[&spec.id].exit_code();
-    assert!(code.is_some(), "no exit code was observed after the kill");
-    assert!(
-        !target.ended_gracefully(&spec),
-        "a kill is not a graceful end: {code:?}"
-    );
+    assert!(!target.ended_gracefully(&spec), "a kill is not a graceful end: {code}");
 }
 
 #[skuld::test]
@@ -935,7 +931,7 @@ fn vm_qemu_a_system_reset_that_reaches_a_no_reboot_qemu_reports_no_reboot_and_th
     assert!(!is_running(&record), "QEMU exits at its reset under -no-reboot");
     assert_eq!(
         target.watches.processes.lock().unwrap()[&spec.id].exit_code(),
-        Some(0),
+        0,
         "and exits normally"
     );
 }

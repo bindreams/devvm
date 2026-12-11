@@ -37,20 +37,45 @@ impl Watch {
         })
     }
 
-    /// The wait status, as `waitpid` gives it (0 for an exit with code 0), once the process has exited.
-    pub fn exit_code(&self) -> Option<u32> {
+    /// Waits for the process to exit and returns its wait status, as `waitpid` gives it (0 for an exit with code 0).
+    /// Blocks for as long as the process runs.
+    ///
+    /// Panics when the queue cannot be read.
+    pub fn exit_code(&self) -> u32 {
         let mut status = self.status.lock().unwrap();
-        if status.is_none() {
-            // SAFETY: an all-zero `kevent` is a valid out value.
-            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
-            let now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-            // SAFETY: room for one event in `event`; a zero timeout only looks.
-            let read = unsafe { libc::kevent(self.queue.as_raw_fd(), std::ptr::null(), 0, &mut event, 1, &now) };
-            if read == 1 && event.fflags & libc::NOTE_EXIT != 0 {
-                *status = Some(event.data as u32);
-            }
+        if let Some(status) = *status {
+            return status;
         }
-        *status
+        // SAFETY: an all-zero `kevent` is a valid out value.
+        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+        loop {
+            // SAFETY: room for one event in `event`; no timeout, so the call returns with the event or an error.
+            let read = unsafe {
+                libc::kevent(
+                    self.queue.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    &mut event,
+                    1,
+                    std::ptr::null(),
+                )
+            };
+            if read == 1 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::Interrupted,
+                "cannot read the exit of a watched process: {error}"
+            );
+        }
+        debug_assert!(
+            event.fflags & libc::NOTE_EXIT != 0,
+            "the queue is armed on the exit only"
+        );
+        *status = Some(event.data as u32);
+        event.data as u32
     }
 }
 

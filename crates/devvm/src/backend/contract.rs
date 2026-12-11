@@ -45,7 +45,8 @@ pub(crate) trait ContractTarget {
     fn has_run(&self, spec: &MachineSpec) -> bool;
 
     /// Whether the machine launched from `spec` was ended by being asked to (`Machine::shutdown`) and not by being
-    /// killed. Observed from outside the backend: a killed machine never asked.
+    /// killed. Observed from outside the backend: a killed machine never asked. Asked once the machine has ended; it may
+    /// wait for the end to be reported.
     fn ended_gracefully(&self, spec: &MachineSpec) -> bool;
 
     /// The files that the machines of this target leave outside their instance directories, as they are now: those in
