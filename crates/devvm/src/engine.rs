@@ -19,7 +19,7 @@ use crate::instance::dir::InstanceDir;
 use crate::instance::expiry::warn_if_expired;
 use crate::instance::info::{InstanceInfo, InstanceState};
 use crate::instance::name::InstanceName;
-use crate::instance::record::{MarkerRead, Owner, RecordRead, RecordedMachine};
+use crate::instance::record::{MarkerRead, Owner, RecordRead};
 use crate::instance::registry::Registry;
 use crate::lazy::Lazy;
 use crate::progress::{LineProgress, Look, Progress};
@@ -63,9 +63,11 @@ pub(crate) enum LaunchStep {
     Recorded,
     /// The machine runs; it is still contained.
     Resumed,
+    /// The guest answered; the machine is not handed over yet.
+    Answered,
 }
 
-/// Called by `Instance::start_with` after each step. The default does nothing; a test parks here on a real primitive.
+/// Called by a launch after each step. The default does nothing; a test parks here on a real primitive.
 pub(crate) trait LaunchHooks: Send + Sync {
     fn reached(&self, _step: LaunchStep, _machine: &MachineRecord) {}
 }
@@ -297,7 +299,7 @@ impl Engine {
                 hostname: record.id.hostname(),
                 state: self.state_of(
                     record.guest,
-                    record.machine.as_ref().and_then(RecordedMachine::launched),
+                    record.machine.as_ref().map(|recorded| &recorded.machine),
                     &dir,
                 ),
                 guest: record.guest,

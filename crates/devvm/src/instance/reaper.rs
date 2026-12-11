@@ -11,8 +11,9 @@
 //!    - a record or marker that is absent, torn or hand-edited: move the directory to quarantine, under the owner and
 //!      op locks when the instance id is known;
 //!    - a record naming a machine whose launch did not finish: take the op lock without waiting (busy: skip), re-read
-//!      the record, kill that VM through its identity and clear the record. Its launcher held the op lock until the
-//!      launch finished, so it is gone. The instance stays, stopped, whoever owns it;
+//!      the record, kill that VM through its identity and clear the record. A launch clears its mark only under the op
+//!      lock, before it drops it, so a mark found under the lock is one whose launcher died before the hand-over. The
+//!      instance stays, stopped, whoever owns it;
 //!    - then: take the owner lock without waiting (held: skip), re-read the marker (`none`: skip), take the op lock
 //!      without waiting (busy: skip), kill the recorded VM through its identity, then remove the instance.
 //! 4. Lock files whose owner lock is free and that no directory (placed, `.new` or `.dead`) belongs to are deleted.

@@ -338,8 +338,9 @@ pub(super) fn a_later_command_ends_a_launch_killed_at(
     match step {
         LaunchStep::Spawned => assert!(record.is_none(), "nothing was recorded yet"),
         LaunchStep::Recorded => assert_eq!(record, Some(unfinished(machine.clone()))),
-        // The endpoints are recorded after the `Resumed` step, so a CLI killed there left the record from before.
-        LaunchStep::Resumed => assert_eq!(
+        // The running machine, endpoints included, is recorded only once it is handed over: a CLI killed before that
+        // left the record from before the resume, still marked unfinished.
+        LaunchStep::Resumed | LaunchStep::Answered => assert_eq!(
             record,
             Some(unfinished(MachineRecord {
                 ssh: Vec::new(),
@@ -533,7 +534,7 @@ impl LaunchHooks for SeesRecord {
 }
 
 #[skuld::test]
-fn start_records_the_machine_again_after_it_resumed(#[fixture(unicode_home)] home: &Path) {
+fn start_records_the_running_machine_only_once_it_has_handed_it_over(#[fixture(unicode_home)] home: &Path) {
     let hooks = Arc::new(SeesRecord {
         instance_dir: std::sync::OnceLock::new(),
         seen: std::sync::Mutex::new(Vec::new()),
@@ -547,13 +548,14 @@ fn start_records_the_machine_again_after_it_resumed(#[fixture(unicode_home)] hom
 
     instance.start().unwrap();
 
-    // The first record is written while the machine is frozen; the second after it ran.
+    // The first record is written while the machine is frozen; the second once it is handed over.
     assert_eq!(
         *hooks.seen.lock().unwrap(),
         [
             (LaunchStep::Spawned, String::new()),
             (LaunchStep::Recorded, BEFORE_RESUME.to_owned()),
             (LaunchStep::Resumed, BEFORE_RESUME.to_owned()),
+            (LaunchStep::Answered, BEFORE_RESUME.to_owned()),
         ]
     );
     assert_eq!(recorded(&instance).unwrap().control, AFTER_RESUME);
@@ -754,11 +756,19 @@ impl Machine for SpiedMachine {
     }
 }
 
-/// A backend whose machines, when released, say whether the instance's op lock was held at that moment.
+/// What a machine's release saw of its instance.
+#[derive(Debug, PartialEq, Eq)]
+struct AtRelease {
+    op_held: bool,
+    /// The record on disk still marked the launch unfinished.
+    launch_unfinished: bool,
+}
+
+/// A backend whose machines, when released, note what they see of the instance at that moment.
 struct NotesOpLock {
     inner: Arc<FakeBackend>,
     dir: Arc<crate::instance::dir::InstanceDir>,
-    held_at_release: Arc<std::sync::Mutex<Vec<bool>>>,
+    at_release: Arc<std::sync::Mutex<Vec<AtRelease>>>,
     fail_release: bool,
 }
 
@@ -767,7 +777,7 @@ impl Backend for NotesOpLock {
         Ok(Box::new(NotesOpLockMachine {
             inner: self.inner.launch(spec)?,
             dir: self.dir.clone(),
-            held_at_release: self.held_at_release.clone(),
+            at_release: self.at_release.clone(),
             fail_release: self.fail_release,
         }))
     }
@@ -796,7 +806,7 @@ impl Backend for NotesOpLock {
 struct NotesOpLockMachine {
     inner: Box<dyn Machine>,
     dir: Arc<crate::instance::dir::InstanceDir>,
-    held_at_release: Arc<std::sync::Mutex<Vec<bool>>>,
+    at_release: Arc<std::sync::Mutex<Vec<AtRelease>>>,
     fail_release: bool,
 }
 
@@ -818,8 +828,17 @@ impl Machine for NotesOpLockMachine {
     }
 
     fn release(&mut self) -> crate::Result<()> {
-        let held = self.dir.try_op_exclusive().unwrap().is_none();
-        self.held_at_release.lock().unwrap().push(held);
+        let op_held = self.dir.try_op_exclusive().unwrap().is_none();
+        let launch_unfinished = self
+            .dir
+            .record()
+            .unwrap()
+            .machine
+            .is_some_and(|recorded| recorded.launch_unfinished);
+        self.at_release.lock().unwrap().push(AtRelease {
+            op_held,
+            launch_unfinished,
+        });
         if self.fail_release {
             return Err(crate::Error::new(ErrorKind::Internal, "the machine cannot be released"));
         }
@@ -843,17 +862,41 @@ impl Machine for NotesOpLockMachine {
 fn start_releases_the_machine_while_it_holds_the_op_lock(#[fixture(unicode_home)] home: &Path) {
     let fx = memory_fixture(home);
     let dir = Arc::new(instance_in(&fx, "foo", home));
-    let held_at_release = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let engine = notes_op_lock_engine(&fx, &dir, &held_at_release, false);
+    let at_release = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let engine = notes_op_lock_engine(&fx, &dir, &at_release, false);
     let instance = Instance::open_in(&engine, "foo").unwrap();
 
     instance.start().unwrap();
 
+    let op_held: Vec<bool> = at_release.lock().unwrap().iter().map(|seen| seen.op_held).collect();
     assert_eq!(
-        *held_at_release.lock().unwrap(),
+        op_held,
         [true],
         "another start could otherwise see a machine that is still contained and about to be released"
     );
+    instance.remove().unwrap();
+}
+
+/// A start killed before it released the machine must leave the record marked: the next command ends that machine.
+#[skuld::test]
+fn start_clears_the_launch_mark_only_once_it_has_released_the_machine(#[fixture(unicode_home)] home: &Path) {
+    let fx = memory_fixture(home);
+    let dir = Arc::new(instance_in(&fx, "foo", home));
+    let at_release = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let engine = notes_op_lock_engine(&fx, &dir, &at_release, false);
+    let instance = Instance::open_in(&engine, "foo").unwrap();
+
+    instance.start().unwrap();
+
+    let marked: Vec<bool> = at_release
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|seen| seen.launch_unfinished)
+        .collect();
+    assert_eq!(marked, [true], "the mark is still set when the machine is released");
+    let machine = fx.fake.launched()[0].clone();
+    assert_eq!(dir.record().unwrap().machine, Some(launched(machine)));
     instance.remove().unwrap();
 }
 
@@ -861,8 +904,8 @@ fn start_releases_the_machine_while_it_holds_the_op_lock(#[fixture(unicode_home)
 fn a_release_that_fails_kills_the_machine_and_clears_the_record(#[fixture(unicode_home)] home: &Path) {
     let fx = memory_fixture(home);
     let dir = Arc::new(instance_in(&fx, "foo", home));
-    let held_at_release = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let engine = notes_op_lock_engine(&fx, &dir, &held_at_release, true);
+    let at_release = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let engine = notes_op_lock_engine(&fx, &dir, &at_release, true);
     let instance = Instance::open_in(&engine, "foo").unwrap();
 
     let error = instance.start().expect_err("the release fails");
@@ -880,7 +923,7 @@ fn a_release_that_fails_kills_the_machine_and_clears_the_record(#[fixture(unicod
 fn notes_op_lock_engine(
     fx: &EngineFixture,
     dir: &Arc<crate::instance::dir::InstanceDir>,
-    held_at_release: &Arc<std::sync::Mutex<Vec<bool>>>,
+    at_release: &Arc<std::sync::Mutex<Vec<AtRelease>>>,
     fail_release: bool,
 ) -> Arc<crate::engine::Engine> {
     crate::engine::Engine::with_parts(crate::engine::EngineParts {
@@ -889,7 +932,7 @@ fn notes_op_lock_engine(
         backends: as_qemu(Arc::new(NotesOpLock {
             inner: fx.fake.clone(),
             dir: dir.clone(),
-            held_at_release: held_at_release.clone(),
+            at_release: at_release.clone(),
             fail_release,
         })),
         guests: fx.guests.clone(),

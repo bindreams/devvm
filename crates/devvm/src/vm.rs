@@ -136,14 +136,11 @@ impl Instance {
     pub fn start(&self) -> Result<()> {
         let dir = self.dir();
         let op = dir.op_exclusive()?;
-        let Some(Started { mut machine, .. }) = launch::launch(&self.engine, dir, &op, Lifetime::OutlivesOwner)? else {
-            return Ok(());
-        };
-        // Released under the op lock: until then the machine dies with this process, and a second `start` must not
-        // find it running.
-        machine
-            .release()
-            .map_err(|e| launch::abandon(&self.engine, dir, &op, &mut *machine, e))
+        // Released under the op lock: a second `start` must not find running a machine that is still contained.
+        launch::launch(&self.engine, dir, &op, Lifetime::OutlivesOwner, &mut |machine| {
+            machine.release()
+        })
+        .map(drop)
     }
 
     /// Launches under the exclusive op lock and waits for the guest; `None` when the machine already runs. The machine
@@ -151,7 +148,7 @@ impl Instance {
     pub(crate) fn start_with(&self, lifetime: Lifetime) -> Result<Option<Started>> {
         let dir = self.dir();
         let op = dir.op_exclusive()?;
-        launch::launch(&self.engine, dir, &op, lifetime)
+        launch::launch(&self.engine, dir, &op, lifetime, &mut |_| Ok(()))
     }
 
     /// Shuts the VM down and returns once its process has exited. Does nothing to an instance that is not running.
@@ -166,7 +163,7 @@ impl Instance {
         let backend = self.engine.backends().for_guest(record.guest)?;
         let warn = &mut warn_for(&self.engine, dir);
         let Some(machine) = recorded.launched() else {
-            // Its launcher held this lock until the launch finished, so it died: the machine never ran for anyone.
+            // The mark is cleared only under this lock, so its launcher died: the machine was never handed over.
             return dir
                 .end_machine(&op, &**backend, &recorded.machine, self.engine.host(), warn)
                 .map_err(EndMachineError::into_error);

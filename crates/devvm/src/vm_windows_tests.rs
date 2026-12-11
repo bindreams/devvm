@@ -177,7 +177,7 @@ fn a_cli_killed_at(step: LaunchStep, home: &Path) {
     wait_until_dead(&machine);
 
     assert!(!running(&machine), "the VM died with the CLI");
-    let before_the_run = !matches!(step, LaunchStep::Resumed);
+    let before_the_run = matches!(step, LaunchStep::Spawned | LaunchStep::Recorded);
     if before_the_run {
         assert!(
             !dir.path().join(STARTED).exists(),
@@ -200,4 +200,9 @@ fn a_cli_killed_after_the_record_leaves_no_vm(#[fixture(unicode_home)] home: &Pa
 #[skuld::test]
 fn a_cli_killed_after_the_resume_leaves_no_vm(#[fixture(unicode_home)] home: &Path) {
     a_cli_killed_at(LaunchStep::Resumed, home);
+}
+
+#[skuld::test]
+fn a_cli_killed_after_the_guest_answers_leaves_no_vm(#[fixture(unicode_home)] home: &Path) {
+    a_cli_killed_at(LaunchStep::Answered, home);
 }

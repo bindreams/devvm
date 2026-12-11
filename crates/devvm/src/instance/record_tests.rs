@@ -14,7 +14,7 @@ use crate::store::layers::{Generation, LayerRef};
 use crate::test_support::fixtures::{non_unicode_name, unicode_home};
 use crate::{Arch, ErrorKind, GuestKind, Network};
 
-/// `machine` as an instance record names it once its launch has finished.
+/// `machine` as an instance record names it once its launch has handed it over.
 pub(crate) fn launched(machine: MachineRecord) -> RecordedMachine {
     RecordedMachine {
         machine,

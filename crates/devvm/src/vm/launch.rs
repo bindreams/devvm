@@ -20,23 +20,27 @@ use crate::{Error, ErrorKind, Result};
 #[path = "launch_tests.rs"]
 mod launch_tests;
 
-/// A machine that runs and has answered: still contained, and reached through `session`.
+/// A machine that runs and has answered, reached through `session`; still contained unless the hand-over released it.
 pub(crate) struct Started {
     pub machine: Box<dyn Machine>,
     pub session: SshSession,
 }
 
-/// Launches the machine of `dir` unless it already runs (`None`), and waits until the guest answers. The machine comes
-/// back resumed and still contained, with the session that found the guest ready.
+/// Launches the machine of `dir` unless it already runs (`None`), waits until the guest answers, runs `hand_over` on the
+/// machine (`start` releases it there) and records it running. The machine comes back resumed, with the session that
+/// found the guest ready.
 ///
-/// What a devvm killed before the caller releases the machine leaves, by host:
-/// - Windows: the machine dies with it. A devvm killed inside the launch, between cosca creating the frozen process
-///   and putting it into its job, leaves a frozen process nothing kills and nothing records.
-/// - macOS: nothing kills the machine. Killed before the resume, it stays frozen and never runs. Killed before the
-///   first record, nothing records it and nothing kills it. Killed between that record and the record of the running
-///   machine, the record says the launch did not finish, and the next devvm command ends the machine by it: the
-///   instance is stopped. Killed later, the machine runs on, recorded as running; an owned instance's until the next
-///   devvm command reaps it.
+/// From before the resume until that last record, the record marks the launch unfinished. Contract: the mark is cleared
+/// only here, under `op`, so a command that takes the op lock and finds it knows this launch died before the hand-over.
+///
+/// What a devvm killed before the machine is released leaves, by host:
+/// - Windows: the machine dies with it. Killed inside cosca's frozen spawn, between creating the process and putting it
+///   into its job, it leaves a frozen process that nothing kills or records.
+/// - macOS: nothing kills the machine. Killed before the first record, it stays frozen and never runs, and nothing
+///   records or ends it. Killed after that record and before the mark is cleared, frozen or running, the next devvm
+///   command ends the machine by its record: the instance is stopped. Killed after the mark is cleared (an owned
+///   launch, whose caller releases the machine later), the machine runs until the next devvm command reaps the
+///   instance.
 ///
 /// A failure at any step after the resume kills the machine and clears its record.
 pub(super) fn launch(
@@ -44,6 +48,7 @@ pub(super) fn launch(
     dir: &InstanceDir,
     op: &OpExclusive,
     lifetime: Lifetime,
+    hand_over: &mut dyn FnMut(&mut dyn Machine) -> Result<()>,
 ) -> Result<Option<Started>> {
     let Some(Launched {
         mut machine,
@@ -54,22 +59,36 @@ pub(super) fn launch(
     else {
         return Ok(None);
     };
-    match await_ready(engine, dir, &keys, &*guest, &running) {
-        Ok(session) => Ok(Some(Started { machine, session })),
-        Err(e) => Err(abandon(engine, dir, op, &mut *machine, e)),
+    let session = match await_ready(engine, dir, &keys, &*guest, &running) {
+        Ok(session) => session,
+        Err(e) => return Err(abandon(engine, dir, op, &mut *machine, e)),
+    };
+    engine.hooks().reached(LaunchStep::Answered, &running);
+    if let Err(e) = hand_over(&mut *machine) {
+        return Err(abandon(engine, dir, op, &mut *machine, e));
     }
+    // A machine may learn its endpoints only by running, so its record is written once more.
+    let launched = RecordedMachine {
+        machine: running,
+        launch_unfinished: false,
+    };
+    if let Err(e) = dir.update(op, &mut |record| record.machine = Some(launched.clone())) {
+        return Err(abandon(engine, dir, op, &mut *machine, e));
+    }
+    Ok(Some(Started { machine, session }))
 }
 
 /// A machine `launch_machine` resumed, with what the wait for its guest needs.
 struct Launched {
     machine: Box<dyn Machine>,
-    /// The machine's record once running, as written to the instance record.
+    /// The machine's record once running; the instance record names it once the machine is handed over.
     running: MachineRecord,
     keys: InstanceKeys,
     guest: Arc<dyn GuestOs>,
 }
 
-/// `launch` up to and including the resume; the guest is not yet awaited.
+/// `launch` up to and including the resume; the guest is not yet awaited, and the record still marks the launch
+/// unfinished.
 fn launch_machine(
     engine: &Engine,
     dir: &InstanceDir,
@@ -87,7 +106,7 @@ fn launch_machine(
                 // A stale record: the machine is dead, so its leftovers go.
                 dir.retire_machine(op, machine, engine.host(), &mut warn_for(engine, dir))?;
             }
-            // Its launcher held this lock until the launch finished, so it died: the machine never ran for anyone.
+            // The mark is cleared only under this lock, so its launcher died: the machine was never handed over.
             None => dir
                 .end_machine(
                     op,
@@ -157,19 +176,11 @@ fn launch_machine(
     if let Err(e) = machine.resume() {
         return Err(abandon(engine, dir, op, &mut *machine, e));
     }
-    // A machine may learn its endpoints only by running, so its record is written once more.
-    let running_record = machine.record();
-    engine.hooks().reached(LaunchStep::Resumed, &running_record);
-    let launched = RecordedMachine {
-        machine: running_record.clone(),
-        launch_unfinished: false,
-    };
-    if let Err(e) = dir.update(op, &mut |record| record.machine = Some(launched.clone())) {
-        return Err(abandon(engine, dir, op, &mut *machine, e));
-    }
+    let running = machine.record();
+    engine.hooks().reached(LaunchStep::Resumed, &running);
     Ok(Some(Launched {
         machine,
-        running: running_record,
+        running,
         keys,
         guest,
     }))
@@ -213,13 +224,7 @@ fn await_ready(
 /// A recorded machine that must not run after all: kills it and clears the record that names it. `cause` is why the
 /// start failed and comes back as the error. A machine that cannot be killed may still run, so its record stays and the
 /// next stop or remove of the instance ends it; the returned error then names both failures.
-pub(super) fn abandon(
-    engine: &Engine,
-    dir: &InstanceDir,
-    op: &OpExclusive,
-    machine: &mut dyn Machine,
-    cause: Error,
-) -> Error {
+fn abandon(engine: &Engine, dir: &InstanceDir, op: &OpExclusive, machine: &mut dyn Machine, cause: Error) -> Error {
     if let Err(kill) = machine.kill() {
         return survivor(
             cause,

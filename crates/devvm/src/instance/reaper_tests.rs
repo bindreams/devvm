@@ -262,8 +262,9 @@ fn an_ownerless_instance_is_never_reaped(#[fixture(unicode_home)] home: &Path) {
     assert_eq!(lock_files(&fx).len(), 2, "its lock files stay");
 }
 
-/// Its launcher held the op lock until the launch finished, so the machine of a launch that did not finish is one the
-/// launcher died with. The reap ends it and clears the record, whoever owns the instance; the instance stays, stopped.
+/// A launch clears its mark only under the op lock, so the machine of a launch that did not finish is one whose
+/// launcher died before the hand-over. The reap ends it and clears the record, whoever owns the instance; the instance
+/// stays, stopped.
 #[skuld::test]
 fn a_machine_whose_launch_did_not_finish_is_ended_and_its_record_cleared(#[fixture(unicode_home)] home: &Path) {
     let stub = StubBackend::new(Attach::Running);

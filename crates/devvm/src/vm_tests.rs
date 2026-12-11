@@ -344,7 +344,7 @@ fn record_unfinished(dir: &InstanceDir, machine: &MachineRecord) {
         .unwrap();
 }
 
-/// The machine of a launch that did not finish never ran for anyone: stop kills it rather than asking its guest.
+/// The machine of a launch that did not finish was never handed over: stop kills it rather than asking its guest.
 #[skuld::test]
 fn stop_kills_a_machine_whose_launch_did_not_finish(#[fixture(unicode_home)] home: &Path) {
     let (fx, stub, _) = stub_fixture(home, Attach::Running);
@@ -360,18 +360,25 @@ fn stop_kills_a_machine_whose_launch_did_not_finish(#[fixture(unicode_home)] hom
     assert!(dir.record().unwrap().machine.is_none());
 }
 
+/// `list` takes no op lock, so it may meet a launch at work: what it shows is whether the recorded machine runs.
 #[skuld::test]
-fn an_instance_whose_launch_did_not_finish_is_listed_stopped_and_has_no_guest_to_reach(
-    #[fixture(unicode_home)] home: &Path,
-) {
-    let (fx, stub, _) = stub_fixture(home, Attach::Running);
+fn an_instance_whose_launch_did_not_finish_is_listed_by_whether_its_machine_runs(#[fixture(unicode_home)] home: &Path) {
+    let (fx, _stub, _) = stub_fixture(home, Attach::Running);
     let dir = instance_in(&fx, "foo", home);
     record_unfinished(&dir, &dead_machine(Vec::new()));
 
     assert_eq!(
         fx.engine.list(ListFilter::All).unwrap()[0].state,
-        InstanceState::Stopped
+        InstanceState::Running
     );
+}
+
+#[skuld::test]
+fn an_instance_whose_launch_did_not_finish_has_no_guest_to_reach(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Running);
+    let dir = instance_in(&fx, "foo", home);
+    record_unfinished(&dir, &dead_machine(Vec::new()));
+
     let error = Instance::open_in(&fx.engine, "foo")
         .unwrap()
         .run(&Command::new(["true"]))
@@ -600,13 +607,19 @@ pub(crate) fn step_name(step: LaunchStep) -> &'static str {
         LaunchStep::Spawned => "spawned",
         LaunchStep::Recorded => "recorded",
         LaunchStep::Resumed => "resumed",
+        LaunchStep::Answered => "answered",
     }
 }
 
 fn step_named(name: &str) -> Option<LaunchStep> {
-    [LaunchStep::Spawned, LaunchStep::Recorded, LaunchStep::Resumed]
-        .into_iter()
-        .find(|step| step_name(*step) == name)
+    [
+        LaunchStep::Spawned,
+        LaunchStep::Recorded,
+        LaunchStep::Resumed,
+        LaunchStep::Answered,
+    ]
+    .into_iter()
+    .find(|step| step_name(*step) == name)
 }
 
 /// The engine of a helper process: the fake backend over the state under `home`, its machines served by an SSH server

@@ -46,15 +46,27 @@ fn a_cli_killed_after_the_record_leaves_a_vm_that_never_runs_and_a_later_command
     a_later_command_ends_a_launch_killed_at(&fx, &dir, &machine, LaunchStep::Recorded);
 }
 
+/// A CLI killed at `step`, after the resume and before the hand-over: its VM runs on until a later command ends it.
+fn a_cli_killed_while_its_vm_runs_at(step: LaunchStep, home: &Path) {
+    let fx = memory_fixture(home);
+    let dir = instance_in(&fx, "foo", home);
+    let (_cli, machine) = killed_at(&fx, home, step);
+
+    assert!(running(&machine) && !is_stopped(machine.process.pid), "the VM runs on");
+    assert_answers_as(&machine);
+    a_later_command_ends_a_launch_killed_at(&fx, &dir, &machine, step);
+}
+
 #[skuld::test]
 fn a_cli_killed_after_the_resume_leaves_its_vm_running_until_a_later_command_ends_it(
     #[fixture(unicode_home)] home: &Path,
 ) {
-    let fx = memory_fixture(home);
-    let dir = instance_in(&fx, "foo", home);
-    let (_cli, machine) = killed_at(&fx, home, LaunchStep::Resumed);
+    a_cli_killed_while_its_vm_runs_at(LaunchStep::Resumed, home);
+}
 
-    assert!(running(&machine) && !is_stopped(machine.process.pid), "the VM runs on");
-    assert_answers_as(&machine);
-    a_later_command_ends_a_launch_killed_at(&fx, &dir, &machine, LaunchStep::Resumed);
+#[skuld::test]
+fn a_cli_killed_after_the_guest_answers_leaves_its_vm_running_until_a_later_command_ends_it(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    a_cli_killed_while_its_vm_runs_at(LaunchStep::Answered, home);
 }

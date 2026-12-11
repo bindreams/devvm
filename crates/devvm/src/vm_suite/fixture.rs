@@ -133,7 +133,7 @@ impl LaunchHooks for Launches {
                     let _ = hold.recv();
                 }
             }
-            LaunchStep::Recorded => {}
+            LaunchStep::Recorded | LaunchStep::Answered => {}
         }
     }
 }

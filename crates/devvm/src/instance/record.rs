@@ -114,14 +114,14 @@ pub(crate) struct InstanceRecord {
 pub(crate) struct RecordedMachine {
     #[serde(flatten)]
     pub machine: MachineRecord,
-    /// The launch recorded the machine before resuming it and has not yet recorded it running. Its launcher holds the
-    /// instance's op lock until then, so a command that takes that lock and still finds this set knows the launcher
-    /// died: the machine never ran for anyone, and the command ends it.
+    /// The launch recorded the machine before resuming it and has not yet handed it over. Contract: only the launch
+    /// clears this, under the instance's op lock and before it drops that lock. A command that takes the lock and still
+    /// finds this set knows the launcher died: the machine was never handed over, and the command ends it.
     pub launch_unfinished: bool,
 }
 
 impl RecordedMachine {
-    /// The machine, once its launch has finished; `None` while it has not.
+    /// The machine, once its launch has handed it over; `None` before.
     pub(crate) fn launched(&self) -> Option<&MachineRecord> {
         (!self.launch_unfinished).then_some(&self.machine)
     }
