@@ -109,11 +109,14 @@ impl VzMachine {
         })
     }
 
-    /// Starts the VM over a new session, and returns the relay port the helper bound, if it relays. Only a failure on
-    /// the session is explained: a connect that fails says nothing of the helper, which may be alive (another launch's
-    /// claim is `ConnectionLost` too).
+    /// Starts the VM over a new session, and returns the relay port the helper bound, if it relays. A connect that fails
+    /// is explained only once the helper has exited: a live one (another launch's claim) is not waited for.
     fn start(&self) -> Result<Option<u16>> {
-        let mut session = Session::connect(self.host, &self.endpoint, &self.claim, &self.process, &*self.progress)?;
+        let mut session = match Session::connect(self.host, &self.endpoint, &self.claim, &self.process, &*self.progress) {
+            Ok(session) => session,
+            Err(e) if self.process.has_exited()? => return Err(self.explain(e)),
+            Err(e) => return Err(e),
+        };
         session
             .send(&super::control::Request::Start)
             .and_then(|()| started(&mut || session.next()))
