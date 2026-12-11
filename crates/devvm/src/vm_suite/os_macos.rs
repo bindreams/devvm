@@ -15,7 +15,7 @@ pub struct Watch {
 
 impl Watch {
     /// Arms the watch on `pid` while it runs. Fails when the process is gone or cannot be watched.
-    pub fn new(pid: u32) -> std::io::Result<Watch> {
+    pub fn new(pid: u32) -> std::io::Result<Option<Watch>> {
         // SAFETY: creates a kqueue, owned below.
         let fd = unsafe { libc::kqueue() };
         if fd < 0 {
@@ -36,10 +36,10 @@ impl Watch {
         if armed != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(Watch {
+        Ok(Some(Watch {
             queue,
             status: Mutex::new(None),
-        })
+        }))
     }
 
     /// Waits for the process to exit and returns how it ended.

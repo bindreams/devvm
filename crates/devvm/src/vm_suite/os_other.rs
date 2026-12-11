@@ -6,8 +6,9 @@ use std::process::ExitStatus;
 pub enum Watch {}
 
 impl Watch {
-    pub fn new(_pid: u32) -> std::io::Result<Watch> {
-        Err(std::io::ErrorKind::Unsupported.into())
+    /// This host watches no process.
+    pub fn new(_pid: u32) -> std::io::Result<Option<Watch>> {
+        Ok(None)
     }
 
     pub fn exit_status(&self) -> ExitStatus {

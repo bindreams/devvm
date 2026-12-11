@@ -62,9 +62,16 @@ struct Watches {
 impl Watches {
     /// Panics when the launched process cannot be watched, or the watch is on another process than the record's.
     fn launched(&self, id: InstanceId, record: &MachineRecord) {
+        self.endpoints
+            .lock()
+            .unwrap()
+            .insert(id, QmpEndpoint::from_record(&record.control));
         self.processes.lock().unwrap().remove(&id);
         let pid = record.process.pid;
-        let watch = Watch::new(pid).unwrap_or_else(|e| panic!("cannot watch the launched QEMU {pid}: {e}"));
+        let Some(watch) = Watch::new(pid).unwrap_or_else(|e| panic!("cannot watch the launched QEMU {pid}: {e}"))
+        else {
+            return;
+        };
         // A watch stays on the process it was armed on, so the record's identity, checked after arming, is the watched
         // process's.
         let recorded = VmProcess::attach(&record.process)
@@ -74,14 +81,10 @@ impl Watches {
             "the launched QEMU {pid} ended before it was watched"
         );
         self.processes.lock().unwrap().insert(id, Arc::new(watch));
-        self.endpoints
-            .lock()
-            .unwrap()
-            .insert(id, QmpEndpoint::from_record(&record.control));
     }
 
     /// Waits for the process of `id`'s last launch to exit and returns how it ended; `None` when `id` was not launched
-    /// here. The wait holds no lock, so a slow exit does not stall other launches.
+    /// here or this host watches no process. The wait holds no lock, so a slow exit does not stall other launches.
     fn exit_status(&self, id: InstanceId) -> Option<ExitStatus> {
         let watch = self.processes.lock().unwrap().get(&id).cloned();
         watch.map(|watch| watch.exit_status())

@@ -18,13 +18,13 @@ pub struct Watch(usize);
 
 impl Watch {
     /// Opens `pid` while it runs. Fails when the process cannot be opened.
-    pub fn new(pid: u32) -> std::io::Result<Watch> {
+    pub fn new(pid: u32) -> std::io::Result<Option<Watch>> {
         // SAFETY: plain query and wait access to a process by id.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
         if handle.is_null() {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(Watch(handle as usize))
+        Ok(Some(Watch(handle as usize)))
     }
 
     /// Waits for the process to exit and returns how it ended.
