@@ -1,23 +1,25 @@
 //! What the tests ask macOS about a process they did not write.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
 use std::sync::Mutex;
 
 /// A kqueue armed on one process's exit, which keeps its wait status after the process is gone (a PID alone cannot).
 /// XNU reports the status of a process that is not this one's child too.
 pub struct Watch {
     queue: OwnedFd,
-    /// The wait status, once the exit has been read from the queue.
-    status: Mutex<Option<u32>>,
+    /// Kept because `EV_ONESHOT` delivers the exit only once.
+    status: Mutex<Option<ExitStatus>>,
 }
 
 impl Watch {
-    /// Arms the watch on `pid` while it runs. `None` when the process is gone or cannot be watched.
-    pub fn new(pid: u32) -> Option<Watch> {
+    /// Arms the watch on `pid` while it runs. Fails when the process is gone or cannot be watched.
+    pub fn new(pid: u32) -> std::io::Result<Watch> {
         // SAFETY: creates a kqueue, owned below.
         let fd = unsafe { libc::kqueue() };
         if fd < 0 {
-            return None;
+            return Err(std::io::Error::last_os_error());
         }
         // SAFETY: `fd` is a new descriptor that nothing else owns.
         let queue = unsafe { OwnedFd::from_raw_fd(fd) };
@@ -31,17 +33,19 @@ impl Watch {
         };
         // SAFETY: one change from a valid `kevent`, no events asked for.
         let armed = unsafe { libc::kevent(queue.as_raw_fd(), &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
-        (armed == 0).then(|| Watch {
+        if armed != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Watch {
             queue,
             status: Mutex::new(None),
         })
     }
 
-    /// Waits for the process to exit and returns its wait status, as `waitpid` gives it (0 for an exit with code 0).
-    /// Blocks for as long as the process runs.
+    /// Waits for the process to exit and returns how it ended.
     ///
     /// Panics when the queue cannot be read.
-    pub fn exit_code(&self) -> u32 {
+    pub fn exit_status(&self) -> ExitStatus {
         let mut status = self.status.lock().unwrap();
         if let Some(status) = *status {
             return status;
@@ -74,17 +78,9 @@ impl Watch {
             event.fflags & libc::NOTE_EXIT != 0,
             "the queue is armed on the exit only"
         );
-        *status = Some(event.data as u32);
-        event.data as u32
+        // `data` is the wait status, as `waitpid` gives it (`NOTE_EXITSTATUS`).
+        let ended = ExitStatus::from_raw(event.data as i32);
+        *status = Some(ended);
+        ended
     }
-}
-
-/// How many top-level windows belong to `pid`: the question is Windows', so none here.
-pub fn windows_of(_pid: u32) -> usize {
-    0
-}
-
-/// The processes that have `pid` as their parent: the console child the question is about is Windows', so none here.
-pub fn children_of(_pid: u32) -> Vec<String> {
-    Vec::new()
 }

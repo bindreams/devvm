@@ -1,5 +1,8 @@
 //! What the tests ask Windows about a process they did not write.
 
+use std::os::windows::process::ExitStatusExt;
+use std::process::ExitStatus;
+
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, GetLastError, HANDLE, LPARAM, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -10,21 +13,24 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId};
 
-/// A handle that reports a process's exit code after the process is gone (a PID alone cannot).
+/// A handle that reports how a process ended after the process is gone (a PID alone cannot).
 pub struct Watch(usize);
 
 impl Watch {
-    /// Opens `pid` while it runs. `None` when the process cannot be opened.
-    pub fn new(pid: u32) -> Option<Watch> {
+    /// Opens `pid` while it runs. Fails when the process cannot be opened.
+    pub fn new(pid: u32) -> std::io::Result<Watch> {
         // SAFETY: plain query and wait access to a process by id.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
-        (!handle.is_null()).then_some(Watch(handle as usize))
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Watch(handle as usize))
     }
 
-    /// Waits for the process to exit and returns its exit code. Blocks for as long as the process runs.
+    /// Waits for the process to exit and returns how it ended.
     ///
     /// Panics when the handle cannot be waited on or read.
-    pub fn exit_code(&self) -> u32 {
+    pub fn exit_status(&self) -> ExitStatus {
         // SAFETY: the handle is open for as long as `self` lives.
         let waited = unsafe { WaitForSingleObject(self.0 as HANDLE, INFINITE) };
         assert_eq!(
@@ -41,7 +47,7 @@ impl Watch {
             "cannot read the exit code of a watched process: {}",
             std::io::Error::last_os_error()
         );
-        code
+        ExitStatus::from_raw(code)
     }
 }
 

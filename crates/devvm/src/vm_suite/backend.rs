@@ -1,6 +1,6 @@
 //! The QEMU backend against the contract every backend meets, and against QEMU's own behaviour.
 //!
-//! Most of these machines run firmware only, on an empty qcow2: no guest OS boots, so they need the sidecar and WHPX and
+//! Most of these machines run firmware only, on an empty qcow2: no guest OS boots, so they need the sidecar and the host's hypervisor and
 //! nothing else. A firmware-only machine does not end on `system_powerdown` (the `POWERDOWN` event arrives, the process
 //! stays), so the contract functions that wait for a graceful end run on [`QemuGuestTarget`], which boots Ubuntu.
 
@@ -8,10 +8,11 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 
 use super::fixture::{VmEngine, vm_engine};
-use super::os::{self, Watch};
+use super::os::Watch;
 use crate::access::keys::InstanceKeys;
 use crate::backend::contract::{self, ContractTarget};
 use crate::backend::qemu::backend::QemuBackend;
@@ -42,39 +43,50 @@ use crate::test_support::host::{NO_GUEST_RESET, WINDOWS_11};
 use crate::test_support::qemu::{ScratchRun, assert_unicode_socket_path, lazy_at, qemu_sidecar, scratch_run};
 use crate::{Arch, BuildOptions, ErrorKind, Network, Result};
 
+#[cfg(windows)]
+#[path = "backend_windows.rs"]
+mod backend_windows;
+
 // The target ==========================================================================================================
 
 /// What a test needs to know of each machine it launched through a [`QemuTarget`], by instance. Of an instance launched
 /// twice, only the last launch is kept.
 #[derive(Default)]
 struct Watches {
-    /// A process handle, which gives the exit code after the process is gone.
+    /// Gives how the process ended after it is gone: a success for an exit with 0, a failure otherwise.
     processes: Mutex<HashMap<InstanceId, Arc<Watch>>>,
     /// Where the control socket is: every launch has its own, so it is known only from the machine's record.
     endpoints: Mutex<HashMap<InstanceId, QmpEndpoint>>,
 }
 
 impl Watches {
+    /// Panics when the launched process cannot be watched, or the watch is on another process than the record's.
     fn launched(&self, id: InstanceId, record: &MachineRecord) {
-        if let Some(watch) = Watch::new(record.process.pid) {
-            self.processes.lock().unwrap().insert(id, Arc::new(watch));
-        }
+        self.processes.lock().unwrap().remove(&id);
+        let pid = record.process.pid;
+        let watch = Watch::new(pid).unwrap_or_else(|e| panic!("cannot watch the launched QEMU {pid}: {e}"));
+        // A watch stays on the process it was armed on, so the record's identity, checked after arming, is the watched
+        // process's.
+        let recorded = VmProcess::attach(&record.process)
+            .unwrap_or_else(|e| panic!("cannot check the identity of the launched QEMU {pid}: {e}"));
+        assert!(recorded.is_some(), "the launched QEMU {pid} ended before it was watched");
+        self.processes.lock().unwrap().insert(id, Arc::new(watch));
         self.endpoints
             .lock()
             .unwrap()
             .insert(id, QmpEndpoint::from_record(&record.control));
     }
 
-    /// Waits for the process of `id`'s last launch to exit and returns its exit code; `None` when it was not watched.
-    /// The wait holds no lock, so launches go on while one process outlives its reported end.
-    fn exit_code(&self, id: InstanceId) -> Option<u32> {
+    /// Waits for the process of `id`'s last launch to exit and returns how it ended; `None` when `id` was not launched
+    /// here. The wait holds no lock, so a slow exit does not stall other launches.
+    fn exit_status(&self, id: InstanceId) -> Option<ExitStatus> {
         let watch = self.processes.lock().unwrap().get(&id).cloned();
-        watch.map(|watch| watch.exit_code())
+        watch.map(|watch| watch.exit_status())
     }
 }
 
-/// A [`QemuBackend`] that keeps a process handle of every machine launched through it, so that the exit code is known
-/// after the process is gone (a graceful end exits 0, a kill does not).
+/// A [`QemuBackend`] that keeps a [`Watch`] of every machine launched through it, so that how it ended is known after the
+/// process is gone (a graceful end exits 0, a kill does not).
 struct Observing {
     inner: QemuBackend,
     watches: Arc<Watches>,
@@ -273,7 +285,7 @@ impl ContractTarget for QemuTarget {
     }
 
     fn ended_gracefully(&self, spec: &MachineSpec) -> bool {
-        self.watches.exit_code(spec.id) == Some(0)
+        self.watches.exit_status(spec.id).is_some_and(|status| status.success())
     }
 
     fn has_run(&self, spec: &MachineSpec) -> bool {
@@ -641,28 +653,6 @@ fn vm_qemu_a_usb_disk_is_attached_read_only_and_removable(
 }
 
 #[skuld::test]
-fn vm_qemu_spawned_through_the_backend_has_no_console_and_no_window(
-    #[fixture(qemu_sidecar)] install: &Arc<QemuInstall>,
-    #[fixture(unicode_home)] home: &Path,
-) {
-    let target = QemuTarget::new(install);
-    let (spec, _parent) = target.prepared(home, 0, |_| {});
-    let mut machine = target.backend().launch(&spec).unwrap();
-    machine.resume().unwrap();
-    let pid = machine.record().process.pid;
-
-    // A process with a console has a `conhost.exe` child; a detached one has none. QEMU has no children of its own.
-    let children = os::children_of(pid);
-    assert!(
-        children.is_empty(),
-        "QEMU has a console (a child process):\n{}",
-        children.join("\n")
-    );
-    assert_eq!(os::windows_of(pid), 0, "QEMU has a window");
-    machine.kill().unwrap();
-}
-
-#[skuld::test]
 fn vm_qemu_a_killed_frozen_machine_leaves_no_socket_file_no_lock_file_and_no_serial_content(
     #[fixture(qemu_sidecar)] install: &Arc<QemuInstall>,
     #[fixture(unicode_home)] home: &Path,
@@ -759,7 +749,7 @@ fn vm_qemu_a_released_machine_still_holds_its_claim_after_its_launcher_has_exite
     assert!(!claim.path.exists());
 }
 
-/// What the runner launches with when `XDG_RUNTIME_DIR` is unset: the Windows default, `C:\ProgramData\devvm-run-<hash>`.
+/// What the runner launches with when `XDG_RUNTIME_DIR` is unset: the host's default (`Host::run_dir_default`).
 #[skuld::test]
 fn vm_qemu_launches_in_the_default_runtime_directory(
     #[fixture(qemu_sidecar)] install: &Arc<QemuInstall>,
@@ -842,12 +832,12 @@ fn vm_qemu_a_running_machine_leaves_no_leftovers_after_kill(
 
     assert!(!is_running(&machine.record()), "QEMU exited before kill returned");
     assert_eq!(target.leftover_files(), Vec::<PathBuf>::new(), "kill left files");
-    // `ended_gracefully` is false for a process nobody watched too: the code must come from this one's watch.
-    let code = target
+    // `ended_gracefully` is false for a process nobody watched too: the status must come from this one's watch.
+    let status = target
         .watches
-        .exit_code(spec.id)
+        .exit_status(spec.id)
         .expect("the machine's process was watched");
-    assert!(!target.ended_gracefully(&spec), "a kill is not a graceful end: {code}");
+    assert!(!target.ended_gracefully(&spec), "a kill is not a graceful end: {status}");
 }
 
 #[skuld::test]
@@ -934,7 +924,8 @@ fn vm_qemu_a_system_reset_that_reaches_a_no_reboot_qemu_reports_no_reboot_and_th
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert!(error.message().contains("no-reboot"), "{error}");
     assert!(!is_running(&record), "QEMU exits at its reset under -no-reboot");
-    assert_eq!(target.watches.exit_code(spec.id), Some(0), "and exits normally");
+    let status = target.watches.exit_status(spec.id).expect("the machine's process was watched");
+    assert!(status.success(), "and exits normally: {status}");
 }
 
 #[skuld::test]

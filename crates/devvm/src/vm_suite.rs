@@ -28,5 +28,3 @@ mod os;
 #[cfg(not(any(windows, target_os = "macos")))]
 #[path = "vm_suite/os_other.rs"]
 mod os;
-#[cfg(any(windows, target_os = "macos"))]
-mod os_tests;
