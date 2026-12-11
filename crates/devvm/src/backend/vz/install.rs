@@ -128,14 +128,17 @@ impl LazyHelper {
             &self.dirs.vz_helper(),
             &entry.pinned(),
             &|extracted| {
-                let helper = executable(extracted);
-                if helper.is_file() {
-                    return Ok(());
+                let refused = |why: &str| Err(Error::new(ErrorKind::Store, format!("{} {why}", entry.url)));
+                let Ok(metadata) = std::fs::metadata(executable(extracted)) else {
+                    return refused(&format!("holds no bin/{HELPER}"));
+                };
+                // Windows files have no permission bits.
+                let runs = self.host.unix_mode(&metadata).is_none_or(|mode| mode & 0o100 != 0);
+                match (metadata.is_file(), runs) {
+                    (true, true) => Ok(()),
+                    (false, _) => refused(&format!("holds no bin/{HELPER}")),
+                    (true, false) => refused(&format!("holds a bin/{HELPER} that is not executable")),
                 }
-                Err(Error::new(
-                    ErrorKind::Store,
-                    format!("{} holds no bin/{HELPER}", entry.url),
-                ))
             },
         )?;
         Ok(executable(&root))

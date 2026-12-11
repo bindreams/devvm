@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{HELPER, HelperEntry, LazyHelper};
-use crate::backend::qemu::sidecar::sidecar_tests::{Counting, sha_of, zip_of};
+use zip::write::SimpleFileOptions;
+
+use crate::backend::qemu::sidecar::sidecar_tests::{Counting, sha_of, zip_of, zip_with};
 use crate::config::{Config, ConfigFile};
 use crate::store::fetch::Fetcher;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
@@ -45,10 +47,26 @@ fn configure(dirs: &Dirs, path: &Path) {
     );
 }
 
+/// A zip of the helper `bytes`, whose entry records `mode`.
+fn helper_zip(bytes: &[u8], mode: u32) -> Vec<u8> {
+    zip_with(&[(format!("bin/{HELPER}"), bytes.to_vec())], |_| {
+        SimpleFileOptions::default().unix_permissions(mode)
+    })
+}
+
+/// The entries of `dir` that are not hidden: what a failed install must not have published.
+fn published(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| !path.file_name().unwrap().to_string_lossy().starts_with('.'))
+        .collect()
+}
+
 #[skuld::test]
 fn the_pinned_zip_is_downloaded_once_and_its_helper_is_the_one_run(#[fixture(unicode_home)] home: &Path) {
     let dirs = Dirs::under(home);
-    let zip = zip_of(&[(format!("bin/{HELPER}"), b"the helper".to_vec())]);
+    let zip = helper_zip(b"the helper", 0o755);
     let transport = Counting::serving(zip.clone());
     let helper = helper(&dirs, Some(pinning(&zip)), transport.clone());
 
@@ -70,11 +88,30 @@ fn a_zip_without_the_helper_is_refused_naming_it_and_nothing_is_published(#[fixt
 
     assert_eq!(error.kind(), ErrorKind::Store, "{error}");
     assert!(error.message().contains(HELPER), "{error}");
-    let published: Vec<PathBuf> = std::fs::read_dir(dirs.vz_helper())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| !path.file_name().unwrap().to_string_lossy().starts_with('.'))
-        .collect();
+    let published = published(&dirs.vz_helper());
+    assert!(published.is_empty(), "{published:?}");
+}
+
+#[skuld::test]
+fn a_zip_whose_helper_cannot_be_run_is_refused_naming_it_and_nothing_is_published(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let dirs = Dirs::under(home);
+    let zip = helper_zip(b"the helper", 0o644);
+    let helper = helper(&dirs, Some(pinning(&zip)), Counting::serving(zip.clone()));
+
+    let result = helper.get();
+
+    // Windows files have no permission bits: there, any file runs.
+    if host::current().unix_mode(&std::fs::metadata(home).unwrap()).is_none() {
+        result.unwrap();
+        return;
+    }
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Store, "{error}");
+    assert!(error.message().contains(HELPER), "{error}");
+    assert!(error.message().contains("executable"), "{error}");
+    let published = published(&dirs.vz_helper());
     assert!(published.is_empty(), "{published:?}");
 }
 

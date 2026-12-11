@@ -45,7 +45,7 @@ pub(crate) fn zip_of(files: &[(String, Vec<u8>)]) -> Vec<u8> {
 }
 
 /// A zip of `files`, each entry written with the options `options` gives for its name.
-fn zip_with(files: &[(String, Vec<u8>)], options: impl Fn(&str) -> SimpleFileOptions) -> Vec<u8> {
+pub(crate) fn zip_with(files: &[(String, Vec<u8>)], options: impl Fn(&str) -> SimpleFileOptions) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (name, bytes) in files {
         writer.start_file(name.as_str(), options(name)).unwrap();
