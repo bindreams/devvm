@@ -208,10 +208,7 @@ pub(crate) fn started(next: &mut dyn FnMut() -> Result<Option<Event>>) -> Result
 
 /// Reads the events of an install whose start was sent, until it has finished: `progress` goes to `report`, and the
 /// helper answers `installed` or `error`. A connection that ends first is `ConnectionLost`.
-pub(crate) fn installed(
-    next: &mut dyn FnMut() -> Result<Option<Event>>,
-    report: &mut dyn FnMut(f64),
-) -> Result<()> {
+pub(crate) fn installed(next: &mut dyn FnMut() -> Result<Option<Event>>, report: &mut dyn FnMut(f64)) -> Result<()> {
     loop {
         match next()? {
             Some(Event::Progress { fraction }) => report(fraction),

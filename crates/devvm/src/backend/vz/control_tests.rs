@@ -11,7 +11,10 @@ use crate::ErrorKind;
 #[skuld::test]
 fn every_request_devvm_sends_is_the_line_the_helper_reads() {
     let cases = [
-        (Request::Start { provision: None }, helper::Request::Start { provision: None }),
+        (
+            Request::Start { provision: None },
+            helper::Request::Start { provision: None },
+        ),
         (
             Request::Start {
                 provision: Some(Provision {

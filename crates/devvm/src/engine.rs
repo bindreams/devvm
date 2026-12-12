@@ -126,8 +126,10 @@ impl Engine {
         let host = host::current();
         let fetcher = Arc::new(Fetcher::new(dirs.downloads(), transport, progress.clone()));
         let config = Arc::new(ConfigFile::new(&dirs));
-        let QemuParts { mut by_guest, mut guests } =
-            qemu_parts(&dirs, config.clone(), fetcher.clone(), host, progress.clone());
+        let QemuParts {
+            mut by_guest,
+            mut guests,
+        } = qemu_parts(&dirs, config.clone(), fetcher.clone(), host, progress.clone());
         if host.runs_macos_guests() {
             let vz = vz_parts(&dirs, config.clone(), fetcher, host, progress.clone());
             by_guest.extend(vz.by_guest);

@@ -87,11 +87,7 @@ pub(crate) struct MacosBuilder {
 
 impl MacosBuilder {
     pub(crate) fn new(fetcher: Arc<Fetcher>, backend: Arc<VzBackend>, host: &'static dyn Host) -> MacosBuilder {
-        MacosBuilder {
-            fetcher,
-            backend,
-            host,
-        }
+        MacosBuilder { fetcher, backend, host }
     }
 }
 
@@ -124,7 +120,15 @@ impl BaseBuilder for MacosBuilder {
             .str("devvm macos base definition 1")
             .u32(MacosGuest.semantics_version())
             .u64(BASE_DISK);
-        for text in [PROVISION, SUDOERS, SUDOERS_PATH, APPLY_SCRIPT, APPLY_SCRIPT_PATH, DAEMON, DAEMON_PATH] {
+        for text in [
+            PROVISION,
+            SUDOERS,
+            SUDOERS_PATH,
+            APPLY_SCRIPT,
+            APPLY_SCRIPT_PATH,
+            DAEMON,
+            DAEMON_PATH,
+        ] {
             framer.str(text);
         }
         framer.str(SSHD_CONFIG).str(SSHD_CONFIG_PATH);
@@ -181,7 +185,13 @@ impl<'a> Build<'a> {
         };
         std::fs::File::create_new(disk)
             .and_then(|file| file.set_len(size))
-            .map_err(|e| Error::io(ErrorKind::Io, format!("cannot make the {size}-byte disk {}", disk.display()), e))
+            .map_err(|e| {
+                Error::io(
+                    ErrorKind::Io,
+                    format!("cannot make the {size}-byte disk {}", disk.display()),
+                    e,
+                )
+            })
     }
 
     /// The spec of a launch of the bundle that holds `disk`, writing `serial_log`, relaying SSH when `ssh`.
@@ -213,13 +223,13 @@ impl<'a> Build<'a> {
     /// Installs macOS from `ipsw` onto `disk`, saying how far it is.
     fn install(&self, disk: &Path, ipsw: &Path) -> Result<()> {
         self.task.status("installing macOS");
-        let mut install = self.builder.backend.launch_install(&self.spec(disk, "install.log", false)?, ipsw)?;
+        let mut install = self
+            .builder
+            .backend
+            .launch_install(&self.spec(disk, "install.log", false)?, ipsw)?;
         // Recorded before it runs, so a sweep after this process died finds it.
         let ran = self.record(&install.record()).and_then(|()| {
-            install.run(&mut |fraction| {
-                self.task
-                    .status(format!("installing macOS: {:.0}%", fraction * 100.0))
-            })
+            install.run(&mut |fraction| self.task.status(format!("installing macOS: {:.0}%", fraction * 100.0)))
         });
         match ran {
             Ok(()) => Ok(()),
@@ -311,7 +321,11 @@ fn install_files(session: &SshSession, password: &SecretString) -> Result<()> {
         PROVISION.to_owned(),
         SUDOERS.to_owned(),
     ];
-    for (path, text) in [(APPLY_SCRIPT_PATH, APPLY_SCRIPT), (DAEMON_PATH, DAEMON), (SSHD_CONFIG_PATH, SSHD_CONFIG)] {
+    for (path, text) in [
+        (APPLY_SCRIPT_PATH, APPLY_SCRIPT),
+        (DAEMON_PATH, DAEMON),
+        (SSHD_CONFIG_PATH, SSHD_CONFIG),
+    ] {
         argv.extend([path.to_owned(), text.to_owned()]);
     }
     let output = session.exec_collect(&MacosGuest.wrap(&Command::new(argv))?)?;
@@ -337,4 +351,3 @@ fn after_kill(error: Error, killed: Result<()>) -> Error {
         }),
     }
 }
-

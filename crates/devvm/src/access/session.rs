@@ -457,9 +457,15 @@ enum Failure {
     Tcp(std::io::Error),
     Transport(russh::Error),
     /// The fingerprints of the host key presented and of the pinned one.
-    HostKey { presented: String, pinned: String },
+    HostKey {
+        presented: String,
+        pinned: String,
+    },
     /// The server refused `credential` (`the client key`, `the password`).
-    Rejected { credential: &'static str, remaining: String },
+    Rejected {
+        credential: &'static str,
+        remaining: String,
+    },
 }
 
 impl Failure {
