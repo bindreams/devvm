@@ -5,6 +5,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
 
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
 use super::backend::PROGRAM;
@@ -26,13 +27,29 @@ const VZ_VM_LIMIT_EXCEEDED: i64 = 6;
 /// The text of [`VZ_VM_LIMIT_EXCEEDED`].
 pub(crate) const TWO_VM_LIMIT: &str = "macOS allows two running macOS VMs; stop one of them";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum Request {
-    /// Start the VM. Answered by `relay` (when the helper runs with `--relay`) and then `running`, or by `error`.
-    Start,
+    /// Start the VM: run it, answered by `relay` (when the helper runs with `--relay`) and then `running`, or by
+    /// `error`; or install it, answered by `progress` events and then `installed`, or by `error`.
+    Start {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provision: Option<Provision>,
+    },
     /// End the VM and the helper. Answered by `stopped`.
     Kill,
+}
+
+/// The account a freshly installed macOS guest is given at its first start, with Remote Login on.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Provision {
+    pub user: String,
+    #[serde(serialize_with = "expose")]
+    pub password: SecretString,
+}
+
+fn expose<S: serde::Serializer>(password: &SecretString, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(password.expose_secret())
 }
 
 impl Request {
@@ -183,6 +200,30 @@ pub(crate) fn started(next: &mut dyn FnMut() -> Result<Option<Event>>) -> Result
                 return Err(Error::new(
                     ErrorKind::ConnectionLost,
                     format!("the {PROGRAM} closed its control socket before the VM ran"),
+                ));
+            }
+        }
+    }
+}
+
+/// Reads the events of an install whose start was sent, until it has finished: `progress` goes to `report`, and the
+/// helper answers `installed` or `error`. A connection that ends first is `ConnectionLost`.
+pub(crate) fn installed(next: &mut dyn FnMut() -> Result<Option<Event>>, report: &mut dyn FnMut(f64)) -> Result<()> {
+    loop {
+        match next()? {
+            Some(Event::Progress { fraction }) => report(fraction),
+            Some(Event::Installed) => return Ok(()),
+            Some(Event::Error { vz_code, message }) => return Err(error_of(vz_code, &message)),
+            Some(other) => {
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    format!("the {PROGRAM} answered an install with {other:?}"),
+                ));
+            }
+            None => {
+                return Err(Error::new(
+                    ErrorKind::ConnectionLost,
+                    format!("the {PROGRAM} closed its control socket before the install finished"),
                 ));
             }
         }

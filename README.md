@@ -149,17 +149,19 @@ Each step's result is cached as a layer: a rerun rebuilds from the first step th
 What a recipe file takes (an unknown key is an error):
 
 - `from:` (required) is one of:
-  - `ubuntu-24.04`, the embedded recipe;
+  - `ubuntu-24.04` or `macos-27`, the embedded recipes;
   - another recipe file, `../base.devvm.yaml`, relative to this file;
   - `{ iso, edition, product-key }`, a Windows ISO (see [Windows ISOs](#windows-isos));
   - `{ url, sha256 }` or `{ url, sha512 }` (exactly one of the two), a Linux cloud image with cloud-init (qcow2 or
     another format `qemu-img` converts); `amd64:` and `arm64:` each take one.
+  - `{ ipsw: { url, sha256 } }`, Apple's macOS restore image, on a macOS 27 host. The base's disk is the recipe's
+    `resources.disk`, 64 GiB by default.
 - `name:` names the recipe; the default is the file name without `.devvm.yaml`.
 - `resources:` takes `cpus`, `memory` and `disk`, as `8GiB` or a byte count.
 - `steps:` run in order. A step is exactly one of:
   - `run: <script>`, with optional `shell: bash | sh | pwsh | cmd`, `elevated: true` and `cwd: <guest path>`. The
-    default shell is `bash` on Linux and `pwsh` on Windows. A Linux guest refuses `cmd`, and has `pwsh` only if an
-    earlier step installs it (`ubuntu-24.04` has none).
+    default shell is `bash` on Linux and macOS and `pwsh` on Windows. Linux and macOS guests refuse `cmd`, and have
+    `pwsh` only if an earlier step installs it (`ubuntu-24.04` has none).
   - `copy: { from: git-tracked, to: <guest path>, read-only: true }`. It copies the files git tracks in the repository
     that contains the recipe, as they are on disk; `read-only` is optional. Relative `to` paths and `~` start in the
     user's home.
@@ -280,8 +282,8 @@ the guest booting a Linux guest, on an AMD host. An Intel host is untested
   as one argument, which makes the line at least about 46 units longer than the script, and more for each quote in an
   argument), and the error names both lengths. Each argument is in the script twice, next to its fixed text, so the
   arguments get about 14,930 characters; the text of `cmd /c` is there a third time (about 9,900), and less fits when
-  the command is elevated (about 10,360, and 6,850 for `cmd`). These are the figures at the time of writing;
-  `longest_fit` in `crates/devvm/src/guest/windows/wrap_tests.rs` measures them.
+  the command is elevated (about 10,360, and 6,850 for `cmd`). `longest_fit` in
+  `crates/devvm/src/guest/windows/wrap_tests.rs` measures them.
 
 Limits:
 

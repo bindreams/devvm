@@ -103,13 +103,7 @@ fn availability_passes_on_a_host_whose_vz_requirement_is_unmet(#[fixture(unicode
         progress.clone(),
     ));
     let mut by_guest = qemu::by_guest(Arc::new(FakeBackend::new(&TestHost).with_checks(vec![passing("qemu")])));
-    by_guest.extend(vz_parts(
-        &dirs,
-        Arc::new(ConfigFile::new(&dirs)),
-        fetcher,
-        host,
-        progress.clone(),
-    ));
+    by_guest.extend(vz_parts(&dirs, Arc::new(ConfigFile::new(&dirs)), fetcher, host, progress.clone()).by_guest);
     let engine = engine_with(
         dirs,
         host,

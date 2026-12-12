@@ -1,5 +1,5 @@
-//! The embedded SSH client: connect (with a pinned host key and the instance's client key), the keepalive, the VM-exit
-//! watcher and the boot bound. `exec` is in `exec.rs`, SFTP in `sftp.rs`.
+//! The embedded SSH client: connect (with a pinned host key and the instance's client key, or the macOS builder's
+//! password), the keepalive, the VM-exit watcher and the boot bound. `exec` is in `exec.rs`, SFTP in `sftp.rs`.
 //!
 //! Every blocking method is a facade: the work runs on the runtime of `runtime.rs`, and the calling thread waits on a
 //! channel.
@@ -53,6 +53,18 @@ pub(crate) struct SshTarget {
     pub client_private: SecretString,
     /// The OpenSSH text of the host key the guest must present; any other is refused.
     pub host_public: String,
+    /// Named in every VM-exit and boot-bound error.
+    pub serial_log: PathBuf,
+}
+
+/// The macOS builder's login to the guest it has just installed, as its build-only account: [`SshTarget`] with a
+/// password for the keys. Any host key is accepted, since devvm has never seen the guest's.
+#[derive(Clone, Debug)]
+pub(crate) struct PasswordTarget {
+    pub addr: std::net::SocketAddr,
+    pub user: String,
+    /// Never stored or logged.
+    pub password: SecretString,
     /// Named in every VM-exit and boot-bound error.
     pub serial_log: PathBuf,
 }
@@ -302,7 +314,8 @@ impl Transport {
 }
 
 pub(super) struct ClientHandler {
-    pinned: PublicKey,
+    /// The one host key accepted; `None` accepts any ([`PasswordTarget`]).
+    pinned: Option<PublicKey>,
     transport: Arc<Transport>,
 }
 
@@ -314,7 +327,10 @@ impl client::Handler for ClientHandler {
             PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
             PublicKeyOrCertificate::Certificate(cert) => PublicKey::from(cert.public_key().clone()),
         };
-        if presented.key_data() == self.pinned.key_data() {
+        let Some(pinned) = &self.pinned else {
+            return Ok(true);
+        };
+        if presented.key_data() == pinned.key_data() {
             return Ok(true);
         }
         *self.transport.refused_key.lock().unwrap() = Some(presented.fingerprint(HashAlg::Sha256).to_string());
@@ -350,7 +366,6 @@ pub(super) struct Context {
     pub addr: std::net::SocketAddr,
     pub user: String,
     pub serial_log: PathBuf,
-    pub host_public: String,
 }
 
 impl Context {
@@ -441,8 +456,16 @@ pub(super) enum Watch {
 enum Failure {
     Tcp(std::io::Error),
     Transport(russh::Error),
-    HostKey { presented: String },
-    Rejected { remaining: String },
+    /// The fingerprints of the host key presented and of the pinned one.
+    HostKey {
+        presented: String,
+        pinned: String,
+    },
+    /// The server refused `credential` (`the client key`, `the password`).
+    Rejected {
+        credential: &'static str,
+        remaining: String,
+    },
 }
 
 impl Failure {
@@ -452,29 +475,22 @@ impl Failure {
         match self {
             Failure::Tcp(e) => ctx.lost(&awaiting, &format!("no answer{within}; the connection failed: {e}")),
             Failure::Transport(e) => ctx.lost(&awaiting, &format!("no answer{within}; the handshake failed: {e}")),
-            Failure::HostKey { presented } => Error::new(
+            Failure::HostKey { presented, pinned } => Error::new(
                 ErrorKind::HostKey,
                 format!(
-                    "SSH on {} presented the host key {presented}, not the pinned key {}",
-                    ctx.addr,
-                    pinned_fingerprint(&ctx.host_public)
+                    "SSH on {} presented the host key {presented}, not the pinned key {pinned}",
+                    ctx.addr
                 ),
             ),
-            Failure::Rejected { remaining } => Error::new(
+            Failure::Rejected { credential, remaining } => Error::new(
                 ErrorKind::Io,
                 format!(
-                    "SSH on {} refused the client key of user `{}` (the server still offers: {remaining})",
+                    "SSH on {} refused {credential} of user `{}` (the server still offers: {remaining})",
                     ctx.addr, ctx.user
                 ),
             ),
         }
     }
-}
-
-fn pinned_fingerprint(host_public: &str) -> String {
-    PublicKey::from_openssh(host_public)
-        .map(|key| key.fingerprint(HashAlg::Sha256).to_string())
-        .unwrap_or_else(|_| "(unreadable)".to_owned())
 }
 
 // The session =========================================================================================================
@@ -566,11 +582,15 @@ async fn connect_tcp(addr: std::net::SocketAddr) -> std::io::Result<TcpStream> {
     Ok(stream)
 }
 
+/// What a connect logs in with.
+enum Proof {
+    Key { pinned: PublicKey, key: Arc<PrivateKey> },
+    Password(SecretString),
+}
+
 /// Everything one connect needs, owned so it can move into the runtime.
 struct Connect {
-    target: SshTarget,
-    pinned: PublicKey,
-    key: Arc<PrivateKey>,
+    proof: Proof,
     ka: Keepalive,
     /// [`Keepalive::handshake_bound`] of `ka`, which `SshSession::connect` has checked.
     handshake_bound: Duration,
@@ -593,29 +613,47 @@ impl Connect {
         &self,
         config: &Arc<client::Config>,
     ) -> std::result::Result<(client::Handle<ClientHandler>, Arc<Transport>), Failure> {
-        let stream = connect_tcp(self.target.addr).await.map_err(Failure::Tcp)?;
+        let stream = connect_tcp(self.ctx.addr).await.map_err(Failure::Tcp)?;
         let transport = Transport::new();
         let stream = Watched::new(stream, transport.clone());
+        let pinned = match &self.proof {
+            Proof::Key { pinned, .. } => Some(pinned.clone()),
+            Proof::Password(_) => None,
+        };
         let handler = ClientHandler {
-            pinned: self.pinned.clone(),
+            pinned: pinned.clone(),
             transport: transport.clone(),
         };
         let mut handle = match client::connect_stream(config.clone(), stream, handler).await {
             Ok(handle) => handle,
             Err(e) => {
-                return Err(match transport.refused_key.lock().unwrap().take() {
-                    Some(presented) => Failure::HostKey { presented },
-                    None => Failure::Transport(e),
+                return Err(match (transport.refused_key.lock().unwrap().take(), pinned) {
+                    (Some(presented), Some(pinned)) => Failure::HostKey {
+                        presented,
+                        pinned: pinned.fingerprint(HashAlg::Sha256).to_string(),
+                    },
+                    _ => Failure::Transport(e),
                 });
             }
         };
-        let auth = handle
-            .authenticate_publickey(&self.target.user, PrivateKeyWithHashAlg::new(self.key.clone(), None))
-            .await
-            .map_err(Failure::Transport)?;
-        match auth {
+        let (auth, credential) = match &self.proof {
+            Proof::Key { key, .. } => (
+                handle
+                    .authenticate_publickey(&self.ctx.user, PrivateKeyWithHashAlg::new(key.clone(), None))
+                    .await,
+                "the client key",
+            ),
+            Proof::Password(password) => (
+                handle
+                    .authenticate_password(&self.ctx.user, password.expose_secret())
+                    .await,
+                "the password",
+            ),
+        };
+        match auth.map_err(Failure::Transport)? {
             client::AuthResult::Success => Ok((handle, transport)),
             client::AuthResult::Failure { remaining_methods, .. } => Err(Failure::Rejected {
+                credential,
                 remaining: format!("{remaining_methods:?}"),
             }),
         }
@@ -713,22 +751,55 @@ impl SshSession {
         progress: &dyn Progress,
     ) -> Result<SshSession> {
         let handshake_bound = ka.handshake_bound()?;
-        let pinned = PublicKey::from_openssh(&target.host_public)
-            .map_err(|e| key_error("the pinned host key is not an OpenSSH public key", e))?;
-        let key = PrivateKey::from_openssh(target.client_private.expose_secret())
-            .map_err(|e| key_error("the client key is not an OpenSSH private key", e))?;
+        let proof = Proof::Key {
+            pinned: PublicKey::from_openssh(&target.host_public)
+                .map_err(|e| key_error("the pinned host key is not an OpenSSH public key", e))?,
+            key: Arc::new(
+                PrivateKey::from_openssh(target.client_private.expose_secret())
+                    .map_err(|e| key_error("the client key is not an OpenSSH private key", e))?,
+            ),
+        };
+        let ctx = Context {
+            addr: target.addr,
+            user: target.user.clone(),
+            serial_log: target.serial_log.clone(),
+        };
+        SshSession::start(proof, ctx, ka, handshake_bound, vm, boot, progress)
+    }
+
+    /// [`SshSession::connect`] with a password, accepting any host key. A refused password is `io`, naming neither it
+    /// nor its length.
+    pub(crate) fn connect_with_password(
+        target: &PasswordTarget,
+        ka: Keepalive,
+        vm: VmExit,
+        boot: Option<BootBound>,
+        progress: &dyn Progress,
+    ) -> Result<SshSession> {
+        let handshake_bound = ka.handshake_bound()?;
+        let ctx = Context {
+            addr: target.addr,
+            user: target.user.clone(),
+            serial_log: target.serial_log.clone(),
+        };
+        let proof = Proof::Password(target.password.clone());
+        SshSession::start(proof, ctx, ka, handshake_bound, vm, boot, progress)
+    }
+
+    fn start(
+        proof: Proof,
+        ctx: Context,
+        ka: Keepalive,
+        handshake_bound: Duration,
+        vm: VmExit,
+        boot: Option<BootBound>,
+        progress: &dyn Progress,
+    ) -> Result<SshSession> {
         let connect = Connect {
-            ctx: Context {
-                addr: target.addr,
-                user: target.user.clone(),
-                serial_log: target.serial_log.clone(),
-                host_public: target.host_public.clone(),
-            },
-            target: target.clone(),
-            pinned,
-            key: Arc::new(key),
-            ka,
             handshake_bound,
+            ctx,
+            proof,
+            ka,
             vm,
             boot,
         };

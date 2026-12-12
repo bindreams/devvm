@@ -44,7 +44,7 @@ impl HfsVolume {
 impl Drop for HfsVolume {
     fn drop(&mut self) {
         // By its mount point, a directory of this volume's own, which no other disk is mounted on. Not a panic: a
-        // test's own failure is the one to report. Said, so an image left attached is explained.
+        // test's own failure is the one to report.
         if let Err(e) = hdiutil(&["detach", "-quiet"], Some(&self.root())) {
             eprintln!("{e}");
         }
@@ -54,11 +54,8 @@ impl Drop for HfsVolume {
 /// A raw disk image attached as a disk with its volume left unmounted, detached when dropped unless something
 /// ejected it first.
 ///
-/// Its disk is named only by the /dev/diskN a lookup just made, as nothing else names it: hdiutil detaches by device
-/// alone, and diskutil knows no UUID of the disk, only the volume's, which comes from the FAT serial every devvm seed
-/// shares (`diskutil eject` by it picked one of two such disks). So if the disk is ejected and another attached
-/// between a lookup and its use, that other disk is the one detached or mounted. A limit of this attended test code:
-/// it takes a person ejecting and attaching disks during the run, as the scripts under test have exited by then.
+/// The disk is named only by the /dev/diskN a lookup just made (every devvm seed shares one volume UUID), so a disk
+/// ejected and replaced between a lookup and its use would be acted on instead.
 pub struct AttachedDisk {
     image: Image,
 }
@@ -81,11 +78,6 @@ pub fn attach_raw(path: &Path) -> Result<AttachedDisk, String> {
 }
 
 impl AttachedDisk {
-    /// Whether the image is still attached.
-    pub fn attached(&self) -> bool {
-        self.device().unwrap().is_some()
-    }
-
     /// The disk's device while the image is attached.
     pub fn device(&self) -> Result<Option<String>, String> {
         self.image.device()
@@ -147,8 +139,7 @@ impl Image {
             .ok_or_else(|| format!("hdiutil info lists no device for {}", self.path.display()))
     }
 
-    /// Detaches the image if it is attached, by the device a lookup made just now names. Not a panic: a test's own failure is the one to report. Said, so an image left attached is
-    /// explained.
+    /// Detaches the image if it is attached, by the device a lookup made just now names. Not a panic: a test's own failure is the one to report.
     fn detach(&self) {
         let detached = match self.device() {
             Ok(Some(device)) => hdiutil(&["detach", "-quiet"], Some(Path::new(&device))).map(drop),

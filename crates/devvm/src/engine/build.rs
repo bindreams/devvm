@@ -60,8 +60,9 @@ impl Engine {
         // Before anything is built or keyed: a setting the guest does not have, or a script its shell cannot carry, is the
         // recipe's mistake.
         refuse_unavailable_commands(&flat, &*guest)?;
-        let builder = self.guests.builder(flat.guest)?;
+        // A host that cannot run the guest has no builder for it either: the refusal names the host.
         self.backends().for_guest(flat.guest)?;
+        let builder = self.guests.builder(flat.guest)?;
         let store = self.store()?;
         let memo = IsoMemo::new(&self.dirs);
         let (root, base) = root_of(&flat.root, arch, &|iso, edition, product_key| {

@@ -9,6 +9,8 @@ use crate::backend::{Media, MediaFormat, MediaKind};
 use crate::host::Host;
 use crate::{Error, ErrorKind, Result};
 
+pub(crate) mod archive;
+
 #[cfg(test)]
 #[path = "media_tests.rs"]
 pub(crate) mod media_tests;
@@ -56,25 +58,30 @@ pub(crate) fn write_cidata_image(
 ) -> Result<Media> {
     refuse_path_names(files)?;
     let image = fat_image(files, spare)?;
-    let written = match std::fs::remove_file(into) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-    .and_then(|()| host.write_private(into, &image).map(drop));
-    written.map_err(|e| {
-        Error::io(
-            ErrorKind::Io,
-            format!("cannot write the seed image {}", into.display()),
-            e,
-        )
-    })?;
+    write_image(host, &image, into)?;
     Ok(Media {
         path: into.to_path_buf(),
         kind,
         boot_index: None,
         readonly,
         format: MediaFormat::Raw,
+    })
+}
+
+/// Writes the seed `image` to `into` as a private file, replacing an image an earlier launch left there.
+fn write_image(host: &dyn Host, image: &[u8], into: &Path) -> Result<()> {
+    let written = match std::fs::remove_file(into) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+    .and_then(|()| host.write_private(into, image).map(drop));
+    written.map_err(|e| {
+        Error::io(
+            ErrorKind::Io,
+            format!("cannot write the seed image {}", into.display()),
+            e,
+        )
     })
 }
 

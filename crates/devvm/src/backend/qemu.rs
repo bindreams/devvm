@@ -42,7 +42,7 @@ pub(crate) fn by_guest(backend: Arc<dyn Backend>) -> Vec<(GuestKind, Arc<dyn Bac
 pub(crate) struct QemuParts {
     /// The backend's entries in the engine's table: one for each of [`GUESTS`].
     pub by_guest: Vec<(GuestKind, Arc<dyn Backend>)>,
-    pub guests: Arc<QemuGuests>,
+    pub guests: QemuGuests,
 }
 
 /// The QEMU backend and the Linux and Windows guests over one `LazyInstall` and one `QemuStorage`, which the guest's builder reaches
@@ -76,6 +76,6 @@ pub(crate) fn qemu_parts(
     let windows = Arc::new(WindowsBuilder::new(fetcher, backend.clone(), host, Bounds::default()));
     QemuParts {
         by_guest: by_guest(backend.clone()),
-        guests: Arc::new(QemuGuests::new(linux, windows)),
+        guests: QemuGuests::new(linux, windows),
     }
 }

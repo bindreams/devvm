@@ -8,10 +8,10 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::access::keys::InstanceKeys;
 use crate::access::session::{
-    BootGate, ClientHandler, Connect, Context, Failure, Transport, Watch, WatchEnd, connect_tcp, humanly,
+    BootGate, ClientHandler, Connect, Context, Failure, Proof, Transport, Watch, WatchEnd, connect_tcp, humanly,
     is_not_started, is_vm_exited, not_started, vm_exited,
 };
-use crate::access::{BootBound, ExecEnd, Keepalive, SshSession, SshTarget, VmExit, runtime};
+use crate::access::{BootBound, ExecEnd, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit, runtime};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::exit::{ExitStatus, ExitWidth};
@@ -277,7 +277,7 @@ fn the_disconnect_hook_keeps_the_reason_that_ended_the_connection_first(#[fixtur
     let transport = Transport::new();
     transport.end("the stream ended".to_owned());
     let mut handler = ClientHandler {
-        pinned,
+        pinned: Some(pinned),
         transport: transport.clone(),
     };
     crate::access::runtime::run("running the disconnect hook", async move {
@@ -394,6 +394,60 @@ fn a_host_key_mismatch_is_retried_while_booting(#[fixture(unicode_home)] home: &
     assert_eq!(rig.sshd.connections(), 4);
 }
 
+/// The macOS builder's login with `password` to `rig`'s server, whose host key devvm has never seen.
+fn password_target(rig: &Rig, password: &str) -> PasswordTarget {
+    PasswordTarget {
+        addr: rig.sshd.addr(),
+        user: "user".to_owned(),
+        password: SecretString::from(password),
+        serial_log: rig.serial_log.clone(),
+    }
+}
+
+fn connect_with_password(target: &PasswordTarget) -> Result<SshSession> {
+    SshSession::connect_with_password(target, Keepalive::STANDARD, VmExit::never(), None, &NullProgress)
+}
+
+#[skuld::test]
+fn a_password_logs_in_whatever_host_key_the_guest_presents(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::with(home, |options| {
+        options.password = Some("build-only".to_owned());
+        options.wrong_host_key_connections = usize::MAX;
+    });
+
+    let session = connect_with_password(&password_target(&rig, "build-only")).expect("the password logs in");
+
+    assert_eq!(finished(&session, "echo hi").1, b"hi\n");
+}
+
+#[skuld::test]
+fn a_refused_password_is_named_and_not_shown(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::with(home, |options| options.password = Some("build-only".to_owned()));
+
+    let error = connect_with_password(&password_target(&rig, "a-wrong-password"))
+        .err()
+        .expect("a wrong password logs in");
+
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    assert!(
+        error.message().contains("refused the password of user `user`"),
+        "{error}"
+    );
+    assert!(!format!("{error:?}").contains("a-wrong-password"), "{error:?}");
+}
+
+#[skuld::test]
+fn debug_output_of_a_password_target_does_not_hold_the_password() {
+    let target = PasswordTarget {
+        addr: "127.0.0.1:22".parse().unwrap(),
+        user: "user".to_owned(),
+        password: SecretString::from("BUILD-ONLY-PASSWORD"),
+        serial_log: std::path::PathBuf::from("serial.log"),
+    };
+    let shown = format!("{target:?}");
+    assert!(!shown.contains("BUILD-ONLY-PASSWORD"), "{shown}");
+}
+
 #[skuld::test]
 fn a_host_key_mismatch_is_final_without_a_boot_bound_and_names_both_fingerprints(#[fixture(unicode_home)] home: &Path) {
     let rig = Rig::with(home, |options| options.wrong_host_key_connections = usize::MAX);
@@ -460,21 +514,21 @@ fn the_boot_bound_ends_a_connect_with_the_failure_it_last_saw() {
     let awaiting = "waiting for SSH";
 
     let presented = "SHA256:presented".to_owned();
+    let pinned = "SHA256:pinned".to_owned();
     let error = connect.out_of_time(
         Some(Failure::HostKey {
             presented: presented.clone(),
+            pinned: pinned.clone(),
         }),
         awaiting,
         bound,
     );
     assert_eq!(error.kind(), ErrorKind::HostKey, "{error}");
     assert!(error.message().contains(&presented), "{error}");
-    assert!(
-        error.message().contains(&fingerprint(&connect.ctx.host_public)),
-        "{error}"
-    );
+    assert!(error.message().contains(&pinned), "{error}");
 
     let rejected = Failure::Rejected {
+        credential: "the client key",
         remaining: "publickey".to_owned(),
     };
     let error = connect.out_of_time(Some(rejected), awaiting, bound);
@@ -586,7 +640,6 @@ fn a_lost_connection_sets_the_serial_log_and_does_not_print_it_in_its_text() {
         addr: "127.0.0.1:22".parse().unwrap(),
         user: "user".to_owned(),
         serial_log: std::path::PathBuf::from("/x/serial.log"),
-        host_public: "HOST-PUBLIC".to_owned(),
     };
 
     let error = ctx.lost("running a command", "the VM process exited");
@@ -605,7 +658,6 @@ fn a_vm_that_cannot_be_watched_names_the_failed_wait_and_keeps_its_source() {
         addr: "127.0.0.1:22".parse().unwrap(),
         user: "user".to_owned(),
         serial_log: std::path::PathBuf::from("/x/serial.log"),
-        host_public: "HOST-PUBLIC".to_owned(),
     };
     let wait = Error::io(
         ErrorKind::Io,
@@ -629,8 +681,10 @@ fn a_vm_that_cannot_be_watched_names_the_failed_wait_and_keeps_its_source() {
 /// A connect to `target`, with no VM to watch and no boot bound.
 fn connect_to(ka: Keepalive, target: SshTarget) -> Connect {
     Connect {
-        pinned: PublicKey::from_openssh(&target.host_public).unwrap(),
-        key: Arc::new(PrivateKey::from_openssh(target.client_private.expose_secret()).unwrap()),
+        proof: Proof::Key {
+            pinned: PublicKey::from_openssh(&target.host_public).unwrap(),
+            key: Arc::new(PrivateKey::from_openssh(target.client_private.expose_secret()).unwrap()),
+        },
         ka,
         handshake_bound: ka.handshake_bound().unwrap(),
         vm: VmExit::never(),
@@ -639,9 +693,7 @@ fn connect_to(ka: Keepalive, target: SshTarget) -> Connect {
             addr: target.addr,
             user: target.user.clone(),
             serial_log: target.serial_log.clone(),
-            host_public: target.host_public.clone(),
         },
-        target,
     }
 }
 

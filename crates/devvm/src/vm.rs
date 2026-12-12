@@ -26,6 +26,7 @@ pub(crate) use image::{DEFAULT_CPUS, DEFAULT_MEMORY};
 pub use image::{Image, Vm, availability};
 pub(crate) use launch::Started;
 use launch::write_ssh_entry;
+pub(crate) use ops::shut_down_by_command;
 
 #[cfg(test)]
 #[path = "vm_tests.rs"]

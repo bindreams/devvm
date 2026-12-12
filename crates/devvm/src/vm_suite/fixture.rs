@@ -36,14 +36,14 @@ use crate::{BuildOptions, Command, Dirs, Error, ExitStatus, Guest, Image, Instan
 use crate::test_support::roots::{USERS, XdgRoots};
 
 /// A process's directories, resolved: the roots of [`XdgRoots`] as the engine's [`Dirs`].
-pub(super) struct Roots {
+pub(crate) struct Roots {
     xdg: XdgRoots,
     pub dirs: Dirs,
 }
 
 impl Roots {
     /// Makes the roots; `run` is `XDG_RUNTIME_DIR` ([`XdgRoots::new`]).
-    pub(super) fn new(run: Option<&Path>) -> Result<Roots, String> {
+    pub(crate) fn new(run: Option<&Path>) -> Result<Roots, String> {
         let xdg = XdgRoots::new(run)?;
         let dirs = Roots::resolve(&xdg, None)?;
         Ok(Roots { xdg, dirs })
@@ -172,7 +172,7 @@ pub(super) fn engine_reporting_to(
         dirs.clone(),
         host::current(),
         Backends::new(parts.by_guest).unwrap(),
-        parts.guests,
+        Arc::new(parts.guests),
         progress,
         DEFAULT_BOOT_BOUND,
         hooks,
@@ -266,12 +266,12 @@ pub(super) fn small_options() -> StartOptions {
 }
 
 /// Runs `argv` in `guest`, which must exit 0, and returns its stdout.
-pub(super) fn run_ok(guest: &dyn Guest, argv: &[&str]) -> String {
+pub(crate) fn run_ok(guest: &dyn Guest, argv: &[&str]) -> String {
     run_ok_as(guest, RunAs::User, argv)
 }
 
 /// [`run_ok`] with the privilege `run_as`.
-pub(super) fn run_ok_as(guest: &dyn Guest, run_as: RunAs, argv: &[&str]) -> String {
+pub(crate) fn run_ok_as(guest: &dyn Guest, run_as: RunAs, argv: &[&str]) -> String {
     let output = guest
         .run(&Command {
             run_as,
@@ -305,10 +305,10 @@ pub(super) fn shared_guest(#[fixture(vm_engine)] engine: &VmEngine) -> Result<Sh
 
 /// An instance, removed when this is dropped (its machine outlives the process). A drop during a panic first prints
 /// the tail of its serial log.
-pub(super) struct Up(Option<Instance>);
+pub(crate) struct Up(Option<Instance>);
 
 impl Up {
-    pub(super) fn new(image: &Image, name: &str, opts: &StartOptions) -> Result<Up, Error> {
+    pub(crate) fn new(image: &Image, name: &str, opts: &StartOptions) -> Result<Up, Error> {
         image.up(name, opts).map(|instance| Up(Some(instance)))
     }
 

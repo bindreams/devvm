@@ -45,19 +45,12 @@ fn anything_but_a_whole_applied_report_is_an_error_quoting_it() {
 
 #[skuld::test]
 fn a_seed_the_daemon_could_not_apply_is_an_error_quoting_its_report() {
-    let failed = reply(
-        ExitStatus::Code(0),
-        "cannot grow the disk: diskutil apfs resizeContainer disk3 0 exited 1\n",
-        "",
-    );
+    let failed = reply(ExitStatus::Code(0), "cannot set the hostname\n", "");
     let error = readiness(&failed).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Io);
     assert_eq!(
         error.message(),
-        format!(
-            "the guest did not apply its seed: cannot grow the disk: diskutil apfs resizeContainer disk3 0 exited 1 \
-             (`{SEED_STATUS}`)"
-        )
+        format!("the guest did not apply its seed: cannot set the hostname (`{SEED_STATUS}`)")
     );
 }
 
