@@ -150,11 +150,11 @@ fn end(upward: &Upward, client: &TcpStream, why: Option<&str>) {
     }
 }
 
-/// Copies `from` to `to` until `from` ends, then ends `to`'s writing half.
+/// Copies `from` to `to` until `from` ends, however it ends, then ends `to`'s writing half.
 fn pipe(mut from: impl Read, mut to: TcpStream) {
-    if let Err(e) = io::copy(&mut from, &mut to)
-        .map(drop)
-        .and_then(|()| to.shutdown(Shutdown::Write))
+    let copied = io::copy(&mut from, &mut to).map(drop);
+    let ended = to.shutdown(Shutdown::Write);
+    if let Err(e) = copied.and(ended)
         && !matches!(
             e.kind(),
             io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
