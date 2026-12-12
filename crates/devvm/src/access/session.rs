@@ -660,6 +660,8 @@ impl Connect {
         let mut last: Option<Failure> = None;
         loop {
             tokio::select! {
+                biased;
+                end = self.vm.gone() => return Err(self.ctx.vm_ended(&awaiting, &end)),
                 outcome = self.attempt(&config) => match outcome {
                     Ok(parts) => return Ok(self.session(parts)),
                     Err(failure) => {
@@ -669,12 +671,12 @@ impl Connect {
                         last = Some(failure);
                     }
                 },
-                end = self.vm.gone() => return Err(self.ctx.vm_ended(&awaiting, &end)),
                 () = sleep_until(bound.deadline.into()) => return Err(self.out_of_time(last, &awaiting, bound)),
             }
             tokio::select! {
-                () = sleep(RETRY_PAUSE) => {}
+                biased;
                 end = self.vm.gone() => return Err(self.ctx.vm_ended(&awaiting, &end)),
+                () = sleep(RETRY_PAUSE) => {}
                 () = sleep_until(bound.deadline.into()) => return Err(self.out_of_time(last, &awaiting, bound)),
             }
         }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::access::{BootBound, ExecEnd, Keepalive, SshSession, SshTarget, is_not_started, is_vm_exited};
 use crate::backend::{Machine, MachineRecord};
+use crate::contain::VmProcess;
 use crate::engine::Engine;
 use crate::engine::keys::{Running, read_record, running_of, target_of};
 use crate::engine::ready::{read_boot_id, reconnect_after_reset};
@@ -108,7 +109,16 @@ pub(super) fn shut_down(
     let session = match target_of(engine, dir, &record, op).and_then(|target| connect_up(engine, &target, &record)) {
         Ok(session) => session,
         Err(e) if is_vm_exited(&e) => return machine.await_end(),
-        Err(e) => return Err(e),
+        // An error the watcher did not mark (no watch, no target): a process seen gone is gone.
+        Err(e) => {
+            return match VmProcess::attach(&record.process) {
+                Ok(None) => machine.await_end(),
+                Ok(Some(_)) => Err(e),
+                Err(unknown) => Err(e.with_step_naming(&unknown, |unknown| {
+                    format!("whether the VM process still runs is unknown: {unknown}")
+                })),
+            };
+        }
     };
     // The boot bound ended the connect; it must not end the shutdown command.
     session.finish_boot();

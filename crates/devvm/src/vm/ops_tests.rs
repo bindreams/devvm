@@ -16,7 +16,7 @@ use crate::engine::engine_tests::{
     EngineFixture, engine_fixture, engine_with_bound, gone_process, instance_in, is_there, memory, record_machine,
     running_machine, stub_fixture, watch_with, watched, write_conf,
 };
-use crate::engine::keys::ensure_keys;
+use crate::engine::keys::{ensure_keys, keys_dir};
 use crate::exit::ExitStatus;
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::host::TestHost;
@@ -425,7 +425,7 @@ fn stop_of_a_running_guest_whose_ssh_cannot_be_reached_fails_at_the_boot_bound_a
     let error = instance.stop().expect_err("the guest was never told to shut down");
 
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
-    assert!(error.message().contains("within 300ms"), "{error}");
+    assert!(error.message().contains("300ms"), "names the boot bound: {error}");
     assert!(fx.server.commands().is_empty(), "{:?}", fx.server.commands());
     assert!(!stub.calls().contains(&"await_end".to_owned()), "{:?}", stub.calls());
     assert!(recorded(&instance).is_some(), "the machine is still recorded");
@@ -434,6 +434,22 @@ fn stop_of_a_running_guest_whose_ssh_cannot_be_reached_fails_at_the_boot_bound_a
 #[skuld::test]
 fn stop_of_a_guest_whose_ssh_cannot_be_reached_after_its_process_exited_ends_it(#[fixture(unicode_home)] home: &Path) {
     let (_fx, stub, instance) = unreachable_by(home, gone_process());
+
+    instance.stop().unwrap();
+
+    assert_eq!(
+        stub.calls().last().map(String::as_str),
+        Some("await_end"),
+        "{:?}",
+        stub.calls()
+    );
+    assert!(recorded(&instance).is_none(), "the ended machine is no longer recorded");
+}
+
+#[skuld::test]
+fn stop_of_a_guest_whose_target_cannot_be_read_after_its_process_exited_ends_it(#[fixture(unicode_home)] home: &Path) {
+    let (_fx, stub, instance) = unreachable_by(home, gone_process());
+    std::fs::remove_dir_all(keys_dir(instance.dir())).unwrap();
 
     instance.stop().unwrap();
 
