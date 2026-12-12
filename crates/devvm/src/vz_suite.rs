@@ -42,6 +42,8 @@ use crate::test_support::qemu_dir::{VZ_HELPER_VAR, vz_helper_path_from_env};
 use crate::test_support::vz::{backend_with, spec_in};
 use crate::vm_suite::backend::files_in_run;
 
+mod guest;
+
 skuld::default_labels!(VZ);
 
 // Fixtures ============================================================================================================
@@ -85,7 +87,7 @@ fn inputs(#[fixture(vz_group)] _group: &Group) -> Result<Inputs, String> {
 
 /// A [`VzBackend`] that hands the serial log of every machine launched through it to `vz_slot`'s wait.
 struct Recording {
-    inner: VzBackend,
+    inner: Arc<VzBackend>,
 }
 
 /// Opens the serial log of the machine of `spec` for `vz_slot` to wait on: its VM may outlive the test.
@@ -164,7 +166,7 @@ impl VzTarget {
         let run = scratch_run();
         VzTarget {
             backend: Arc::new(Recording {
-                inner: backend_with(helper, run.path(), progress),
+                inner: Arc::new(backend_with(helper, run.path(), progress)),
             }),
             helper: inputs.helper.clone(),
             bundle: bundle.to_path_buf(),
