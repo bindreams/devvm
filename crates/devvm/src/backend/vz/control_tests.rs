@@ -3,13 +3,29 @@
 
 use devvm_vz_helper::protocol as helper;
 
-use super::{Event, Request, TWO_VM_LIMIT, VZ_VM_LIMIT_EXCEEDED, error_of, started};
+use secrecy::SecretString;
+
+use super::{Event, Provision, Request, TWO_VM_LIMIT, VZ_VM_LIMIT_EXCEEDED, error_of, installed, started};
 use crate::ErrorKind;
 
 #[skuld::test]
 fn every_request_devvm_sends_is_the_line_the_helper_reads() {
     let cases = [
-        (Request::Start, helper::Request::Start { provision: None }),
+        (Request::Start { provision: None }, helper::Request::Start { provision: None }),
+        (
+            Request::Start {
+                provision: Some(Provision {
+                    user: "user".to_owned(),
+                    password: SecretString::from("pw"),
+                }),
+            },
+            helper::Request::Start {
+                provision: Some(helper::Provision {
+                    user: "user".to_owned(),
+                    password: helper::Password::new("pw".to_owned()),
+                }),
+            },
+        ),
         (Request::Kill, helper::Request::Kill),
     ];
     for (ours, theirs) in cases {
@@ -21,6 +37,18 @@ fn every_request_devvm_sends_is_the_line_the_helper_reads() {
         let read: helper::Request = serde_json::from_str(&line).unwrap();
         assert_eq!(read, theirs, "{line:?}");
     }
+}
+
+#[skuld::test]
+fn a_start_request_shows_no_password_in_its_debug_output() {
+    let request = Request::Start {
+        provision: Some(Provision {
+            user: "user".to_owned(),
+            password: SecretString::from("BUILD-ONLY-PASSWORD"),
+        }),
+    };
+    let shown = format!("{request:?}");
+    assert!(!shown.contains("BUILD-ONLY-PASSWORD"), "{shown}");
 }
 
 #[skuld::test]
@@ -180,6 +208,56 @@ fn a_start_that_does_not_reach_running_fails_as_what_ended_it() {
     ];
     for (events, kind, says) in cases {
         let error = started(&mut reading(events.clone())).expect_err("no start");
+        assert_eq!(error.kind(), kind, "{events:?}: {error}");
+        assert!(error.message().contains(says), "{events:?}: {error}");
+    }
+}
+
+#[skuld::test]
+fn an_install_ends_at_installed_and_reports_every_fraction_before_it() {
+    let events = vec![
+        Event::Progress { fraction: 0.25 },
+        Event::Progress { fraction: 1.0 },
+        Event::Installed,
+    ];
+    let mut fractions = Vec::new();
+
+    installed(&mut reading(events), &mut |fraction| fractions.push(fraction)).unwrap();
+
+    assert_eq!(fractions, [0.25, 1.0]);
+}
+
+#[skuld::test]
+fn an_install_that_does_not_reach_installed_fails_as_what_ended_it() {
+    let cases = [
+        (
+            vec![
+                Event::Progress { fraction: 0.5 },
+                Event::Error {
+                    vz_code: None,
+                    message: "the restore image is damaged".to_owned(),
+                },
+            ],
+            ErrorKind::Io,
+            "the restore image is damaged",
+        ),
+        (
+            vec![Event::Error {
+                vz_code: Some(6),
+                message: "limit".to_owned(),
+            }],
+            ErrorKind::Unavailable,
+            TWO_VM_LIMIT,
+        ),
+        (
+            vec![Event::Progress { fraction: 0.5 }],
+            ErrorKind::ConnectionLost,
+            "before the install finished",
+        ),
+        (vec![Event::Running], ErrorKind::Internal, "Running"),
+    ];
+    for (events, kind, says) in cases {
+        let error = installed(&mut reading(events.clone()), &mut |_| {}).expect_err("no install");
         assert_eq!(error.kind(), kind, "{events:?}: {error}");
         assert!(error.message().contains(says), "{events:?}: {error}");
     }
