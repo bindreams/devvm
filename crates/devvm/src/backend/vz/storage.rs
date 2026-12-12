@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use crate::backend::{DEFAULT_DISK, Patch, Storage, directory_of};
+use crate::backend::{Patch, Storage, directory_of};
 use crate::host::Host;
 use crate::store::layers::LayerDir;
 use crate::{Arch, Error, ErrorKind, Result};
@@ -30,7 +30,7 @@ impl VzStorage {
     }
 }
 
-/// The files a layer holds, in the order an instance is made of them: the disk first, which the size check reads.
+/// The files a layer holds.
 const LAYER_FILES: [&str; 3] = [DISK, AUX, HARDWARE];
 
 /// `NotSupported` for what only the QEMU backend's storage does.
@@ -39,11 +39,6 @@ fn only_the_builder(what: &str) -> Error {
         ErrorKind::NotSupported,
         format!("macOS layers come only from devvm's macOS builder, so VZ storage cannot {what}"),
     )
-}
-
-/// The size an instance disk of `size` bytes is made with: rounded up to a 512-byte sector. `None` past `u64`.
-fn sector_size(size: u64) -> Option<u64> {
-    size.checked_next_multiple_of(512)
 }
 
 impl VzStorage {
@@ -60,63 +55,25 @@ impl VzStorage {
 }
 
 impl Storage for VzStorage {
-    /// Clones the layer's disk, NVRAM and hardware model into the directory of `into`, which is named [`DISK`], and
-    /// grows the disk, sparsely, to the size asked for. No machine identifier is made: the helper draws one
-    /// at the instance's first run, so the instance is a machine of its own.
+    /// Clones the layer's disk, NVRAM and hardware model into the directory of `into`, which is named [`DISK`]. No
+    /// machine identifier is made: the helper draws one at the instance's first run, so the instance is a machine of
+    /// its own.
+    ///
+    /// The disk is the layer's size: a macOS guest cannot grow its system container past the Recovery container that
+    /// follows it, so the builder installs a layer at the size its recipe asks for, rounded up to a sector, and `size`
+    /// is the recipe's size or `None`.
     fn create_instance_disk(&self, layer: &LayerDir, into: &Path, size: Option<u64>) -> Result<()> {
         debug_assert_eq!(
             into.file_name(),
             Some(DISK.as_ref()),
             "the helper finds the disk by name"
         );
-        let made = match size {
-            Some(size) => Some(sector_size(size).ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Recipe,
-                    format!("a disk of {size} bytes is more than a file can hold; set resources.disk lower"),
-                )
-            })?),
-            None => None,
-        };
-        let backing = layer.path().join(DISK);
-        let layer_size = std::fs::metadata(&backing)
-            .map_err(|e| {
-                Error::io(
-                    ErrorKind::Store,
-                    format!("cannot look at the layer disk {}", backing.display()),
-                    e,
-                )
-            })?
-            .len();
-        if let (Some(size), Some(made)) = (size, made)
-            && made < layer_size
-        {
-            return Err(Error::new(
-                ErrorKind::Recipe,
-                format!(
-                    "a disk of {size} bytes is smaller than the {layer_size} bytes of the layer {}; set \
-                     resources.disk to at least {layer_size}",
-                    layer.path().display()
-                ),
-            ));
-        }
-        let target = made.unwrap_or(DEFAULT_DISK.max(layer_size));
-        let dir = directory_of(into, "the instance disk")?;
-        self.clone_bundle(layer.path(), dir)?;
-        if target > layer_size {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(into)
-                .and_then(|disk| disk.set_len(target))
-                .map_err(|e| {
-                    Error::io(
-                        ErrorKind::Io,
-                        format!("cannot grow {} to {target} bytes", into.display()),
-                        e,
-                    )
-                })?;
-        }
-        Ok(())
+        debug_assert!(
+            size.is_none_or(|size| std::fs::metadata(layer.path().join(DISK))
+                .is_ok_and(|disk| Some(disk.len()) == size.checked_next_multiple_of(512))),
+            "an instance disk of {size:?} bytes asked of a layer of another size"
+        );
+        self.clone_bundle(layer.path(), directory_of(into, "the instance disk")?)
     }
 
     /// Clones the instance's disk, NVRAM and hardware model into `staging`. The instance's machine has ended: its end

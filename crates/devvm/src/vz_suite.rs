@@ -130,8 +130,6 @@ struct VzTarget {
     helper: PathBuf,
     /// The bundle the parent layer is cloned from.
     bundle: PathBuf,
-    /// The size of every instance disk.
-    disk_size: Option<u64>,
     /// The runtime directory of this target's machines: its own, so a sweep of it sees no other test's files.
     run: ScratchRun,
 }
@@ -139,12 +137,12 @@ struct VzTarget {
 impl VzTarget {
     /// Machines that boot the installed bundle.
     fn new(inputs: &Inputs) -> VzTarget {
-        VzTarget::over(inputs, &inputs.bundle, None, stderr_progress())
+        VzTarget::over(inputs, &inputs.bundle, stderr_progress())
     }
 
     /// Machines that boot the installed bundle with the helper `helper` resolves.
     fn with_helper(inputs: &Inputs, helper: Arc<LazyHelper>) -> VzTarget {
-        VzTarget::running(inputs, helper, &inputs.bundle, None, stderr_progress())
+        VzTarget::running(inputs, helper, &inputs.bundle, stderr_progress())
     }
 
     /// Machines over a layer of three small files under `root`, which boots nothing: for the properties of storage,
@@ -155,20 +153,14 @@ impl VzTarget {
         for name in [DISK, AUX, HARDWARE] {
             std::fs::write(bundle.join(name), name).unwrap();
         }
-        VzTarget::over(inputs, &bundle, Some(1 << 20), stderr_progress())
+        VzTarget::over(inputs, &bundle, stderr_progress())
     }
 
-    fn over(inputs: &Inputs, bundle: &Path, disk_size: Option<u64>, progress: Arc<dyn Progress>) -> VzTarget {
-        VzTarget::running(inputs, helper_at(&inputs.helper), bundle, disk_size, progress)
+    fn over(inputs: &Inputs, bundle: &Path, progress: Arc<dyn Progress>) -> VzTarget {
+        VzTarget::running(inputs, helper_at(&inputs.helper), bundle, progress)
     }
 
-    fn running(
-        inputs: &Inputs,
-        helper: Arc<LazyHelper>,
-        bundle: &Path,
-        disk_size: Option<u64>,
-        progress: Arc<dyn Progress>,
-    ) -> VzTarget {
+    fn running(inputs: &Inputs, helper: Arc<LazyHelper>, bundle: &Path, progress: Arc<dyn Progress>) -> VzTarget {
         let run = scratch_run();
         VzTarget {
             backend: Arc::new(Recording {
@@ -176,7 +168,6 @@ impl VzTarget {
             }),
             helper: inputs.helper.clone(),
             bundle: bundle.to_path_buf(),
-            disk_size,
             run,
         }
     }
@@ -250,8 +241,9 @@ impl ContractTarget for VzTarget {
         files_in_run(self.run.path())
     }
 
+    /// The layer's: a macOS layer is installed at its instances' size.
     fn disk_size(&self) -> Option<u64> {
-        self.disk_size
+        None
     }
 
     fn concurrent_machines(&self) -> u32 {
@@ -508,7 +500,7 @@ fn vm_pids() -> Vec<u32> {
 /// for it.
 fn the_end_of_a_machine_waits_for_its_vm_process(inputs: &Inputs, home: &Path, end: EndPath) {
     let (progress, said) = ChannelProgress::new();
-    let target = VzTarget::over(inputs, &inputs.bundle, None, progress);
+    let target = VzTarget::over(inputs, &inputs.bundle, progress);
     let world = contract::world(&target, home);
     let specs: Vec<MachineSpec> = (0..3).map(|n| contract::prepared(&target, &world, home, n)).collect();
     let backend = target.backend();
@@ -588,7 +580,7 @@ fn a_lookup_during_the_end_of_a_machine_finds_no_machine_without_waiting_for_its
     #[fixture(unicode_home)] home: &Path,
 ) {
     let (progress, said) = ChannelProgress::new();
-    let target = VzTarget::over(inputs, &inputs.bundle, None, progress.clone());
+    let target = VzTarget::over(inputs, &inputs.bundle, progress.clone());
     let world = contract::world(&target, home);
     let spec = contract::prepared(&target, &world, home, 0);
     let (record, vm) = launch_with_vm(&target, &spec);
@@ -615,7 +607,7 @@ fn a_lookup_during_a_start_neither_waits_nor_fails_the_start(
     #[fixture(unicode_home)] home: &Path,
 ) {
     let (progress, said) = ChannelProgress::new();
-    let target = VzTarget::over(inputs, &inputs.bundle, None, progress.clone());
+    let target = VzTarget::over(inputs, &inputs.bundle, progress.clone());
     let world = contract::world(&target, home);
     let spec = contract::prepared(&target, &world, home, 0);
     let backend = target.backend();
@@ -651,7 +643,7 @@ fn a_start_while_another_process_holds_the_serial_log_says_it_waits_and_starts_o
     #[fixture(unicode_home)] home: &Path,
 ) {
     let (progress, said) = ChannelProgress::new();
-    let target = VzTarget::over(inputs, &inputs.bundle, None, progress.clone());
+    let target = VzTarget::over(inputs, &inputs.bundle, progress.clone());
     let world = contract::world(&target, home);
     let spec = contract::prepared(&target, &world, home, 0);
     let held = std::fs::OpenOptions::new()
