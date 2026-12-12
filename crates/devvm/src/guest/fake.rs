@@ -14,7 +14,8 @@ use crate::exit::ExitStatus;
 use crate::guest::linux::LinuxGuest;
 use crate::guest::windows::WindowsGuest;
 use crate::guest::{
-    BaseBuilder, BuildCtx, GuestOs, Guests, Readiness, SeedKeys, SeedMedia, SeedSpec, posix_root, windows_root,
+    BaseBuilder, BuildCtx, GuestOs, Guests, Readiness, SeedKeys, SeedMedia, SeedSpec, Shutdown, posix_root,
+    windows_root,
 };
 use crate::host::{Host, names};
 use crate::instance::record::InstanceId;
@@ -163,6 +164,15 @@ impl GuestOs for FakeGuestOs {
         match &self.served {
             Some(served) => served.flush_command(),
             None => LinuxGuest.flush_command(),
+        }
+    }
+
+    /// A served guest is shut down by the command `ServedGuests::shuts_down_by` set, if any; any other by its power
+    /// button.
+    fn shutdown(&self) -> Shutdown {
+        match &self.served {
+            Some(served) => served.shutdown(),
+            None => Shutdown::PowerButton,
         }
     }
 
@@ -315,6 +325,7 @@ struct Served {
     /// Every read of the boot id prints nothing.
     empty_boot_id: Mutex<bool>,
     flush_runs: Mutex<Option<String>>,
+    shuts_down_by: Mutex<Option<String>>,
     boots: Mutex<Boots>,
 }
 
@@ -342,6 +353,7 @@ impl ServedGuests {
             unreadable_boot_id: Mutex::default(),
             empty_boot_id: Mutex::default(),
             flush_runs: Mutex::default(),
+            shuts_down_by: Mutex::default(),
             boots: Mutex::default(),
         }))
     }
@@ -372,6 +384,11 @@ impl ServedGuests {
     /// Every flush runs `command`, a script of the test SSH server.
     pub(crate) fn flush_runs(&self, command: &str) {
         *self.0.flush_runs.lock().unwrap() = Some(command.to_owned());
+    }
+
+    /// The guests shut down by running `command`, a script of the test SSH server, instead of by the power button.
+    pub(crate) fn shuts_down_by(&self, command: &str) {
+        *self.0.shuts_down_by.lock().unwrap() = Some(command.to_owned());
     }
 
     /// After each reset, the first `reads` reads of the boot id still answer the old boot, as a guest does until it has
@@ -413,6 +430,13 @@ impl ServedGuests {
 }
 
 impl Served {
+    fn shutdown(&self) -> Shutdown {
+        match &*self.shuts_down_by.lock().unwrap() {
+            Some(command) => Shutdown::Command(Command::new(command.split_whitespace())),
+            None => Shutdown::PowerButton,
+        }
+    }
+
     /// A Linux guest's flush, or the command `flush_runs` set.
     fn flush_command(&self) -> Command {
         match &*self.flush_runs.lock().unwrap() {

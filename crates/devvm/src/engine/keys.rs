@@ -102,7 +102,7 @@ pub(crate) fn running_of(
     engine: &Engine,
     dir: &InstanceDir,
     record: &InstanceRecord,
-    _op: &impl OpHeld,
+    op: &impl OpHeld,
 ) -> Result<Running> {
     // A stopped instance may be one that never started, and has no keys.
     let Some(machine) = record.machine.as_ref().and_then(RecordedMachine::launched) else {
@@ -111,14 +111,24 @@ pub(crate) fn running_of(
     let Some(found) = dir.find_machine(&**engine.backends().for_guest(record.guest)?, machine)? else {
         return Err(not_running(record));
     };
-    let target = target_for(
-        &record.name,
-        machine,
-        &InstanceKeys::read_private(engine.host(), &keys_dir(dir), &mut warn_for(engine, dir))?,
-    )?;
     Ok(Running {
         machine: found,
         record: machine.clone(),
-        target,
+        target: target_of(engine, dir, machine, op)?,
     })
+}
+
+/// What a process needs to connect to `machine`, the machine of `dir`, with the instance's key files, which are made
+/// private as they are read: the op lock keeps the starter from rewriting any of them.
+pub(crate) fn target_of(
+    engine: &Engine,
+    dir: &InstanceDir,
+    machine: &MachineRecord,
+    _op: &impl OpHeld,
+) -> Result<SshTarget> {
+    target_for(
+        dir.name(),
+        machine,
+        &InstanceKeys::read_private(engine.host(), &keys_dir(dir), &mut warn_for(engine, dir))?,
+    )
 }

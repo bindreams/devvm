@@ -18,6 +18,7 @@ use crate::backend::qemu::qemu_parts;
 use crate::backend::qemu::sidecar::QemuInstall;
 use crate::backend::{Backends, MachineRecord};
 use crate::config::Config;
+use crate::config::ConfigFile;
 use crate::engine::engine_tests::engine_with_bound;
 use crate::engine::{DEFAULT_BOOT_BOUND, Engine, LaunchHooks, LaunchStep};
 use crate::host;
@@ -29,6 +30,7 @@ use crate::test_harness::GUEST;
 use crate::test_support::fixtures::UNICODE_DIR;
 use crate::test_support::fixtures::stderr_progress;
 use crate::test_support::qemu::{qemu_sidecar, socket_dir, write_config};
+use crate::test_support::qemu_dir::vz_helper_path_from_env;
 use crate::{BuildOptions, Command, Dirs, Error, ExitStatus, Guest, Image, Instance, RunAs, StartOptions, Vm};
 
 use crate::test_support::roots::{USERS, XdgRoots};
@@ -154,11 +156,18 @@ pub(super) fn engine_reporting_to(
         dirs,
         &Config {
             qemu_path: Some(install.bin.clone()),
+            vz_helper_path: vz_helper_path_from_env(),
         },
     );
     let transport = HttpTransport::new().expect("an HTTP client");
     let fetcher = Arc::new(Fetcher::new(dirs.downloads(), Arc::new(transport), progress.clone()));
-    let parts = qemu_parts(dirs, fetcher, host::current(), progress.clone());
+    let parts = qemu_parts(
+        dirs,
+        Arc::new(ConfigFile::new(dirs)),
+        fetcher,
+        host::current(),
+        progress.clone(),
+    );
     engine_with_bound(
         dirs.clone(),
         host::current(),

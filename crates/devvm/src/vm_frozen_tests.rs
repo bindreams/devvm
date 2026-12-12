@@ -456,6 +456,10 @@ impl Backend for LateRecords {
         self.0.attach(rec)
     }
 
+    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
+        self.0.await_gone(rec)
+    }
+
     fn storage(&self) -> &dyn Storage {
         self.0.storage()
     }
@@ -509,6 +513,10 @@ impl Machine for LateMachine {
 
     fn shutdown(&mut self) -> crate::Result<()> {
         self.inner.shutdown()
+    }
+
+    fn await_end(&mut self) -> crate::Result<()> {
+        self.inner.await_end()
     }
 
     fn kill(&mut self) -> crate::Result<()> {
@@ -680,6 +688,10 @@ impl Backend for Spied {
         self.inner.attach(rec)
     }
 
+    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
+        self.inner.await_gone(rec)
+    }
+
     fn storage(&self) -> &dyn Storage {
         self.inner.storage()
     }
@@ -747,6 +759,10 @@ impl Machine for SpiedMachine {
         self.inner.shutdown()
     }
 
+    fn await_end(&mut self) -> crate::Result<()> {
+        self.inner.await_end()
+    }
+
     fn kill(&mut self) -> crate::Result<()> {
         self.kills.fetch_add(1, Ordering::SeqCst);
         if self.fail_kill {
@@ -784,6 +800,10 @@ impl Backend for NotesOpLock {
 
     fn attach(&self, rec: &MachineRecord) -> crate::Result<Box<dyn Machine>> {
         self.inner.attach(rec)
+    }
+
+    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
+        self.inner.await_gone(rec)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -851,6 +871,10 @@ impl Machine for NotesOpLockMachine {
 
     fn shutdown(&mut self) -> crate::Result<()> {
         self.inner.shutdown()
+    }
+
+    fn await_end(&mut self) -> crate::Result<()> {
+        self.inner.await_end()
     }
 
     fn kill(&mut self) -> crate::Result<()> {

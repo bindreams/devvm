@@ -8,10 +8,11 @@ use std::time::Duration;
 use cosca::identity::ProcessIdRecord;
 
 use crate::access::ssh_config::SshConfigDir;
-use crate::access::{VmExit, WatchEnd};
-use crate::backend::qemu::sidecar::LazyInstall;
+use crate::access::{VmExit, WatchEnd, vm_exited};
 use crate::backend::qemu::{QemuParts, qemu_parts};
+use crate::backend::vz::vz_parts;
 use crate::backend::{Backends, MachineRecord};
+use crate::config::ConfigFile;
 use crate::contain::VmProcess;
 use crate::guest::Guests;
 use crate::host::{self, Host};
@@ -111,24 +112,25 @@ impl Engine {
     /// `config.yaml` fails here, naming the file, so that no command can forget the check. `devvm doctor` is the one
     /// caller that must not fail on it, and goes through [`Engine::doctor_checks`].
     pub fn from_env(progress: Arc<dyn Progress>, transport: Arc<dyn Transport>) -> Result<Arc<Engine>> {
-        let (engine, install) = Engine::build_from_env(progress, transport)?;
-        install.config().map(|_| engine)
+        let (engine, config) = Engine::build_from_env(progress, transport)?;
+        config.get().map(|_| engine)
     }
 
-    /// `from_env` up to the check of `config.yaml`: the engine, reaped, and the install whose configuration is still
-    /// unchecked. Only the callers in this crate see it, so no engine that skipped the check leaves the crate.
+    /// `from_env` without the `config.yaml` check: returns the reaped engine and its unchecked configuration. Private,
+    /// so no unchecked engine escapes.
     fn build_from_env(
         progress: Arc<dyn Progress>,
         transport: Arc<dyn Transport>,
-    ) -> Result<(Arc<Engine>, Arc<LazyInstall>)> {
+    ) -> Result<(Arc<Engine>, Arc<ConfigFile>)> {
         let dirs = Dirs::from_env()?;
         let host = host::current();
         let fetcher = Arc::new(Fetcher::new(dirs.downloads(), transport, progress.clone()));
-        let QemuParts {
-            by_guest,
-            guests,
-            install,
-        } = qemu_parts(&dirs, fetcher, host, progress.clone());
+        let config = Arc::new(ConfigFile::new(&dirs));
+        let QemuParts { mut by_guest, guests } =
+            qemu_parts(&dirs, config.clone(), fetcher.clone(), host, progress.clone());
+        if host.runs_macos_guests() {
+            by_guest.extend(vz_parts(&dirs, config.clone(), fetcher, host, progress.clone()));
+        }
         let engine = Engine::with_parts(EngineParts {
             dirs,
             host,
@@ -142,7 +144,7 @@ impl Engine {
         // Nothing the reap does resolves the install (see `qemu_parts`), so it reads no config: the check of it comes
         // after the reap.
         engine.reap();
-        Ok((engine, install))
+        Ok((engine, config))
     }
 
     /// `from_env` reporting progress on stderr, with step output and debug notes when `DEVVM_VERBOSE` asks for them.
@@ -226,9 +228,9 @@ impl Engine {
             return Ok(exit.clone());
         }
         let Some(process) = VmProcess::attach(&machine.process)? else {
-            return Err(
-                Error::new(ErrorKind::ConnectionLost, "the VM process exited").with_serial_log(&machine.serial_log)
-            );
+            return Err(vm_exited(
+                Error::new(ErrorKind::ConnectionLost, "the VM process exited").with_serial_log(&machine.serial_log),
+            ));
         };
         let exit = VmExit::watch(process)?;
         exits.push((machine.process.clone(), exit.clone()));

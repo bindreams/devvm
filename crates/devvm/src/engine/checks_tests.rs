@@ -4,17 +4,23 @@ use std::sync::Arc;
 
 use super::{host_checks, iso_check, iso_checks, tool_check};
 use crate::backend::fake::FakeBackend;
+use crate::backend::qemu;
+use crate::backend::table::Backends;
 use crate::backend::table::table_tests::{as_qemu, no_backends, split};
+use crate::backend::vz::vz_parts;
 use crate::backend::{Backend, Check, Detail};
+use crate::config::ConfigFile;
 use crate::copy::heap_tests::sha256_of;
 use crate::engine::Engine;
 use crate::engine::engine_tests::{engine_with, memory};
 use crate::guest::fake::FakeGuests;
 use crate::host::Host;
 use crate::iso::{IsoMemo, Known, key_iso};
+use crate::store::fetch::Fetcher;
 use crate::test_support::fixtures::{MemoryProgress, iso_fixture, unicode_home};
 use crate::test_support::helper;
 use crate::test_support::host::{NO_ACCELERATOR, NoAccelHost, RecordingHost, TestHost};
+use crate::test_support::transport::RefusingTransport;
 use crate::{Dirs, Unavailable};
 
 fn passing(name: &str) -> Check {
@@ -84,7 +90,50 @@ fn availability_names_the_missing_piece_for_each_cause(#[fixture(unicode_home)] 
     engine.availability().expect("everything passes");
 }
 
-// Pins today's rule that any backend's failing line makes the host unavailable, which the VZ backend changes.
+/// A Mac that cannot run macOS guests (no helper, macOS 26) still runs Linux and Windows guests: `doctor` says what
+/// macOS guests lack, and `availability` passes.
+#[skuld::test]
+fn availability_passes_on_a_host_whose_vz_requirement_is_unmet(#[fixture(unicode_home)] home: &Path) {
+    let host: &'static RecordingHost = Box::leak(Box::new(RecordingHost::on_macos(26, 4)));
+    let dirs = Dirs::under(home);
+    let progress = memory();
+    let fetcher = Arc::new(Fetcher::new(
+        dirs.downloads(),
+        Arc::new(RefusingTransport::default()),
+        progress.clone(),
+    ));
+    let mut by_guest = qemu::by_guest(Arc::new(FakeBackend::new(&TestHost).with_checks(vec![passing("qemu")])));
+    by_guest.extend(vz_parts(
+        &dirs,
+        Arc::new(ConfigFile::new(&dirs)),
+        fetcher,
+        host,
+        progress.clone(),
+    ));
+    let engine = engine_with(
+        dirs,
+        host,
+        Backends::new(by_guest).unwrap(),
+        Arc::new(FakeGuests),
+        progress,
+    );
+
+    engine.availability().expect("Linux and Windows guests run");
+    let checks = engine.checks();
+    let line = |name: &str| {
+        checks
+            .iter()
+            .find(|check| check.name == name)
+            .unwrap_or_else(|| panic!("no {name} line: {checks:?}"))
+            .outcome
+            .clone()
+    };
+    let helper = line("vz helper").expect_err("no helper is configured or published");
+    assert!(helper.contains("vz_helper.path"), "{helper}");
+    let macos = line("macos guests").expect("the requirement is said, not failed");
+    assert!(macos.contains("macOS 27") && macos.contains("26.4"), "{macos}");
+}
+
 #[skuld::test]
 fn availability_names_the_failing_line_of_the_second_backend_when_the_first_passes(
     #[fixture(unicode_home)] home: &Path,

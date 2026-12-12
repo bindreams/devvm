@@ -9,6 +9,7 @@ use super::machine::{QemuMachine, qemu_log};
 use super::qmp::{QmpEndpoint, Reservation};
 use super::sidecar::{LazyInstall, QemuInstall};
 use super::storage::QemuStorage;
+use super::sweep::sweep_run_dir;
 use crate::backend::{Backend, Check, Detail, FileClaim, Machine, MachineRecord, MachineSpec, Storage, remove_files};
 use crate::contain::{VmCommand, VmProcess};
 use crate::host::{Hold, Host, is_absent, remove_tree};
@@ -58,22 +59,6 @@ impl QemuBackend {
         self.run.as_deref().map_err(Error::clone)
     }
 
-    /// `error`, after the frozen QEMU of a launch that failed (`vm`, if it was spawned) has been killed and the files
-    /// it could have made are removed. A QEMU that cannot be killed is named in the error: it is still there, frozen,
-    /// and its files stay.
-    fn abandon(&self, vm: Option<&mut VmProcess>, endpoint: &QmpEndpoint, claim: &FileClaim, error: Error) -> Error {
-        if let Some(vm) = vm
-            && let Err(kill) = vm.kill()
-        {
-            return unkilled(error, &kill);
-        }
-        // Only this launch's own files: nobody else draws its name while its claim file is there.
-        remove_files(self.host, &endpoint.launch_files(), Some(claim), &mut |message| {
-            self.progress.warn(&message)
-        });
-        error
-    }
-
     /// Everything of a launch after its names are reserved, up to the frozen process and its watch. `hold` goes to the
     /// frozen process, which keeps it, unused, until it exits or is killed; the launch's own copy never outlives the
     /// spawn.
@@ -112,15 +97,39 @@ impl QemuBackend {
     }
 }
 
-/// The error of a launch that failed (`error`) while its frozen QEMU could not be killed (`kill`).
-fn unkilled(error: Error, kill: &Error) -> Error {
+/// `error`, after the frozen `program` of a launch that failed (`vm`, if it was spawned) has been killed and the files
+/// it could have made are removed. A process that cannot be killed is named in the error: it is still there, frozen,
+/// and its files stay.
+pub(crate) fn abandon_launch(
+    host: &dyn Host,
+    progress: &dyn Progress,
+    vm: Option<&mut VmProcess>,
+    endpoint: &QmpEndpoint,
+    claim: &FileClaim,
+    error: Error,
+    program: &str,
+) -> Error {
+    if let Some(vm) = vm
+        && let Err(kill) = vm.kill()
+    {
+        return unkilled(error, &kill, program);
+    }
+    // Only this launch's own files: nobody else draws its name while its claim file is there.
+    remove_files(host, &endpoint.launch_files(), Some(claim), &mut |message| {
+        progress.warn(&message)
+    });
+    error
+}
+
+/// The error of a launch that failed (`error`) while its frozen `program` could not be killed (`kill`).
+fn unkilled(error: Error, kill: &Error, program: &str) -> Error {
     error.with_step_naming(kill, |kill| {
-        format!("the frozen QEMU could not be killed either ({kill}) and is still running")
+        format!("the frozen {program} could not be killed either ({kill}) and is still running")
     })
 }
 
-/// How long the file `log` is, 0 when it is not there. A link is followed: QEMU appends to the file it leads to.
-fn log_length(log: &Path) -> Result<u64> {
+/// How long the file `log` is, 0 when it is not there. A link is followed: the process appends to the file it leads to.
+pub(crate) fn log_length(log: &Path) -> Result<u64> {
     match std::fs::metadata(log) {
         Ok(meta) => Ok(meta.len()),
         Err(e) if is_absent(&e) => Ok(0),
@@ -177,7 +186,15 @@ impl Backend for QemuBackend {
                     self.progress.clone(),
                 )))
             }
-            Err(error) => Err(self.abandon(vm.as_mut(), &endpoint, &claim, error)),
+            Err(error) => Err(abandon_launch(
+                self.host,
+                &*self.progress,
+                vm.as_mut(),
+                &endpoint,
+                &claim,
+                error,
+                "QEMU",
+            )),
         }
     }
 
@@ -206,12 +223,17 @@ impl Backend for QemuBackend {
         )?))
     }
 
+    /// Nothing to wait for: QEMU's process is the whole machine.
+    fn await_gone(&self, _record: &MachineRecord) -> Result<()> {
+        Ok(())
+    }
+
     fn storage(&self) -> &dyn Storage {
         &*self.storage
     }
 
     fn sweep(&self, warn: &mut dyn FnMut(String)) {
-        self.sweep_run_dir(warn);
+        sweep_run_dir(self.host, self.run(), warn);
     }
 
     fn checks(&self, detail: Detail) -> Vec<Check> {

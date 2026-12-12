@@ -6,7 +6,7 @@
 
 use crate::access::SshSession;
 use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, Video};
-use crate::guest::{GuestOs, Readiness, SEED_IMAGE, SeedMedia, SeedSpec};
+use crate::guest::{GuestOs, Readiness, SEED_IMAGE, SeedMedia, SeedSpec, Shutdown};
 use crate::host::{Host, names};
 use crate::media::write_cidata_image;
 use crate::recipe::{Setting, Shell, UacMode};
@@ -40,6 +40,11 @@ const BOOT_ID_FILE: &str = r"C:\ProgramData\devvm\boot-id";
 pub(crate) struct WindowsGuest;
 
 impl GuestOs for WindowsGuest {
+    /// ACPI's power button: Windows shuts down.
+    fn shutdown(&self) -> Shutdown {
+        Shutdown::PowerButton
+    }
+
     fn instance_seed(&self, host: &dyn Host, spec: &SeedSpec) -> Result<SeedMedia> {
         let media = write_cidata_image(
             host,

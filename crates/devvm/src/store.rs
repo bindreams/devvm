@@ -11,6 +11,7 @@ mod store_tests;
 pub mod fetch;
 pub mod layers;
 pub mod lock;
+pub(crate) mod pinned;
 pub(crate) mod quarantine;
 
 /// An instant as the RFC 3339 text a state file holds.

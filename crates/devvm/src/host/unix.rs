@@ -39,6 +39,10 @@ impl UnixOs for UnixHost {
         platform::macos_version()
     }
 
+    fn runs_macos_guests(&self) -> bool {
+        platform::runs_macos_guests()
+    }
+
     fn private_options(&self) -> OpenOptions {
         let mut options = OpenOptions::new();
         options.mode(0o600);

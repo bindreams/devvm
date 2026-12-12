@@ -13,8 +13,8 @@ use devvm_vz_helper::protocol::{CONNECTION_BOUND, Event, Password, Provision, Re
 use crate::test_groups::{Group, MACOS_IPSW_VAR, vz_group};
 use crate::test_harness::VZ;
 use driver::{
-    Bundle, EventReader, Helper, Signed, VM_END_BOUND, binary, refuse_other_macos_vms, wait_for, wait_for_earlier_vms,
-    wait_for_locks,
+    Bundle, EventReader, Helper, Signed, VM_END_BOUND, binary, has_open, open_serial_log, refuse_other_macos_vms,
+    wait_for, wait_for_earlier_vms, wait_for_locks,
 };
 use guest::Guest;
 
@@ -37,8 +37,7 @@ const PASSWORD: &str = "devvm-test";
 // Fixtures ============================================================================================================
 
 /// Held by every test that boots a VM: macOS allows two running macOS VMs, so the suite runs one test at a time and
-/// starts each once the VMs of earlier tests have let go of their disks. A VM's process ends within tens of
-/// milliseconds of letting go, and then no longer counts toward the limit (measured, macOS 27.2.1).
+/// starts each once the VMs of earlier tests have ended, by their serial logs' locks (see `devvm_vz_helper::protocol`).
 struct Slot;
 
 #[skuld::fixture(scope = test, serial = VZ, labels = [VZ])]
@@ -105,7 +104,7 @@ fn installed(
         return Err(format!("the install ended ({status}) with {:?}", events.last()));
     }
     // The clones copy the disk.
-    helper.wait_until_released()?;
+    helper.wait_for_vm_end()?;
     Ok(Installed { root, events })
 }
 
@@ -147,14 +146,14 @@ fn start_relayed(helper: &mut Helper, provision: Option<Provision>) -> Guest {
     Guest::new(port, PASSWORD)
 }
 
-/// Waits for the VM of `helper`, which has ended, to let go of its disks.
+/// Waits for the VM of `helper`, which has ended, to exit.
 fn assert_vm_ends(helper: &Helper) {
-    let disks = helper.disks();
+    let serial_log = helper.serial_log();
     let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || sender.send(wait_for_locks(&disks)));
+    std::thread::spawn(move || sender.send(wait_for_locks(&serial_log)));
     match receiver.recv_timeout(VM_END_BOUND) {
-        Ok(released) => released.unwrap(),
-        Err(e) => panic!("the VM held its disks {VM_END_BOUND:?} after its helper ended: {e}"),
+        Ok(ended) => ended.unwrap(),
+        Err(e) => panic!("the VM ran {VM_END_BOUND:?} after its helper ended: {e}"),
     }
 }
 
@@ -203,7 +202,7 @@ fn a_bundle_started_again_relays_ssh_again(
     guest.run(&guest.as_root("shutdown -h now"));
     assert_eq!(helper.next(VM_BOUND, "the guest shutting down"), Event::Stopped);
     assert!(helper.exit().success());
-    helper.wait_until_released().unwrap();
+    helper.wait_for_vm_end().unwrap();
 
     let mut helper = Helper::spawn(&signed.binary, &bundle, &["run", "--relay"]);
     let guest = start_relayed(&mut helper, None);
@@ -214,11 +213,9 @@ fn a_bundle_started_again_relays_ssh_again(
     assert!(helper.exit().success());
 }
 
-/// The kill comes before the start completes. The VM's process opens no disk at first, so the released disks do not show
-/// that the framework made one, nor that one made has ended. With `start` and `kill` in one write, as here, no VM process
-/// has been seen to start.
+/// The kill comes before the start completes.
 #[skuld::test]
-fn killing_a_vm_while_it_starts_reports_stopped_and_releases_its_disks(
+fn killing_a_vm_while_it_starts_reports_stopped_and_its_vm_ends(
     #[fixture(vz_slot)] _slot: &Slot,
     #[fixture(signed)] signed: &Signed,
     #[fixture(installed)] installed: &Installed,
@@ -252,6 +249,44 @@ fn killing_the_helper_ends_its_vm(
     assert!(bundle.disk_locked(), "the running VM does not hold its disk locked");
 
     helper.kill_process();
+    assert_vm_ends(&helper);
+}
+
+/// A serial log another process holds locked (the VM process of an earlier helper that still ends) is waited for: the
+/// helper leaves it as it is, and starts its VM once the lock is free.
+#[skuld::test]
+fn a_helper_waits_for_a_serial_log_another_process_holds_locked_then_starts(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(signed)] signed: &Signed,
+    #[fixture(installed)] installed: &Installed,
+) {
+    const MARKER: &[u8] = b"the earlier VM's output\n";
+    let bundle = installed.clone_as("log-held");
+    let (_, mut held) = open_serial_log(&bundle.serial_log());
+    held.lock().unwrap();
+    held.write_all(MARKER).unwrap();
+    let mut helper = Helper::spawn(&signed.binary, &bundle, &["run"]);
+    // It opens the serial log, then waits for the lock.
+    wait_for(VM_BOUND, "the helper opening its serial log", || {
+        helper.has_exited() || has_open(helper.pid(), &bundle.serial_log())
+    });
+    helper.send(&Request::Start { provision: None });
+
+    assert_eq!(
+        helper.arrived(),
+        None,
+        "an event while another process holds the serial log"
+    );
+    assert_eq!(
+        std::fs::read(bundle.serial_log()).unwrap(),
+        MARKER,
+        "the helper emptied a serial log another process holds"
+    );
+    held.unlock().unwrap();
+    assert_eq!(helper.next(VM_BOUND, "starting the VM"), Event::Running);
+    helper.send(&Request::Kill);
+    assert_eq!(helper.next(VM_BOUND, "killing the VM"), Event::Stopped);
+    assert!(helper.exit().success());
     assert_vm_ends(&helper);
 }
 
@@ -322,6 +357,40 @@ fn extra_disks_reach_the_guest_and_a_read_only_one_refuses_writes(
     assert!(helper.exit().success());
     assert_vm_ends(&helper);
     assert_eq!(&std::fs::read(&read_only).unwrap()[..12], b"devvm-before");
+}
+
+/// devvm passes the helper's error on as it is, so the refusal names the disk.
+#[skuld::test]
+fn a_disk_another_running_vm_uses_is_refused_naming_it(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(signed)] signed: &Signed,
+    #[fixture(installed)] installed: &Installed,
+) {
+    let first = installed.clone_as("shares-first");
+    let second = installed.clone_as("shares-second");
+    let disk = first.dir.join("shared.img");
+    std::fs::File::create(&disk).unwrap().set_len(32 << 20).unwrap();
+    let disk_arg = disk.display().to_string();
+    let mut running = Helper::spawn(&signed.binary, &first, &["run", "--disk", &disk_arg]);
+    running.send(&Request::Start { provision: None });
+    assert_eq!(running.next(VM_BOUND, "starting the first VM"), Event::Running);
+
+    let mut refused = Helper::spawn(&signed.binary, &second, &["run", "--disk", &disk_arg]);
+    refused.send(&Request::Start { provision: None });
+    let event = refused.next(VM_BOUND, "starting a VM on a disk another VM uses");
+    let Event::Error { message, .. } = &event else {
+        panic!("a VM started on a disk another VM uses: {event:?}")
+    };
+    assert!(message.contains(&disk_arg), "{message}");
+    let own = second.disk().display().to_string();
+    assert!(!message.contains(&own), "{message}");
+    assert!(!refused.exit().success());
+    assert_vm_ends(&refused);
+
+    running.send(&Request::Kill);
+    assert_eq!(running.next(VM_BOUND, "killing the first VM"), Event::Stopped);
+    assert!(running.exit().success());
+    assert_vm_ends(&running);
 }
 
 #[skuld::test]

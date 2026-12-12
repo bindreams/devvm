@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::access::VmExit;
 use crate::access::keys::InstanceKeys;
 use crate::access::ssh_config::SshConfigEntry;
+use crate::access::{VmExit, is_vm_exited};
 use crate::backend::fake::FakeBackend;
 use crate::backend::table::table_tests::{as_qemu, no_backends, routed};
 use crate::backend::{Backend, Backends, Endpoint, MachineRecord, SshEndpoint};
@@ -618,6 +618,19 @@ fn list_asks_the_backend_whether_a_recorded_machine_runs(#[fixture(unicode_home)
     assert_eq!(state(&fx), InstanceState::Stopped);
 }
 
+/// A lookup: the machine's end is the business of whoever holds the instance's op lock.
+#[skuld::test]
+fn list_of_an_instance_whose_machine_is_gone_waits_for_nothing(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Gone);
+    let dir = instance_in(&fx, "foo", home);
+    record_machine(&dir, &dead_machine(Vec::new()));
+
+    let infos = fx.engine.list(ListFilter::All).unwrap();
+
+    assert_eq!(infos[0].state, InstanceState::Stopped);
+    assert_eq!(stub.calls(), ["attach"]);
+}
+
 #[skuld::test]
 fn list_asks_the_backend_of_each_instances_guest_kind(#[fixture(unicode_home)] home: &Path) {
     for kind in [GuestKind::Linux, GuestKind::Windows] {
@@ -733,7 +746,7 @@ fn from_env_reaps_before_it_fails_on_an_unreadable_config(
 }
 
 #[skuld::test]
-fn doctor_checks_gives_every_line_and_the_config_failure_on_the_qemu_line_after_the_reap(
+fn doctor_checks_gives_every_line_and_the_config_failure_on_each_line_that_reads_it_after_the_reap(
     #[fixture(env)] env: &skuld::EnvGuard,
     #[fixture(unicode_home)] home: &Path,
 ) {
@@ -743,25 +756,27 @@ fn doctor_checks_gives_every_line_and_the_config_failure_on_the_qemu_line_after_
         .expect("an unreadable config.yaml does not fail doctor");
 
     let names: Vec<_> = checks.iter().map(|check| check.name.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "accelerator",
-            "free space (data)",
-            "free space (cache)",
-            "free space (state)",
-            "ssh",
-            "git",
-            "qemu"
-        ]
-    );
-    let why = checks
-        .last()
-        .unwrap()
-        .outcome
-        .as_ref()
-        .expect_err("the config is broken");
-    assert!(why.contains("config.yaml"), "{why}");
+    let mut expected = vec![
+        "accelerator",
+        "free space (data)",
+        "free space (cache)",
+        "free space (state)",
+        "ssh",
+        "git",
+        "qemu",
+    ];
+    let reading_config = if host::current().runs_macos_guests() {
+        expected.extend(["vz helper", "macos guests"]);
+        &["qemu", "vz helper"][..]
+    } else {
+        &["qemu"][..]
+    };
+    assert_eq!(names, expected);
+    for name in reading_config {
+        let check = checks.iter().find(|check| check.name == *name).unwrap();
+        let why = check.outcome.as_ref().expect_err("the config is broken");
+        assert!(why.contains("config.yaml"), "{name}: {why}");
+    }
     assert!(
         host::symlink_metadata_if_present(&leftover).unwrap().is_none(),
         "doctor reaps like every other command"
@@ -865,6 +880,7 @@ fn a_machine_whose_process_is_gone_has_no_exit_watcher(#[fixture(unicode_home)] 
 
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert!(error.message().contains("the VM process exited"), "{error}");
+    assert!(is_vm_exited(&error), "{error}");
     assert_eq!(error.serial_log(), Some(machine.serial_log.as_path()), "{error}");
     assert_eq!(error.message().matches("serial log").count(), 1, "{error}");
     assert!(watched(&fx.engine).is_empty());

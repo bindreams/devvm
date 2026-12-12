@@ -315,6 +315,10 @@ impl Host for WindowsHost {
         Ok(None)
     }
 
+    fn runs_macos_guests(&self) -> bool {
+        false
+    }
+
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {
         runtime_dir::create(dir)
     }

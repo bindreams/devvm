@@ -39,12 +39,12 @@ pub(super) fn qemu_log(dir: &Path) -> PathBuf {
 
 /// The text `log` holds from byte `from` on, trimmed: one launch's output, since every launch in a directory appends to
 /// the file. Only that part is read ([`read_from`]).
-fn printed_since(log: &Path, from: u64) -> std::io::Result<String> {
+pub(crate) fn printed_since(log: &Path, from: u64) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&read_from(log, from)?).trim().to_owned())
 }
 
 /// The note that stands for a log that could not be read.
-fn unreadable_log(e: &std::io::Error) -> String {
+pub(crate) fn unreadable_log(e: &std::io::Error) -> String {
     format!("(it could not be read: {e})")
 }
 
@@ -338,6 +338,10 @@ impl Machine for QemuMachine {
         self.require_resumed("shut the VM down")?;
         self.power_down()?;
         // The session, and with it the lock, is gone before the files are deleted.
+        self.await_end()
+    }
+
+    fn await_end(&mut self) -> Result<()> {
         self.vm.wait()?;
         self.remove_leftovers();
         Ok(())

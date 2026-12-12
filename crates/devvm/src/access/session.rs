@@ -360,7 +360,7 @@ impl Context {
 
     fn vm_ended(&self, awaiting: &str, end: &WatchEnd) -> Error {
         match end {
-            WatchEnd::Exited => self.lost(awaiting, "the VM process exited"),
+            WatchEnd::Exited => vm_exited(self.lost(awaiting, "the VM process exited")),
             // The failed wait is why the wait ends, so this error takes its source.
             WatchEnd::Unwatched(why) => Error::naming(ErrorKind::ConnectionLost, why, |why| {
                 format!("{awaiting}: it cannot be told whether the VM process is still running ({why})")
@@ -399,6 +399,28 @@ pub(super) fn not_started(error: Error) -> Error {
 /// be run again on a new connection: a command that was sent may have run.
 pub(crate) fn is_not_started(error: &Error) -> bool {
     std::error::Error::source(error).is_some_and(|source| source.is::<NotStarted>())
+}
+
+/// The source of an error for a wait that ended because the VM process exited.
+#[derive(Debug)]
+struct VmExited;
+
+impl std::fmt::Display for VmExited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the VM process exited")
+    }
+}
+
+impl std::error::Error for VmExited {}
+
+/// `error`, marked as one of a wait that ended because the VM process exited (see [`is_vm_exited`]).
+pub(crate) fn vm_exited(error: Error) -> Error {
+    error.with_source(VmExited)
+}
+
+/// Whether `error` is of a wait that ended because the VM process exited. A watcher that could not tell is not that.
+pub(crate) fn is_vm_exited(error: &Error) -> bool {
+    std::error::Error::source(error).is_some_and(|source| source.is::<VmExited>())
 }
 
 /// What ends a [`Inner::guarded`] operation besides the VM exiting and the boot bound passing, neither of which marks
@@ -638,6 +660,8 @@ impl Connect {
         let mut last: Option<Failure> = None;
         loop {
             tokio::select! {
+                biased;
+                end = self.vm.gone() => return Err(self.ctx.vm_ended(&awaiting, &end)),
                 outcome = self.attempt(&config) => match outcome {
                     Ok(parts) => return Ok(self.session(parts)),
                     Err(failure) => {
@@ -647,12 +671,12 @@ impl Connect {
                         last = Some(failure);
                     }
                 },
-                end = self.vm.gone() => return Err(self.ctx.vm_ended(&awaiting, &end)),
                 () = sleep_until(bound.deadline.into()) => return Err(self.out_of_time(last, &awaiting, bound)),
             }
             tokio::select! {
-                () = sleep(RETRY_PAUSE) => {}
+                biased;
                 end = self.vm.gone() => return Err(self.ctx.vm_ended(&awaiting, &end)),
+                () = sleep(RETRY_PAUSE) => {}
                 () = sleep_until(bound.deadline.into()) => return Err(self.out_of_time(last, &awaiting, bound)),
             }
         }

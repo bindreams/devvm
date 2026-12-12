@@ -385,6 +385,10 @@ pub(crate) trait Host: Send + Sync {
     /// read, or text that is no version, is an error naming it.
     fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>>;
 
+    /// Whether this host has Virtualization.framework's macOS guests: a Mac with Apple silicon. Says nothing about the
+    /// version of macOS they need.
+    fn runs_macos_guests(&self) -> bool;
+
     /// Looks at `rel` (`/`-separated, a path git lists) below the directory `root`, by name, without following a link
     /// at the last name: its kind comes from `symlink_metadata`, and a regular file is opened for reading and
     /// confirmed to be one from the open handle. A path that is gone, or is below a file, or has a name the host

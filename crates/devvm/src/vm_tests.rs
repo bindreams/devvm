@@ -277,7 +277,11 @@ fn remove_of_a_machine_the_backend_reports_gone_deletes_the_instance_and_the_lef
 
     Instance::open_in(&fx.engine, "foo").unwrap().remove().unwrap();
 
-    assert_eq!(stub.calls(), ["attach"]);
+    assert_eq!(
+        stub.calls(),
+        ["attach", "await_gone"],
+        "its end is awaited before its files go"
+    );
     assert!(!socket.exists());
     assert!(names(&fx.env.dirs.instances()).is_empty());
 }
@@ -335,6 +339,39 @@ fn stop_shuts_the_machine_down_through_the_backend(#[fixture(unicode_home)] home
     assert_eq!(stub.calls(), ["attach", "shutdown"]);
     assert!(!socket.exists());
     assert!(dir.record().unwrap().machine.is_none());
+}
+
+#[skuld::test]
+fn stop_of_a_machine_the_backend_reports_gone_awaits_its_end_then_clears_the_record(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Gone);
+    let dir = instance_in(&fx, "foo", home);
+    let socket = home.join("machine.sock");
+    std::fs::write(&socket, b"x").unwrap();
+    record_machine(&dir, &dead_machine(vec![socket.clone()]));
+
+    Instance::open_in(&fx.engine, "foo").unwrap().stop().unwrap();
+
+    assert_eq!(stub.calls(), ["attach", "await_gone"]);
+    assert!(!socket.exists());
+    assert!(dir.record().unwrap().machine.is_none());
+}
+
+#[skuld::test]
+fn start_over_a_machine_the_backend_reports_gone_awaits_its_end_before_it_launches(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Gone);
+    let dir = instance_in(&fx, "foo", home);
+    record_machine(&dir, &dead_machine(Vec::new()));
+
+    Instance::open_in(&fx.engine, "foo")
+        .unwrap()
+        .start()
+        .expect_err("the stub launches nothing");
+
+    assert_eq!(stub.calls(), ["attach", "await_gone"]);
 }
 
 /// Records `machine` as the machine of `dir` while its launch has not finished, as a launcher killed then leaves it.

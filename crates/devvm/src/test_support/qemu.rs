@@ -14,8 +14,10 @@ use crate::backend::qemu::backend::QemuBackend;
 use crate::backend::qemu::qmp::{QmpEndpoint, Reservation};
 use crate::backend::qemu::sidecar::{LazyInstall, QemuInstall};
 use crate::backend::qemu::storage::QemuStorage;
+use crate::backend::vz::install::LazyHelper;
 use crate::backend::{FileClaim, Storage};
 use crate::config::Config;
+use crate::config::ConfigFile;
 use crate::host::{self, ProcessWatch, symlink_metadata_if_present};
 use crate::progress::NullProgress;
 use crate::random;
@@ -24,7 +26,7 @@ use crate::store::layers::ChainLease;
 use crate::test_groups::{Group, vm_group};
 use crate::test_support::fixtures::MemoryProgress;
 use crate::test_support::fixtures::stderr_progress;
-use crate::test_support::qemu_dir::{QEMU_DIR_VAR, config_text, qemu_path_from_env};
+use crate::test_support::qemu_dir::{QEMU_DIR_VAR, config_text, qemu_path_from_env, vz_helper_path_from_env};
 use crate::test_support::roots;
 use crate::{Arch, Dirs, ErrorKind};
 
@@ -36,7 +38,7 @@ pub fn write_config(dirs: &Dirs, config: &Config) {
     std::fs::create_dir_all(&dirs.config).expect("the config directory");
     std::fs::write(
         dirs.config.join("config.yaml"),
-        config_text(config.qemu_path.as_deref()),
+        config_text(config.qemu_path.as_deref(), config.vz_helper_path.as_deref()),
     )
     .expect("config.yaml");
 }
@@ -46,6 +48,7 @@ pub fn write_config(dirs: &Dirs, config: &Config) {
 pub fn qemu_sidecar(#[fixture(vm_group)] _group: &Group) -> Result<Arc<QemuInstall>, String> {
     let config = Config {
         qemu_path: qemu_path_from_env(),
+        vz_helper_path: vz_helper_path_from_env(),
     };
     // The cache is the tests' shared one, which `vm_cli` uses too, so the download is shared and the user's own cache is
     // untouched; the configuration is this process's own.
@@ -58,14 +61,20 @@ pub fn qemu_sidecar(#[fixture(vm_group)] _group: &Group) -> Result<Arc<QemuInsta
     let transport = HttpTransport::new().map_err(|e| format!("cannot build the HTTP client: {e}"))?;
     let progress = stderr_progress();
     let fetcher = Arc::new(Fetcher::new(dirs.downloads(), Arc::new(transport), progress.clone()));
-    LazyInstall::new(dirs, fetcher, progress, host::current())
-        .get()
-        .map_err(|e| {
-            format!(
-                "QEMU is not available for the VM tests: {e} (set {QEMU_DIR_VAR} to a QEMU build's directory, or {})",
-                vm_group::OPT_OUT
-            )
-        })
+    LazyInstall::new(
+        dirs.clone(),
+        Arc::new(ConfigFile::new(&dirs)),
+        fetcher,
+        progress,
+        host::current(),
+    )
+    .get()
+    .map_err(|e| {
+        format!(
+            "QEMU is not available for the VM tests: {e} (set {QEMU_DIR_VAR} to a QEMU build's directory, or {})",
+            vm_group::OPT_OUT
+        )
+    })
 }
 
 /// A QMP socket path in [`socket_run`], reserved as a launch reserves one; the files beside it are deleted on drop.
@@ -277,20 +286,46 @@ pub fn lazy_for(install: &QemuInstall) -> Arc<LazyInstall> {
 /// A `LazyInstall` over the QEMU whose executables are in `bin`. Its configuration is read here, from a `config.yaml`
 /// in a directory of its own that is gone when this returns.
 pub fn lazy_at(bin: &Path) -> Arc<LazyInstall> {
+    let (dirs, config, fetcher) = configured(Config {
+        qemu_path: Some(bin.to_path_buf()),
+        vz_helper_path: None,
+    });
+    Arc::new(LazyInstall::new(
+        dirs,
+        config,
+        fetcher,
+        stderr_progress(),
+        host::current(),
+    ))
+}
+
+/// A `LazyHelper` over the VZ helper at `path`, configured as [`lazy_at`] configures QEMU.
+pub fn helper_at(path: &Path) -> Arc<LazyHelper> {
+    let (dirs, config, fetcher) = configured(Config {
+        qemu_path: None,
+        vz_helper_path: Some(path.to_path_buf()),
+    });
+    Arc::new(LazyHelper::new(
+        dirs,
+        config,
+        fetcher,
+        stderr_progress(),
+        host::current(),
+        Ok(None),
+    ))
+}
+
+/// What a lazy install takes, under a directory that is gone when this returns: `config` is read here, from a
+/// `config.yaml` written there.
+fn configured(config: Config) -> (Dirs, Arc<ConfigFile>, Arc<Fetcher>) {
     let home = skuld::TempDir::new().expect("a temp dir");
     let dirs = Dirs::under(&home);
-    write_config(
-        &dirs,
-        &Config {
-            qemu_path: Some(bin.to_path_buf()),
-        },
-    );
-    let progress = stderr_progress();
+    write_config(&dirs, &config);
+    let file = Arc::new(ConfigFile::new(&dirs));
+    file.get().expect("the config just written");
     let transport = HttpTransport::new().expect("an HTTP client");
-    let fetcher = Arc::new(Fetcher::new(dirs.downloads(), Arc::new(transport), progress.clone()));
-    let install = Arc::new(LazyInstall::new(dirs, fetcher, progress, host::current()));
-    install.config().expect("the config just written");
-    install
+    let fetcher = Arc::new(Fetcher::new(dirs.downloads(), Arc::new(transport), stderr_progress()));
+    (dirs, file, fetcher)
 }
 
 /// A QEMU backend that reserves and sweeps in `run` and has no QEMU to launch.
