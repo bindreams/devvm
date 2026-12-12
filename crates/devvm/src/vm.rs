@@ -25,6 +25,7 @@ mod ops;
 pub(crate) use image::{DEFAULT_CPUS, DEFAULT_MEMORY};
 pub use image::{Image, Vm, availability};
 pub(crate) use launch::Started;
+pub(crate) use ops::shut_down_by_command;
 use launch::write_ssh_entry;
 
 #[cfg(test)]
