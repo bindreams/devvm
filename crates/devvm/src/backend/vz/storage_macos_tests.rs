@@ -1,5 +1,6 @@
 //! VZ storage on APFS, whose clones it is made of.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::{AUX, DISK, HARDWARE, VzStorage};
@@ -49,6 +50,24 @@ fn an_instance_disk_is_grown_to_the_requested_size(#[fixture(unicode_home)] home
     let disk = std::fs::read(&into).unwrap();
     assert_eq!(disk.len() as u64, 8 << 20);
     assert_eq!(&disk[..4], b"boot", "the instance disk starts as the layer's");
+}
+
+#[skuld::test]
+fn growing_and_writing_an_instance_disk_leaves_its_layers_disk_as_it_was(#[fixture(unicode_home)] home: &Path) {
+    let layer = layer(home);
+    let into = instance_disk(home, "inst");
+    storage()
+        .create_instance_disk(layer.tip().dir(), &into, Some(8 << 20))
+        .unwrap();
+
+    let mut disk = std::fs::OpenOptions::new().write(true).open(&into).unwrap();
+    disk.write_all(b"written by the VM").unwrap();
+    drop(disk);
+
+    let layer_disk = std::fs::read(layer.tip().dir().path().join(DISK)).unwrap();
+    assert_eq!(layer_disk.len() as u64, LAYER_DISK);
+    assert_eq!(&layer_disk[..4], b"boot");
+    assert!(layer_disk[4..].iter().all(|byte| *byte == 0), "the layer's disk changed");
 }
 
 #[skuld::test]
