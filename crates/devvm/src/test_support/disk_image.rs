@@ -78,11 +78,6 @@ pub fn attach_raw(path: &Path) -> Result<AttachedDisk, String> {
 }
 
 impl AttachedDisk {
-    /// Whether the image is still attached.
-    pub fn attached(&self) -> bool {
-        self.device().unwrap().is_some()
-    }
-
     /// The disk's device while the image is attached.
     pub fn device(&self) -> Result<Option<String>, String> {
         self.image.device()
