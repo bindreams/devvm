@@ -1,6 +1,7 @@
 //! Why a VM operation failed.
 
-use devvm_vz_helper::protocol::{Event, VZ_ERROR_DOMAIN};
+use devvm_vz_helper::args::Disk;
+use devvm_vz_helper::protocol::{Event, VZ_ERROR_DOMAIN, VZ_INVALID_CONFIGURATION, extra_disks_note};
 use objc2_foundation::NSError;
 use objc2_virtualization::VZErrorCode;
 
@@ -26,10 +27,21 @@ impl Failure {
         }
     }
 
-    /// Whether the framework refused the VM's configuration.
-    pub(super) fn is_invalid_configuration(&self) -> bool {
-        matches!(self, Failure::Ns { domain, code, .. }
-            if domain == VZ_ERROR_DOMAIN && *code == VZErrorCode::InvalidVirtualMachineConfiguration.0 as i64)
+    /// The failure, with the paths of the VM's extra `disks` when the framework refused its configuration
+    /// ([`extra_disks_note`]).
+    pub(super) fn noting_extra_disks(self, disks: &[Disk]) -> Failure {
+        debug_assert_eq!(
+            VZErrorCode::InvalidVirtualMachineConfiguration.0 as i64,
+            VZ_INVALID_CONFIGURATION
+        );
+        let note = match &self {
+            Failure::Ns { domain, code, .. } => extra_disks_note(domain, *code, disks),
+            Failure::Helper(_) => None,
+        };
+        match note {
+            Some(note) => self.noted(&note),
+            None => self,
+        }
     }
 
     /// The failure, with `note` added to its message.

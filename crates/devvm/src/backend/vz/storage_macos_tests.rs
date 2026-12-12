@@ -67,7 +67,10 @@ fn growing_and_writing_an_instance_disk_leaves_its_layers_disk_as_it_was(#[fixtu
     let layer_disk = std::fs::read(layer.tip().dir().path().join(DISK)).unwrap();
     assert_eq!(layer_disk.len() as u64, LAYER_DISK);
     assert_eq!(&layer_disk[..4], b"boot");
-    assert!(layer_disk[4..].iter().all(|byte| *byte == 0), "the layer's disk changed");
+    assert!(
+        layer_disk[4..].iter().all(|byte| *byte == 0),
+        "the layer's disk changed"
+    );
 }
 
 #[skuld::test]

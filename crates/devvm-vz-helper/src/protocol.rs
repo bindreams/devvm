@@ -31,6 +31,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::args::Disk;
+
 #[cfg(test)]
 #[path = "protocol_tests.rs"]
 mod protocol_tests;
@@ -41,6 +43,22 @@ pub const CONNECTION_BOUND: usize = 1 << 20;
 
 /// The value of Virtualization.framework's `VZErrorDomain`.
 pub const VZ_ERROR_DOMAIN: &str = "VZErrorDomain";
+
+/// Virtualization.framework's `VZErrorInvalidVirtualMachineConfiguration`: it refused the VM's configuration.
+pub const VZ_INVALID_CONFIGURATION: i64 = 2;
+
+/// What a failure of `domain` and `code` adds for a VM with the extra `disks`: their paths, when the framework refused
+/// the configuration, since its message names no disk and another running VM may hold one. `None` otherwise.
+pub fn extra_disks_note(domain: &str, code: i64, disks: &[Disk]) -> Option<String> {
+    if domain != VZ_ERROR_DOMAIN || code != VZ_INVALID_CONFIGURATION || disks.is_empty() {
+        return None;
+    }
+    let paths: Vec<_> = disks.iter().map(|disk| disk.path.display().to_string()).collect();
+    Some(format!(
+        "a disk may be attached to another running VM: {}",
+        paths.join(", ")
+    ))
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]

@@ -135,7 +135,11 @@ impl Machine {
 
     fn started(&self, error: Option<&NSError>, from: ConnectionId) {
         if let Some(error) = error {
-            finish(&self.events, &self.noting_extra_disks(Failure::ns(error)).event(), 1);
+            finish(
+                &self.events,
+                &Failure::ns(error).noting_extra_disks(&self.disks).event(),
+                1,
+            );
         }
         let mut relay = self.relay.borrow_mut();
         match std::mem::replace(&mut *relay, SshRelay::Off) {
@@ -154,19 +158,6 @@ impl Machine {
         drop(relay);
         self.state.set(State::Running);
         self.events.answer(from, &Event::Running);
-    }
-
-    /// `failure`, and when the framework refused the configuration, the VM's extra disks: its message names no disk, and
-    /// another running VM may hold one.
-    fn noting_extra_disks(&self, failure: Failure) -> Failure {
-        if self.disks.is_empty() || !failure.is_invalid_configuration() {
-            return failure;
-        }
-        let paths: Vec<_> = self.disks.iter().map(|disk| disk.path.display().to_string()).collect();
-        failure.noted(&format!(
-            "a disk may be attached to another running VM: {}",
-            paths.join(", ")
-        ))
     }
 
     /// Ends the process, which ends the VM's.
