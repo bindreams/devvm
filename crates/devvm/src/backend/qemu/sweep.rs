@@ -52,11 +52,8 @@ fn private_claim_kind(file_name: &str) -> Option<PrivateClaimKind> {
 /// - its claim file is free: the machine is dead or dying, and the socket, the lock file and the claim file go, in
 ///   that order;
 /// - there is no claim file, no socket, and a lock file: a session that came late made it, and it goes;
-/// - there is no claim file but a socket: no launch leaves a socket without its claim (the claim is made first and
-///   deleted last, after the socket and lock are gone), so someone deleted the claim by hand, and the socket stays.
-///
-/// A claim file's private names (`<claim file>.new`, `<claim file>.<16 hex>.del`) go too: only a launch that died
-/// while making the file, or a delete that died, leaves one.
+/// - there is no claim file but a socket: no launch leaves a socket without its claim, so someone deleted the claim by
+///   hand, and the socket stays.
 pub(crate) fn sweep_run_dir(host: &dyn Host, run: Result<&Path>, warn: &mut dyn FnMut(String)) {
     let run = match run {
         Ok(run) => run,

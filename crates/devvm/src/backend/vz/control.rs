@@ -25,7 +25,6 @@ const VZ_VM_LIMIT_EXCEEDED: i64 = 6;
 /// The text of [`VZ_VM_LIMIT_EXCEEDED`].
 pub(crate) const TWO_VM_LIMIT: &str = "macOS allows two running macOS VMs; stop one of them";
 
-/// What devvm asks the helper.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum Request {
@@ -36,7 +35,6 @@ pub(crate) enum Request {
 }
 
 impl Request {
-    /// The request as one line of the protocol.
     pub(crate) fn to_line(&self) -> String {
         let mut line = serde_json::to_string(self).expect("a request serializes");
         line.push('\n');
@@ -44,7 +42,6 @@ impl Request {
     }
 }
 
-/// What the helper tells devvm.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub(crate) enum Event {

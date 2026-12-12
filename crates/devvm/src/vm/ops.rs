@@ -86,7 +86,7 @@ pub(super) fn copy_out(
 
 /// Ends `machine`, the machine of `dir`, gracefully, as `guest` is shut down ([`GuestOs::shutdown`]), and returns once
 /// its process has exited: by the power button, or by the guest's own command, run over a new connection to `machine`,
-/// then a wait with no time limit for the machine's end.
+/// then a wait for the machine's end.
 ///
 /// A connection that cannot be made is the error, and the machine is left running, unless its process has exited: the
 /// machine is then ended as it was. A command whose connection is lost after it reached the guest, or that TERM or HUP

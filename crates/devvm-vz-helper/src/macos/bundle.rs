@@ -45,7 +45,6 @@ impl Bundle {
         self.0.join("disk.img")
     }
 
-    /// The bundle's disk, as the VM's first.
     pub(super) fn boot_disk(&self) -> Disk {
         Disk {
             path: self.disk(),

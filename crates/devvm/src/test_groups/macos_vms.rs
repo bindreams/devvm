@@ -1,7 +1,6 @@
 //! The macOS VMs on the host, for the suites that boot them: devvm's VZ suite and the helper's own (which includes this
 //! file by `#[path]`). macOS allows two running macOS VMs, so a suite refuses other programs' and waits for its own
-//! earlier VMs to end before it starts more: a VM's helper and its VM process hold the VM's serial log locked until
-//! each exits (the helper's protocol).
+//! earlier VMs to end before it starts more, by their serial logs' locks (see `devvm_vz_helper::protocol`).
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
@@ -10,10 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// Whether the framework's VM process `pid` runs a macOS guest. Every VM, of any guest, runs in a process of the same
-/// command; one of a macOS guest holds a lock file in an `AVPLocks` directory (Apple Virtual Platform, the macOS
-/// guests' machine) once it is well into its start. A process whose files cannot be listed is counted if it still runs
-/// (another user's), and not if it has exited.
+/// Whether the framework's VM process `pid` runs a macOS guest. Unlistable files count as a guest while the process
+/// runs.
 fn runs_macos(pid: u32) -> bool {
     let files = Command::new("lsof")
         .args(["-a", "-p", &pid.to_string(), "-Fn"])
@@ -21,8 +18,11 @@ fn runs_macos(pid: u32) -> bool {
         .expect("lsof runs");
     let files = String::from_utf8_lossy(&files.stdout);
     if files.is_empty() {
+        // Another user's process; one that has exited is no guest.
         return runs(pid);
     }
+    // Every VM, of any guest, runs in a process of the same command; one of a macOS guest holds a lock file in an
+    // `AVPLocks` directory (Apple Virtual Platform, the macOS guests' machine) once it is well into its start.
     files
         .lines()
         .any(|line| line.starts_with('n') && line.contains("/AVPLocks/"))

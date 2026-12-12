@@ -16,11 +16,8 @@ mod storage_tests;
 #[path = "storage_macos_tests.rs"]
 mod storage_macos_tests;
 
-/// The raw disk of a layer and of an instance.
 pub(crate) const DISK: &str = "disk.img";
-/// The VM's NVRAM.
 pub(crate) const AUX: &str = "aux.img";
-/// The VM's hardware model.
 pub(crate) const HARDWARE: &str = "hw.json";
 
 pub(crate) struct VzStorage {

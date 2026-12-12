@@ -177,11 +177,9 @@ pub(super) fn helper_args(spec: &MachineSpec, control: &Path) -> Result<Vec<OsSt
 }
 
 impl Backend for VzBackend {
-    /// Starts the helper frozen, in the instance directory, with this process's environment. Its output goes to
-    /// `<instance>/vz-helper.log`. Refused first, starting nothing: what the helper cannot run ([`check_vz_spec`]),
-    /// and a host older than macOS 27 (`Unavailable`). Resolving the helper here is the only place a launch can
-    /// download it. Before the helper starts, waits (with no time limit) for any VM that still writes the serial log
-    /// ([`wait_for_vm_end`]), so the helper's own lock on it does not block unseen.
+    /// Starts the helper frozen in the instance directory. Refuses first, starting nothing: what the helper cannot run
+    /// ([`check_vz_spec`]), a host older than macOS 27 (`Unavailable`). Resolving the helper here may download it.
+    /// Waits for any VM still writing the serial log ([`wait_for_vm_end`]) so the helper's lock does not block unseen.
     fn launch(&self, spec: &MachineSpec) -> Result<Box<dyn Machine>> {
         check_vz_spec(spec)?;
         macos_27(&self.host.macos_version()).map_err(|missing| Error::new(ErrorKind::Unavailable, missing))?;

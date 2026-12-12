@@ -242,8 +242,8 @@ impl Vm {
 }
 
 impl Drop for Vm {
-    /// Kills the machine and removes the instance. The kill returns once the VM has ended, waiting with no time limit
-    /// ([`Machine::kill`]): a macOS VM's process may outlive its helper.
+    /// Kills the machine and removes the instance. The kill returns once the VM has ended ([`Machine::kill`]): a macOS
+    /// VM's process may outlive its helper.
     fn drop(&mut self) {
         let Some(instance) = self.instance.as_ref() else {
             return;
@@ -325,8 +325,7 @@ impl Vm {
 
     /// Shuts the guest down ([`ops::shut_down`]) and returns once its process has exited, under the exclusive op lock.
     /// The VM is not running afterwards, and the handle can no longer run anything. A shutdown that fails leaves the
-    /// machine for the drop to kill: it is never forced here. A guest that acknowledges the request and never powers off
-    /// is waited for without end.
+    /// machine for the drop to kill: it is never forced here.
     pub(crate) fn shutdown(&self) -> Result<()> {
         let instance = self.instance();
         let dir = instance.dir();

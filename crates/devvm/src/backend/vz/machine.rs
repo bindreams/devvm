@@ -33,9 +33,8 @@ pub(super) fn helper_log(dir: &Path) -> PathBuf {
     dir.join("vz-helper.log")
 }
 
-/// Waits, with no time limit, until the VM that writes `serial_log` has ended: its helper and the framework's VM process
-/// hold the file locked until each exits (the helper's protocol), and that process counts toward the host's limit of
-/// two macOS VMs until then. A file that is not there was never a VM's.
+/// Returns once the VM that writes `serial_log` has ended, by the file's lock (see `devvm_vz_helper::protocol`). A file
+/// that is not there was never a VM's.
 pub(super) fn wait_for_vm_end(host: &'static dyn Host, progress: &dyn Progress, serial_log: &Path) -> Result<()> {
     if let Some(mut lock) = FileLock::open_existing_with_host(host, serial_log)? {
         lock.lock(

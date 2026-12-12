@@ -116,10 +116,8 @@ pub(super) fn configuration(
     }
 }
 
-/// The serial log at `path`, emptied, as a handle on a file this process holds locked (`flock`). The VM's process gets the
-/// same open file and holds the lock with it until it exits: the lock is free once both processes have exited, which
-/// is how devvm waits for the end of a VM. A lock held by another (the VM process of an earlier helper, still ending)
-/// is waited for, with no time limit.
+/// The serial log at `path`, emptied once locked (`flock`), as a handle the VM's process shares (see `protocol`).
+/// Blocks while another process holds the lock.
 fn serial_log(path: &Path) -> Result<Retained<NSFileHandle>, Failure> {
     let file = OpenOptions::new()
         .write(true)

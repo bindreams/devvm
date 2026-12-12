@@ -68,7 +68,7 @@ pub struct Helper {
     events: Option<EventReader>,
     /// Copies the helper's stderr to the test's as it comes, and keeps it; `None` once taken, or if it went elsewhere.
     stderr: Option<JoinHandle<String>>,
-    /// The serial log, opened before the helper starts: its lock is held until the helper and its VM's process exit.
+    /// The serial log, opened before the helper starts, for the wait on its lock (see `devvm_vz_helper::protocol`).
     serial_log: (PathBuf, File),
 }
 
@@ -203,8 +203,7 @@ impl Helper {
         self.child.wait().unwrap()
     }
 
-    /// Waits, with no bound, until this helper and its VM's process have exited, as devvm does before it counts a VM as
-    /// ended.
+    /// Waits, with no bound, for the end of this helper's VM, as devvm does (see `devvm_vz_helper::protocol`).
     pub fn wait_for_vm_end(&self) -> Result<(), String> {
         wait_for_locks(std::slice::from_ref(&self.serial_log))
     }

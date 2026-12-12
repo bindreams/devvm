@@ -37,8 +37,7 @@ const PASSWORD: &str = "devvm-test";
 // Fixtures ============================================================================================================
 
 /// Held by every test that boots a VM: macOS allows two running macOS VMs, so the suite runs one test at a time and
-/// starts each once the VMs of earlier tests have ended. A VM's process holds the serial log locked until it exits, and
-/// a VM whose lock is free no longer counts toward the limit (measured, macOS 27.2.1).
+/// starts each once the VMs of earlier tests have ended, by their serial logs' locks (see `devvm_vz_helper::protocol`).
 struct Slot;
 
 #[skuld::fixture(scope = test, serial = VZ, labels = [VZ])]

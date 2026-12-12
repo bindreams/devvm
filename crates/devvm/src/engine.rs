@@ -116,7 +116,8 @@ impl Engine {
         config.get().map(|_| engine)
     }
 
-    /// `from_env` up to the check of `config.yaml`: the engine, reaped, and its configuration, still unchecked. Only the callers in this crate see it, so no engine that skipped the check leaves the crate.
+    /// `from_env` without the `config.yaml` check: returns the reaped engine and its unchecked configuration. Private,
+    /// so no unchecked engine escapes.
     fn build_from_env(
         progress: Arc<dyn Progress>,
         transport: Arc<dyn Transport>,
