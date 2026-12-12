@@ -67,6 +67,36 @@ fn every_event_the_helper_sends_is_read_by_devvm() {
                 relay: Some(50022),
             },
         ),
+        (
+            helper::Event::State {
+                state: helper::VmState::Created,
+                relay: None,
+            },
+            Event::State {
+                state: "created".to_owned(),
+                relay: None,
+            },
+        ),
+        (
+            helper::Event::State {
+                state: helper::VmState::Starting,
+                relay: None,
+            },
+            Event::State {
+                state: "starting".to_owned(),
+                relay: None,
+            },
+        ),
+        (
+            helper::Event::State {
+                state: helper::VmState::Installing,
+                relay: None,
+            },
+            Event::State {
+                state: "installing".to_owned(),
+                relay: None,
+            },
+        ),
     ];
     for (theirs, ours) in cases {
         let line = theirs.to_line();
