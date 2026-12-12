@@ -149,11 +149,13 @@ Each step's result is cached as a layer: a rerun rebuilds from the first step th
 What a recipe file takes (an unknown key is an error):
 
 - `from:` (required) is one of:
-  - `ubuntu-24.04`, the embedded recipe;
+  - `ubuntu-24.04` or `macos-27`, the embedded recipes;
   - another recipe file, `../base.devvm.yaml`, relative to this file;
   - `{ iso, edition, product-key }`, a Windows ISO (see [Windows ISOs](#windows-isos));
   - `{ url, sha256 }` or `{ url, sha512 }` (exactly one of the two), a Linux cloud image with cloud-init (qcow2 or
     another format `qemu-img` converts); `amd64:` and `arm64:` each take one.
+  - `{ ipsw: { url, sha256 } }`, Apple's macOS restore image, on a macOS 27 host. The base's disk is the recipe's
+    `resources.disk`, 64 GiB by default.
 - `name:` names the recipe; the default is the file name without `.devvm.yaml`.
 - `resources:` takes `cpus`, `memory` and `disk`, as `8GiB` or a byte count.
 - `steps:` run in order. A step is exactly one of:
