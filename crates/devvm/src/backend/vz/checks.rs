@@ -34,7 +34,7 @@ fn helper_check(helper: &LazyHelper) -> Check {
 
 /// The macOS version of a host that runs macOS guests, or what it lacks: macOS guests are made from a macOS 27 base,
 /// which only a macOS 27 host can provision.
-pub(super) fn macos_27(version: &std::io::Result<Option<(u32, u32)>>) -> Result<(u32, u32), String> {
+pub(crate) fn macos_27(version: &std::io::Result<Option<(u32, u32)>>) -> Result<(u32, u32), String> {
     match version {
         Ok(Some((major, minor))) if *major >= 27 => Ok((*major, *minor)),
         Ok(Some((major, minor))) => Err(format!(

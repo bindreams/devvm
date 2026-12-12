@@ -9,6 +9,7 @@ use crate::media::write_cidata_image;
 use crate::recipe::{Setting, Shell};
 use crate::{Command, GuestKind, Result, RunAs};
 
+pub(crate) mod builder;
 mod ready;
 pub(crate) mod seed;
 

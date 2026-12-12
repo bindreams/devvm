@@ -1,7 +1,7 @@
 //! Virtualization.framework: macOS guests, each in a `devvm-vz-helper` process driven over a control socket.
 
 pub(crate) mod backend;
-mod checks;
+pub(crate) mod checks;
 pub(crate) mod control;
 pub(crate) mod install;
 mod machine;

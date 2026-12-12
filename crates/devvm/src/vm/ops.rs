@@ -85,15 +85,12 @@ pub(super) fn copy_out(
 }
 
 /// Ends `machine`, the machine of `dir`, gracefully, as `guest` is shut down ([`GuestOs::shutdown`]), and returns once
-/// its process has exited: by the power button, or by the guest's own command, run over a new connection to `machine`,
-/// then a wait for the machine's end.
+/// its process has exited: by the power button, or by the guest's own command, run over a new connection to `machine`
+/// ([`shut_down_by_command`]).
 ///
 /// The connection is made as a booting guest's is: it is retried until it succeeds, the machine's process exits or the
 /// engine's boot bound passes. A connection that cannot be made is the error, and the machine is left running, unless
-/// its process has exited: the machine is then ended as it was. A command whose connection is lost after it reached
-/// the guest, or that TERM or HUP ended without a core dump (how a guest going down ends its processes), has started
-/// the shutdown. Another status than 0 is `unavailable`, naming the command and the status; it and any other failure
-/// leave the machine running.
+/// its process has exited: the machine is then ended as it was.
 pub(super) fn shut_down(
     engine: &Engine,
     dir: &InstanceDir,
@@ -120,9 +117,22 @@ pub(super) fn shut_down(
             };
         }
     };
+    shut_down_by_command(guest, &session, &command, machine)
+}
+
+/// Runs `guest`'s shutdown `command` over `session`, a connection to `machine`, then waits for the machine's end. A
+/// command whose connection is lost after it reached the guest, or that TERM or HUP ended without a core dump (how a
+/// guest going down ends its processes), has started the shutdown. Another status than 0 is `unavailable`, naming the
+/// command and the status; it and any other failure leave the machine running.
+pub(crate) fn shut_down_by_command(
+    guest: &dyn GuestOs,
+    session: &SshSession,
+    command: &Command,
+    machine: &mut dyn Machine,
+) -> Result<()> {
     // The boot bound ended the connect; it must not end the shutdown command.
     session.finish_boot();
-    match run(guest, &session, &command) {
+    match run(guest, session, command) {
         Ok(output) if output.status == ExitStatus::Code(0) || is_going_down(&output.status) => {}
         Ok(output) => {
             return Err(Error::new(
