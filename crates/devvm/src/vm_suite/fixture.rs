@@ -172,7 +172,7 @@ pub(super) fn engine_reporting_to(
         dirs.clone(),
         host::current(),
         Backends::new(parts.by_guest).unwrap(),
-        parts.guests,
+        Arc::new(parts.guests),
         progress,
         DEFAULT_BOOT_BOUND,
         hooks,

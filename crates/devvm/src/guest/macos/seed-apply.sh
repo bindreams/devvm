@@ -5,7 +5,8 @@
 #
 # sshd's only host key is the one this writes under /var/run, which macOS empties at boot, so sshd refuses every
 # connection of a boot until this has run. The key is written after the report: once devvm connects, the report it reads
-# is there. Without a host key nobody can read that report, so its lines also go to the console.
+# is there. Without a host key nobody can read that report, so its lines also go to the console: the virtio console,
+# which devvm keeps as the instance's serial log (/dev/console does not reach it).
 set -eu
 
 account=user
@@ -14,7 +15,7 @@ status=/var/run/devvm/seed-status
 # The seed holds the private host key, and FAT has no owners: it is mounted where only root can reach it.
 mount_parent=/var/run/devvm/seed
 mount_point=/var/run/devvm/seed/volume
-console=/dev/console
+console=/dev/cu.virtio
 
 # Runs "$@", its output in the log only when it fails.
 quietly() {
