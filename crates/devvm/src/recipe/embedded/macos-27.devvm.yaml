@@ -2,8 +2,7 @@
 # The URL is the one Apple's catalog names for VirtualMac2,1 at 26B131
 # (https://mesu.apple.com/assets/macos/com_apple_macOSIPSW/com_apple_macOSIPSW.xml). Apple publishes no SHA-256: this
 # one was computed from a download whose SHA-1 is 834e8fd6d68520b2cabf0dc66cea28c2fc1462df and whose size is
-# 25595954706 bytes, as Apple's server reports. Refresh by taking a newer build from the catalog; devvm releases carry
-# the new pin.
+# 25595954706 bytes, as Apple's server reports. Refresh by taking a newer build from the catalog.
 from:
   ipsw:
     url: https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/UniversalMac_27.2.1_26B131_Restore.ipsw

@@ -88,8 +88,7 @@ impl Drop for ExfatVolume {
             format!("select vdisk file=\"{}\"", self.file.display()),
             "detach vdisk".to_owned(),
         ];
-        // Not a panic: a test's own failure is the one to report, and the runner is thrown away. Said, so a disk left
-        // attached is explained.
+        // Not a panic: a test's own failure is the one to report, and the runner is thrown away.
         let script = self.script_dir.path().join("detach.txt");
         let _ = std::fs::write(&script, lines.join("\r\n"));
         let mut cmd = std::process::Command::new("diskpart");
