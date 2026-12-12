@@ -19,7 +19,8 @@ use crate::{Error, ErrorKind, Result};
 #[path = "control_tests.rs"]
 mod control_tests;
 
-/// Virtualization.framework's `VZErrorVirtualMachineLimitExceeded`: the host runs as many macOS VMs as it allows.
+/// Virtualization.framework's `VZErrorVirtualMachineLimitExceeded`: the host runs as many macOS VMs as it allows. The
+/// helper's protocol names the same value (held to it by a test).
 const VZ_VM_LIMIT_EXCEEDED: i64 = 6;
 
 /// The text of [`VZ_VM_LIMIT_EXCEEDED`].

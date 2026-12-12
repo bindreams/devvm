@@ -47,6 +47,9 @@ pub const VZ_ERROR_DOMAIN: &str = "VZErrorDomain";
 /// Virtualization.framework's `VZErrorInvalidVirtualMachineConfiguration`: it refused the VM's configuration.
 pub const VZ_INVALID_CONFIGURATION: i64 = 2;
 
+/// Virtualization.framework's `VZErrorVirtualMachineLimitExceeded`: the host runs as many macOS VMs as it allows.
+pub const VZ_VM_LIMIT_EXCEEDED: i64 = 6;
+
 /// What a failure of `domain` and `code` adds for a VM with the extra `disks`: their paths, when the framework refused
 /// the configuration, since its message names no disk and another running VM may hold one. `None` otherwise.
 pub fn extra_disks_note(domain: &str, code: i64, disks: &[Disk]) -> Option<String> {

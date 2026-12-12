@@ -3,7 +3,7 @@
 
 use devvm_vz_helper::protocol as helper;
 
-use super::{Event, Request, TWO_VM_LIMIT, error_of, started};
+use super::{Event, Request, TWO_VM_LIMIT, VZ_VM_LIMIT_EXCEEDED, error_of, started};
 use crate::ErrorKind;
 
 #[skuld::test]
@@ -183,4 +183,9 @@ fn a_start_that_does_not_reach_running_fails_as_what_ended_it() {
         assert_eq!(error.kind(), kind, "{events:?}: {error}");
         assert!(error.message().contains(says), "{events:?}: {error}");
     }
+}
+
+#[skuld::test]
+fn devvm_reads_the_vm_limit_by_the_code_the_helper_names() {
+    assert_eq!(VZ_VM_LIMIT_EXCEEDED, helper::VZ_VM_LIMIT_EXCEEDED);
 }

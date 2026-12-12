@@ -1,7 +1,9 @@
 //! Why a VM operation failed.
 
 use devvm_vz_helper::args::Disk;
-use devvm_vz_helper::protocol::{Event, VZ_ERROR_DOMAIN, VZ_INVALID_CONFIGURATION, extra_disks_note};
+use devvm_vz_helper::protocol::{
+    Event, VZ_ERROR_DOMAIN, VZ_INVALID_CONFIGURATION, VZ_VM_LIMIT_EXCEEDED, extra_disks_note,
+};
 use objc2_foundation::NSError;
 use objc2_virtualization::VZErrorCode;
 
@@ -20,6 +22,7 @@ impl Failure {
             unsafe { objc2_virtualization::VZErrorDomain }.to_string(),
             VZ_ERROR_DOMAIN
         );
+        debug_assert_eq!(VZErrorCode::VirtualMachineLimitExceeded.0 as i64, VZ_VM_LIMIT_EXCEEDED);
         Failure::Ns {
             domain: error.domain().to_string(),
             code: error.code() as i64,
