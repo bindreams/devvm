@@ -84,9 +84,9 @@ fn a_volume_unmounted_after_df_listed_it_is_skipped(#[fixture(unicode_home)] dir
     assert_eq!(String::from_utf8_lossy(&output.stderr), "");
 }
 
-/// A CIDATA volume mounted read-only at `point`, as a seed the guest's daemon could not eject.
+/// A FAT volume mounted read-only at `point`.
 fn mount_read_only(dir: &Path, point: &Path) -> AttachedDisk {
-    let image = dir.join("cidata.img");
+    let image = dir.join("fat.img");
     write_cidata_image(&RecordingHost::new(), &[], MediaKind::Disk, true, 0, &image).unwrap();
     let disk = attach_raw(&image).unwrap();
     std::fs::create_dir(point).unwrap();
