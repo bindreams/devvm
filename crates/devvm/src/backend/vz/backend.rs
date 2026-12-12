@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::checks::{macos_27, vz_checks};
+use super::control::{Provision, Request};
 use super::install::LazyHelper;
-use super::machine::{VzMachine, helper_log, wait_for_vm_end};
+use super::machine::{VzInstall, VzMachine, helper_log, wait_for_vm_end};
 use super::storage::{DISK, VzStorage};
 use crate::backend::qemu::backend::{abandon_launch, log_length};
 use crate::backend::qemu::qmp::{QmpEndpoint, Reservation};
@@ -61,13 +62,14 @@ impl VzBackend {
     fn start(
         &self,
         spec: &MachineSpec,
+        mode: Mode<'_>,
         helper: &Path,
         endpoint: &QmpEndpoint,
         hold: Box<dyn Hold>,
         started: &mut Option<VmProcess>,
     ) -> Result<Started> {
         let command = VmCommand {
-            args: helper_args(spec, endpoint.path())?,
+            args: helper_args(spec, mode, endpoint.path())?,
             clear_env: false,
             env: Vec::new(),
             cwd: Some(spec.dir.clone()),
@@ -92,6 +94,15 @@ impl VzBackend {
             log_from,
         })
     }
+}
+
+/// What a launched helper does with its bundle.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Mode<'a> {
+    /// Runs the bundle's VM.
+    Run,
+    /// Installs macOS into the bundle from this restore image.
+    Install(&'a Path),
 }
 
 /// What a successful `start` knows of the process.
@@ -145,8 +156,9 @@ pub(super) fn check_vz_spec(spec: &MachineSpec) -> Result<()> {
     Ok(())
 }
 
-/// The helper's command line for `spec`, controlled through `control`: the disk's directory is the bundle.
-pub(super) fn helper_args(spec: &MachineSpec, control: &Path) -> Result<Vec<OsString>> {
+/// The helper's command line for `spec` in `mode`, controlled through `control`: the disk's directory is the bundle. An
+/// install attaches no disk and relays nothing.
+pub(super) fn helper_args(spec: &MachineSpec, mode: Mode<'_>, control: &Path) -> Result<Vec<OsString>> {
     let bundle = directory_of(&spec.disk, "the instance disk")?;
     let mut args: Vec<OsString> = vec![
         "--control".into(),
@@ -159,8 +171,13 @@ pub(super) fn helper_args(spec: &MachineSpec, control: &Path) -> Result<Vec<OsSt
         (spec.memory >> 20).to_string().into(),
         "--serial-log".into(),
         spec.serial_log.clone().into(),
-        "run".into(),
     ];
+    if let Mode::Install(ipsw) = mode {
+        debug_assert!(spec.media.is_empty() && spec.forwards.is_empty(), "an install attaches nothing");
+        args.extend(["install".into(), "--ipsw".into(), ipsw.into()]);
+        return Ok(args);
+    }
+    args.push("run".into());
     if !spec.forwards.is_empty() {
         args.push("--relay".into());
     }
@@ -176,11 +193,28 @@ pub(super) fn helper_args(spec: &MachineSpec, control: &Path) -> Result<Vec<OsSt
     Ok(args)
 }
 
-impl Backend for VzBackend {
-    /// Starts the helper frozen in the instance directory. Refuses first, starting nothing: what the helper cannot run
-    /// ([`check_vz_spec`]), a host older than macOS 27 (`Unavailable`). Resolving the helper here may download it.
-    /// Waits for any VM still writing the serial log ([`wait_for_vm_end`]) so the helper's lock does not block unseen.
-    fn launch(&self, spec: &MachineSpec) -> Result<Box<dyn Machine>> {
+impl VzBackend {
+    /// [`Backend::launch`], whose first start gives the guest the account `provision` names: a freshly installed
+    /// bundle's.
+    pub(crate) fn launch_provisioned(&self, spec: &MachineSpec, provision: Provision) -> Result<Box<dyn Machine>> {
+        let start = Request::Start {
+            provision: Some(provision),
+        };
+        Ok(Box::new(self.launch_helper(spec, Mode::Run, start)?))
+    }
+
+    /// Starts the helper frozen to install macOS from the restore image `ipsw` into the bundle of `spec.disk`, an empty
+    /// file of the disk's size. Refuses as [`Backend::launch`] does.
+    pub(crate) fn launch_install(&self, spec: &MachineSpec, ipsw: &Path) -> Result<VzInstall> {
+        let start = Request::Start { provision: None };
+        self.launch_helper(spec, Mode::Install(ipsw), start).map(VzInstall::new)
+    }
+
+    /// Starts the helper frozen in the instance directory, in `mode`; resuming the machine sends `start`. Refuses
+    /// first, starting nothing: what the helper cannot run ([`check_vz_spec`]), a host older than macOS 27
+    /// (`Unavailable`). Resolving the helper here may download it. Waits for any VM still writing the serial log
+    /// ([`wait_for_vm_end`]) so the helper's lock does not block unseen.
+    fn launch_helper(&self, spec: &MachineSpec, mode: Mode<'_>, start: Request) -> Result<VzMachine> {
         check_vz_spec(spec)?;
         macos_27(&self.host.macos_version()).map_err(|missing| Error::new(ErrorKind::Unavailable, missing))?;
         wait_for_vm_end(self.host, &*self.progress, &spec.serial_log)?;
@@ -189,7 +223,7 @@ impl Backend for VzBackend {
         let helper = self.helper.get()?;
         let Reservation { endpoint, claim, hold } = QmpEndpoint::reserve(self.host, run, &*self.progress)?;
         let mut vm = None;
-        match self.start(spec, &helper, &endpoint, hold, &mut vm) {
+        match self.start(spec, mode, &helper, &endpoint, hold, &mut vm) {
             Ok(started) => {
                 let record = MachineRecord {
                     process: started.process.clone(),
@@ -200,15 +234,16 @@ impl Backend for VzBackend {
                     claim: Some(claim.clone()),
                     no_reboot: spec.profile.no_reboot,
                 };
-                Ok(Box::new(VzMachine::launched(
+                Ok(VzMachine::launched(
                     vm.expect("a started launch has its process"),
                     started,
                     record,
                     claim,
                     spec.forwards.clone(),
+                    start,
                     self.host,
                     self.progress.clone(),
-                )))
+                ))
             }
             Err(error) => Err(abandon_launch(
                 self.host,
@@ -220,6 +255,14 @@ impl Backend for VzBackend {
                 PROGRAM,
             )),
         }
+    }
+}
+
+impl Backend for VzBackend {
+    /// [`VzBackend::launch_helper`] to run the bundle's VM.
+    fn launch(&self, spec: &MachineSpec) -> Result<Box<dyn Machine>> {
+        let start = Request::Start { provision: None };
+        Ok(Box::new(self.launch_helper(spec, Mode::Run, start)?))
     }
 
     /// A record without a claim is refused: a session is only made against a machine's own files, which the claim says.

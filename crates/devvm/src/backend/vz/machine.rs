@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::backend::{PROGRAM, Started};
-use super::control::{Session, started};
+use super::control::{Request, Session, installed, started};
 use crate::backend::qemu::machine::{printed_since, unreadable_log};
 use crate::backend::qemu::qmp::QmpEndpoint;
 use crate::backend::{
@@ -66,18 +66,22 @@ pub(super) struct VzMachine {
 struct Launch {
     /// The helper's relay serves these once it runs.
     forwards: Vec<Endpoint>,
+    /// What starts the VM.
+    start: Request,
     /// Where this launch's output begins in the log.
     log_from: u64,
 }
 
 impl VzMachine {
-    /// A machine this process just launched, frozen, from what its `start` knows.
+    /// A machine this process just launched, frozen, from what its `start` knows; resuming it sends `start`.
+    #[allow(clippy::too_many_arguments, reason = "each is one part of the launch it is told")]
     pub(super) fn launched(
         vm: VmProcess,
         started: Started,
         record: MachineRecord,
         claim: FileClaim,
         forwards: Vec<Endpoint>,
+        start: Request,
         host: &'static dyn Host,
         progress: Arc<dyn Progress>,
     ) -> VzMachine {
@@ -87,6 +91,7 @@ impl VzMachine {
             log: started.log,
             launch: Some(Launch {
                 forwards,
+                start,
                 log_from: started.log_from,
             }),
             vm,
@@ -122,19 +127,39 @@ impl VzMachine {
         })
     }
 
-    /// Starts the VM over a new session, and returns the relay port the helper bound, if it relays. A connect that fails
-    /// is explained only once the helper has exited: a live one (another launch's claim) is not waited for.
-    fn start(&self, launch: &Launch) -> Result<Option<u16>> {
+    /// Sends the running helper `launch.start` over a new session, which it returns. A connect that fails is explained
+    /// only once the helper has exited: a live one (another launch's claim) is not waited for.
+    fn send_start(&self, launch: &Launch) -> Result<Session> {
         let connected = Session::connect(self.host, &self.endpoint, &self.claim, &self.process, &*self.progress);
         let mut session = match connected {
             Ok(session) => session,
             Err(e) if self.process.has_exited()? => return Err(self.explain(e, launch)),
             Err(e) => return Err(e),
         };
-        session
-            .send(&super::control::Request::Start)
-            .and_then(|()| started(&mut || session.next()))
-            .map_err(|e| self.explain(e, launch))
+        session.send(&launch.start).map_err(|e| self.explain(e, launch))?;
+        Ok(session)
+    }
+
+    /// Starts the VM, and returns the relay port the helper bound, if it relays.
+    fn start(&self, launch: &Launch) -> Result<Option<u16>> {
+        let mut session = self.send_start(launch)?;
+        started(&mut || session.next()).map_err(|e| self.explain(e, launch))
+    }
+
+    /// Starts an install, telling `report` each fraction of it done, and returns once it has finished and the helper and
+    /// its VM's process have exited.
+    fn install(&mut self, report: &mut dyn FnMut(f64)) -> Result<()> {
+        let Some(launch) = &self.launch else {
+            return Err(Error::new(
+                ErrorKind::Internal,
+                "a machine found with attach is not an install",
+            ));
+        };
+        self.vm.resume()?;
+        let mut session = self.send_start(launch)?;
+        installed(&mut || session.next(), report).map_err(|e| self.explain(e, launch))?;
+        drop(session);
+        self.await_end()
     }
 
     /// `error` with what the helper printed in `launch`, when the error means the helper closed the session
@@ -166,6 +191,34 @@ impl VzMachine {
     fn remove_leftovers(&self) {
         let mut warn = |text: String| self.progress.warn(&text);
         self.record.remove_leftovers(self.host, &mut warn);
+    }
+}
+
+/// A helper launched to install macOS into a bundle ([`super::backend::VzBackend::launch_install`]), frozen until
+/// [`VzInstall::run`].
+pub(crate) struct VzInstall {
+    machine: VzMachine,
+}
+
+impl VzInstall {
+    pub(super) fn new(machine: VzMachine) -> VzInstall {
+        VzInstall { machine }
+    }
+
+    pub(crate) fn record(&self) -> MachineRecord {
+        self.machine.record()
+    }
+
+    /// Lets the helper run and installs, telling `report` each fraction done; returns once the install has finished and
+    /// the helper and its VM's process have exited. An install the helper fails is its error; a helper that exits first
+    /// fails with its output.
+    pub(crate) fn run(&mut self, report: &mut dyn FnMut(f64)) -> Result<()> {
+        self.machine.install(report)
+    }
+
+    /// Kills the helper, which ends its VM, and returns once its VM's process has exited too.
+    pub(crate) fn kill(&mut self) -> Result<()> {
+        self.machine.kill()
     }
 }
 
