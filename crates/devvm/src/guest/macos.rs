@@ -1,11 +1,11 @@
 //! The macOS guest: a POSIX guest whose boot daemon applies the per-instance seed.
 
 use crate::access::SshSession;
-use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, Video};
+use crate::backend::{DeviceProfile, DiskBus, NetModel, Video};
 use crate::guest::posix::{self, LineLimit};
 use crate::guest::{GuestOs, Readiness, SEED_IMAGE, SeedMedia, SeedSpec, Shutdown, unknown_setting};
 use crate::host::{Host, names};
-use crate::media::write_cidata_image;
+use crate::media::archive::write_seed_archive;
 use crate::recipe::{Setting, Shell};
 use crate::{Command, GuestKind, Result, RunAs};
 
@@ -88,14 +88,7 @@ impl GuestOs for MacosGuest {
     }
 
     fn instance_seed(&self, host: &dyn Host, spec: &SeedSpec) -> Result<SeedMedia> {
-        let media = write_cidata_image(
-            host,
-            &seed::seed_files(spec)?,
-            MediaKind::Disk,
-            true,
-            0,
-            &spec.dir.join(SEED_IMAGE),
-        )?;
+        let media = write_seed_archive(host, &seed::seed_files(spec)?, &spec.dir.join(SEED_IMAGE))?;
         Ok(SeedMedia { media })
     }
 

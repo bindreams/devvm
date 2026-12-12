@@ -7,7 +7,8 @@ use crate::backend::{MediaFormat, MediaKind};
 use crate::guest::macos::MacosGuest;
 use crate::guest::{GuestOs, SeedKeys, SeedSpec};
 use crate::instance::record::InstanceId;
-use crate::media::media_tests::read_image_file;
+use crate::media::archive::MARKER;
+use crate::media::archive::archive_tests::members;
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::host::RecordingHost;
 
@@ -41,11 +42,21 @@ fn macos_seed_holds_keys_and_hostname_privately(#[fixture(unicode_home)] home: &
     assert_eq!(media.kind, MediaKind::Disk);
     assert!(media.readonly);
     assert_eq!(media.format, MediaFormat::Raw);
-    let file = |name: &str| String::from_utf8(read_image_file(&media.path, name)).unwrap();
-    assert_eq!(file("authorized_keys"), "ssh-ed25519 AAAAclient devvm-client\n");
-    assert_eq!(file("ssh_host_ed25519_key"), HOST_PRIVATE);
-    assert_eq!(file("ssh_host_ed25519_key.pub"), "ssh-ed25519 AAAAhost devvm-host\n");
-    assert_eq!(file("hostname"), "devvm-0a1b2c3d\n");
+    let files: Vec<(String, String)> = members(&std::fs::read(&media.path).unwrap())
+        .into_iter()
+        .map(|(name, _, _, bytes)| (name, String::from_utf8(bytes).unwrap()))
+        .collect();
+    assert_eq!(files[0], (MARKER.to_owned(), String::new()));
+    let file = |name: &str, text: &str| (name.to_owned(), text.to_owned());
+    assert_eq!(
+        files[1..],
+        [
+            file("authorized_keys", "ssh-ed25519 AAAAclient devvm-client\n"),
+            file("ssh_host_ed25519_key", HOST_PRIVATE),
+            file("ssh_host_ed25519_key.pub", "ssh-ed25519 AAAAhost devvm-host\n"),
+            file("hostname", "devvm-0a1b2c3d\n"),
+        ]
+    );
 }
 
 #[skuld::test]
@@ -138,6 +149,7 @@ fn the_daemon_runs_the_script_and_sshd_reads_the_host_key_the_script_writes() {
         APPLY_SCRIPT.contains(&format!("status={STATUS_FILE}\n")),
         "{APPLY_SCRIPT}"
     );
+    assert!(APPLY_SCRIPT.contains(&format!("marker={MARKER}\n")), "{APPLY_SCRIPT}");
     let host_keys: Vec<&str> = SSHD_CONFIG.lines().filter(|line| line.starts_with("HostKey")).collect();
     assert_eq!(host_keys, [format!("HostKey {HOST_KEY_DIR}/ssh_host_ed25519_key")]);
 }

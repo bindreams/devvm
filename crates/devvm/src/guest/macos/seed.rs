@@ -1,5 +1,5 @@
-//! The per-instance seed of a macOS guest: the files a boot daemon reads from the `CIDATA` disk and applies, and the
-//! daemon itself, which the base build installs.
+//! The per-instance seed of a macOS guest: the files a boot daemon reads from the seed archive's disk and applies, and
+//! the daemon itself, which the base build installs.
 
 use secrecy::ExposeSecret;
 
