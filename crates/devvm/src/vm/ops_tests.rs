@@ -396,17 +396,28 @@ fn stop_fails_naming_the_status_of_a_failed_shutdown_command_and_leaves_the_mach
     assert!(recorded(&instance).is_some(), "the machine is still recorded");
 }
 
-/// `shut_down_by` with the machine's SSH endpoint where nothing listens, its process `process`.
+/// `shut_down_by` with the machine's SSH endpoint where nothing listens and its process `process`, under a boot bound of
+/// 300 ms: `fx.engine` is the engine the instance is opened through, over the same stub.
 fn unreachable_by(home: &Path, process: ProcessIdRecord) -> (EngineFixture, Arc<StubBackend>, Instance) {
-    let (fx, stub, instance) = shut_down_by(home, "exit 0");
+    let (mut fx, stub, instance) = shut_down_by(home, "exit 0");
     let mut machine = running_machine(home, refused_addr());
     machine.process = process;
     record_machine(instance.dir(), &machine);
+    fx.engine = engine_with_bound(
+        fx.env.dirs.clone(),
+        &TestHost,
+        as_qemu(stub.clone()),
+        fx.guests.clone(),
+        memory(),
+        Duration::from_millis(300),
+        Arc::new(crate::engine::NoHooks),
+    );
+    let instance = Instance::open_in(&fx.engine, "foo").unwrap();
     (fx, stub, instance)
 }
 
 #[skuld::test]
-fn stop_of_a_running_guest_whose_ssh_cannot_be_reached_fails_and_leaves_the_machine(
+fn stop_of_a_running_guest_whose_ssh_cannot_be_reached_fails_at_the_boot_bound_and_leaves_the_machine(
     #[fixture(unicode_home)] home: &Path,
 ) {
     let (fx, stub, instance) = unreachable_by(home, ProcessId::current().to_record().unwrap());
@@ -414,6 +425,7 @@ fn stop_of_a_running_guest_whose_ssh_cannot_be_reached_fails_and_leaves_the_mach
     let error = instance.stop().expect_err("the guest was never told to shut down");
 
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    assert!(error.message().contains("within 300ms"), "{error}");
     assert!(fx.server.commands().is_empty(), "{:?}", fx.server.commands());
     assert!(!stub.calls().contains(&"await_end".to_owned()), "{:?}", stub.calls());
     assert!(recorded(&instance).is_some(), "the machine is still recorded");
@@ -422,6 +434,23 @@ fn stop_of_a_running_guest_whose_ssh_cannot_be_reached_fails_and_leaves_the_mach
 #[skuld::test]
 fn stop_of_a_guest_whose_ssh_cannot_be_reached_after_its_process_exited_ends_it(#[fixture(unicode_home)] home: &Path) {
     let (_fx, stub, instance) = unreachable_by(home, gone_process());
+
+    instance.stop().unwrap();
+
+    assert_eq!(
+        stub.calls().last().map(String::as_str),
+        Some("await_end"),
+        "{:?}",
+        stub.calls()
+    );
+    assert!(recorded(&instance).is_none(), "the ended machine is no longer recorded");
+}
+
+#[skuld::test]
+fn stop_of_a_guest_whose_ssh_cannot_be_reached_while_its_process_exits_ends_it(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, instance) = unreachable_by(home, ProcessId::current().to_record().unwrap());
+    let exit = exit_on_demand(&fx, &instance);
+    exit.send(()).unwrap();
 
     instance.stop().unwrap();
 

@@ -8,7 +8,7 @@ use std::time::Duration;
 use cosca::identity::ProcessIdRecord;
 
 use crate::access::ssh_config::SshConfigDir;
-use crate::access::{VmExit, WatchEnd};
+use crate::access::{VmExit, WatchEnd, vm_exited};
 use crate::backend::qemu::{QemuParts, qemu_parts};
 use crate::backend::vz::vz_parts;
 use crate::backend::{Backends, MachineRecord};
@@ -228,9 +228,9 @@ impl Engine {
             return Ok(exit.clone());
         }
         let Some(process) = VmProcess::attach(&machine.process)? else {
-            return Err(
-                Error::new(ErrorKind::ConnectionLost, "the VM process exited").with_serial_log(&machine.serial_log)
-            );
+            return Err(vm_exited(
+                Error::new(ErrorKind::ConnectionLost, "the VM process exited").with_serial_log(&machine.serial_log),
+            ));
         };
         let exit = VmExit::watch(process)?;
         exits.push((machine.process.clone(), exit.clone()));
