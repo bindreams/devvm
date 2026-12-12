@@ -165,3 +165,49 @@ fn a_configured_helper_that_is_relative_or_not_a_file_is_unavailable_naming_the_
         assert!(error.message().contains(&path.display().to_string()), "{error}");
     }
 }
+
+/// A path whose metadata cannot be read for another reason than its absence, on every platform: it holds a NUL.
+fn unreadable_path(home: &Path) -> PathBuf {
+    home.join("a\0b")
+}
+
+#[skuld::test]
+fn a_configured_helper_whose_metadata_cannot_be_read_is_unavailable_naming_the_read_error(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let dirs = Dirs::under(home);
+    let path = unreadable_path(home);
+    let read = std::fs::metadata(&path).unwrap_err();
+    assert_ne!(read.kind(), std::io::ErrorKind::NotFound, "{read}");
+    configure(&dirs, &path);
+    let helper = helper(&dirs, None, Counting::serving(Vec::new()));
+
+    let error = helper.get().unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+    assert!(error.message().contains("vz_helper.path"), "{error}");
+    assert!(error.message().contains(&read.to_string()), "{error}");
+    assert!(!error.message().contains("is not a file"), "{error}");
+}
+
+#[skuld::test]
+fn a_zip_whose_helper_path_cannot_be_read_is_refused_naming_the_read_error(#[fixture(unicode_home)] home: &Path) {
+    let dirs = Dirs::under(home);
+    // `bin` is a file, so the helper's path runs through it: Unix reads that as not a directory, Windows as absent.
+    let zip = zip_of(&[("bin".to_owned(), b"a file".to_vec())]);
+    let helper = helper(&dirs, Some(pinning(&zip)), Counting::serving(zip.clone()));
+    let probe = home.join("probe");
+    std::fs::write(&probe, b"a file").unwrap();
+    let read = std::fs::metadata(probe.join(HELPER)).unwrap_err();
+
+    let error = helper.get().unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Store, "{error}");
+    if read.kind() == std::io::ErrorKind::NotFound {
+        assert!(error.message().contains(&format!("holds no bin/{HELPER}")), "{error}");
+    } else {
+        assert!(error.message().contains(&read.to_string()), "{error}");
+    }
+    let published = published(&dirs.vz_helper());
+    assert!(published.is_empty(), "{published:?}");
+}

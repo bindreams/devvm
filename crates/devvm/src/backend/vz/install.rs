@@ -129,8 +129,18 @@ impl LazyHelper {
             &entry.pinned(),
             &|extracted| {
                 let refused = |why: &str| Err(Error::new(ErrorKind::Store, format!("{} {why}", entry.url)));
-                let Ok(metadata) = std::fs::metadata(executable(extracted)) else {
-                    return refused(&format!("holds no bin/{HELPER}"));
+                let metadata = match std::fs::metadata(executable(extracted)) {
+                    Ok(metadata) => metadata,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return refused(&format!("holds no bin/{HELPER}"));
+                    }
+                    Err(e) => {
+                        return Err(Error::io(
+                            ErrorKind::Store,
+                            format!("bin/{HELPER} of {} cannot be read", entry.url),
+                            e,
+                        ));
+                    }
                 };
                 // Windows files have no permission bits.
                 let runs = self.host.unix_mode(&metadata).is_none_or(|mode| mode & 0o100 != 0);
@@ -145,7 +155,8 @@ impl LazyHelper {
     }
 }
 
-/// The helper `vz_helper.path` names: an absolute path to a file, else `Unavailable` naming the setting and the path.
+/// The helper `vz_helper.path` names: an absolute path to a file, else `Unavailable` naming the setting, the path and
+/// any read error but its absence.
 fn configured(path: &Path) -> Result<PathBuf> {
     let refused = |why: &str| {
         Err(Error::new(
@@ -156,8 +167,14 @@ fn configured(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {
         return refused("is not an absolute path");
     }
-    if !path.is_file() {
-        return refused("is not a file");
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(path.to_path_buf()),
+        Ok(_) => refused("is not a file"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => refused("is not a file"),
+        Err(e) => Err(Error::io(
+            ErrorKind::Unavailable,
+            format!("the setting vz_helper.path is {}, which cannot be read", path.display()),
+            e,
+        )),
     }
-    Ok(path.to_path_buf())
 }
