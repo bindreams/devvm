@@ -65,7 +65,7 @@ impl VzBackend {
         endpoint: &QmpEndpoint,
         hold: Box<dyn Hold>,
         started: &mut Option<VmProcess>,
-    ) -> Result<(Started, Arc<dyn ProcessWatch>)> {
+    ) -> Result<Started> {
         let command = VmCommand {
             args: helper_args(spec, endpoint.path())?,
             clear_env: false,
@@ -85,16 +85,22 @@ impl VzBackend {
         )?);
         let process = vm.record()?;
         let watch = self.host.watch_process(vm.id())?;
-        Ok((Started { process, log, log_from }, watch))
+        Ok(Started {
+            process,
+            watch,
+            log,
+            log_from,
+        })
     }
 }
 
 /// What a successful `start` knows of the process.
-struct Started {
-    process: cosca::identity::ProcessIdRecord,
-    log: PathBuf,
+pub(super) struct Started {
+    pub process: cosca::identity::ProcessIdRecord,
+    pub watch: Arc<dyn ProcessWatch>,
+    pub log: PathBuf,
     /// Where this launch's output begins in `log`.
-    log_from: u64,
+    pub log_from: u64,
 }
 
 /// The contract of a VZ launch on `spec`, checked before anything starts: `NotSupported` naming what the helper cannot
@@ -186,9 +192,9 @@ impl Backend for VzBackend {
         let Reservation { endpoint, claim, hold } = QmpEndpoint::reserve(self.host, run, &*self.progress)?;
         let mut vm = None;
         match self.start(spec, &helper, &endpoint, hold, &mut vm) {
-            Ok((started, watch)) => {
+            Ok(started) => {
                 let record = MachineRecord {
-                    process: started.process,
+                    process: started.process.clone(),
                     control: endpoint.path().display().to_string(),
                     ssh: Vec::new(),
                     serial_log: spec.serial_log.clone(),
@@ -198,12 +204,10 @@ impl Backend for VzBackend {
                 };
                 Ok(Box::new(VzMachine::launched(
                     vm.expect("a started launch has its process"),
-                    watch,
+                    started,
                     record,
                     claim,
                     spec.forwards.clone(),
-                    started.log,
-                    started.log_from,
                     self.host,
                     self.progress.clone(),
                 )))
