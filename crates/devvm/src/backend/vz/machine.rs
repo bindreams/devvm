@@ -24,6 +24,9 @@ use crate::{Error, ErrorKind, Result};
 #[cfg(all(test, target_os = "macos"))]
 #[path = "machine_macos_tests.rs"]
 mod machine_macos_tests;
+#[cfg(test)]
+#[path = "machine_tests.rs"]
+mod machine_tests;
 
 /// What the helper wrote to its standard output and error: `vz-helper.log` in the instance directory.
 pub(super) fn helper_log(dir: &Path) -> PathBuf {
