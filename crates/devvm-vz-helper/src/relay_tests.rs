@@ -128,6 +128,48 @@ fn a_half_close_reaches_the_guest_and_the_guest_close_reaches_the_client() {
     assert_eq!(rest, b"last words");
 }
 
+/// Closes `stream` with a reset, as a peer does that is gone without having closed the connection.
+fn reset(stream: TcpStream) {
+    socket2::SockRef::from(&stream)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+}
+
+#[skuld::test]
+fn a_connection_is_ended_when_the_guest_resets_it() {
+    let guest_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let relay = start(&leases_file(dir.path()), guest_listener.local_addr().unwrap().port());
+    std::fs::write(leases_file(dir.path()), lease("2:b:0:ee:7:81")).unwrap();
+
+    let mut client = connect(&relay);
+    reset(guest_listener.accept().unwrap().0);
+    assert_ended(&mut client, "its guest reset");
+}
+
+#[skuld::test]
+fn a_connection_is_ended_for_the_guest_when_the_client_resets_it() {
+    let guest_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let relay = start(&leases_file(dir.path()), guest_listener.local_addr().unwrap().port());
+    std::fs::write(leases_file(dir.path()), lease("2:b:0:ee:7:81")).unwrap();
+
+    let mut client = connect(&relay);
+    let (mut guest, _) = guest_listener.accept().unwrap();
+    guest.set_read_timeout(Some(NOTIFY_BOUND)).unwrap();
+    // What the client reads is sent once the relay carries the client's direction to the guest.
+    guest.write_all(b"x").unwrap();
+    read_exactly(&mut client, 1);
+    client.write_all(b"hello").unwrap();
+    assert_eq!(read_exactly(&mut guest, 5), b"hello");
+    reset(client);
+    let mut rest = Vec::new();
+    match guest.read_to_end(&mut rest) {
+        Ok(_) => assert!(rest.is_empty(), "{rest:?}"),
+        Err(e) => panic!("the relay kept a connection whose client reset it: {e}"),
+    }
+}
+
 #[skuld::test]
 fn a_connection_is_closed_when_the_guest_port_refuses() {
     // Bound and never listening: a connection to it is refused.
@@ -147,8 +189,8 @@ fn a_connection_is_closed_when_the_guest_port_refuses() {
     }
 }
 
-/// Reads from `client` until the relay ends the connection, which it must do before the guest has a lease.
-fn assert_ended_before_the_lease(client: &mut TcpStream, why: &str) {
+/// Reads from `client` once: the relay must have ended the connection, by end of file or a reset.
+fn assert_ended(client: &mut TcpStream, why: &str) {
     let mut buffer = [0; 1];
     match client.read(&mut buffer) {
         Ok(0) => {}
@@ -168,7 +210,7 @@ fn a_connection_waiting_for_the_lease_ends_when_its_client_hangs_up() {
     let mut client = connect(&relay);
     client.write_all(b"early").unwrap();
     client.shutdown(Shutdown::Write).unwrap();
-    assert_ended_before_the_lease(&mut client, "whose client hung up");
+    assert_ended(&mut client, "whose client hung up");
 }
 
 #[skuld::test]
@@ -180,7 +222,7 @@ fn a_connection_that_sends_more_than_the_relay_holds_before_the_lease_is_ended()
     client.set_write_timeout(Some(NOTIFY_BOUND)).unwrap();
     // The relay may end the connection while the write is under way.
     let _ = client.write_all(&vec![0; EARLY_BOUND + 1]);
-    assert_ended_before_the_lease(&mut client, "that sent more than the relay holds");
+    assert_ended(&mut client, "that sent more than the relay holds");
 }
 
 /// Both ends of a loopback connection.
@@ -201,7 +243,7 @@ fn a_connection_whose_early_bytes_cannot_reach_the_guest_is_ended() {
     let upward = Upward(Mutex::new(UpwardState::Waiting(b"early".to_vec())));
 
     assert!(!upward.relay_to(guest, &relayed));
-    assert_ended_before_the_lease(&mut client, "whose early bytes the guest did not take");
+    assert_ended(&mut client, "whose early bytes the guest did not take");
 }
 
 /// Reads the client of `relayed` as the relay does while the guest has no lease, until that ends; how it ended, and
