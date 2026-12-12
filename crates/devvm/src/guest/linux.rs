@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use crate::access::SshSession;
 use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, Video};
+use crate::guest::macos::MacosGuest;
+use crate::guest::macos::builder::MacosBuilder;
 use crate::guest::windows::WindowsGuest;
 use crate::guest::windows::builder::WindowsBuilder;
 use crate::guest::{
@@ -33,11 +35,25 @@ mod flush_tests;
 pub(crate) struct QemuGuests {
     linux: Arc<LinuxBuilder>,
     windows: Arc<WindowsBuilder>,
+    /// Where the host runs Virtualization.framework.
+    macos: Option<Arc<MacosBuilder>>,
 }
 
 impl QemuGuests {
     pub(crate) fn new(linux: Arc<LinuxBuilder>, windows: Arc<WindowsBuilder>) -> QemuGuests {
-        QemuGuests { linux, windows }
+        QemuGuests {
+            linux,
+            windows,
+            macos: None,
+        }
+    }
+
+    /// The table, offering macOS guests built by `macos`.
+    pub(crate) fn with_macos(self, macos: Arc<MacosBuilder>) -> QemuGuests {
+        QemuGuests {
+            macos: Some(macos),
+            ..self
+        }
     }
 }
 
@@ -46,7 +62,7 @@ impl Guests for QemuGuests {
         match kind {
             GuestKind::Linux => Ok(Arc::new(LinuxGuest)),
             GuestKind::Windows => Ok(Arc::new(WindowsGuest)),
-            GuestKind::Macos => Err(missing(kind)),
+            GuestKind::Macos => Ok(Arc::new(MacosGuest)),
         }
     }
 
@@ -54,7 +70,10 @@ impl Guests for QemuGuests {
         match kind {
             GuestKind::Linux => Ok(self.linux.clone()),
             GuestKind::Windows => Ok(self.windows.clone()),
-            GuestKind::Macos => Err(missing(kind)),
+            GuestKind::Macos => match &self.macos {
+                Some(macos) => Ok(macos.clone()),
+                None => Err(missing(kind)),
+            },
         }
     }
 }

@@ -22,10 +22,6 @@ mod guest_tests;
 #[cfg(test)]
 pub(crate) mod fake;
 pub(crate) mod linux;
-#[allow(
-    dead_code,
-    reason = "the guests table takes it with the Virtualization.framework backend"
-)]
 pub(crate) mod macos;
 pub(crate) mod posix;
 pub(crate) mod windows;

@@ -3,7 +3,6 @@
 //! account the build installs the seed daemon, passwordless `sudo` and an sshd that takes only the instance's keys. The
 //! guest then shuts itself down, and the bundle is the layer.
 
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -32,7 +31,7 @@ use crate::recipe::{Pin, Source};
 use crate::store::fetch::{Artifact, Fetcher};
 use crate::store::layers::{Generation, LayerDir, LayerMeta};
 use crate::vm::{DEFAULT_CPUS, DEFAULT_MEMORY, shut_down_by_command};
-use crate::{Arch, Command, Error, ErrorKind, GuestKind, Network, Result, random};
+use crate::{Command, Error, ErrorKind, GuestKind, Network, Result, random};
 
 #[cfg(test)]
 #[path = "builder_tests.rs"]
@@ -282,7 +281,7 @@ impl<'a> Build<'a> {
         };
         SshSession::connect_with_password(
             &PasswordTarget {
-                addr: SocketAddr::clone(addr),
+                addr: *addr,
                 user: SSH_USER.to_owned(),
                 password,
                 serial_log: record.serial_log.clone(),

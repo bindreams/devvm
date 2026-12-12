@@ -109,7 +109,8 @@ fn availability_passes_on_a_host_whose_vz_requirement_is_unmet(#[fixture(unicode
         fetcher,
         host,
         progress.clone(),
-    ));
+    )
+    .by_guest);
     let engine = engine_with(
         dirs,
         host,
