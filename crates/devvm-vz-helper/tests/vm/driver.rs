@@ -157,15 +157,22 @@ impl Helper {
 
     /// The next event. `bound` is the failure bound of the external event awaited, named by `awaiting`.
     pub fn next(&mut self, bound: Duration, awaiting: &str) -> Event {
-        let stream = &self.stream;
-        let events = self
-            .events
-            .get_or_insert_with(|| EventReader::new(stream.try_clone().unwrap()));
-        let event = events.next(bound, awaiting);
+        let event = self.events().next(bound, awaiting);
         event.unwrap_or_else(|| {
             let status = self.exit();
             panic!("the helper ended ({status}) while {awaiting}")
         })
+    }
+
+    /// The next event if one has arrived, without waiting.
+    pub fn arrived(&mut self) -> Option<Event> {
+        self.events().arrived()
+    }
+
+    fn events(&mut self) -> &EventReader {
+        let stream = &self.stream;
+        self.events
+            .get_or_insert_with(|| EventReader::new(stream.try_clone().unwrap()))
     }
 
     pub fn pid(&self) -> u32 {
@@ -272,6 +279,15 @@ impl EventReader {
             Ok(Err(e)) => panic!("cannot read an event while {awaiting}: {e}"),
             Err(RecvTimeoutError::Disconnected) => None,
             Err(RecvTimeoutError::Timeout) => panic!("no event within {bound:?} while {awaiting}"),
+        }
+    }
+
+    /// The next event if one has arrived, without waiting; `None` too once the helper has closed the connection.
+    pub fn arrived(&self) -> Option<Event> {
+        match self.0.try_recv() {
+            Ok(Ok(line)) => Some(serde_json::from_str(&line).unwrap_or_else(|e| panic!("not an event: {line:?}: {e}"))),
+            Ok(Err(e)) => panic!("cannot read an event: {e}"),
+            Err(_) => None,
         }
     }
 }

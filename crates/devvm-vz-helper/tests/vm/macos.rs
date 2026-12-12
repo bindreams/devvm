@@ -254,24 +254,36 @@ fn killing_the_helper_ends_its_vm(
 }
 
 /// A serial log another process holds locked (the VM process of an earlier helper that still ends) is waited for: the
-/// helper starts its VM once the lock is free.
+/// helper leaves it as it is, and starts its VM once the lock is free.
 #[skuld::test]
 fn a_helper_waits_for_a_serial_log_another_process_holds_locked_then_starts(
     #[fixture(vz_slot)] _slot: &Slot,
     #[fixture(signed)] signed: &Signed,
     #[fixture(installed)] installed: &Installed,
 ) {
+    const MARKER: &[u8] = b"the earlier VM's output\n";
     let bundle = installed.clone_as("log-held");
-    let (_, held) = open_serial_log(&bundle.serial_log());
+    let (_, mut held) = open_serial_log(&bundle.serial_log());
     held.lock().unwrap();
+    held.write_all(MARKER).unwrap();
     let mut helper = Helper::spawn(&signed.binary, &bundle, &["run"]);
     // It opens the serial log, then waits for the lock.
     wait_for(VM_BOUND, "the helper opening its serial log", || {
         helper.has_exited() || has_open(helper.pid(), &bundle.serial_log())
     });
-    held.unlock().unwrap();
-
     helper.send(&Request::Start { provision: None });
+
+    assert_eq!(
+        helper.arrived(),
+        None,
+        "an event while another process holds the serial log"
+    );
+    assert_eq!(
+        std::fs::read(bundle.serial_log()).unwrap(),
+        MARKER,
+        "the helper emptied a serial log another process holds"
+    );
+    held.unlock().unwrap();
     assert_eq!(helper.next(VM_BOUND, "starting the VM"), Event::Running);
     helper.send(&Request::Kill);
     assert_eq!(helper.next(VM_BOUND, "killing the VM"), Event::Stopped);
