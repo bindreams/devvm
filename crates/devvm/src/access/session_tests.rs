@@ -246,7 +246,10 @@ fn a_vm_watcher_that_cannot_wait_ends_the_wait_with_its_reason(#[fixture(unicode
         assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
         assert!(error.message().contains("the handle is gone"), "{error}");
         assert!(!error.message().contains("VM process exited"), "{error}");
-        assert!(!is_vm_exited(&error), "a VM that cannot be watched is not one that exited: {error}");
+        assert!(
+            !is_vm_exited(&error),
+            "a VM that cannot be watched is not one that exited: {error}"
+        );
     });
 }
 

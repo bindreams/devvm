@@ -4,9 +4,8 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::access::{ExecEnd, Keepalive, SshSession, SshTarget, is_not_started};
+use crate::access::{BootBound, ExecEnd, Keepalive, SshSession, SshTarget, is_not_started, is_vm_exited};
 use crate::backend::{Machine, MachineRecord};
-use crate::contain::VmProcess;
 use crate::engine::Engine;
 use crate::engine::keys::{Running, read_record, running_of, target_of};
 use crate::engine::ready::{read_boot_id, reconnect_after_reset};
@@ -88,10 +87,12 @@ pub(super) fn copy_out(
 /// its process has exited: by the power button, or by the guest's own command, run over a new connection to `machine`,
 /// then a wait for the machine's end.
 ///
-/// A connection that cannot be made is the error, and the machine is left running, unless its process has exited: the
-/// machine is then ended as it was. A command whose connection is lost after it reached the guest, or that TERM or HUP
-/// ended without a core dump (how a guest going down ends its processes), has started the shutdown. Another status
-/// than 0 is `unavailable`, naming the command and the status; it and any other failure leave the machine running.
+/// The connection is made as a booting guest's is: it is retried until it succeeds, the machine's process exits or the
+/// engine's boot bound passes. A connection that cannot be made is the error, and the machine is left running, unless
+/// its process has exited: the machine is then ended as it was. A command whose connection is lost after it reached
+/// the guest, or that TERM or HUP ended without a core dump (how a guest going down ends its processes), has started
+/// the shutdown. Another status than 0 is `unavailable`, naming the command and the status; it and any other failure
+/// leave the machine running.
 pub(super) fn shut_down(
     engine: &Engine,
     dir: &InstanceDir,
@@ -104,18 +105,13 @@ pub(super) fn shut_down(
         Shutdown::Command(command) => command,
     };
     let record = machine.record();
-    let session = match target_of(engine, dir, &record, op).and_then(|target| connect(engine, &target, &record)) {
+    let session = match target_of(engine, dir, &record, op).and_then(|target| connect_up(engine, &target, &record)) {
         Ok(session) => session,
-        Err(e) => {
-            return match VmProcess::attach(&record.process) {
-                Ok(None) => machine.await_end(),
-                Ok(Some(_)) => Err(e),
-                Err(unknown) => Err(e.with_step_naming(&unknown, |unknown| {
-                    format!("whether the VM process still runs is unknown: {unknown}")
-                })),
-            };
-        }
+        Err(e) if is_vm_exited(&e) => return machine.await_end(),
+        Err(e) => return Err(e),
     };
+    // The boot bound ended the connect; it must not end the shutdown command.
+    session.finish_boot();
     match run(guest, &session, &command) {
         Ok(output) if output.status == ExitStatus::Code(0) || is_going_down(&output.status) => {}
         Ok(output) => {
@@ -151,6 +147,18 @@ pub(super) fn reach(
     let running = running_of(engine, dir, record, op)?;
     let session = connect(engine, &running.target, &running.record)?;
     Ok((running, session))
+}
+
+/// A new connection to `machine` at `target`, retried as a booting guest's is: it ends with a session, with the exit of
+/// the machine's process (`is_vm_exited`) or when the engine's boot bound passes. The session is still booting.
+fn connect_up(engine: &Engine, target: &SshTarget, machine: &MachineRecord) -> Result<SshSession> {
+    SshSession::connect(
+        target,
+        Keepalive::STANDARD,
+        engine.vm_exit(machine)?,
+        Some(BootBound::start(engine.boot_bound())?),
+        engine.progress().as_ref(),
+    )
 }
 
 /// A new connection to `machine` at `target`: a single attempt, so a failure is final. (A guest that is still booting

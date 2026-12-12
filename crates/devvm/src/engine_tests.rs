@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::access::{VmExit, is_vm_exited};
 use crate::access::keys::InstanceKeys;
 use crate::access::ssh_config::SshConfigEntry;
+use crate::access::{VmExit, is_vm_exited};
 use crate::backend::fake::FakeBackend;
 use crate::backend::table::table_tests::{as_qemu, no_backends, routed};
 use crate::backend::{Backend, Backends, Endpoint, MachineRecord, SshEndpoint};
