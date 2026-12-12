@@ -11,16 +11,23 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::thread::JoinHandle;
 
+use zip::write::SimpleFileOptions;
+
+use crate::Dirs;
 use crate::ErrorKind;
 use crate::backend::contract::{self, ContractTarget, KillsOnDrop};
+use crate::backend::qemu::sidecar::sidecar_tests::{Counting, sha_of, zip_with};
 use crate::backend::vz::backend::VzBackend;
 use crate::backend::vz::control::TWO_VM_LIMIT;
+use crate::backend::vz::install::{HELPER, HelperEntry, LazyHelper};
 use crate::backend::vz::storage::{AUX, DISK, HARDWARE};
 use crate::backend::{Backend, Check, Detail, Machine, MachineRecord, MachineSpec, Storage, end_machine};
+use crate::config::ConfigFile;
 use crate::contain::{Lifetime, VmProcess};
 use crate::host;
 use crate::instance::record::InstanceId;
 use crate::progress::Progress;
+use crate::store::fetch::Fetcher;
 use crate::store::layers::layers_tests::{key, request};
 use crate::store::layers::{Built, ChainLease, LayerStore};
 use crate::test_groups::macos_vms::{
@@ -29,9 +36,10 @@ use crate::test_groups::macos_vms::{
 use crate::test_groups::{Group, MACOS_BUNDLE_VAR, vz_group};
 use crate::test_harness::VZ;
 use crate::test_support::fixtures::{ChannelProgress, stderr_progress, unicode_home};
+use crate::test_support::qemu::helper_at;
 use crate::test_support::qemu::{ScratchRun, scratch_run};
 use crate::test_support::qemu_dir::{VZ_HELPER_VAR, vz_helper_path_from_env};
-use crate::test_support::vz::{backend_over, spec_in};
+use crate::test_support::vz::{backend_with, spec_in};
 use crate::vm_suite::backend::files_in_run;
 
 skuld::default_labels!(VZ);
@@ -134,6 +142,11 @@ impl VzTarget {
         VzTarget::over(inputs, &inputs.bundle, None, stderr_progress())
     }
 
+    /// Machines that boot the installed bundle with the helper `helper` resolves.
+    fn with_helper(inputs: &Inputs, helper: Arc<LazyHelper>) -> VzTarget {
+        VzTarget::running(inputs, helper, &inputs.bundle, None, stderr_progress())
+    }
+
     /// Machines over a layer of three small files under `root`, which boots nothing: for the properties of storage,
     /// whose check reads every file of the layer store.
     fn small(inputs: &Inputs, root: &Path) -> VzTarget {
@@ -146,10 +159,20 @@ impl VzTarget {
     }
 
     fn over(inputs: &Inputs, bundle: &Path, disk_size: Option<u64>, progress: Arc<dyn Progress>) -> VzTarget {
+        VzTarget::running(inputs, helper_at(&inputs.helper), bundle, disk_size, progress)
+    }
+
+    fn running(
+        inputs: &Inputs,
+        helper: Arc<LazyHelper>,
+        bundle: &Path,
+        disk_size: Option<u64>,
+        progress: Arc<dyn Progress>,
+    ) -> VzTarget {
         let run = scratch_run();
         VzTarget {
             backend: Arc::new(Recording {
-                inner: backend_over(&inputs.helper, run.path(), progress),
+                inner: backend_with(helper, run.path(), progress),
             }),
             helper: inputs.helper.clone(),
             bundle: bundle.to_path_buf(),
@@ -360,6 +383,42 @@ fn a_third_vz_launch_fails_unavailable_with_the_two_vm_message_and_leaves_no_pro
     for machine in &mut running {
         machine.kill().unwrap();
     }
+}
+
+/// devvm's own build of the helper, as a release ships it: zipped, pinned by its hash, downloaded and unpacked.
+#[skuld::test]
+fn a_pinned_helper_is_downloaded_and_unpacked_and_runs_a_vm(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(inputs)] inputs: &Inputs,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let zip = zip_with(
+        &[(format!("bin/{HELPER}"), std::fs::read(&inputs.helper).unwrap())],
+        |_| SimpleFileOptions::default().unix_permissions(0o755),
+    );
+    let entry = HelperEntry {
+        version: "0.1.0".to_owned(),
+        url: "https://example.test/devvm-vz-helper.zip".to_owned(),
+        sha256: sha_of(&zip),
+    };
+    let dirs = Dirs::under(&home.join("devvm"));
+    let progress = stderr_progress();
+    let fetcher = Arc::new(Fetcher::new(dirs.downloads(), Counting::serving(zip), progress.clone()));
+    let helper = Arc::new(LazyHelper::new(
+        dirs.clone(),
+        Arc::new(ConfigFile::new(&dirs)),
+        fetcher,
+        progress,
+        host::current(),
+        Ok(Some(entry)),
+    ));
+    let unpacked = helper.get().unwrap();
+    assert!(unpacked.starts_with(dirs.vz_helper()), "{}", unpacked.display());
+
+    contract::a_running_machine_leaves_no_leftovers_after_kill_or_shutdown(
+        &VzTarget::with_helper(inputs, helper),
+        &home.join("machines"),
+    );
 }
 
 #[skuld::test]

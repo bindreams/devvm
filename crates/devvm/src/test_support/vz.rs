@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::backend::vz::backend::VzBackend;
+use crate::backend::vz::install::LazyHelper;
 use crate::backend::vz::storage::{DISK, VzStorage};
 use crate::backend::{DeviceProfile, DiskBus, Endpoint, MachineSpec, NetModel, Video};
 use crate::contain::Lifetime;
@@ -16,8 +17,13 @@ use crate::{Arch, Network};
 
 /// A VZ backend that runs the helper at `helper`, keeps its control sockets in `run` and tells `progress`.
 pub fn backend_over(helper: &Path, run: &Path, progress: Arc<dyn Progress>) -> VzBackend {
+    backend_with(helper_at(helper), run, progress)
+}
+
+/// [`backend_over`] with the helper `helper` resolves.
+pub fn backend_with(helper: Arc<LazyHelper>, run: &Path, progress: Arc<dyn Progress>) -> VzBackend {
     VzBackend::new(
-        helper_at(helper),
+        helper,
         Arc::new(VzStorage::new(host::current())),
         host::current(),
         Ok(run.to_path_buf()),
