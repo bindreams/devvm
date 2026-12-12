@@ -46,7 +46,13 @@ pub(crate) fn vz_parts(
         helper_entry(crate::TARGET),
     ));
     let storage = Arc::new(VzStorage::new(host));
-    let backend = Arc::new(VzBackend::new(helper, storage, host, dirs.run().map(Path::to_path_buf), progress));
+    let backend = Arc::new(VzBackend::new(
+        helper,
+        storage,
+        host,
+        dirs.run().map(Path::to_path_buf),
+        progress,
+    ));
     VzParts {
         by_guest: vec![(GuestKind::Macos, backend.clone())],
         macos: Arc::new(MacosBuilder::new(fetcher, backend, host)),

@@ -173,7 +173,10 @@ pub(super) fn helper_args(spec: &MachineSpec, mode: Mode<'_>, control: &Path) ->
         spec.serial_log.clone().into(),
     ];
     if let Mode::Install(ipsw) = mode {
-        debug_assert!(spec.media.is_empty() && spec.forwards.is_empty(), "an install attaches nothing");
+        debug_assert!(
+            spec.media.is_empty() && spec.forwards.is_empty(),
+            "an install attaches nothing"
+        );
         args.extend(["install".into(), "--ipsw".into(), ipsw.into()]);
         return Ok(args);
     }

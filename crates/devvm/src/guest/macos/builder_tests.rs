@@ -21,7 +21,11 @@ fn building_a_macos_guest_on_macos_26_names_the_macos_27_requirement(#[fixture(u
     let dirs = Dirs::under(home);
     let transport = Arc::new(RefusingTransport::default());
     let fetcher = Arc::new(Fetcher::new(dirs.downloads(), transport.clone(), env.progress.clone()));
-    let backend = Arc::new(backend_over(&home.join("helper"), &home.join("run"), env.progress.clone()));
+    let backend = Arc::new(backend_over(
+        &home.join("helper"),
+        &home.join("run"),
+        env.progress.clone(),
+    ));
     let host: &'static RecordingHost = Box::leak(Box::new(RecordingHost::on_macos(26, 4)));
     let builder = MacosBuilder::new(fetcher, backend, host);
     let mut ctx = build_ctx(home, Arch::Arm64);
