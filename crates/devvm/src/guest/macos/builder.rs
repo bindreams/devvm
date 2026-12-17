@@ -67,7 +67,8 @@ exit "$status"
 
 /// Run by `sudo` as root: installs the file `$1/<n>` whole at the `n`-th path it is given (a file sshd or `sudo` reads
 /// appears at once, by rename), owned by root, with the mode after the path. The sudoers rule is checked by `visudo`
-/// before it is placed. Then it removes the account's password, which every instance of the base would share.
+/// before it is placed. Then it changes the account's password, which every instance of the base would share, to one
+/// nobody keeps: root may not remove the password of an account with a secure token (`eDSPermissionError`).
 const PROVISION: &str = r#"set -eu
 d=$1
 shift
@@ -90,8 +91,7 @@ while [ $# -gt 0 ]; do
     shift 2
     n=$((n + 1))
 done
-dscl . -delete /Users/user AuthenticationAuthority
-dscl . -delete /Users/user ShadowHashData
+dscl . -passwd /Users/user "$(head -n 1 "$d/password")" "$(head -c 16 /dev/urandom | xxd -p)"
 "#;
 
 /// What the build installs as root: the path, the mode and the text of each file.

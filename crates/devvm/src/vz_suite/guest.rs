@@ -148,10 +148,10 @@ fn vm_macos_27_base_builds_and_an_instance_answers_ssh_as_user_and_root(
     );
 }
 
-/// The build logs in with a password it shares with no instance: an instance's sshd takes only keys, and its account
-/// keeps no password hash for anything else to take.
+/// The build logs in with a password: an instance's sshd offers no password login, whatever the password, and takes
+/// the instance's key.
 #[skuld::test]
-fn vm_a_macos_instance_refuses_password_login_and_its_account_has_no_password(
+fn vm_a_macos_instance_refuses_password_login_and_takes_its_key(
     #[fixture(vz_slot)] _slot: &Slot,
     #[fixture(macos_engine)] vm: &MacosEngine,
 ) {
@@ -186,13 +186,6 @@ fn vm_a_macos_instance_refuses_password_login_and_its_account_has_no_password(
         "{error}"
     );
     assert_eq!(run_ok(&*up, &["whoami"]), "user\n");
-    let hash = up
-        .run(&Command {
-            run_as: RunAs::Elevated,
-            ..Command::new(["dscl", ".", "-read", "/Users/user", "ShadowHashData"])
-        })
-        .unwrap();
-    assert!(hash.stderr_lossy().contains("No such key: ShadowHashData"), "{hash:?}");
 }
 
 /// The seed holds the instance's private host key: Disk Arbitration mounts nothing from it, and its device is root's.
