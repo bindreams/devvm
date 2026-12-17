@@ -237,7 +237,7 @@ impl Fetcher {
             // published, as a download's part is: no entry is hashed again.
             let mut from = std::fs::File::open(local)
                 .map_err(|e| Error::io(ErrorKind::Io, format!("cannot read {}", local.display()), e))?;
-            let written = || -> std::io::Result<u64> {
+            let mut written = || -> std::io::Result<u64> {
                 let mut to = std::fs::File::create(&part)?;
                 let size = std::io::copy(&mut from, &mut to)?;
                 to.sync_all()?;
