@@ -1,7 +1,7 @@
 //! What a VZ launch refuses before it starts anything, and the helper's command line.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::{Mode, check_vz_spec, helper_args};
 use crate::backend::fake::fake_spec;
@@ -100,7 +100,7 @@ fn the_helper_runs_the_instance_directory_as_its_bundle_with_the_specs_resources
         format: MediaFormat::Raw,
     });
 
-    let args = helper_args(&spec, Mode::Run, &PathBuf::from("/run/0123456789abcdef.sock")).unwrap();
+    let args = helper_args(&spec, &Mode::Run { provision: None }, &PathBuf::from("/run/0123456789abcdef.sock")).unwrap();
 
     let expected: Vec<OsString> = [
         "--control",
@@ -131,7 +131,7 @@ fn a_machine_without_forwards_runs_no_relay() {
     let mut spec = spec();
     spec.forwards.clear();
 
-    let args = helper_args(&spec, Mode::Run, &PathBuf::from("/run/x.sock")).unwrap();
+    let args = helper_args(&spec, &Mode::Run { provision: None }, &PathBuf::from("/run/x.sock")).unwrap();
 
     assert!(!args.contains(&OsString::from("--relay")), "{args:?}");
 }
@@ -144,7 +144,9 @@ fn an_install_runs_the_helper_in_install_mode_from_the_restore_image() {
 
     let args = helper_args(
         &spec,
-        Mode::Install(Path::new("/downloads/restore.ipsw")),
+        &Mode::Install {
+            ipsw: PathBuf::from("/downloads/restore.ipsw"),
+        },
         &PathBuf::from("/run/x.sock"),
     )
     .unwrap();
