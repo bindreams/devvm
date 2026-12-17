@@ -71,5 +71,8 @@ fn an_instance_disk_of_another_size_than_its_layers_is_a_recipe_error(#[fixture(
             Ok(Built::default())
         })
         .unwrap();
-    assert!(std::fs::read_dir(&instance).unwrap().next().is_none(), "something was made");
+    assert!(
+        std::fs::read_dir(&instance).unwrap().next().is_none(),
+        "something was made"
+    );
 }

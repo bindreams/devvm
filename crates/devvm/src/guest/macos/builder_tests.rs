@@ -71,7 +71,13 @@ fn a_build_the_recipe_or_the_helper_refuses_fails_before_the_image_downloads(#[f
             ErrorKind::Recipe,
             "more than a file can hold",
         ),
-        ("an empty disk", Arch::Arm64, Some(0), ErrorKind::Recipe, "at least 32 GiB"),
+        (
+            "an empty disk",
+            Arch::Arm64,
+            Some(0),
+            ErrorKind::Recipe,
+            "at least 32 GiB",
+        ),
         (
             "a disk too small for macOS",
             Arch::Arm64,
@@ -179,7 +185,10 @@ fn installing_the_build_files_sends_neither_the_password_nor_a_file_in_the_comma
 fn installing_the_build_files_is_not_ended_by_a_boot_bound_that_has_passed(#[fixture(unicode_home)] home: &Path) {
     let rig = Rig::new(home);
     let session = rig
-        .connect_with(VmExit::never(), Some(BootBound::start(Duration::from_secs(3600)).unwrap()))
+        .connect_with(
+            VmExit::never(),
+            Some(BootBound::start(Duration::from_secs(3600)).unwrap()),
+        )
         .expect("connects within the bound");
     arm_boot_bound(&session, Duration::ZERO);
 

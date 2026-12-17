@@ -100,7 +100,12 @@ fn the_helper_runs_the_instance_directory_as_its_bundle_with_the_specs_resources
         format: MediaFormat::Raw,
     });
 
-    let args = helper_args(&spec, &Mode::Run { provision: None }, &PathBuf::from("/run/0123456789abcdef.sock")).unwrap();
+    let args = helper_args(
+        &spec,
+        &Mode::Run { provision: None },
+        &PathBuf::from("/run/0123456789abcdef.sock"),
+    )
+    .unwrap();
 
     let expected: Vec<OsString> = [
         "--control",

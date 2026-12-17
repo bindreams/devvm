@@ -100,8 +100,12 @@ impl VzBackend {
 #[derive(Clone, Debug)]
 pub(super) enum Mode {
     /// The first run of a freshly installed bundle gives the guest `provision`'s account.
-    Run { provision: Option<Provision> },
-    Install { ipsw: PathBuf },
+    Run {
+        provision: Option<Provision>,
+    },
+    Install {
+        ipsw: PathBuf,
+    },
 }
 
 impl Mode {
@@ -220,9 +224,7 @@ impl VzBackend {
     /// Starts the helper frozen to install macOS from the restore image `ipsw` into the bundle of `spec.disk`, an empty
     /// file of the disk's size. Refuses as [`Backend::launch`] does.
     pub(crate) fn launch_install(&self, spec: &MachineSpec, ipsw: &Path) -> Result<VzInstall> {
-        let mode = Mode::Install {
-            ipsw: ipsw.to_owned(),
-        };
+        let mode = Mode::Install { ipsw: ipsw.to_owned() };
         self.launch_helper(spec, &mode).map(VzInstall::new)
     }
 

@@ -237,7 +237,9 @@ impl Fetcher {
             let actual = Hasher::of_file(&artifact.hash, &part)?.finish();
             self.verify_and_publish(artifact, &part, entry, actual, size)
                 .map_err(|e| match e.kind() {
-                    ErrorKind::Checksum => e.with_context(ErrorKind::Checksum, format!("the copy of {}", local.display())),
+                    ErrorKind::Checksum => {
+                        e.with_context(ErrorKind::Checksum, format!("the copy of {}", local.display()))
+                    }
                     _ => e,
                 })
         })

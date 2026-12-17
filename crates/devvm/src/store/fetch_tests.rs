@@ -206,7 +206,7 @@ fn fetch_verifies_publishes_and_reuses(#[fixture(unicode_home)] home: &Path) {
     assert_eq!(transport.requests().len(), 1, "a verified entry needs no request");
 }
 
-// Seeding from a local file ==========================================================================================
+// Seeding from a local file ===========================================================================================
 
 #[skuld::test]
 fn a_local_copy_of_the_artifact_is_published_and_reused_without_a_request(#[fixture(unicode_home)] home: &Path) {
@@ -244,7 +244,10 @@ fn a_local_file_that_is_not_the_pinned_artifact_is_a_checksum_error_publishing_n
 
     assert_eq!(error.kind(), ErrorKind::Checksum, "{error}");
     assert!(error.message().contains(&local.display().to_string()), "{error}");
-    assert_eq!(listing(&setup.downloads), vec![format!("{}.lock", artifact.cache_key())]);
+    assert_eq!(
+        listing(&setup.downloads),
+        vec![format!("{}.lock", artifact.cache_key())]
+    );
 }
 
 #[skuld::test]
