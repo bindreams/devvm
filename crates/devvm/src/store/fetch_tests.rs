@@ -231,6 +231,22 @@ fn a_local_copy_of_the_artifact_is_published_and_reused_without_a_request(#[fixt
 }
 
 #[skuld::test]
+fn a_read_only_local_copy_is_published_as_a_writable_entry(#[fixture(unicode_home)] home: &Path) {
+    let data = bytes(300_000, 4);
+    let setup = setup(home, Script::serving(data.clone()));
+    let artifact = artifact(&data);
+    let local = home.join("local.img");
+    std::fs::write(&local, &data).unwrap();
+    let mut read_only = std::fs::metadata(&local).unwrap().permissions();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&local, read_only).unwrap();
+
+    let path = setup.fetcher.seed(&artifact, &local).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+    assert!(!std::fs::metadata(&path).unwrap().permissions().readonly());
+}
+
+#[skuld::test]
 fn a_local_file_that_is_not_the_pinned_artifact_is_a_checksum_error_publishing_nothing(
     #[fixture(unicode_home)] home: &Path,
 ) {
