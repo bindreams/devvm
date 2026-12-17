@@ -201,6 +201,11 @@ impl Fetcher {
     /// interrupted download resumes from the part file. A complete download whose hash is wrong is deleted
     /// (`Checksum`).
     pub fn fetch(&self, artifact: &Artifact) -> Result<PathBuf> {
+        self.locked(artifact, |entry| self.download(artifact, entry))
+    }
+
+    /// The verified file, made by `make` from its path if there is none, with the artifact's lock held throughout.
+    fn locked(&self, artifact: &Artifact, make: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
         std::fs::create_dir_all(&self.downloads)
             .map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", self.downloads.display()), e))?;
         let mut lock = FileLock::open(&self.downloads.join(format!("{}.lock", artifact.cache_key())))?;
@@ -216,8 +221,26 @@ impl Fetcher {
             remove_if_present(&self.sidecar_temp_path(artifact))?;
             return Ok(entry);
         }
-        self.download(artifact, &entry)?;
+        make(&entry)?;
         Ok(entry)
+    }
+
+    /// Returns the verified file, made from a copy of `local` if there is none: the copy is checked against the pin as
+    /// a download is (`Checksum`, naming `local`, with nothing published), under the same lock.
+    pub fn seed(&self, artifact: &Artifact, local: &Path) -> Result<PathBuf> {
+        self.locked(artifact, |entry| {
+            let part = self.part_path(artifact);
+            // A part of an interrupted download is replaced; its sidecar would describe another file.
+            remove_if_present(&self.sidecar_path(artifact))?;
+            remove_if_present(&part)?;
+            let size = std::fs::copy(local, &part).map_err(|e| Error::write(&part, e, FULL_DISK_HINT))?;
+            let actual = Hasher::of_file(&artifact.hash, &part)?.finish();
+            self.verify_and_publish(artifact, &part, entry, actual, size)
+                .map_err(|e| match e.kind() {
+                    ErrorKind::Checksum => e.with_context(ErrorKind::Checksum, format!("the copy of {}", local.display())),
+                    _ => e,
+                })
+        })
     }
 
     // Download --------------------------------------------------------------------------------------------------------
