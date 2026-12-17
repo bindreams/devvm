@@ -128,7 +128,7 @@ fn a_half_close_reaches_the_guest_and_the_guest_close_reaches_the_client() {
     assert_eq!(rest, b"last words");
 }
 
-/// Closes `stream` with a reset, as a peer does that is gone without having closed the connection.
+/// Consumes `stream`; dropping it sends a reset (linger 0) instead of a FIN.
 fn reset(stream: TcpStream) {
     socket2::SockRef::from(&stream)
         .set_linger(Some(Duration::ZERO))
@@ -157,7 +157,7 @@ fn a_connection_is_ended_for_the_guest_when_the_client_resets_it() {
     let mut client = connect(&relay);
     let (mut guest, _) = guest_listener.accept().unwrap();
     guest.set_read_timeout(Some(NOTIFY_BOUND)).unwrap();
-    // What the client reads is sent once the relay carries the client's direction to the guest.
+    // The client receiving the guest's byte shows the relay has the connection up, so the reset below lands on a relayed connection.
     guest.write_all(b"x").unwrap();
     read_exactly(&mut client, 1);
     client.write_all(b"hello").unwrap();
