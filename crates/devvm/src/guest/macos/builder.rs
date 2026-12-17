@@ -18,7 +18,6 @@ use crate::backend::vz::control::Provision;
 use crate::backend::vz::storage::DISK;
 use crate::backend::{Backend, Endpoint, Machine, MachineRecord, MachineSpec};
 use crate::contain::{Lifetime, VmProcess};
-use crate::engine::DEFAULT_BOOT_BOUND;
 use crate::engine::build_dir::record_machine;
 use crate::engine::keys::SSH_USER;
 use crate::exit::ExitStatus;
@@ -332,7 +331,7 @@ impl<'a> Build<'a> {
             },
             Keepalive::STANDARD,
             VmExit::watch(process)?,
-            Some(BootBound::start(DEFAULT_BOOT_BOUND)?),
+            Some(BootBound::start(self.ctx.boot_bound)?),
             &*self.ctx.progress,
         )
     }

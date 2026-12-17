@@ -90,6 +90,7 @@ impl Engine {
             progress: self.progress.clone(),
             clock: self.clock.clone(),
             resources: flat.resources,
+            boot_bound: self.boot_bound(),
             work: build_dir.path().to_owned(),
             iso: Mutex::new(match root {
                 BuildRoot::Iso(root) => Some(root),

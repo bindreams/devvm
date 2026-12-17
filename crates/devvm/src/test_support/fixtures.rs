@@ -36,7 +36,7 @@ pub fn unicode_home() -> Result<UnicodeHome, String> {
 }
 
 /// A base build's context for a root that is no ISO: the directories under `home`, a build directory `home/build`, the
-/// system clock and no resources set. Set `iso` for an ISO root.
+/// system clock, the default boot bound and no resources set. Set `iso` for an ISO root.
 pub fn build_ctx(home: &Path, arch: crate::Arch) -> crate::guest::BuildCtx {
     crate::guest::BuildCtx {
         dirs: crate::Dirs::under(home),
@@ -44,6 +44,7 @@ pub fn build_ctx(home: &Path, arch: crate::Arch) -> crate::guest::BuildCtx {
         progress: std::sync::Arc::new(crate::progress::NullProgress),
         clock: std::sync::Arc::new(crate::store::layers::SystemClock),
         resources: crate::recipe::Resources::default(),
+        boot_bound: crate::engine::DEFAULT_BOOT_BOUND,
         work: home.join("build"),
         iso: std::sync::Mutex::default(),
     }

@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use secrecy::ExposeSecret;
 
@@ -86,6 +86,22 @@ impl Guests for ExpiringGuests {
     }
 }
 
+/// Guests whose base builder records the boot bound of each build it is given.
+pub(crate) struct BoundRecordingGuests(pub Arc<Mutex<Vec<Duration>>>);
+
+impl Guests for BoundRecordingGuests {
+    fn os(&self, kind: GuestKind) -> Result<Arc<dyn GuestOs>> {
+        FakeGuests.os(kind)
+    }
+
+    fn builder(&self, _kind: GuestKind) -> Result<Arc<dyn BaseBuilder>> {
+        Ok(Arc::new(FakeBaseBuilder {
+            boot_bounds: Some(self.0.clone()),
+            ..FakeBaseBuilder::default()
+        }))
+    }
+}
+
 /// Builds a root layer without an image: one file in `staging`, which the fake backend's machines sit on. Its definition
 /// hash is a constant. Built for [`ServedGuests`], it runs their `on_base` hook first.
 #[derive(Default)]
@@ -93,10 +109,15 @@ pub(crate) struct FakeBaseBuilder {
     served: Option<Arc<Served>>,
     /// When the base ends.
     expires: Option<SystemTime>,
+    /// Where each build's boot bound is recorded.
+    boot_bounds: Option<Arc<Mutex<Vec<Duration>>>>,
 }
 
 impl BaseBuilder for FakeBaseBuilder {
-    fn build_base(&self, _src: &Source, _ctx: &BuildCtx, staging: &LayerDir) -> Result<LayerMeta> {
+    fn build_base(&self, _src: &Source, ctx: &BuildCtx, staging: &LayerDir) -> Result<LayerMeta> {
+        if let Some(bounds) = &self.boot_bounds {
+            bounds.lock().unwrap().push(ctx.boot_bound);
+        }
         if let Some(served) = &self.served
             && let Some(hook) = served.on_base.lock().unwrap().as_ref()
         {
