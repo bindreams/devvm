@@ -1,11 +1,12 @@
 """The macOS part of accept.py: QMP over a Unix socket, and QEMU children with nothing on PATH but the zip's `bin`."""
 
+import hashlib
 import shutil
 import socket
 import tempfile
 from pathlib import Path
 
-from third_party import PIN
+from third_party import PATCHES_LABEL, PIN
 
 EXE = ""
 ACCEL = "hvf"
@@ -47,7 +48,21 @@ def libslirp_is_the_pinned_source_build(z):
     assert expected in dylib.read_bytes(), f"{dylib.name} does not hold the version string {expected[:-1].decode()!r}"
 
 
-FIRST_CHECKS = [libslirp_is_the_pinned_source_build]
+def build_info_lists_the_libslirp_patches(z):
+    """BUILD-INFO.txt's patches line lists every file of qemu/libslirp-patches/ with its hash, and the directory holds
+    at least one: the build applied what the repository carries. The version string above does not show that."""
+    directory = Path(__file__).parent / "libslirp-patches"
+    patches = sorted(directory.glob("*.patch"))
+    assert patches, f"{directory} holds no patch"
+    lines = (z.root / "BUILD-INFO.txt").read_text(encoding="utf-8").splitlines()
+    line = next((text for text in lines if text.startswith(PATCHES_LABEL)), None)
+    assert line is not None, f"BUILD-INFO.txt has no {PATCHES_LABEL!r} line"
+    for patch in patches:
+        entry = f"libslirp-patches/{patch.name} sha256:{hashlib.sha256(patch.read_bytes()).hexdigest()}"
+        assert entry in line, f"BUILD-INFO.txt does not list {entry}: {line}"
+
+
+FIRST_CHECKS = [libslirp_is_the_pinned_source_build, build_info_lists_the_libslirp_patches]
 
 
 class Endpoint:
