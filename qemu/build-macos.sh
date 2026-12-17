@@ -46,7 +46,7 @@ prepare_source() {
 # prepare_build_tools exports; its glib is Homebrew's.
 build_libslirp() {
     stage "e3b: libslirp"
-    local archive="$WORK/libslirp-${LIBSLIRP_VERSION:?}.tar.gz" actual
+    local archive="$WORK/libslirp-${LIBSLIRP_VERSION:?}.tar.gz" actual patches_before="${#applied_patches[@]}"
     local source_dir="$WORK/libslirp-src" prefix="$WORK/libslirp-prefix"
     curl -fsSL -o "$archive" "${LIBSLIRP_URL:?}"
     actual="$(sha256_hex "$archive")"
@@ -58,6 +58,9 @@ build_libslirp() {
     mkdir -p "$source_dir"
     tar -xf "$archive" -C "$source_dir" --strip-components=1
     apply_patch_dir libslirp-patches "$source_dir"
+    if ((${#applied_patches[@]} == patches_before)); then
+        fail "no patch in qemu/libslirp-patches/ was applied"
+    fi
 
     meson setup "$WORK/libslirp-build" "$source_dir" --prefix="$prefix" --libdir=lib --buildtype=release \
         --default-library=shared "-Dversion_suffix=${LIBSLIRP_VERSION_SUFFIX:?}"
