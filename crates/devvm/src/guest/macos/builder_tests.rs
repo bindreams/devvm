@@ -2,10 +2,13 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use secrecy::SecretString;
 
 use super::{MacosBuilder, SSHD_CONFIG, base_disk_size, install_files};
+use crate::access::session::session_tests::arm_boot_bound;
+use crate::access::{BootBound, VmExit};
 use crate::guest::BaseBuilder;
 use crate::progress::NullProgress;
 use crate::recipe::embedded;
@@ -84,8 +87,7 @@ fn a_build_the_recipe_or_the_helper_refuses_fails_before_the_image_downloads(#[f
     }
 }
 
-/// A macOS guest cannot grow its system container into a larger disk, so the base is installed at the size its
-/// instances get: the recipe's, rounded up to a sector, or 64 GiB.
+/// The base is installed at the size its instances get ([`super::BASE_DISK`]).
 #[skuld::test]
 fn the_base_disk_is_the_recipes_size_rounded_up_to_a_sector_or_64_gib() {
     for (asked, size) in [
@@ -143,4 +145,27 @@ fn installing_the_build_files_sends_neither_the_password_nor_a_file_in_the_comma
         !home.join("provision").exists(),
         "the host keeps no copy of the password"
     );
+}
+
+/// The boot bound covers the first boot, which has ended once the build has connected: provisioning past it is not
+/// cut off.
+#[skuld::test]
+fn installing_the_build_files_is_not_ended_by_a_boot_bound_that_has_passed(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    let session = rig
+        .connect_with(VmExit::never(), Some(BootBound::start(Duration::from_secs(3600)).unwrap()))
+        .expect("connects within the bound");
+    arm_boot_bound(&session, Duration::ZERO);
+
+    let error = install_files(
+        &session,
+        host::current(),
+        &NullProgress,
+        &home.join("provision"),
+        &SecretString::from("the-build-password"),
+    )
+    .expect_err("the test server runs no shell");
+
+    assert_ne!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    assert_eq!(rig.sshd.commands().len(), 1, "{error}");
 }

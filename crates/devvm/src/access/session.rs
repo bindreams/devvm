@@ -36,7 +36,7 @@ pub(super) mod watched;
 
 #[cfg(test)]
 #[path = "session_tests.rs"]
-mod session_tests;
+pub(crate) mod session_tests;
 
 /// The pause between two connection attempts of a booting guest, and between two readiness probes of a Windows one. It
 /// paces the loop; it never ends it.
@@ -582,7 +582,6 @@ async fn connect_tcp(addr: std::net::SocketAddr) -> std::io::Result<TcpStream> {
     Ok(stream)
 }
 
-/// What a connect logs in with.
 enum Proof {
     Key { pinned: PublicKey, key: Arc<PrivateKey> },
     Password(SecretString),

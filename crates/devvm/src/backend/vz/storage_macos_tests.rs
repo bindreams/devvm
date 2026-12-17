@@ -38,8 +38,7 @@ fn instance_disk(home: &Path, name: &str) -> PathBuf {
     dir.join(DISK)
 }
 
-/// A macOS guest cannot grow its system container past the Recovery container that follows it, so an instance disk is
-/// its layer's, which was installed at the recipe's size.
+/// An instance disk is its layer's, which was installed at the recipe's size (see the builder's `BASE_DISK`).
 #[skuld::test]
 fn an_instance_disk_is_its_layers_size_and_writing_it_leaves_the_layers_disk_as_it_was(
     #[fixture(unicode_home)] home: &Path,

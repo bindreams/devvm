@@ -35,7 +35,6 @@ mod flush_tests;
 pub(crate) struct QemuGuests {
     linux: Arc<LinuxBuilder>,
     windows: Arc<WindowsBuilder>,
-    /// Where the host runs Virtualization.framework.
     macos: Option<Arc<MacosBuilder>>,
 }
 

@@ -43,8 +43,7 @@ impl HfsVolume {
 
 impl Drop for HfsVolume {
     fn drop(&mut self) {
-        // By its mount point, a directory of this volume's own, which no other disk is mounted on. Not a panic: a
-        // test's own failure is the one to report.
+        // By its mount point, a directory of this volume's own, which no other disk is mounted on.
         if let Err(e) = hdiutil(&["detach", "-quiet"], Some(&self.root())) {
             eprintln!("{e}");
         }
@@ -139,7 +138,7 @@ impl Image {
             .ok_or_else(|| format!("hdiutil info lists no device for {}", self.path.display()))
     }
 
-    /// Detaches the image if it is attached, by the device a lookup made just now names. Not a panic: a test's own failure is the one to report.
+    /// Detaches the image if it is attached, by the device a lookup made just now names.
     fn detach(&self) {
         let detached = match self.device() {
             Ok(Some(device)) => hdiutil(&["detach", "-quiet"], Some(Path::new(&device))).map(drop),

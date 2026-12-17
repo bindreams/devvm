@@ -66,7 +66,6 @@ pub(super) struct VzMachine {
 struct Launch {
     /// The helper's relay serves these once it runs.
     forwards: Vec<Endpoint>,
-    /// What starts the VM.
     start: Request,
     /// Where this launch's output begins in the log.
     log_from: u64,

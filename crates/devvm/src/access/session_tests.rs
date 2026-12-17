@@ -596,7 +596,7 @@ fn the_connection_to_the_guest_sends_small_writes_at_once() {
 
 /// Starts the boot bound of `session` now, as the engine does when it resumes the VM. The tests start it after the
 /// connect, so how long the connect took cannot matter.
-fn arm_boot_bound(session: &SshSession, limit: Duration) -> BootBound {
+pub(crate) fn arm_boot_bound(session: &SshSession, limit: Duration) -> BootBound {
     let bound = BootBound::start(limit).unwrap();
     session.inner.boot.0.send_replace(Some(bound));
     bound

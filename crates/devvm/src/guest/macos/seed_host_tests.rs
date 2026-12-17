@@ -60,14 +60,12 @@ fn disk(home: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
-/// The seed archive of `files`.
 fn archive(home: &Path, files: &[SeedFile]) -> Vec<u8> {
     let image = home.join("archive.img");
     write_seed_archive(&RecordingHost::new(), files, &image).unwrap();
     std::fs::read(image).unwrap()
 }
 
-/// This instance's seed.
 fn seed(home: &Path) -> Vec<u8> {
     let media = MacosGuest
         .instance_seed(&RecordingHost::new(), &spec(home, 1))

@@ -99,9 +99,7 @@ impl VzBackend {
 /// What a launched helper does with its bundle.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Mode<'a> {
-    /// Runs the bundle's VM.
     Run,
-    /// Installs macOS into the bundle from this restore image.
     Install(&'a Path),
 }
 
@@ -156,8 +154,7 @@ pub(crate) fn check_vz_spec(spec: &MachineSpec) -> Result<()> {
     Ok(())
 }
 
-/// The helper's command line for `spec` in `mode`, controlled through `control`: the disk's directory is the bundle. An
-/// install attaches no disk and relays nothing.
+/// The helper's command line for `spec` in `mode`, controlled through `control`: the disk's directory is the bundle.
 pub(super) fn helper_args(spec: &MachineSpec, mode: Mode<'_>, control: &Path) -> Result<Vec<OsString>> {
     let bundle = directory_of(&spec.disk, "the instance disk")?;
     let mut args: Vec<OsString> = vec![

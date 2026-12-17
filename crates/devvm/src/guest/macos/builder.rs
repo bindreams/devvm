@@ -48,15 +48,16 @@ const BASE_DISK: u64 = 64 << 30;
 
 /// The rule that lets the guest account run anything as root without a password, as an instance's elevated commands
 /// do (`sudo -n`).
-const SUDOERS: &str = "user ALL=(ALL) NOPASSWD: ALL\n";
-/// Where [`PROVISION`] installs [`SUDOERS`].
+fn sudoers() -> String {
+    format!("{SSH_USER} ALL=(ALL) NOPASSWD: ALL\n")
+}
 const SUDOERS_PATH: &str = "/etc/sudoers.d/devvm";
 
 /// The guest directory the build copies its files and its password to; [`INSTALL`] removes it.
 const GUEST_STAGING: &str = "~/.devvm-provision";
 
-/// Run as the build-only account: `$1` is [`GUEST_STAGING`], the rest a path and a mode for each file copied there.
-/// `sudo` reads the password from its file, and the directory is removed whatever [`PROVISION`] did.
+/// Run as the build-only account: `$1` is [`GUEST_STAGING`], passed with the rest to [`PROVISION`]. `sudo` reads the
+/// password from its file, and the directory is removed whatever [`PROVISION`] did.
 const INSTALL: &str = r#"d=$1
 shift
 sudo -S -p '' -- sh "$d/provision" "$d" "$@" < "$d/password"
@@ -65,20 +66,23 @@ rm -rf "$d"
 exit "$status"
 "#;
 
-/// Run by `sudo` as root: installs the file `$1/<n>` whole at the `n`-th path it is given (a file sshd or `sudo` reads
-/// appears at once, by rename), owned by root, with the mode after the path. The sudoers rule is checked by `visudo`
-/// before it is placed. Then it changes the account's password, which every instance of the base would share, to one
-/// nobody keeps: root may not remove the password of an account with a secure token (`eDSPermissionError`).
+/// Run by `sudo` as root, given the staging directory, the account and [`SUDOERS_PATH`]: installs the file `$1/<n>` whole
+/// at the `n`-th path after those (a file sshd or `sudo` reads appears at once, by rename), owned by root, with the mode
+/// after the path. The sudoers rule is checked by `visudo` before it is placed. Then it changes the account's password,
+/// which every instance of the base would share, to one nobody keeps: root may not remove the password of an account
+/// with a secure token (`eDSPermissionError`).
 const PROVISION: &str = r#"set -eu
 d=$1
-shift
+user=$2
+sudoers=$3
+shift 3
 put() {
     mkdir -p "$(dirname "$2")"
     staged=$(mktemp "$2.XXXXXX")
     cat "$1" > "$staged"
     chown root:wheel "$staged"
     chmod "$3" "$staged"
-    if [ "$2" = /etc/sudoers.d/devvm ] && ! visudo -cqf "$staged"; then
+    if [ "$2" = "$sudoers" ] && ! visudo -cqf "$staged"; then
         rm -f "$staged"
         echo "visudo refuses the sudoers rule" >&2
         exit 1
@@ -95,16 +99,17 @@ done
 new=$(head -c 16 /dev/urandom | xxd -p)
 [ "${#new}" -eq 32 ] || { echo "cannot make the account's new password" >&2; exit 1; }
 # dscl takes both passwords as arguments; the build guest runs nothing but this build to see them.
-dscl . -passwd /Users/user "$(head -n 1 "$d/password")" "$new"
+dscl . -passwd "/Users/$user" "$(head -n 1 "$d/password")" "$new"
 "#;
 
-/// What the build installs as root: the path, the mode and the text of each file.
-const FILES: [(&str, &str, &str); 4] = [
-    (SUDOERS_PATH, "440", SUDOERS),
-    (APPLY_SCRIPT_PATH, "755", APPLY_SCRIPT),
-    (DAEMON_PATH, "644", DAEMON),
-    (SSHD_CONFIG_PATH, "644", SSHD_CONFIG),
-];
+fn files() -> [(&'static str, &'static str, String); 4] {
+    [
+        (SUDOERS_PATH, "440", sudoers()),
+        (APPLY_SCRIPT_PATH, "755", APPLY_SCRIPT.to_owned()),
+        (DAEMON_PATH, "644", DAEMON.to_owned()),
+        (SSHD_CONFIG_PATH, "644", SSHD_CONFIG.to_owned()),
+    ]
+}
 
 /// Builds a macOS root layer from a restore image. It holds what [`BuildCtx`] does not carry: the verified downloader
 /// and the backend whose helper installs and runs the guest.
@@ -164,8 +169,8 @@ impl BaseBuilder for MacosBuilder {
             .u32(MacosGuest.semantics_version())
             .u64(BASE_DISK);
         framer.str(INSTALL).str(PROVISION);
-        for (path, mode, text) in FILES {
-            framer.str(path).str(mode).str(text);
+        for (path, mode, text) in files() {
+            framer.str(path).str(mode).str(&text);
         }
         framer.finish_digest()
     }
@@ -342,9 +347,9 @@ fn create_disk(disk: &Path, size: u64) -> Result<()> {
         })
 }
 
-/// Installs [`FILES`] as root through `sudo`, which reads `password`. The files and `password` are written to the new
+/// Installs [`files`] as root through `sudo`, which reads `password`. The files and `password` are written to the new
 /// host directory `staging` and copied over SFTP to [`GUEST_STAGING`]: the command, which errors quote and the guest's
-/// `ps` shows, names only paths and modes.
+/// `ps` shows, names only paths and modes. The guest has booted, so `session`'s boot bound ends nothing from here on.
 fn install_files(
     session: &SshSession,
     host: &dyn Host,
@@ -352,6 +357,7 @@ fn install_files(
     staging: &Path,
     password: &SecretString,
 ) -> Result<()> {
+    session.finish_boot();
     let write = |name: &str, bytes: &[u8], private: bool| {
         let path = staging.join(name);
         let written = if private {
@@ -374,8 +380,8 @@ fn install_files(
         ];
         let sftp = session.sftp()?;
         let (guest_dir, _) = sftp.expanded(GUEST_STAGING)?;
-        argv.push(guest_dir.clone());
-        for (n, (path, mode, text)) in FILES.iter().enumerate() {
+        argv.extend([guest_dir.clone(), SSH_USER.to_owned(), SUDOERS_PATH.to_owned()]);
+        for (n, (path, mode, text)) in files().iter().enumerate() {
             write(&n.to_string(), text.as_bytes(), false)?;
             argv.extend([(*path).to_owned(), (*mode).to_owned()]);
         }
