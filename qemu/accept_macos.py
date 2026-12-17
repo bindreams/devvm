@@ -1,6 +1,7 @@
 """The macOS part of accept.py: QMP over a Unix socket, and QEMU children with nothing on PATH but the zip's `bin`."""
 
 import hashlib
+import os
 import shutil
 import signal
 import socket
@@ -13,7 +14,21 @@ EXE = ""
 ACCEL = "hvf"
 NATIVE = "qemu-system-aarch64"  # the emulator of the host's architecture, which the accelerator serves
 DEPS_SCRIPT = "macho_deps.py"
-PAUSE_AND_RESUME = (signal.SIGSTOP, signal.SIGCONT)  # holds QEMU's main loop, which accepts connections
+
+
+def pause(process):
+    """Hold QEMU's main loop, which accepts connections, and return once QEMU has stopped. QEMU is the caller's own
+    child, so its stop is reported to `waitpid`: SIGSTOP alone is asynchronous."""
+    os.kill(process.pid, signal.SIGSTOP)
+    _, status = os.waitpid(process.pid, os.WUNTRACED)
+    assert os.WIFSTOPPED(status), f"QEMU did not stop on SIGSTOP (wait status {status})"
+
+
+def resume(process):
+    os.kill(process.pid, signal.SIGCONT)
+
+
+PAUSE_AND_RESUME = (pause, resume)
 
 
 def deps_args(pin: dict[str, str]) -> list[str]:

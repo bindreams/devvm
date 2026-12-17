@@ -20,6 +20,7 @@ import argparse
 import itertools
 import json
 import os
+import queue
 import re
 import shutil
 import socket
@@ -320,6 +321,7 @@ def firmware_and_drive_open_accelerated(z: Zip):
 
 # Connections to a host-forwarded port in one burst, with libslirp's accept queue as it ships.
 BURST_CLIENTS = 32
+HOST_FORWARD_ROW = re.compile(r"HOST_FORWARD\]\s+\d+\s+127\.0\.0\.1\s+(\d+)\s")  # a row of `info usernet`
 
 
 def hostfwd_accepts_a_burst(z: Zip):
@@ -331,12 +333,9 @@ def hostfwd_accepts_a_burst(z: Zip):
     on the first event: every connection listed by `info usernet` (accepted), or a client that was reset or closed.
     """
     pause, resume = platform.PAUSE_AND_RESUME
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
     argv = [
         z.tool(platform.NATIVE), "-machine", "none", "-S", "-display", "none", "-monitor", "none", "-nodefaults",
-        "-netdev", f"user,id=burst,hostfwd=tcp:127.0.0.1:{port}-:22",
+        "-netdev", "user,id=burst,hostfwd=tcp:127.0.0.1:0-:22",  # port 0: QEMU binds a free port itself
     ]  # fmt: skip
 
     def usernet() -> list[str]:
@@ -345,9 +344,9 @@ def hostfwd_accepts_a_burst(z: Zip):
 
     settled = threading.Semaphore(0)  # one release per client once its connect and send have ended, either way
     ended = threading.Event()  # set by the first client whose connection is reset or closed
-    outcomes: dict[int, str] = {}
+    outcomes: queue.Queue[str] = queue.Queue()  # the clients' failures, read by the main thread
 
-    def client(number: int):
+    def client(port: int):
         released = False
         try:
             with socket.create_connection(("127.0.0.1", port)) as connection:
@@ -355,36 +354,40 @@ def hostfwd_accepts_a_burst(z: Zip):
                 settled.release()
                 released = True
                 connection.recv(1)  # blocks while the connection is healthy: there is no guest to answer
-                outcomes[number] = "closed by the peer"
+                outcomes.put("closed by the peer")
         except OSError as error:
-            outcomes[number] = f"{type(error).__name__}: {error}"
+            outcomes.put(f"{type(error).__name__}: {error}")
             if not released:
                 settled.release()
         ended.set()
 
-    clients = [threading.Thread(target=client, args=(number,), daemon=True) for number in range(BURST_CLIENTS)]
     with z.empty_cwd() as cwd:
         session = Qmp(argv, z.env, cwd, z.user_dir / "stderr hostfwd burst.txt")
         quit_acknowledged = False
         try:
             assert "QMP" in session.receive(), "first message is not a QMP greeting"
             assert "return" in session.command("qmp_capabilities")
-            assert any("HOST_FORWARD" in line for line in usernet()), "info usernet lists no forwarded port"
-            os.kill(session.proc.pid, pause)
+            rows = [row for line in usernet() if (row := HOST_FORWARD_ROW.search(line))]
+            assert len(rows) == 1, f"info usernet lists {len(rows)} forwarded ports, not 1"
+            port = int(rows[0][1])
+            clients = [threading.Thread(target=client, args=(port,), daemon=True) for _ in range(BURST_CLIENTS)]
+            pause(session.proc)
             try:
                 for thread in clients:
                     thread.start()
                 for _ in clients:
                     settled.acquire()
             finally:
-                os.kill(session.proc.pid, resume)
+                resume(session.proc)
             # Re-checks until every connection is accepted or one failed; the watchdog bounds a QEMU that never accepts.
             while not ended.is_set():
                 if sum("SYN_SENT" in line for line in usernet()) == BURST_CLIENTS:
                     break
                 ended.wait(0.05)
-            failures = sorted(set(outcomes.values()))
-            assert not outcomes, f"{len(outcomes)} of {BURST_CLIENTS} connections failed: {failures}"
+            failures = []
+            while not outcomes.empty():  # the main thread is the only reader
+                failures.append(outcomes.get_nowait())
+            assert not failures, f"{len(failures)} of {BURST_CLIENTS} connections failed: {sorted(set(failures))}"
             assert "return" in session.command("quit")
             quit_acknowledged = True
         finally:
