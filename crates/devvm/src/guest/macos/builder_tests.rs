@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{Build, MacosBuilder};
+use super::{MacosBuilder, base_disk_size};
 use crate::guest::BaseBuilder;
 use crate::recipe::embedded;
 use crate::store::fetch::Fetcher;
@@ -55,17 +55,21 @@ fn building_a_macos_guest_on_macos_26_names_the_macos_27_requirement(#[fixture(u
 /// A macOS guest cannot grow its system container into a larger disk, so the base is installed at the size its
 /// instances get: the recipe's, rounded up to a sector, or 64 GiB.
 #[skuld::test]
-fn the_base_disk_is_the_recipes_size_rounded_up_to_a_sector_or_64_gib(#[fixture(unicode_home)] home: &Path) {
-    let (builder, _) = builder(home, 27);
-    for (asked, made) in [(Some(20 << 30), 20 << 30), (Some(1000), 1024), (None, 64 << 30)] {
-        let mut ctx = build_ctx(home, Arch::Arm64);
-        ctx.resources.disk = asked;
-        let disk = home.join(format!("disk-{made}.img"));
-
-        Build::new(&builder, &ctx).unwrap().create_disk(&disk).unwrap();
-
-        assert_eq!(std::fs::metadata(&disk).unwrap().len(), made, "{asked:?}");
+fn the_base_disk_is_the_recipes_size_rounded_up_to_a_sector_or_64_gib() {
+    for (asked, size) in [
+        (Some(20 << 30), 20 << 30),
+        (Some(1000), 1024),
+        (Some(1024), 1024),
+        (None, 64 << 30),
+    ] {
+        assert_eq!(base_disk_size(asked).unwrap(), size, "{asked:?}");
     }
+}
+
+#[skuld::test]
+fn a_disk_size_past_the_last_sector_a_file_can_hold_is_a_recipe_error() {
+    let error = base_disk_size(Some(u64::MAX)).expect_err("no file holds u64::MAX rounded up");
+    assert_eq!(error.kind(), ErrorKind::Recipe, "{error}");
 }
 
 /// The source of the embedded `macos-27` recipe.

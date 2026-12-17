@@ -85,6 +85,20 @@ pub(crate) struct MacosBuilder {
     host: &'static dyn Host,
 }
 
+/// The size of a base's disk: `asked` (the recipe's `resources.disk`) rounded up to a sector, or [`BASE_DISK`]. A size
+/// that rounds past `u64::MAX` is a `recipe` error.
+fn base_disk_size(asked: Option<u64>) -> Result<u64> {
+    match asked {
+        Some(size) => size.checked_next_multiple_of(512).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Recipe,
+                format!("a disk of {size} bytes is more than a file can hold; set resources.disk lower"),
+            )
+        }),
+        None => Ok(BASE_DISK),
+    }
+}
+
 impl MacosBuilder {
     pub(crate) fn new(fetcher: Arc<Fetcher>, backend: Arc<VzBackend>, host: &'static dyn Host) -> MacosBuilder {
         MacosBuilder { fetcher, backend, host }
@@ -172,17 +186,9 @@ impl<'a> Build<'a> {
         Ok(())
     }
 
-    /// The empty, sparse disk the install writes: the recipe's size, rounded up to a sector, or [`BASE_DISK`].
+    /// The empty, sparse disk the install writes, of [`base_disk_size`].
     fn create_disk(&self, disk: &Path) -> Result<()> {
-        let size = match self.ctx.resources.disk {
-            Some(size) => size.checked_next_multiple_of(512).ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Recipe,
-                    format!("a disk of {size} bytes is more than a file can hold; set resources.disk lower"),
-                )
-            })?,
-            None => BASE_DISK,
-        };
+        let size = base_disk_size(self.ctx.resources.disk)?;
         std::fs::File::create_new(disk)
             .and_then(|file| file.set_len(size))
             .map_err(|e| {
