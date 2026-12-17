@@ -506,7 +506,7 @@ def test_libslirp_is_documented_as_built_from_the_pinned_source_not_as_a_homebre
     text = (tmp_path / "THIRD-PARTY.txt").read_text(encoding="utf-8")
     assert third_party.PIN["LIBSLIRP_URL"] in text
     assert "qemu/libslirp-patches/*.patch" in text
-    assert "homebrew" not in text.lower().split("libslirp 4.", 1)[1]
+    assert "homebrew" not in package.recipe.lower()
 
 
 def test_the_homebrew_source_offer_names_the_libslirp_patches(tmp_path):

@@ -68,7 +68,7 @@ def libslirp_is_the_pinned_source_build(z):
 
 def build_info_lists_the_libslirp_patches(z):
     """BUILD-INFO.txt's patches line lists every file of qemu/libslirp-patches/ with its hash, and the directory holds
-    at least one: the build applied what the repository carries. The version string above does not show that."""
+    at least one: the build applied what the repository carries."""
     directory = Path(__file__).parent / "libslirp-patches"
     patches = sorted(directory.glob("*.patch"))
     assert patches, f"{directory} holds no patch"

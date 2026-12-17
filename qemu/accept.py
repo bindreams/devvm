@@ -7,7 +7,7 @@
 
 Extracts the zip into `<work-dir>/unicode-é Ж 世 😀/qemu zip` (spaces, non-ASCII characters and a surrogate pair in
 every path), with the permission bits its entries record, and runs every check with QEMU children in a reduced
-environment and an empty working directory. Prints one `ok:` or `FAIL:` line per check and exits non-zero if any
+environment and an empty working directory. Prints one `ok:`, `FAIL:` or `skip:` line per check and exits non-zero if any
 failed. On Windows, meant for a runner whose ANSI code page is not UTF-8: the first check fails on 65001, since the rest
 would then prove nothing.
 
@@ -319,7 +319,7 @@ def firmware_and_drive_open_accelerated(z: Zip):
     firmware_and_drive_open(z, platform.NATIVE, platform.ACCEL, boot=True)
 
 
-# Connections to a host-forwarded port in one burst, with libslirp's accept queue as it ships.
+# Clients connecting to a forwarded port at once.
 BURST_CLIENTS = 32
 HOST_FORWARD_ROW = re.compile(r"HOST_FORWARD\]\s+\d+\s+127\.0\.0\.1\s+(\d+)\s")  # a row of `info usernet`
 
@@ -340,11 +340,12 @@ def hostfwd_accepts_a_burst(z: Zip):
 
     def usernet() -> list[str]:
         reply = session.command("human-monitor-command", {"command-line": "info usernet"})
+        assert "return" in reply, reply
         return reply["return"].splitlines()
 
     settled = threading.Semaphore(0)  # one release per client once its connect and send have ended, either way
     ended = threading.Event()  # set by the first client whose connection is reset or closed
-    outcomes: queue.Queue[str] = queue.Queue()  # the clients' failures, read by the main thread
+    outcomes: queue.Queue[str] = queue.Queue()
 
     def client(port: int):
         released = False
@@ -379,7 +380,7 @@ def hostfwd_accepts_a_burst(z: Zip):
                     settled.acquire()
             finally:
                 resume(session.proc)
-            # Re-checks until every connection is accepted or one failed; the watchdog bounds a QEMU that never accepts.
+            # Re-checks until every connection is accepted or one failed.
             while not ended.is_set():
                 if sum("SYN_SENT" in line for line in usernet()) == BURST_CLIENTS:
                     break
@@ -397,8 +398,12 @@ def hostfwd_accepts_a_burst(z: Zip):
     assert code == 0, f"{platform.NATIVE} exited {code}; output: {session.log_text()}"
 
 
+# Checks this platform does not run, each with why; printed as `skip:` lines.
+SKIPPED: list[tuple[str, str]] = []
 if platform.PAUSE_AND_RESUME is not None:
     CHECKS.append(hostfwd_accepts_a_burst)
+else:
+    SKIPPED.append((hostfwd_accepts_a_burst.__name__, "the forwarded-port burst is measured on macOS hosts only"))
 
 
 @check
@@ -431,6 +436,8 @@ def main() -> int:
     z = Zip(args.zip.resolve(), args.work.resolve())
     checks = [*CHECKS, firmware_and_drive_open_accelerated] if args.accel else CHECKS
     failed = 0
+    for name, why in SKIPPED:
+        print(f"skip: {name}: {why}")
     for func in checks:
         print(f"run: {func.__name__}")
         try:

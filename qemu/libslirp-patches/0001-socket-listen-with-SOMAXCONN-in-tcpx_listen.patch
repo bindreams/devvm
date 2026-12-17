@@ -4,11 +4,9 @@ Subject: [PATCH] socket: listen with SOMAXCONN in tcpx_listen
 tcpx_listen opens every host forwarding socket with listen(s, 1). On a macOS
 host a connection that overflows that one-slot queue is reset, so a burst of
 connections to a forwarded port (4 concurrent SSH logins into a guest) fails
-during the handshake. Measured on macOS 27.2 with libslirp 4.9.7: 155 and
-160 of 400 connections reset in two runs; with SOMAXCONN, 0 of 400, twice.
+during the handshake.
 
-Temporary. Drop it when libslirp releases SlirpConfig.hostfwd_listen_backlog
-and the QEMU devvm builds sets it above 1: bindreams/devvm#271.
+Temporary; README.md and bindreams/devvm#271 say when to drop it.
 ---
 --- a/src/socket.c
 +++ b/src/socket.c
