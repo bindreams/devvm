@@ -1,5 +1,6 @@
-"""The Homebrew libraries bundled with the macOS QEMU (`lib/*.dylib`): their formulae, licence texts and source
-archives. Runs after `macho_deps.py bundle`; see third_party.py.
+"""The libraries bundled with the macOS QEMU (`lib/*.dylib`): Homebrew's, with their formulae, licence texts and source
+archives, and libslirp, which build-macos.sh builds from its pinned upstream archive. Runs after `macho_deps.py bundle`;
+see third_party.py.
 
 Homebrew installs no licence metadata to read the texts from, so they come from the formula's upstream source archive:
 every file named like a licence (LICENCE_NAME), every file in a LICENSES directory, and every top-level file named for
@@ -18,21 +19,26 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from third_party import COPYLEFT, PERMISSIVE, Failure, Package, Texts, asset_name, classify, fetch
+from third_party import COPYLEFT, PERMISSIVE, PIN, Failure, Package, Texts, asset_name, classify, fetch
 
 CORE = "https://github.com/Homebrew/homebrew-core"
 RAW_CORE = "https://raw.githubusercontent.com/Homebrew/homebrew-core"
 
 TEXTS = Texts(
-    libraries="Libraries from Homebrew (lib/*.dylib), each built by the Homebrew formula named below.",
-    recipe="Homebrew formula",
+    libraries="Libraries (lib/*.dylib): Homebrew's, each built by the formula named below, and libslirp, built here.",
+    recipe="Recipe",
     origin="upstream file name",
     qemu_changes="The build\n    applies qemu/patches/*.patch to this tarball in name order",
     archives="exactly the versions in lib/; each holds the\n"
     "    upstream source, the Homebrew formula that built it, and the formula's patches and resources",
-    replace="The libraries are separate dylibs in lib/. A modified build of the same source can replace a dylib\n"
-    "in lib/ once signed (an ad-hoc signature will do: codesign -s - -f <dylib>)",
+    replace="The libraries are separate dylibs in lib/. lib/libslirp.0.dylib is built by qemu/build-macos.sh from the\n"
+    "upstream archive named in THIRD-PARTY.txt with qemu/libslirp-patches/*.patch. A modified build of the same source\n"
+    "can replace a dylib in lib/ once signed (an ad-hoc signature will do: codesign -s - -f <dylib>)",
 )
+
+# The bundled dylib that build-macos.sh builds from source, so no Homebrew keg holds it.
+LIBSLIRP_DYLIB = "libslirp.0.dylib"
+LIBSLIRP_LICENCES = "BSD-3-Clause"
 
 LICENCE_NAME = re.compile(r"^(copying|licen[cs]e|copyright|notice|unlicense)([._-].*)?$|^readme\.licen[cs]e$", re.I)
 # The extensions of source files, scripts and build inputs, which a file named like a licence (`license.c`) is not a
@@ -130,6 +136,22 @@ def pkg_version(info: dict) -> str:
     return f"{version}_{info['revision']}" if info["revision"] else version
 
 
+def libslirp_package() -> Package:
+    """libslirp as build-macos.sh builds it: the pinned upstream archive plus qemu/libslirp-patches/. Its licence is
+    permissive, so no source archive is mirrored; the recipe names where the source is."""
+    return Package(
+        name="libslirp",
+        version=PIN["LIBSLIRP_VERSION"],
+        licenses=LIBSLIRP_LICENCES,
+        klass=classify(LIBSLIRP_LICENCES, "libslirp"),
+        recipe=f"qemu/build-macos.sh builds {PIN['LIBSLIRP_URL']} (sha256 {PIN['LIBSLIRP_SHA256']}) with "
+        "qemu/libslirp-patches/*.patch",
+        mirror_asset="",
+        origin_asset="",
+        files=[LIBSLIRP_DYLIB],
+    )
+
+
 # Everything that touches the system is below --------------------------------------------------------------------------
 
 
@@ -146,6 +168,8 @@ def owners(stage: Path) -> dict[str, list[str]]:
     cellar = Path(run("brew", "--cellar").strip())
     owned: dict[str, list[str]] = {}
     for dylib in sorted((stage / "lib").glob("*.dylib")):
+        if dylib.name == LIBSLIRP_DYLIB:
+            continue
         real = {path.resolve() for path in prefix.glob(f"opt/*/lib/{dylib.name}")}
         if len(real) != 1:
             raise Failure(f"{dylib.name} is in {len(real)} Homebrew kegs, not one: {sorted(map(str, real))}")
@@ -205,8 +229,8 @@ def download(url: str, sha256: str | None, dest: Path) -> Path:
     return dest
 
 
-def copy_licences(stage: Path, formula: Formula, archive: Path) -> None:
-    target = stage / "licenses" / formula.package.name
+def copy_licences(stage: Path, package: Package, url: str, archive: Path) -> None:
+    target = stage / "licenses" / package.name
     copied = 0
     with tarfile.open(archive) as source:
         for member in source:
@@ -217,7 +241,7 @@ def copy_licences(stage: Path, formula: Formula, archive: Path) -> None:
                 path.write_bytes(source.extractfile(member).read())
                 copied += 1
     if copied == 0:
-        raise Failure(f"{formula.package.name}: {formula.url} holds no licence file")
+        raise Failure(f"{package.name}: {url} holds no licence file")
 
 
 def mirror(sources: Path, formula: Formula, archive: Path, work: Path) -> None:
@@ -256,7 +280,12 @@ def document(stage: Path, sources: Path) -> list[Package]:
         work = Path(temp)
         for formula in found:
             archive = download(formula.url, formula.sha256, work / f"{formula.package.name}-source")
-            copy_licences(stage, formula, archive)
+            copy_licences(stage, formula.package, formula.url, archive)
             if formula.package.klass == "copyleft":
                 mirror(sources, formula, archive, work)
-    return [formula.package for formula in found]
+        if not (stage / "lib" / LIBSLIRP_DYLIB).is_file():
+            raise Failure(f"{LIBSLIRP_DYLIB} is not in lib/")
+        libslirp = libslirp_package()
+        archive = download(PIN["LIBSLIRP_URL"], PIN["LIBSLIRP_SHA256"], work / "libslirp-source")
+        copy_licences(stage, libslirp, PIN["LIBSLIRP_URL"], archive)
+    return [*(formula.package for formula in found), libslirp]
