@@ -234,6 +234,10 @@ impl Fetcher {
             remove_if_present(&self.sidecar_path(artifact))?;
             remove_if_present(&part)?;
             let size = std::fs::copy(local, &part).map_err(|e| Error::write(&part, e, FULL_DISK_HINT))?;
+            // On disk before it is published, as a download's part is: a published entry is never hashed again.
+            std::fs::File::open(&part)
+                .and_then(|file| file.sync_all())
+                .map_err(|e| Error::write(&part, e, FULL_DISK_HINT))?;
             let actual = Hasher::of_file(&artifact.hash, &part)?.finish();
             self.verify_and_publish(artifact, &part, entry, actual, size)
                 .map_err(|e| match e.kind() {
