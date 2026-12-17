@@ -59,20 +59,26 @@ impl Storage for VzStorage {
     /// machine identifier is made: the helper draws one at the instance's first run, so the instance is a machine of
     /// its own.
     ///
-    /// The disk is the layer's size: a macOS guest cannot grow its system container past the Recovery container that
-    /// follows it, so the builder installs a layer at the size its recipe asks for, rounded up to a sector, and `size`
-    /// is the recipe's size or `None`.
+    /// The disk is the layer's size, which the builder installed at the recipe's (`guest::macos::builder::BASE_DISK`):
+    /// a `size` (the recipe's, or `None`) that rounds to another is a `recipe` error, with nothing made.
     fn create_instance_disk(&self, layer: &LayerDir, into: &Path, size: Option<u64>) -> Result<()> {
         debug_assert_eq!(
             into.file_name(),
             Some(DISK.as_ref()),
             "the helper finds the disk by name"
         );
-        debug_assert!(
-            size.is_none_or(|size| std::fs::metadata(layer.path().join(DISK))
-                .is_ok_and(|disk| Some(disk.len()) == size.checked_next_multiple_of(512))),
-            "an instance disk of {size:?} bytes asked of a layer of another size"
-        );
+        if let Some(size) = size {
+            let disk = layer.path().join(DISK);
+            let have = std::fs::metadata(&disk)
+                .map_err(|e| Error::io(ErrorKind::Io, format!("cannot stat {}", disk.display()), e))?
+                .len();
+            if size.checked_next_multiple_of(512) != Some(have) {
+                return Err(Error::new(
+                    ErrorKind::Recipe,
+                    format!("a macOS instance takes the disk size of its base, {have} bytes, not {size}"),
+                ));
+            }
+        }
         self.clone_bundle(layer.path(), directory_of(into, "the instance disk")?)
     }
 
