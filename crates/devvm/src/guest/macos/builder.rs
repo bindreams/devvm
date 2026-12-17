@@ -91,7 +91,10 @@ while [ $# -gt 0 ]; do
     shift 2
     n=$((n + 1))
 done
-dscl . -passwd /Users/user "$(head -n 1 "$d/password")" "$(head -c 16 /dev/urandom | xxd -p)"
+# Assigned first: `set -e` does not see a substitution inside dscl's arguments, and an empty one would set no password.
+new=$(head -c 16 /dev/urandom | xxd -p)
+[ "${#new}" -eq 32 ] || { echo "cannot make the account's new password" >&2; exit 1; }
+dscl . -passwd /Users/user "$(head -n 1 "$d/password")" "$new"
 "#;
 
 /// What the build installs as root: the path, the mode and the text of each file.
@@ -359,23 +362,31 @@ fn install_files(
     };
     std::fs::create_dir(staging)
         .map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", staging.display()), e))?;
-    write("password", format!("{}\n", password.expose_secret()).as_bytes(), true)?;
-    write("provision", PROVISION.as_bytes(), false)?;
-    let mut argv = vec![
-        "sh".to_owned(),
-        "-c".to_owned(),
-        INSTALL.to_owned(),
-        "devvm-install".to_owned(),
-    ];
-    let sftp = session.sftp()?;
-    let (guest_dir, _) = sftp.expanded(GUEST_STAGING)?;
-    argv.push(guest_dir.clone());
-    for (n, (path, mode, text)) in FILES.iter().enumerate() {
-        write(&n.to_string(), text.as_bytes(), false)?;
-        argv.extend([(*path).to_owned(), (*mode).to_owned()]);
-    }
-    let guest: Arc<dyn GuestOs> = Arc::new(MacosGuest);
-    sftp.copy_in(staging, &guest_dir, host, &guest, progress)?;
+    let staged = (|| -> Result<Vec<String>> {
+        write("password", format!("{}\n", password.expose_secret()).as_bytes(), true)?;
+        write("provision", PROVISION.as_bytes(), false)?;
+        let mut argv = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            INSTALL.to_owned(),
+            "devvm-install".to_owned(),
+        ];
+        let sftp = session.sftp()?;
+        let (guest_dir, _) = sftp.expanded(GUEST_STAGING)?;
+        argv.push(guest_dir.clone());
+        for (n, (path, mode, text)) in FILES.iter().enumerate() {
+            write(&n.to_string(), text.as_bytes(), false)?;
+            argv.extend([(*path).to_owned(), (*mode).to_owned()]);
+        }
+        let guest: Arc<dyn GuestOs> = Arc::new(MacosGuest);
+        sftp.copy_in(staging, &guest_dir, host, &guest, progress)?;
+        Ok(argv)
+    })();
+    // The password leaves the host once copied, whether or not the copy succeeded.
+    let removed = std::fs::remove_dir_all(staging)
+        .map_err(|e| Error::io(ErrorKind::Io, format!("cannot remove {}", staging.display()), e));
+    let argv = staged?;
+    removed?;
     let output = session.exec_collect(&MacosGuest.wrap(&Command::new(argv))?)?;
     if output.status == ExitStatus::Code(0) {
         return Ok(());

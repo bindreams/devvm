@@ -139,4 +139,8 @@ fn installing_the_build_files_sends_neither_the_password_nor_a_file_in_the_comma
         std::fs::read_to_string(copied.join("password")).unwrap(),
         format!("{PASSWORD}\n")
     );
+    assert!(
+        !home.join("provision").exists(),
+        "the host keeps no copy of the password"
+    );
 }
