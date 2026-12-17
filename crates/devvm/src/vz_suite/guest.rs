@@ -55,12 +55,15 @@ fn macos_engine(
     let progress = stderr_progress();
     let transport = HttpTransport::new().map_err(|e| format!("an HTTP client: {e}"))?;
     let fetcher = Arc::new(Fetcher::new(dirs.downloads(), Arc::new(transport), progress.clone()));
-    // The download the recipe pins is the restore image the group names, cloned into place.
+    // The download the recipe pins is the restore image the group names, cloned into place once: the cache is shared
+    // between runs, and an entry there is a verified artifact.
     let entry = fetcher.entry_path(&macos_27_artifact());
-    std::fs::create_dir_all(entry.parent().unwrap()).map_err(|e| format!("{}: {e}", entry.display()))?;
-    host::current()
-        .clone_file(&ipsw.0, &entry)
-        .map_err(|e| format!("cannot clone {} to {}: {e}", ipsw.0.display(), entry.display()))?;
+    if !entry.exists() {
+        std::fs::create_dir_all(entry.parent().unwrap()).map_err(|e| format!("{}: {e}", entry.display()))?;
+        host::current()
+            .clone_file(&ipsw.0, &entry)
+            .map_err(|e| format!("cannot clone {} to {}: {e}", ipsw.0.display(), entry.display()))?;
+    }
 
     let QemuParts { by_guest, guests } = host_parts(
         dirs,
