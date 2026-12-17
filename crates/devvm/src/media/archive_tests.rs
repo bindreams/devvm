@@ -114,13 +114,35 @@ fn the_seed_archive_is_written_as_a_private_file_replacing_an_earlier_one(#[fixt
 }
 
 #[skuld::test]
+fn a_name_of_100_bytes_is_read_back_as_written(#[fixture(unicode_home)] home: &Path) {
+    let image = home.join("seed.img");
+    let name = format!("{}{}", "é".repeat(49), "nn");
+    assert_eq!(name.len(), 100);
+
+    write_seed_archive(&TestHost, &[file(&name, b"x")], &image).unwrap();
+
+    assert_eq!(members(&std::fs::read(&image).unwrap())[1].0, name);
+}
+
+#[skuld::test]
 fn names_a_guest_could_not_read_back_as_asked_are_refused_before_anything_is_written(
     #[fixture(unicode_home)] home: &Path,
 ) {
     let image = home.join("seed.img");
     let host = RecordingHost::new();
     let long = "n".repeat(101);
-    let cases: [&[&str]; 7] = [&[""], &["."], &[".."], &["a/b"], &[MARKER], &["a", "a"], &[&long]];
+    // 102 bytes in 51 characters.
+    let long_in_bytes = "é".repeat(51);
+    let cases: [&[&str]; 8] = [
+        &[""],
+        &["."],
+        &[".."],
+        &["a/b"],
+        &[MARKER],
+        &["a", "a"],
+        &[&long],
+        &[&long_in_bytes],
+    ];
     for names in cases {
         let files: Vec<SeedFile> = names.iter().map(|name| file(name, b"x")).collect();
         let error = write_seed_archive(&host, &files, &image).expect_err(&format!("{names:?}"));
