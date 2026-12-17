@@ -384,15 +384,21 @@ fn install_files(
         Ok(argv)
     })();
     // The password leaves the host once copied, whether or not the copy succeeded.
-    let removed = std::fs::remove_dir_all(staging)
-        .map_err(|e| Error::io(ErrorKind::Io, format!("cannot remove {}", staging.display()), e));
+    let removed = std::fs::remove_dir_all(staging).map_err(|e| {
+        Error::io(
+            ErrorKind::Io,
+            format!(
+                "cannot remove {}, so the build password is still on this host",
+                staging.display()
+            ),
+            e,
+        )
+    });
     let argv = match (staged, removed) {
         (Ok(argv), removed) => removed.map(|()| argv)?,
         (Err(e), Ok(())) => return Err(e),
         (Err(e), Err(left)) => {
-            return Err(e.with_step_naming(&left, |left| {
-                format!("the build password is still on this host ({left})")
-            }));
+            return Err(e.with_step_naming(&left, |left| format!("cleaning up failed as well: {left}")));
         }
     };
     let output = session.exec_collect(&MacosGuest.wrap(&Command::new(argv))?)?;
