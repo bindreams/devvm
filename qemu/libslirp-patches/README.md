@@ -2,7 +2,8 @@
 
 The macOS QEMU build compiles libslirp from the upstream archive pinned in `pin.env` (`build-macos.sh`,
 `build_libslirp`) and applies the patches here, in name order. Homebrew's bottle is not used. The Windows build is
-unchanged: it takes MSYS2's libslirp, and Windows hosts are not affected.
+unchanged: it takes MSYS2's libslirp. The concurrent-SSH tests pass on Windows hosts in CI; the burst measured below has
+not been run on one.
 
 ## Why
 
