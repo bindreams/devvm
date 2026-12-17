@@ -1,14 +1,15 @@
 //! The macOS guest: a POSIX guest whose boot daemon applies the per-instance seed.
 
 use crate::access::SshSession;
-use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, Video};
+use crate::backend::{DeviceProfile, DiskBus, NetModel, Video};
 use crate::guest::posix::{self, LineLimit};
 use crate::guest::{GuestOs, Readiness, SEED_IMAGE, SeedMedia, SeedSpec, Shutdown, unknown_setting};
 use crate::host::{Host, names};
-use crate::media::write_cidata_image;
+use crate::media::archive::write_seed_archive;
 use crate::recipe::{Setting, Shell};
 use crate::{Command, GuestKind, Result, RunAs};
 
+pub(crate) mod builder;
 mod ready;
 pub(crate) mod seed;
 
@@ -76,25 +77,25 @@ function run(argv) {
 /// A macOS guest installed from an IPSW, reached as `user` over SSH.
 pub(crate) struct MacosGuest;
 
+impl MacosGuest {
+    /// The guest's [`Shutdown::Command`].
+    pub(crate) fn shutdown_command() -> Command {
+        Command {
+            run_as: RunAs::Elevated,
+            ..Command::new(["shutdown", "-h", "now"])
+        }
+    }
+}
+
 impl GuestOs for MacosGuest {
     /// From inside: the power button (Virtualization.framework's stop request) only opens loginwindow's Shut Down
     /// dialog, which nothing headless answers.
     fn shutdown(&self) -> Shutdown {
-        Shutdown::Command(Command {
-            run_as: RunAs::Elevated,
-            ..Command::new(["shutdown", "-h", "now"])
-        })
+        Shutdown::Command(MacosGuest::shutdown_command())
     }
 
     fn instance_seed(&self, host: &dyn Host, spec: &SeedSpec) -> Result<SeedMedia> {
-        let media = write_cidata_image(
-            host,
-            &seed::seed_files(spec)?,
-            MediaKind::Disk,
-            true,
-            0,
-            &spec.dir.join(SEED_IMAGE),
-        )?;
+        let media = write_seed_archive(host, &seed::seed_files(spec)?, &spec.dir.join(SEED_IMAGE))?;
         Ok(SeedMedia { media })
     }
 

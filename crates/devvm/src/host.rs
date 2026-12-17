@@ -195,8 +195,7 @@ pub(crate) trait Host: Send + Sync {
 
     /// Starts the contained `cmd` apart from devvm's terminal, so no console control event or terminal signal reaches
     /// the VM: Windows gives it no console, macOS a session of its own (`setsid`, through cosca's `Session`
-    /// containment). It never breaks the process away from an enclosing job: whatever the outer process installed is
-    /// not devvm's business.
+    /// containment). It never breaks the process away from an enclosing job.
     ///
     /// Returns the containment the spawned process must report, where detaching can leave it weaker than `cmd` asked;
     /// [`check_containment`](crate::contain::check_containment) refuses a VM contained more weakly.

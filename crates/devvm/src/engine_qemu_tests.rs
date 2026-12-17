@@ -56,7 +56,7 @@ impl QemuEngine {
             dirs.clone(),
             &TestHost,
             Backends::new(by_guest).unwrap(),
-            guests,
+            Arc::new(guests),
             progress.clone(),
         );
         QemuEngine {

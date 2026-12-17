@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
 
@@ -22,10 +23,6 @@ mod guest_tests;
 #[cfg(test)]
 pub(crate) mod fake;
 pub(crate) mod linux;
-#[allow(
-    dead_code,
-    reason = "the guests table takes it with the Virtualization.framework backend"
-)]
 pub(crate) mod macos;
 pub(crate) mod posix;
 pub(crate) mod windows;
@@ -216,6 +213,8 @@ pub(crate) struct BuildCtx {
     pub clock: Arc<dyn Clock>,
     /// The recipe's resources: a base build is as large as the instances of the recipe.
     pub resources: Resources,
+    /// The failure bound on the boot of a guest the build starts ([`crate::access::BootBound`]).
+    pub boot_bound: Duration,
     /// The build's own directory, which is removed when the build ends: what a base build needs only while it runs goes
     /// here, not in its layer.
     pub work: PathBuf,

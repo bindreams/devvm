@@ -105,6 +105,26 @@ pub struct Engine {
     exits: Mutex<Vec<(ProcessIdRecord, VmExit)>>,
 }
 
+/// The backends `host` runs and the guests they build: QEMU's on every host, and VZ's where the host runs macOS guests.
+pub(crate) fn host_parts(
+    dirs: &Dirs,
+    config: Arc<ConfigFile>,
+    fetcher: Arc<Fetcher>,
+    host: &'static dyn Host,
+    progress: Arc<dyn Progress>,
+) -> QemuParts {
+    let QemuParts {
+        mut by_guest,
+        mut guests,
+    } = qemu_parts(dirs, config.clone(), fetcher.clone(), host, progress.clone());
+    if host.runs_macos_guests() {
+        let vz = vz_parts(dirs, config, fetcher, host, progress);
+        by_guest.extend(vz.by_guest);
+        guests = guests.with_macos(vz.macos);
+    }
+    QemuParts { by_guest, guests }
+}
+
 impl Engine {
     /// The engine for this process: the real host, the directories and the configuration file from the environment,
     /// the QEMU backend and its guests. Downloads go through `transport`. Downloads nothing. Reaps the leftovers
@@ -126,16 +146,12 @@ impl Engine {
         let host = host::current();
         let fetcher = Arc::new(Fetcher::new(dirs.downloads(), transport, progress.clone()));
         let config = Arc::new(ConfigFile::new(&dirs));
-        let QemuParts { mut by_guest, guests } =
-            qemu_parts(&dirs, config.clone(), fetcher.clone(), host, progress.clone());
-        if host.runs_macos_guests() {
-            by_guest.extend(vz_parts(&dirs, config.clone(), fetcher, host, progress.clone()));
-        }
+        let QemuParts { by_guest, guests } = host_parts(&dirs, config.clone(), fetcher, host, progress.clone());
         let engine = Engine::with_parts(EngineParts {
             dirs,
             host,
             backends: Backends::new(by_guest)?,
-            guests,
+            guests: Arc::new(guests),
             clock: Arc::new(SystemClock),
             progress,
             hooks: Arc::new(NoHooks),

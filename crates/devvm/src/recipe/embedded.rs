@@ -8,7 +8,10 @@ use super::Recipe;
 #[path = "embedded_tests.rs"]
 mod embedded_tests;
 
-const RECIPES: &[(&str, &str)] = &[("ubuntu-24.04", include_str!("embedded/ubuntu-24.04.devvm.yaml"))];
+const RECIPES: &[(&str, &str)] = &[
+    ("ubuntu-24.04", include_str!("embedded/ubuntu-24.04.devvm.yaml")),
+    ("macos-27", include_str!("embedded/macos-27.devvm.yaml")),
+];
 
 /// The names of the embedded recipes.
 pub fn names() -> &'static [&'static str] {

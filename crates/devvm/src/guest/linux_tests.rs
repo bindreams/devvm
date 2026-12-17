@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::backend::fake::{FakeBackend, FakeStorage};
 use crate::backend::{DeviceProfile, DiskBus, NetModel, Video};
 use crate::guest::linux::{LinuxBuilder, LinuxGuest, QemuGuests};
+use crate::guest::macos::builder::MacosBuilder;
 use crate::guest::windows::builder::{Bounds, WindowsBuilder};
 use crate::guest::{GuestOs, Guests, Readiness};
 use crate::progress::NullProgress;
@@ -12,6 +13,7 @@ use crate::store::fetch::{Fetcher, HttpTransport};
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::host::TestHost;
 use crate::test_support::sshd::Rig;
+use crate::test_support::vz::backend_over;
 use crate::{Command, Dirs, ErrorKind, GuestKind, RunAs};
 
 #[skuld::test]
@@ -87,24 +89,27 @@ fn os(home: &Path) -> Arc<dyn GuestOs> {
 }
 
 #[skuld::test]
-fn the_qemu_guests_serve_linux_and_windows_and_name_the_missing_ones(#[fixture(unicode_home)] home: &Path) {
+fn the_guests_serve_linux_and_windows_and_build_macos_only_with_the_macos_builder(
+    #[fixture(unicode_home)] home: &Path,
+) {
     let guests = guests(home);
     guests.os(GuestKind::Linux).unwrap();
     guests.os(GuestKind::Windows).unwrap();
+    guests.os(GuestKind::Macos).unwrap();
     guests.builder(GuestKind::Linux).unwrap();
     guests.builder(GuestKind::Windows).unwrap();
-    let errors = [
-        guests.os(GuestKind::Macos).err().unwrap(),
-        guests.builder(GuestKind::Macos).err().unwrap(),
-    ];
-    for error in errors {
-        assert_eq!(error.kind(), ErrorKind::NotSupported);
-        assert!(
-            error.message().contains(GuestKind::Macos.as_str()),
-            "{}",
-            error.message()
-        );
-    }
+    let error = guests.builder(GuestKind::Macos).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::NotSupported);
+    assert!(error.message().contains(GuestKind::Macos.as_str()), "{error}");
+
+    let fetcher = Arc::new(Fetcher::new(
+        Dirs::under(home).downloads(),
+        Arc::new(HttpTransport::new().unwrap()),
+        Arc::new(NullProgress),
+    ));
+    let backend = backend_over(&home.join("helper"), &home.join("run"), Arc::new(NullProgress));
+    let guests = guests.with_macos(Arc::new(MacosBuilder::new(fetcher, Arc::new(backend), &TestHost)));
+    guests.builder(GuestKind::Macos).unwrap();
 }
 
 #[skuld::test]

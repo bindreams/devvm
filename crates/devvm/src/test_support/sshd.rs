@@ -69,6 +69,8 @@ pub struct SshdOptions {
     pub wrong_host_key_connections: usize,
     /// The first this-many connections refuse the client key.
     pub rejected_key_connections: usize,
+    /// The one password that logs in; `None` refuses every password.
+    pub password: Option<String>,
     /// Accept the TCP connection and say nothing.
     pub silent: bool,
     /// The directory the SFTP subsystem serves; `None` serves a fresh temporary one.
@@ -640,6 +642,11 @@ struct Connection {
 
 impl Handler for Connection {
     type Error = russh::Error;
+
+    async fn auth_password(&mut self, _user: &str, password: &str) -> Result<Auth, Self::Error> {
+        let accepted = self.state.options.password.as_deref() == Some(password);
+        Ok(if accepted { Auth::Accept } else { Auth::reject() })
+    }
 
     async fn auth_publickey(&mut self, _user: &str, key: VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
         let accepted = self.index >= self.state.options.rejected_key_connections

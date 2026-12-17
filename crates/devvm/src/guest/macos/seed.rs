@@ -1,5 +1,5 @@
-//! The per-instance seed of a macOS guest: the files a boot daemon reads from the `CIDATA` disk and applies, and the
-//! daemon itself, which the base build installs.
+//! The per-instance seed of a macOS guest: the files a boot daemon reads from the seed archive's disk and applies, and
+//! the daemon itself, which the base build installs.
 
 use secrecy::ExposeSecret;
 
@@ -25,7 +25,12 @@ pub(crate) const DAEMON: &str = include_str!("seed-daemon.plist");
 pub(crate) const DAEMON_PATH: &str = "/Library/LaunchDaemons/devvm.seed.plist";
 /// The sshd configuration the base build installs: the instance's host key is sshd's only one, in a directory macOS
 /// empties at boot, so sshd answers no connection of a new boot before the daemon has written this instance's key.
-pub(crate) const SSHD_CONFIG: &str = "HostKey /var/run/devvm/ssh_host_ed25519_key\n";
+/// Logins take only the instance's keys: the build logs in with a password.
+pub(crate) const SSHD_CONFIG: &str = "\
+HostKey /var/run/devvm/ssh_host_ed25519_key
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+";
 /// Where the base build installs [`SSHD_CONFIG`]; sshd reads `sshd_config.d` before its defaults.
 pub(crate) const SSHD_CONFIG_PATH: &str = "/etc/ssh/sshd_config.d/000-devvm.conf";
 /// Where [`APPLY_SCRIPT`] writes the host key pair.

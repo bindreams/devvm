@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use crate::Arch;
 use crate::recipe::{Recipe, Source, embedded};
 
@@ -41,14 +39,9 @@ fn embedded_pins_are_dated_release_urls() {
     }
 }
 
-/// Not embedded until macOS guests can be built.
 #[skuld::test]
 fn the_macos_27_recipe_is_a_macos_guest_from_apples_restore_image() {
-    let text = include_str!("embedded/macos-27.devvm.yaml");
-    let flat = Recipe::parse(text, Path::new("macos-27.devvm.yaml"))
-        .unwrap()
-        .flatten()
-        .unwrap();
+    let flat = Recipe::embedded("macos-27").unwrap().flatten().unwrap();
     assert_eq!(flat.guest, crate::GuestKind::Macos);
     let Source::Ipsw(pin) = flat.root else {
         panic!("the macOS 27 base is an IPSW: {:?}", flat.root);
