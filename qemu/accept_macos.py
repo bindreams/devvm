@@ -5,6 +5,8 @@ import socket
 import tempfile
 from pathlib import Path
 
+from third_party import PIN
+
 EXE = ""
 ACCEL = "hvf"
 NATIVE = "qemu-system-aarch64"  # the emulator of the host's architecture, which the accelerator serves
@@ -37,7 +39,15 @@ def unix_mode(info) -> int:
     return mode
 
 
-FIRST_CHECKS = []
+def libslirp_is_the_pinned_source_build(z):
+    """lib/libslirp.0.dylib holds the pinned version with the build's suffix as its version string
+    (`slirp_version_string`), which no Homebrew bottle does: the library is the one build-macos.sh builds, patched."""
+    expected = f"{PIN['LIBSLIRP_VERSION']}{PIN['LIBSLIRP_VERSION_SUFFIX']}".encode() + b"\0"
+    dylib = z.root / "lib" / "libslirp.0.dylib"
+    assert expected in dylib.read_bytes(), f"{dylib.name} does not hold the version string {expected[:-1].decode()!r}"
+
+
+FIRST_CHECKS = [libslirp_is_the_pinned_source_build]
 
 
 class Endpoint:
