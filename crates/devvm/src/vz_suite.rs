@@ -17,7 +17,6 @@ use crate::Dirs;
 use crate::ErrorKind;
 use crate::backend::contract::{self, ContractTarget, KillsOnDrop};
 use crate::backend::qemu::sidecar::sidecar_tests::{Counting, sha_of, zip_with};
-use crate::backend::vz::backend::VzBackend;
 use crate::backend::vz::control::TWO_VM_LIMIT;
 use crate::backend::vz::install::{HELPER, HelperEntry, LazyHelper};
 use crate::backend::vz::storage::{AUX, DISK, HARDWARE};

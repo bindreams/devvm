@@ -18,7 +18,7 @@ use crate::test_groups::{Group, MACOS_IPSW_VAR, vz_group};
 use crate::test_support::fixtures::stderr_progress;
 use crate::test_support::qemu::{socket_dir, write_config};
 use crate::vm_suite::fixture::{Roots, Up, run_ok, run_ok_as};
-use crate::{BuildOptions, Command, ErrorKind, Guest, GuestKind, Image, ListFilter, RunAs, StartOptions, host};
+use crate::{BuildOptions, Command, ErrorKind, Guest, Image, ListFilter, RunAs, StartOptions, host};
 
 /// The engine the macOS guest tests share, over roots of its own; its layer store holds the `macos-27` base once
 /// built.
