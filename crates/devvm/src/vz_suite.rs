@@ -85,9 +85,9 @@ fn inputs(#[fixture(vz_group)] _group: &Group) -> Result<Inputs, String> {
 
 // The target ==========================================================================================================
 
-/// A [`VzBackend`] that hands the serial log of every machine launched through it to `vz_slot`'s wait.
+/// A backend that hands the serial log of every machine launched through it to `vz_slot`'s wait.
 struct Recording {
-    inner: Arc<VzBackend>,
+    inner: Arc<dyn Backend>,
 }
 
 /// Opens the serial log of the machine of `spec` for `vz_slot` to wait on: its VM may outlive the test.

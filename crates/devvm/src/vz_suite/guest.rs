@@ -6,19 +6,17 @@ use std::sync::Arc;
 
 use super::{Alone, Inputs, Recording, Slot, alone, inputs, vm_pids, vz_slot};
 use crate::backend::Backends;
-use crate::backend::qemu::qemu_parts;
+use crate::backend::qemu::QemuParts;
 use crate::backend::vz::control::TWO_VM_LIMIT;
 use crate::config::{Config, ConfigFile};
 use crate::contain::VmProcess;
-use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, NoHooks};
-use crate::guest::macos::builder::MacosBuilder;
+use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, NoHooks, host_parts};
 use crate::recipe::{Recipe, Source};
 use crate::store::fetch::{Artifact, Fetcher, HttpTransport};
 use crate::store::layers::SystemClock;
 use crate::test_groups::{Group, MACOS_IPSW_VAR, vz_group};
 use crate::test_support::fixtures::stderr_progress;
-use crate::test_support::qemu::{helper_at, socket_dir, write_config};
-use crate::test_support::vz::backend_with;
+use crate::test_support::qemu::{socket_dir, write_config};
 use crate::vm_suite::fixture::{Roots, Up, run_ok, run_ok_as};
 use crate::{BuildOptions, Command, ErrorKind, Guest, GuestKind, Image, ListFilter, RunAs, StartOptions, host};
 
@@ -64,25 +62,21 @@ fn macos_engine(
         .clone_file(&ipsw.0, &entry)
         .map_err(|e| format!("cannot clone {} to {}: {e}", ipsw.0.display(), entry.display()))?;
 
-    let backend = Arc::new(backend_with(
-        helper_at(&inputs.helper),
-        dirs.run().map_err(|e| e.to_string())?,
-        progress.clone(),
-    ));
-    let guests = qemu_parts(
+    let QemuParts { by_guest, guests } = host_parts(
         dirs,
         Arc::new(ConfigFile::new(dirs)),
-        fetcher.clone(),
+        fetcher,
         host::current(),
         progress.clone(),
-    )
-    .guests
-    .with_macos(Arc::new(MacosBuilder::new(fetcher, backend.clone(), host::current())));
+    );
+    let by_guest = by_guest
+        .into_iter()
+        .map(|(kind, inner)| (kind, Arc::new(Recording { inner }) as _))
+        .collect();
     let engine = Engine::with_parts(EngineParts {
         dirs: dirs.clone(),
         host: host::current(),
-        backends: Backends::new(vec![(GuestKind::Macos, Arc::new(Recording { inner: backend }) as _)])
-            .map_err(|e| e.to_string())?,
+        backends: Backends::new(by_guest).map_err(|e| e.to_string())?,
         guests: Arc::new(guests),
         clock: Arc::new(SystemClock),
         progress,
