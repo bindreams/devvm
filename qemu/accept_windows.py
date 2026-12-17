@@ -7,6 +7,7 @@ EXE = ".exe"
 ACCEL = "whpx"
 NATIVE = "qemu-system-x86_64"  # the emulator of the host's architecture, which the accelerator serves
 DEPS_SCRIPT = "pe_deps.py"
+PAUSE_AND_RESUME = None  # the forwarded-port burst check is not run: its reset was measured on macOS only
 ERROR_PIPE_BUSY = 231
 
 

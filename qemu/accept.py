@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -198,8 +199,9 @@ class Qmp:
             raise self.explain("answer on the QMP endpoint") from cause
         return json.loads(line)
 
-    def command(self, name: str) -> dict:
-        data = (json.dumps({"execute": name}) + "\n").encode()
+    def command(self, name: str, arguments: dict | None = None) -> dict:
+        request = {"execute": name, **({"arguments": arguments} if arguments else {})}
+        data = (json.dumps(request) + "\n").encode()
         try:
             while data:
                 data = data[self.pipe.write(data) :]
@@ -314,6 +316,86 @@ def firmware_and_drive_open_aarch64(z: Zip):
 def firmware_and_drive_open_accelerated(z: Zip):
     """`--accel` only: with no other accelerator to fall back to, QEMU exits if the host's cannot run the guest."""
     firmware_and_drive_open(z, platform.NATIVE, platform.ACCEL, boot=True)
+
+
+# Connections to a host-forwarded port in one burst, with libslirp's accept queue as it ships.
+BURST_CLIENTS = 32
+
+
+def hostfwd_accepts_a_burst(z: Zip):
+    """A burst of connections to a forwarded port is accepted whole: none is reset or closed.
+
+    No guest: QEMU runs with only a user network that forwards a host port, and is paused (`platform.PAUSE_AND_RESUME`)
+    while `BURST_CLIENTS` clients connect and send a byte, so each connection waits in the listening socket's queue
+    and a queue shorter than the burst (libslirp's `listen(s, 1)`) loses the rest. Once QEMU runs again the check ends
+    on the first event: every connection listed by `info usernet` (accepted), or a client that was reset or closed.
+    """
+    pause, resume = platform.PAUSE_AND_RESUME
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    argv = [
+        z.tool(platform.NATIVE), "-machine", "none", "-S", "-display", "none", "-monitor", "none", "-nodefaults",
+        "-netdev", f"user,id=burst,hostfwd=tcp:127.0.0.1:{port}-:22",
+    ]  # fmt: skip
+
+    def usernet() -> list[str]:
+        reply = session.command("human-monitor-command", {"command-line": "info usernet"})
+        return reply["return"].splitlines()
+
+    settled = threading.Semaphore(0)  # one release per client once its connect and send have ended, either way
+    ended = threading.Event()  # set by the first client whose connection is reset or closed
+    outcomes: dict[int, str] = {}
+
+    def client(number: int):
+        released = False
+        try:
+            with socket.create_connection(("127.0.0.1", port)) as connection:
+                connection.sendall(b"x")
+                settled.release()
+                released = True
+                connection.recv(1)  # blocks while the connection is healthy: there is no guest to answer
+                outcomes[number] = "closed by the peer"
+        except OSError as error:
+            outcomes[number] = f"{type(error).__name__}: {error}"
+            if not released:
+                settled.release()
+        ended.set()
+
+    clients = [threading.Thread(target=client, args=(number,), daemon=True) for number in range(BURST_CLIENTS)]
+    with z.empty_cwd() as cwd:
+        session = Qmp(argv, z.env, cwd, z.user_dir / "stderr hostfwd burst.txt")
+        quit_acknowledged = False
+        try:
+            assert "QMP" in session.receive(), "first message is not a QMP greeting"
+            assert "return" in session.command("qmp_capabilities")
+            assert any("HOST_FORWARD" in line for line in usernet()), "info usernet lists no forwarded port"
+            os.kill(session.proc.pid, pause)
+            try:
+                for thread in clients:
+                    thread.start()
+                for _ in clients:
+                    settled.acquire()
+            finally:
+                os.kill(session.proc.pid, resume)
+            # Re-checks until every connection is accepted or one failed; the watchdog bounds a QEMU that never accepts.
+            while not ended.is_set():
+                if sum("SYN_SENT" in line for line in usernet()) == BURST_CLIENTS:
+                    break
+                ended.wait(0.05)
+            failures = sorted(set(outcomes.values()))
+            assert not outcomes, f"{len(outcomes)} of {BURST_CLIENTS} connections failed: {failures}"
+            assert "return" in session.command("quit")
+            quit_acknowledged = True
+        finally:
+            code = session.close(quit_acknowledged)
+    for thread in clients:
+        thread.join()
+    assert code == 0, f"{platform.NATIVE} exited {code}; output: {session.log_text()}"
+
+
+if platform.PAUSE_AND_RESUME is not None:
+    CHECKS.append(hostfwd_accepts_a_burst)
 
 
 @check

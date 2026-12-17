@@ -2,6 +2,7 @@
 
 import hashlib
 import shutil
+import signal
 import socket
 import tempfile
 from pathlib import Path
@@ -12,6 +13,7 @@ EXE = ""
 ACCEL = "hvf"
 NATIVE = "qemu-system-aarch64"  # the emulator of the host's architecture, which the accelerator serves
 DEPS_SCRIPT = "macho_deps.py"
+PAUSE_AND_RESUME = (signal.SIGSTOP, signal.SIGCONT)  # holds QEMU's main loop, which accepts connections
 
 
 def deps_args(pin: dict[str, str]) -> list[str]:
