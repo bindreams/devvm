@@ -18,7 +18,8 @@ DEPS_SCRIPT = "macho_deps.py"
 
 def pause(process):
     """Hold QEMU's main loop, which accepts connections, and return once QEMU has stopped: SIGSTOP alone is
-    asynchronous. The wait reaps nothing (`WNOWAIT`), so an exit stays `process`'s to collect."""
+    asynchronous. The wait reaps nothing (`WNOWAIT`), so an exit stays `process`'s to collect. `os.waitid` is in macOS
+    builds of Python from 3.13, hence accept.py's floor."""
     os.kill(process.pid, signal.SIGSTOP)
     info = os.waitid(os.P_PID, process.pid, os.WSTOPPED | os.WEXITED | os.WNOWAIT)
     assert info.si_code == os.CLD_STOPPED, f"QEMU ended instead of stopping (si_code {info.si_code}, status {info.si_status})"
