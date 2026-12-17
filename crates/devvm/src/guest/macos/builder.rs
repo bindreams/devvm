@@ -94,6 +94,7 @@ done
 # Assigned first: `set -e` does not see a substitution inside dscl's arguments, and an empty one would set no password.
 new=$(head -c 16 /dev/urandom | xxd -p)
 [ "${#new}" -eq 32 ] || { echo "cannot make the account's new password" >&2; exit 1; }
+# dscl takes both passwords as arguments; the build guest runs nothing but this build to see them.
 dscl . -passwd /Users/user "$(head -n 1 "$d/password")" "$new"
 "#;
 
@@ -385,8 +386,15 @@ fn install_files(
     // The password leaves the host once copied, whether or not the copy succeeded.
     let removed = std::fs::remove_dir_all(staging)
         .map_err(|e| Error::io(ErrorKind::Io, format!("cannot remove {}", staging.display()), e));
-    let argv = staged?;
-    removed?;
+    let argv = match (staged, removed) {
+        (Ok(argv), removed) => removed.map(|()| argv)?,
+        (Err(e), Ok(())) => return Err(e),
+        (Err(e), Err(left)) => {
+            return Err(e.with_step_naming(&left, |left| {
+                format!("the build password is still on this host ({left})")
+            }));
+        }
+    };
     let output = session.exec_collect(&MacosGuest.wrap(&Command::new(argv))?)?;
     if output.status == ExitStatus::Code(0) {
         return Ok(());
