@@ -233,19 +233,17 @@ impl Fetcher {
             // A part of an interrupted download is replaced; its sidecar would describe another file.
             remove_if_present(&self.sidecar_path(artifact))?;
             remove_if_present(&part)?;
-            let size = std::fs::copy(local, &part).map_err(|e| Error::write(&part, e, FULL_DISK_HINT))?;
-            // `copy` carries `local`'s read-only bit over; the entry is the cache's own, and only a writable handle
-            // flushes on Windows. On disk before it is published, as a download's part is: no entry is hashed again.
-            let flushed = || {
-                let mut permissions = std::fs::metadata(&part)?.permissions();
-                if permissions.readonly() {
-                    #[allow(clippy::permissions_set_readonly_false)] // the part is this process's own file
-                    permissions.set_readonly(false);
-                    std::fs::set_permissions(&part, permissions)?;
-                }
-                std::fs::OpenOptions::new().write(true).open(&part)?.sync_all()
+            // A file of the cache's own, not a copy of `local`'s mode, ACLs or read-only bit, and on disk before it is
+            // published, as a download's part is: no entry is hashed again.
+            let mut from = std::fs::File::open(local)
+                .map_err(|e| Error::io(ErrorKind::Io, format!("cannot read {}", local.display()), e))?;
+            let written = || -> std::io::Result<u64> {
+                let mut to = std::fs::File::create(&part)?;
+                let size = std::io::copy(&mut from, &mut to)?;
+                to.sync_all()?;
+                Ok(size)
             };
-            flushed().map_err(|e| Error::write(&part, e, FULL_DISK_HINT))?;
+            let size = written().map_err(|e| Error::write(&part, e, FULL_DISK_HINT))?;
             let actual = Hasher::of_file(&artifact.hash, &part)?.finish();
             self.verify_and_publish(artifact, &part, entry, actual, size)
                 .map_err(|e| match e.kind() {
