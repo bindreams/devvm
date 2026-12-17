@@ -631,7 +631,11 @@ impl Connect {
                         presented,
                         pinned: pinned.fingerprint(HashAlg::Sha256).to_string(),
                     },
-                    _ => Failure::Transport(e),
+                    (Some(_), None) => {
+                        debug_assert!(false, "a key was refused with none pinned");
+                        Failure::Transport(e)
+                    }
+                    (None, _) => Failure::Transport(e),
                 });
             }
         };

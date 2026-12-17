@@ -62,11 +62,25 @@ fn building_a_macos_guest_on_macos_26_names_the_macos_27_requirement(#[fixture(u
 /// The restore image is about 25 GiB: what refuses the build without it refuses before the download.
 #[skuld::test]
 fn a_build_the_recipe_or_the_helper_refuses_fails_before_the_image_downloads(#[fixture(unicode_home)] home: &Path) {
-    let cases: [(&str, Arch, Option<u64>); 2] = [
-        ("an amd64 guest", Arch::Amd64, None),
-        ("a disk past the last sector", Arch::Arm64, Some(u64::MAX)),
+    let cases: [(&str, Arch, Option<u64>, ErrorKind, &str); 4] = [
+        ("an amd64 guest", Arch::Amd64, None, ErrorKind::NotSupported, "arm64"),
+        (
+            "a disk past the last sector",
+            Arch::Arm64,
+            Some(u64::MAX),
+            ErrorKind::Recipe,
+            "more than a file can hold",
+        ),
+        ("an empty disk", Arch::Arm64, Some(0), ErrorKind::Recipe, "at least 32 GiB"),
+        (
+            "a disk too small for macOS",
+            Arch::Arm64,
+            Some((32 << 30) - 512),
+            ErrorKind::Recipe,
+            "at least 32 GiB",
+        ),
     ];
-    for (what, arch, disk) in cases {
+    for (what, arch, disk, kind, says) in cases {
         let home = home.join(what);
         let env = env(&home);
         let (builder, transport) = builder(&home, 27);
@@ -83,6 +97,8 @@ fn a_build_the_recipe_or_the_helper_refuses_fails_before_the_image_downloads(#[f
             })
             .expect_err(what);
 
+        assert_eq!(error.kind(), kind, "{what}: {error}");
+        assert!(error.message().contains(says), "{what}: {error}");
         assert_eq!(transport.asked(), Vec::<String>::new(), "{what}: {error}");
     }
 }
@@ -91,12 +107,22 @@ fn a_build_the_recipe_or_the_helper_refuses_fails_before_the_image_downloads(#[f
 #[skuld::test]
 fn the_base_disk_is_the_recipes_size_rounded_up_to_a_sector_or_64_gib() {
     for (asked, size) in [
-        (Some(20 << 30), 20 << 30),
-        (Some(1000), 1024),
-        (Some(1024), 1024),
+        (Some(40 << 30), 40 << 30),
+        (Some((32 << 30) + 1000), (32 << 30) + 1024),
+        (Some(32 << 30), 32 << 30),
         (None, 64 << 30),
     ] {
         assert_eq!(base_disk_size(asked).unwrap(), size, "{asked:?}");
+    }
+}
+
+/// 32 GiB: a base installed at that size on 2026-12-17 built, and its instance booted with 2.8 GiB free.
+#[skuld::test]
+fn a_disk_smaller_than_macos_installs_on_is_a_recipe_error_naming_the_floor() {
+    for asked in [0, 1 << 20, (32 << 30) - 512] {
+        let error = base_disk_size(Some(asked)).expect_err("too small for macOS");
+        assert_eq!(error.kind(), ErrorKind::Recipe, "{asked}: {error}");
+        assert!(error.message().contains("at least 32 GiB"), "{asked}: {error}");
     }
 }
 

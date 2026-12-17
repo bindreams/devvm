@@ -22,7 +22,7 @@ use crate::engine::DEFAULT_BOOT_BOUND;
 use crate::engine::build_dir::record_machine;
 use crate::engine::keys::SSH_USER;
 use crate::exit::ExitStatus;
-use crate::guest::{BaseBuilder, BuildCtx, GuestOs, Shutdown};
+use crate::guest::{BaseBuilder, BuildCtx, GuestOs};
 use crate::host::Host;
 use crate::instance::record::InstanceId;
 use crate::progress::{Progress, Task, Total};
@@ -45,6 +45,10 @@ const WORK_DIR: &str = "macos-base";
 /// with System Integrity Protection on), so the system's container can never grow into a larger disk: a base is
 /// installed at the size of the instances made of it.
 const BASE_DISK: u64 = 64 << 30;
+
+/// The smallest disk a base is installed on: measured 2026-12-17, a 32 GiB base built and its instance booted with
+/// 2.8 GiB free.
+const MIN_DISK: u64 = 32 << 30;
 
 /// The rule that lets the guest account run anything as root without a password, as an instance's elevated commands
 /// do (`sudo -n`).
@@ -120,9 +124,16 @@ pub(crate) struct MacosBuilder {
 }
 
 /// The size of a base's disk: `asked` (the recipe's `resources.disk`) rounded up to a sector, or [`BASE_DISK`]. A size
-/// that rounds past `u64::MAX` is a `recipe` error.
+/// below [`MIN_DISK`] or that rounds past `u64::MAX` is a `recipe` error.
 fn base_disk_size(asked: Option<u64>) -> Result<u64> {
     match asked {
+        Some(size) if size < MIN_DISK => Err(Error::new(
+            ErrorKind::Recipe,
+            format!(
+                "a macOS guest needs a disk of at least {} GiB, not {size} bytes; set resources.disk higher",
+                MIN_DISK >> 30
+            ),
+        )),
         Some(size) => size.checked_next_multiple_of(512).ok_or_else(|| {
             Error::new(
                 ErrorKind::Recipe,
@@ -285,10 +296,7 @@ impl<'a> Build<'a> {
                     &password,
                 )?;
                 self.task.status("shutting down");
-                let Shutdown::Command(command) = MacosGuest.shutdown() else {
-                    unreachable!("a macOS guest shuts itself down")
-                };
-                shut_down_by_command(&MacosGuest, &session, &command, &mut *machine)
+                shut_down_by_command(&MacosGuest, &session, &MacosGuest::shutdown_command(), &mut *machine)
             });
         match provisioned {
             Ok(()) => Ok(()),

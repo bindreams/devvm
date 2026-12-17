@@ -77,14 +77,21 @@ function run(argv) {
 /// A macOS guest installed from an IPSW, reached as `user` over SSH.
 pub(crate) struct MacosGuest;
 
+impl MacosGuest {
+    /// The guest's [`Shutdown::Command`].
+    pub(crate) fn shutdown_command() -> Command {
+        Command {
+            run_as: RunAs::Elevated,
+            ..Command::new(["shutdown", "-h", "now"])
+        }
+    }
+}
+
 impl GuestOs for MacosGuest {
     /// From inside: the power button (Virtualization.framework's stop request) only opens loginwindow's Shut Down
     /// dialog, which nothing headless answers.
     fn shutdown(&self) -> Shutdown {
-        Shutdown::Command(Command {
-            run_as: RunAs::Elevated,
-            ..Command::new(["shutdown", "-h", "now"])
-        })
+        Shutdown::Command(MacosGuest::shutdown_command())
     }
 
     fn instance_seed(&self, host: &dyn Host, spec: &SeedSpec) -> Result<SeedMedia> {

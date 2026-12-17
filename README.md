@@ -155,7 +155,7 @@ What a recipe file takes (an unknown key is an error):
   - `{ url, sha256 }` or `{ url, sha512 }` (exactly one of the two), a Linux cloud image with cloud-init (qcow2 or
     another format `qemu-img` converts); `amd64:` and `arm64:` each take one.
   - `{ ipsw: { url, sha256 } }`, Apple's macOS restore image, on a macOS 27 host. The base's disk is the recipe's
-    `resources.disk`, 64 GiB by default.
+    `resources.disk`, 64 GiB by default and at least 32 GiB.
 - `name:` names the recipe; the default is the file name without `.devvm.yaml`.
 - `resources:` takes `cpus`, `memory` and `disk`, as `8GiB` or a byte count.
 - `steps:` run in order. A step is exactly one of:

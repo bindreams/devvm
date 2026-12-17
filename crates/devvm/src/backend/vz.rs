@@ -21,8 +21,6 @@ use crate::progress::Progress;
 use crate::store::fetch::Fetcher;
 use crate::{Dirs, GuestKind};
 
-/// The VZ backend's entries in the engine's table: macOS guests, on one `LazyHelper` and one `VzStorage`. Nothing is
-/// resolved, downloaded or created here: only a launch resolves the helper.
 /// The VZ backend and the builder of the macOS guests it runs.
 pub(crate) struct VzParts {
     /// The backend's entry in the engine's table.
@@ -30,6 +28,8 @@ pub(crate) struct VzParts {
     pub macos: Arc<MacosBuilder>,
 }
 
+/// The VZ backend's entries in the engine's table: macOS guests, on one `LazyHelper` and one `VzStorage`. Nothing is
+/// resolved, downloaded or created here: only a launch resolves the helper.
 pub(crate) fn vz_parts(
     dirs: &Dirs,
     config: Arc<ConfigFile>,
