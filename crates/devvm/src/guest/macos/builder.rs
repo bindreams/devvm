@@ -12,7 +12,7 @@ use secrecy::{ExposeSecret, SecretString};
 use super::MacosGuest;
 use super::seed::{APPLY_SCRIPT, APPLY_SCRIPT_PATH, DAEMON, DAEMON_PATH, SSHD_CONFIG, SSHD_CONFIG_PATH};
 use crate::access::{BootBound, Keepalive, PasswordTarget, SshSession, VmExit};
-use crate::backend::vz::backend::VzBackend;
+use crate::backend::vz::backend::{VzBackend, check_vz_spec};
 use crate::backend::vz::checks::macos_27;
 use crate::backend::vz::control::Provision;
 use crate::backend::vz::storage::DISK;
@@ -25,7 +25,7 @@ use crate::exit::ExitStatus;
 use crate::guest::{BaseBuilder, BuildCtx, GuestOs, Shutdown};
 use crate::host::Host;
 use crate::instance::record::InstanceId;
-use crate::progress::{Task, Total};
+use crate::progress::{Progress, Task, Total};
 use crate::recipe::hash::{Framer, LayerKey};
 use crate::recipe::{Pin, Source};
 use crate::store::fetch::{Artifact, Fetcher};
@@ -52,30 +52,55 @@ const SUDOERS: &str = "user ALL=(ALL) NOPASSWD: ALL\n";
 /// Where [`PROVISION`] installs [`SUDOERS`].
 const SUDOERS_PATH: &str = "/etc/sudoers.d/devvm";
 
-/// Run by `sudo` as the build-only account: installs each file it is given whole (a file sshd or `sudo` reads appears
-/// at once, by rename), owned by root. `$1` is the sudoers rule, checked by `visudo` before it is placed; then a path,
-/// a mode and the text for each other file.
+/// The guest directory the build copies its files and its password to; [`INSTALL`] removes it.
+const GUEST_STAGING: &str = "~/.devvm-provision";
+
+/// Run as the build-only account: `$1` is [`GUEST_STAGING`], the rest a path and a mode for each file copied there.
+/// `sudo` reads the password from its file, and the directory is removed whatever [`PROVISION`] did.
+const INSTALL: &str = r#"d=$1
+shift
+sudo -S -p '' -- sh "$d/provision" "$d" "$@" < "$d/password"
+status=$?
+rm -rf "$d"
+exit "$status"
+"#;
+
+/// Run by `sudo` as root: installs the file `$1/<n>` whole at the `n`-th path it is given (a file sshd or `sudo` reads
+/// appears at once, by rename), owned by root, with the mode after the path. The sudoers rule is checked by `visudo`
+/// before it is placed. Then it removes the account's password, which every instance of the base would share.
 const PROVISION: &str = r#"set -eu
+d=$1
+shift
 put() {
-    mkdir -p "$(dirname "$1")"
-    staged=$(mktemp "$1.XXXXXX")
-    printf '%s' "$3" > "$staged"
+    mkdir -p "$(dirname "$2")"
+    staged=$(mktemp "$2.XXXXXX")
+    cat "$1" > "$staged"
     chown root:wheel "$staged"
-    chmod "$2" "$staged"
-    if [ "$1" = /etc/sudoers.d/devvm ] && ! visudo -cqf "$staged"; then
+    chmod "$3" "$staged"
+    if [ "$2" = /etc/sudoers.d/devvm ] && ! visudo -cqf "$staged"; then
         rm -f "$staged"
         echo "visudo refuses the sudoers rule" >&2
         exit 1
     fi
-    mv -f "$staged" "$1"
+    mv -f "$staged" "$2"
 }
-put /etc/sudoers.d/devvm 440 "$1"
-shift
+n=0
 while [ $# -gt 0 ]; do
-    put "$1" "$2" "$3"
-    shift 3
+    put "$d/$n" "$1" "$2"
+    shift 2
+    n=$((n + 1))
 done
+dscl . -delete /Users/user AuthenticationAuthority
+dscl . -delete /Users/user ShadowHashData
 "#;
+
+/// What the build installs as root: the path, the mode and the text of each file.
+const FILES: [(&str, &str, &str); 4] = [
+    (SUDOERS_PATH, "440", SUDOERS),
+    (APPLY_SCRIPT_PATH, "755", APPLY_SCRIPT),
+    (DAEMON_PATH, "644", DAEMON),
+    (SSHD_CONFIG_PATH, "644", SSHD_CONFIG),
+];
 
 /// Builds a macOS root layer from a restore image. It holds what [`BuildCtx`] does not carry: the verified downloader
 /// and the backend whose helper installs and runs the guest.
@@ -134,18 +159,10 @@ impl BaseBuilder for MacosBuilder {
             .str("devvm macos base definition 1")
             .u32(MacosGuest.semantics_version())
             .u64(BASE_DISK);
-        for text in [
-            PROVISION,
-            SUDOERS,
-            SUDOERS_PATH,
-            APPLY_SCRIPT,
-            APPLY_SCRIPT_PATH,
-            DAEMON,
-            DAEMON_PATH,
-        ] {
-            framer.str(text);
+        framer.str(INSTALL).str(PROVISION);
+        for (path, mode, text) in FILES {
+            framer.str(path).str(mode).str(text);
         }
-        framer.str(SSHD_CONFIG).str(SSHD_CONFIG_PATH);
         framer.finish_digest()
     }
 }
@@ -171,33 +188,25 @@ impl<'a> Build<'a> {
         })
     }
 
-    /// Installs macOS from `pin`'s image, provisions it and commits the bundle into `staging`.
+    /// Installs macOS from `pin`'s image, provisions it and commits the bundle into `staging`. Everything that can
+    /// refuse the build without the image refuses before it downloads.
     fn run(self, pin: &Pin, staging: &LayerDir) -> Result<()> {
+        let disk = self.work.join(DISK);
+        let size = base_disk_size(self.ctx.resources.disk)?;
+        let install = self.spec(&disk, "install.log", false)?;
+        let first_boot = self.spec(&disk, "serial.log", true)?;
+        check_vz_spec(&install)?;
+        check_vz_spec(&first_boot)?;
         let ipsw = self.builder.fetcher.fetch(&Artifact {
             url: pin.url.clone(),
             hash: pin.hash,
         })?;
-        let disk = self.work.join(DISK);
-        self.create_disk(&disk)?;
-        self.install(&disk, &ipsw)?;
-        self.provision(&disk)?;
+        create_disk(&disk, size)?;
+        self.install(&install, &ipsw)?;
+        self.provision(&first_boot)?;
         self.builder.backend.storage().commit_layer(&disk, staging)?;
         self.task.finish();
         Ok(())
-    }
-
-    /// The empty, sparse disk the install writes, of [`base_disk_size`].
-    fn create_disk(&self, disk: &Path) -> Result<()> {
-        let size = base_disk_size(self.ctx.resources.disk)?;
-        std::fs::File::create_new(disk)
-            .and_then(|file| file.set_len(size))
-            .map_err(|e| {
-                Error::io(
-                    ErrorKind::Io,
-                    format!("cannot make the {size}-byte disk {}", disk.display()),
-                    e,
-                )
-            })
     }
 
     /// The spec of a launch of the bundle that holds `disk`, writing `serial_log`, relaying SSH when `ssh`.
@@ -226,13 +235,10 @@ impl<'a> Build<'a> {
         })
     }
 
-    /// Installs macOS from `ipsw` onto `disk`, saying how far it is.
-    fn install(&self, disk: &Path, ipsw: &Path) -> Result<()> {
+    /// Installs macOS from `ipsw` onto the disk of `spec`, saying how far it is.
+    fn install(&self, spec: &MachineSpec, ipsw: &Path) -> Result<()> {
         self.task.status("installing macOS");
-        let mut install = self
-            .builder
-            .backend
-            .launch_install(&self.spec(disk, "install.log", false)?, ipsw)?;
+        let mut install = self.builder.backend.launch_install(spec, ipsw)?;
         // Recorded before it runs, so a sweep after this process died finds it.
         let ran = self.record(&install.record()).and_then(|()| {
             install.run(&mut |fraction| self.task.status(format!("installing macOS: {:.0}%", fraction * 100.0)))
@@ -243,14 +249,13 @@ impl<'a> Build<'a> {
         }
     }
 
-    /// Boots the installed `disk` with a build-only account, installs the seed daemon, passwordless `sudo` and devvm's
-    /// sshd configuration over SSH as that account, and returns once the guest has shut itself down.
-    fn provision(&self, disk: &Path) -> Result<()> {
+    /// Boots the installed disk of `spec` with a build-only account, installs the seed daemon, passwordless `sudo` and
+    /// devvm's sshd configuration over SSH as that account, and returns once the guest has shut itself down.
+    fn provision(&self, spec: &MachineSpec) -> Result<()> {
         self.task.status("first boot");
         let password = SecretString::from(hex::encode(random::bytes::<16>()));
-        let spec = self.spec(disk, "serial.log", true)?;
         let mut machine = self.builder.backend.launch_provisioned(
-            &spec,
+            spec,
             Provision {
                 user: SSH_USER.to_owned(),
                 password: password.clone(),
@@ -263,7 +268,13 @@ impl<'a> Build<'a> {
             .and_then(|()| self.connect(&*machine, &record, password.clone()))
             .and_then(|session| {
                 self.task.status("installing the seed daemon");
-                install_files(&session, &password)?;
+                install_files(
+                    &session,
+                    self.builder.host,
+                    &*self.ctx.progress,
+                    &self.work.join("provision"),
+                    &password,
+                )?;
                 self.task.status("shutting down");
                 let Shutdown::Command(command) = MacosGuest.shutdown() else {
                     unreachable!("a macOS guest shuts itself down")
@@ -314,26 +325,57 @@ impl<'a> Build<'a> {
     }
 }
 
-/// Installs the build's files as root through `sudo`, which takes `password` on its standard input: `password` and
-/// each file are arguments of the command, which no error quotes.
-fn install_files(session: &SshSession, password: &SecretString) -> Result<()> {
+/// The empty, sparse `disk` the install writes, of `size` bytes.
+fn create_disk(disk: &Path, size: u64) -> Result<()> {
+    std::fs::File::create_new(disk)
+        .and_then(|file| file.set_len(size))
+        .map_err(|e| {
+            Error::io(
+                ErrorKind::Io,
+                format!("cannot make the {size}-byte disk {}", disk.display()),
+                e,
+            )
+        })
+}
+
+/// Installs [`FILES`] as root through `sudo`, which reads `password`. The files and `password` are written to the new
+/// host directory `staging` and copied over SFTP to [`GUEST_STAGING`]: the command, which errors quote and the guest's
+/// `ps` shows, names only paths and modes.
+fn install_files(
+    session: &SshSession,
+    host: &dyn Host,
+    progress: &dyn Progress,
+    staging: &Path,
+    password: &SecretString,
+) -> Result<()> {
+    let write = |name: &str, bytes: &[u8], private: bool| {
+        let path = staging.join(name);
+        let written = if private {
+            host.write_private(&path, bytes).map(drop)
+        } else {
+            std::fs::write(&path, bytes)
+        };
+        written.map_err(|e| Error::io(ErrorKind::Io, format!("cannot write {}", path.display()), e))
+    };
+    std::fs::create_dir(staging)
+        .map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", staging.display()), e))?;
+    write("password", format!("{}\n", password.expose_secret()).as_bytes(), true)?;
+    write("provision", PROVISION.as_bytes(), false)?;
     let mut argv = vec![
         "sh".to_owned(),
         "-c".to_owned(),
-        r#"printf '%s\n' "$1" | sudo -S -p '' -- sh -c "$2" devvm-provision "$3" "$4" 755 "$5" "$6" 644 "$7" "$8" 644 "$9""#
-            .to_owned(),
-        "devvm-provision".to_owned(),
-        password.expose_secret().to_owned(),
-        PROVISION.to_owned(),
-        SUDOERS.to_owned(),
+        INSTALL.to_owned(),
+        "devvm-install".to_owned(),
     ];
-    for (path, text) in [
-        (APPLY_SCRIPT_PATH, APPLY_SCRIPT),
-        (DAEMON_PATH, DAEMON),
-        (SSHD_CONFIG_PATH, SSHD_CONFIG),
-    ] {
-        argv.extend([path.to_owned(), text.to_owned()]);
+    let sftp = session.sftp()?;
+    let (guest_dir, _) = sftp.expanded(GUEST_STAGING)?;
+    argv.push(guest_dir.clone());
+    for (n, (path, mode, text)) in FILES.iter().enumerate() {
+        write(&n.to_string(), text.as_bytes(), false)?;
+        argv.extend([(*path).to_owned(), (*mode).to_owned()]);
     }
+    let guest: Arc<dyn GuestOs> = Arc::new(MacosGuest);
+    sftp.copy_in(staging, &guest_dir, host, &guest, progress)?;
     let output = session.exec_collect(&MacosGuest.wrap(&Command::new(argv))?)?;
     if output.status == ExitStatus::Code(0) {
         return Ok(());

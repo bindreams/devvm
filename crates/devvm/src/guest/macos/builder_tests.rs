@@ -3,17 +3,21 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{MacosBuilder, base_disk_size};
+use secrecy::SecretString;
+
+use super::{MacosBuilder, SSHD_CONFIG, base_disk_size, install_files};
 use crate::guest::BaseBuilder;
+use crate::progress::NullProgress;
 use crate::recipe::embedded;
 use crate::store::fetch::Fetcher;
 use crate::store::layers::Built;
 use crate::store::layers::layers_tests::{env, key, request};
 use crate::test_support::fixtures::{build_ctx, unicode_home};
 use crate::test_support::host::RecordingHost;
+use crate::test_support::sshd::Rig;
 use crate::test_support::transport::RefusingTransport;
 use crate::test_support::vz::backend_over;
-use crate::{Arch, Dirs, ErrorKind};
+use crate::{Arch, Dirs, ErrorKind, host};
 
 /// A builder on a host of macOS `major`, whose downloads are refused, and the transport that refuses them.
 fn builder(home: &Path, major: u32) -> (MacosBuilder, Arc<RefusingTransport>) {
@@ -52,6 +56,34 @@ fn building_a_macos_guest_on_macos_26_names_the_macos_27_requirement(#[fixture(u
     assert_eq!(transport.asked(), Vec::<String>::new());
 }
 
+/// The restore image is about 25 GiB: what refuses the build without it refuses before the download.
+#[skuld::test]
+fn a_build_the_recipe_or_the_helper_refuses_fails_before_the_image_downloads(#[fixture(unicode_home)] home: &Path) {
+    let cases: [(&str, Arch, Option<u64>); 2] = [
+        ("an amd64 guest", Arch::Amd64, None),
+        ("a disk past the last sector", Arch::Arm64, Some(u64::MAX)),
+    ];
+    for (what, arch, disk) in cases {
+        let home = home.join(what);
+        let env = env(&home);
+        let (builder, transport) = builder(&home, 27);
+        let mut ctx = build_ctx(&home, arch);
+        ctx.progress = env.progress.clone();
+        ctx.resources.disk = disk;
+
+        let error = env
+            .store
+            .build(&request(key(1)), None, |staging| {
+                builder
+                    .build_base(&macos_27_source(), &ctx, staging.dir)
+                    .map(|meta| Built::from_meta(&meta))
+            })
+            .expect_err(what);
+
+        assert_eq!(transport.asked(), Vec::<String>::new(), "{what}: {error}");
+    }
+}
+
 /// A macOS guest cannot grow its system container into a larger disk, so the base is installed at the size its
 /// instances get: the recipe's, rounded up to a sector, or 64 GiB.
 #[skuld::test]
@@ -75,4 +107,36 @@ fn a_disk_size_past_the_last_sector_a_file_can_hold_is_a_recipe_error() {
 /// The source of the embedded `macos-27` recipe.
 fn macos_27_source() -> crate::recipe::Source {
     embedded::get("macos-27").expect("macos-27 is embedded").source
+}
+
+/// The command is quoted by the errors of a session and seen in the guest's `ps`: the build's password and the files
+/// travel over SFTP, and the command names only where they are. The test server runs no shell, so the command fails
+/// with an error that quotes it.
+#[skuld::test]
+fn installing_the_build_files_sends_neither_the_password_nor_a_file_in_the_command(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    const PASSWORD: &str = "the-build-password";
+    let rig = Rig::new(home);
+    let session = rig.connect();
+
+    let error = install_files(
+        &session,
+        host::current(),
+        &NullProgress,
+        &home.join("provision"),
+        &SecretString::from(PASSWORD),
+    )
+    .expect_err("the test server runs no shell");
+
+    assert!(!format!("{error:?}").contains(PASSWORD), "{error:?}");
+    let commands = rig.sshd.commands();
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert!(!commands[0].contains(PASSWORD), "{}", commands[0]);
+    assert!(!commands[0].contains(SSHD_CONFIG.trim_end()), "{}", commands[0]);
+    let copied = rig.sshd.root().join(".devvm-provision");
+    assert_eq!(
+        std::fs::read_to_string(copied.join("password")).unwrap(),
+        format!("{PASSWORD}\n")
+    );
 }

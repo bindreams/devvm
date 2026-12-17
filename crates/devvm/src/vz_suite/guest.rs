@@ -5,12 +5,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::{Alone, Inputs, Recording, Slot, alone, inputs, vm_pids, vz_slot};
-use crate::backend::Backends;
+use secrecy::SecretString;
+
+use crate::access::{Keepalive, PasswordTarget, SshSession, VmExit};
 use crate::backend::qemu::QemuParts;
 use crate::backend::vz::control::TWO_VM_LIMIT;
+use crate::backend::{Backends, Endpoint};
 use crate::config::{Config, ConfigFile};
 use crate::contain::VmProcess;
 use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, NoHooks, host_parts};
+use crate::progress::NullProgress;
 use crate::recipe::{Recipe, Source};
 use crate::store::fetch::{Artifact, Fetcher, HttpTransport};
 use crate::store::layers::SystemClock;
@@ -142,6 +146,53 @@ fn vm_macos_27_base_builds_and_an_instance_answers_ssh_as_user_and_root(
         "{:?}",
         machine.ssh
     );
+}
+
+/// The build logs in with a password it shares with no instance: an instance's sshd takes only keys, and its account
+/// keeps no password hash for anything else to take.
+#[skuld::test]
+fn vm_a_macos_instance_refuses_password_login_and_its_account_has_no_password(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(macos_engine)] vm: &MacosEngine,
+) {
+    let image = vm.base();
+    let up = Up::new(&image, "mac-password", &options()).unwrap();
+    let machine = up.dir().record().unwrap().machine.expect("a running machine").machine;
+    let ssh = machine
+        .ssh
+        .iter()
+        .find(|ssh| ssh.endpoint == Endpoint::Normal)
+        .expect("an SSH endpoint");
+
+    let error = SshSession::connect_with_password(
+        &PasswordTarget {
+            addr: ssh.addr,
+            user: "user".to_owned(),
+            password: SecretString::from("any-password"),
+            serial_log: machine.serial_log.clone(),
+        },
+        Keepalive::STANDARD,
+        VmExit::never(),
+        None,
+        &NullProgress,
+    )
+    .err()
+    .expect("a password logs in");
+
+    let message = error.message();
+    assert!(message.contains("refused the password"), "{error}");
+    assert!(
+        !message.contains("Password") && !message.contains("KeyboardInteractive"),
+        "{error}"
+    );
+    assert_eq!(run_ok(&*up, &["whoami"]), "user\n");
+    let hash = up
+        .run(&Command {
+            run_as: RunAs::Elevated,
+            ..Command::new(["dscl", ".", "-read", "/Users/user", "ShadowHashData"])
+        })
+        .unwrap();
+    assert!(hash.stderr_lossy().contains("No such key: ShadowHashData"), "{hash:?}");
 }
 
 /// The seed holds the instance's private host key: Disk Arbitration mounts nothing from it, and its device is root's.

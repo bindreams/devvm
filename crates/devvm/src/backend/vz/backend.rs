@@ -117,7 +117,7 @@ pub(super) struct Started {
 /// The contract of a VZ launch on `spec`, checked before anything starts: `NotSupported` naming what the helper cannot
 /// run. The helper runs an arm64 macOS VM from the bundle that holds `disk`, with NAT, raw disks only, and SSH relayed
 /// to the guest's port 22.
-pub(super) fn check_vz_spec(spec: &MachineSpec) -> Result<()> {
+pub(crate) fn check_vz_spec(spec: &MachineSpec) -> Result<()> {
     check_machine_spec(spec)?;
     let refuse = |what: String| Err(Error::new(ErrorKind::NotSupported, what));
     if spec.arch != Arch::Arm64 {
