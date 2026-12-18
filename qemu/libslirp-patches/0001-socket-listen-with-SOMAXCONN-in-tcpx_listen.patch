@@ -1,0 +1,21 @@
+From: devvm <https://github.com/bindreams/devvm>
+Subject: [PATCH] socket: listen with SOMAXCONN in tcpx_listen
+
+tcpx_listen opens every host forwarding socket with listen(s, 1). On a macOS
+host a connection that overflows that one-slot queue is reset, so a burst of
+connections to a forwarded port (4 concurrent SSH logins into a guest) fails
+during the handshake.
+
+Temporary; README.md and bindreams/devvm#271 say when to drop it.
+---
+--- a/src/socket.c
++++ b/src/socket.c
+@@ -878,7 +878,7 @@
+         (haddr->sa_family == AF_INET6 && slirp_socket_set_v6only(s, (flags & SS_HOSTFWD_V6ONLY) != 0) < 0) ||
+         (slirp_socket_set_fast_reuse(s) < 0) ||
+         (bind(s, haddr, haddrlen) < 0) ||
+-        (listen(s, 1) < 0)) {
++        (listen(s, SOMAXCONN) < 0)) {
+         int tmperrno = errno; /* Don't clobber the real reason we failed */
+         if (have_valid_socket(s)) {
+             closesocket(s);

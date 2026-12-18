@@ -1,13 +1,13 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.13"
 # dependencies = []
 # ///
 """Acceptance checks for the QEMU release zip, on Windows or macOS.
 
 Extracts the zip into `<work-dir>/unicode-é Ж 世 😀/qemu zip` (spaces, non-ASCII characters and a surrogate pair in
 every path), with the permission bits its entries record, and runs every check with QEMU children in a reduced
-environment and an empty working directory. Prints one `ok:` or `FAIL:` line per check and exits non-zero if any
+environment and an empty working directory. Prints one `ok:`, `FAIL:` or `skip:` line per check and exits non-zero if any
 failed. On Windows, meant for a runner whose ANSI code page is not UTF-8: the first check fails on 65001, since the rest
 would then prove nothing.
 
@@ -20,8 +20,10 @@ import argparse
 import itertools
 import json
 import os
+import queue
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -198,8 +200,9 @@ class Qmp:
             raise self.explain("answer on the QMP endpoint") from cause
         return json.loads(line)
 
-    def command(self, name: str) -> dict:
-        data = (json.dumps({"execute": name}) + "\n").encode()
+    def command(self, name: str, arguments: dict | None = None) -> dict:
+        request = {"execute": name, **({"arguments": arguments} if arguments else {})}
+        data = (json.dumps(request) + "\n").encode()
         try:
             while data:
                 data = data[self.pipe.write(data) :]
@@ -316,6 +319,93 @@ def firmware_and_drive_open_accelerated(z: Zip):
     firmware_and_drive_open(z, platform.NATIVE, platform.ACCEL, boot=True)
 
 
+# Clients connecting to a forwarded port at once.
+BURST_CLIENTS = 32
+HOST_FORWARD_ROW = re.compile(r"HOST_FORWARD\]\s+\d+\s+127\.0\.0\.1\s+(\d+)\s")  # a row of `info usernet`
+
+
+def hostfwd_accepts_a_burst(z: Zip):
+    """A burst of connections to a forwarded port is accepted whole: none is reset or closed.
+
+    No guest: QEMU runs with only a user network that forwards a host port, and is paused (`platform.PAUSE_AND_RESUME`)
+    while `BURST_CLIENTS` clients connect and send a byte, so each connection waits in the listening socket's queue
+    and a queue shorter than the burst (libslirp's `listen(s, 1)`) loses the rest. Once QEMU runs again the check ends
+    on the first event: every connection listed by `info usernet` (accepted), or a client that was reset or closed.
+    """
+    pause, resume = platform.PAUSE_AND_RESUME
+    argv = [
+        z.tool(platform.NATIVE), "-machine", "none", "-S", "-display", "none", "-monitor", "none", "-nodefaults",
+        "-netdev", "user,id=burst,hostfwd=tcp:127.0.0.1:0-:22",  # port 0: QEMU binds a free port itself
+    ]  # fmt: skip
+
+    def usernet() -> list[str]:
+        reply = session.command("human-monitor-command", {"command-line": "info usernet"})
+        assert "return" in reply, reply
+        return reply["return"].splitlines()
+
+    settled = threading.Semaphore(0)  # one release per client once its connect and send have ended, either way
+    ended = threading.Event()  # set by the first client whose connection is reset or closed
+    outcomes: queue.Queue[str] = queue.Queue()
+
+    def client(port: int):
+        released = False
+        try:
+            with socket.create_connection(("127.0.0.1", port)) as connection:
+                connection.sendall(b"x")
+                settled.release()
+                released = True
+                connection.recv(1)  # blocks while the connection is healthy: there is no guest to answer
+                outcomes.put("closed by the peer")
+        except OSError as error:
+            outcomes.put(f"{type(error).__name__}: {error}")
+            if not released:
+                settled.release()
+        ended.set()
+
+    with z.empty_cwd() as cwd:
+        session = Qmp(argv, z.env, cwd, z.user_dir / "stderr hostfwd burst.txt")
+        quit_acknowledged = False
+        try:
+            assert "QMP" in session.receive(), "first message is not a QMP greeting"
+            assert "return" in session.command("qmp_capabilities")
+            rows = [row for line in usernet() if (row := HOST_FORWARD_ROW.search(line))]
+            assert len(rows) == 1, f"info usernet lists {len(rows)} forwarded ports, not 1"
+            port = int(rows[0][1])
+            clients = [threading.Thread(target=client, args=(port,), daemon=True) for _ in range(BURST_CLIENTS)]
+            pause(session.proc)
+            try:
+                for thread in clients:
+                    thread.start()
+                for _ in clients:
+                    settled.acquire()
+            finally:
+                resume(session.proc)
+            # Re-checks until every connection is accepted or one failed.
+            while not ended.is_set():
+                if sum("SYN_SENT" in line for line in usernet()) == BURST_CLIENTS:
+                    break
+                ended.wait(0.05)
+            failures = []
+            while not outcomes.empty():  # the main thread is the only reader
+                failures.append(outcomes.get_nowait())
+            assert not failures, f"{len(failures)} of {BURST_CLIENTS} connections failed: {sorted(set(failures))}"
+            assert "return" in session.command("quit")
+            quit_acknowledged = True
+        finally:
+            code = session.close(quit_acknowledged)
+    for thread in clients:
+        thread.join()
+    assert code == 0, f"{platform.NATIVE} exited {code}; output: {session.log_text()}"
+
+
+# Checks this platform does not run, each with why; printed as `skip:` lines.
+SKIPPED: list[tuple[str, str]] = []
+if platform.PAUSE_AND_RESUME is not None:
+    CHECKS.append(hostfwd_accepts_a_burst)
+else:
+    SKIPPED.append((hostfwd_accepts_a_burst.__name__, "the forwarded-port burst is measured on macOS hosts only"))
+
+
 @check
 def dependencies_and_manifest(z: Zip):
     # Needs uv, so it runs with the original PATH; only QEMU children get the reduced one.
@@ -346,6 +436,8 @@ def main() -> int:
     z = Zip(args.zip.resolve(), args.work.resolve())
     checks = [*CHECKS, firmware_and_drive_open_accelerated] if args.accel else CHECKS
     failed = 0
+    for name, why in SKIPPED:
+        print(f"skip: {name}: {why}")
     for func in checks:
         print(f"run: {func.__name__}")
         try:
