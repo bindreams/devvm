@@ -12,6 +12,7 @@ files: 8 KiB `efisys*.bin` images and an `install.wim` that is a 208-byte header
 
 import copy
 import io
+import re
 import struct
 from pathlib import Path
 
@@ -38,8 +39,15 @@ def reshdr(size: int, flags: int, offset: int, original: int) -> bytes:
     return struct.pack("<QQQ", size | flags << 56, offset, original)
 
 
-def wim(xml_file: str, xml_flags: int = FLAG_METADATA, esd: bool = False, xml_at: int = HEADER_SIZE) -> bytes:
+def wim(xml_file: str, xml_flags: int = FLAG_METADATA, esd: bool = False, xml_at: int = HEADER_SIZE,
+        arch: int | None = None) -> bytes:
+    """`arch` replaces every image's `ARCH`."""
     xml = (HERE / xml_file).read_bytes()
+    if arch is not None:
+        text = xml.decode("utf-16")
+        assert "<ARCH>" in text
+        text = re.sub(r"<ARCH>\d+</ARCH>", f"<ARCH>{arch}</ARCH>", text)
+        xml = text.encode("utf-16")
     # ImageTag, cbSize, version, header flags (an ESD says LZMS), chunk size, GUID, part, parts, image count.
     flags = 0x00200002 if esd else 0x00040082
     head = b"MSWIM\0\0\0" + struct.pack("<IIII", HEADER_SIZE, 0x10D00, flags, 32768) + bytes(16)
@@ -77,7 +85,7 @@ def cut(iso: pycdlib.PyCdlib, udf_path: str, extent_types: tuple[int, ...]) -> N
 def build(name: str, *, xml: str, noprompt_size: int = IMAGE_SIZE, noprompt: bool = True, install: str | None = "install.wim",
           xml_flags: int = FLAG_METADATA, xml_at: int = HEADER_SIZE, extent_types: tuple[int, ...] = (),
           efisys_extent_types: tuple[int, ...] = (), link: bool = False, file_type: int | None = None,
-          empty: bool = False, spell=str, also_install: str | None = None) -> None:
+          empty: bool = False, spell=str, also_install: str | None = None, arch: int | None = None) -> None:
     """`spell` maps every UDF path (e.g. to upper case)."""
     efisys, efisys_noprompt = image(1), image(2, noprompt_size)
     iso = pycdlib.PyCdlib()
@@ -95,7 +103,7 @@ def build(name: str, *, xml: str, noprompt_size: int = IMAGE_SIZE, noprompt: boo
     if noprompt:
         add(efisys_noprompt, None, "/efi/microsoft/boot/efisys_noprompt.bin")
     if install:
-        data = wim(xml, xml_flags, esd=install.endswith(".esd"), xml_at=xml_at)
+        data = wim(xml, xml_flags, esd=install.endswith(".esd"), xml_at=xml_at, arch=arch)
         if link:
             data = symlink_to("elsewhere.wim")
             file_type = FILE_TYPE_SYMLINK
@@ -119,6 +127,7 @@ def build(name: str, *, xml: str, noprompt_size: int = IMAGE_SIZE, noprompt: boo
 SINGLE = "wim-win11-eval-en-us.xml"
 build("three-images.iso", xml="wim-ltsc-2024-three-images.xml")
 build("single-image.iso", xml=SINGLE)
+build("single-arm64-image.iso", xml=SINGLE, arch=12)
 build("boot-images-differ-in-size.iso", xml=SINGLE, noprompt_size=IMAGE_SIZE + 2048)
 build("no-no-prompt-image.iso", xml=SINGLE, noprompt=False)
 build("install-esd.iso", xml=SINGLE, install="install.esd")

@@ -231,7 +231,8 @@ from: { iso: ../isos/windows.iso, edition: Windows 11 Enterprise Evaluation }
   repository (the `../win/windows.devvm.yaml` of [A Windows guest](#a-windows-guest)) that the project's recipe
   starts `from:`, so it is neither committed nor copied in by a `copy` step.
 - Windows installs unactivated; activate it however you are licensed.
-- x64 images only. The install language is the image's default language.
+- The image must be of the guest's architecture (`--arch`, the host's by default): x64 for amd64, arm64 for arm64. The
+  install language is the image's default language.
 - Keep the ISO at the recipe's path. devvm never copies it, and a rebuild before the base expires reads it again.
   The layer is keyed by the ISO's content, so moving or renaming it does not rebuild.
 - On Windows, a build holds the ISO open while it makes the base layer: other programs can read it, but cannot change,

@@ -7,8 +7,9 @@ use std::process::Output;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use super::{NATIVE_DLL, NATIVE_SOURCE, TEMPLATES, answer_disk_files, answer_file, disk_files};
-use crate::guest::windows::templates::templates_tests::inputs;
+use super::{AnswerInputs, NATIVE_DLL, NATIVE_SOURCE, TEMPLATES, answer_disk_files, answer_file, disk_files};
+use crate::backend::VIRTIO_SERIAL_PORT;
+use crate::guest::windows::templates::templates_tests::{arm64_inputs, inputs};
 use crate::guest::windows::wrap::literal;
 use crate::guest::windows::wrap::wrap_pwsh_tests::{HOSTILE, Search, run, run_with, shown};
 use crate::test_groups::{Group, ntfs_names, pwsh_wrap, symlinks};
@@ -115,6 +116,80 @@ fn the_native_helper_compiles_as_the_bootstrap_compiles_it_and_the_scripts_can_l
 }
 
 #[skuld::test]
+fn the_arm64_native_helper_compiles_and_has_the_port_writer(#[fixture(pwsh_wrap)] _group: &Group) {
+    let dir = tempfile::tempdir().unwrap();
+    compile_native_helper_with(dir.path(), &arm64_inputs());
+    let load = format!(
+        "$ErrorActionPreference = 'Stop'; Add-Type -LiteralPath {}; [Devvm.Serial].GetMethod('Write').ToString()",
+        literal(&dir.path().join(NATIVE_DLL).display().to_string())
+    );
+    let loaded = run(&load, "none", None);
+    assert_eq!(loaded.status.code(), Some(0), "{}", shown(&loaded));
+    assert_eq!(
+        String::from_utf8_lossy(&loaded.stdout).trim(),
+        "Void Write(System.String, Byte[])",
+        "{}",
+        shown(&loaded)
+    );
+}
+
+/// `Send-Line` of the arm64 `lib.ps1` as shipped, run in the PowerShell `exe` after `setup` and with the port's name
+/// replaced by `port`, a file that exists as the port does: it is opened by `CreateFileW` for writing. Returns what the
+/// file holds, as text, then the script's log.
+fn arm64_send_line(exe: &str, setup: &str, dir: &std::path::Path, line: &str) -> (String, String) {
+    let device = format!(r"\\.\Global\{VIRTIO_SERIAL_PORT}");
+    let port = dir.join("port");
+    std::fs::write(&port, b"").unwrap();
+    let files = answer_disk_files(&arm64_inputs()).unwrap();
+    let lib = files.iter().find(|file| file.name == "lib.ps1").unwrap();
+    let lib = String::from_utf8(lib.bytes.clone()).unwrap();
+    assert!(lib.contains(&literal(&device)), "lib.ps1 does not name {device}");
+    let lib_path = dir.join("lib.ps1");
+    std::fs::write(
+        &lib_path,
+        lib.replace(&literal(&device), &literal(&port.display().to_string())),
+    )
+    .unwrap();
+    let log = dir.join("log.txt");
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'
+{setup}$script:DevvmLog = {log}
+{functions}Send-Line {line}
+",
+        log = literal(&log.display().to_string()),
+        functions = shipped_functions(&lib_path, &["Get-SerialMutex", "Send-Line"]),
+        line = literal(line),
+    );
+    let output = run_with(exe, &script, None, Search::Caller);
+    assert_eq!(output.status.code(), Some(0), "{}", shown(&output));
+    let written = String::from_utf8(std::fs::read(&port).unwrap()).unwrap();
+    (written, std::fs::read_to_string(&log).unwrap_or_default())
+}
+
+/// The first-logon script sends its markers before Devvm.dll exists, so its writer is the one `lib.ps1` carries.
+#[skuld::test]
+fn an_arm64_marker_the_first_logon_script_sends_reaches_the_port(#[fixture(pwsh_wrap)] _group: &Group) {
+    let dir = tempfile::tempdir().unwrap();
+    let (written, log) = arm64_send_line("powershell.exe", "", dir.path(), "DEVVM-PROGRESS=sent");
+    assert_eq!(written, "\nDEVVM-PROGRESS=sent\n", "log: {log}");
+}
+
+/// The boot task sends its markers with Devvm.dll loaded, so they go through its writer.
+#[skuld::test]
+fn an_arm64_marker_the_boot_task_sends_reaches_the_port_through_the_native_helper(
+    #[fixture(pwsh_wrap)] _group: &Group,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    compile_native_helper_with(dir.path(), &arm64_inputs());
+    let load = format!(
+        "Add-Type -LiteralPath {}\n",
+        literal(&dir.path().join(NATIVE_DLL).display().to_string())
+    );
+    let (written, log) = arm64_send_line("pwsh", &load, dir.path(), "DEVVM-PROGRESS=sent");
+    assert_eq!(written, "\nDEVVM-PROGRESS=sent\n", "log: {log}");
+}
+
+#[skuld::test]
 fn a_hostile_value_in_a_powershell_template_reads_back_as_itself(#[fixture(pwsh_wrap)] _group: &Group) {
     let template = [(
         "t.ps1",
@@ -186,7 +261,12 @@ fn the_first_logon_command_parses_in_windows_powershell(#[fixture(pwsh_wrap)] _g
 
 /// The answer disk's file `name` as rendered, written to `dir`.
 fn write_shipped(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
-    let files = answer_disk_files(&inputs()).unwrap();
+    write_shipped_with(dir, name, &inputs())
+}
+
+/// [`write_shipped`] for other inputs.
+fn write_shipped_with(dir: &std::path::Path, name: &str, inputs: &AnswerInputs) -> std::path::PathBuf {
+    let files = answer_disk_files(inputs).unwrap();
     let file = files.iter().find(|file| file.name == name).unwrap();
     let path = dir.join(name);
     std::fs::write(&path, &file.bytes).unwrap();
@@ -969,7 +1049,12 @@ $log.Add('not found: ' + (Test-RemovalPending ([IO.FileNotFoundException]::new('
 
 /// Compiles the native helper into `dir` as the bootstrap does, so a rendered runner there can load it.
 fn compile_native_helper(dir: &std::path::Path) {
-    let source = write_shipped(dir, NATIVE_SOURCE);
+    compile_native_helper_with(dir, &inputs());
+}
+
+/// [`compile_native_helper`] of the helper as `inputs` render it.
+fn compile_native_helper_with(dir: &std::path::Path, inputs: &AnswerInputs) {
+    let source = write_shipped_with(dir, NATIVE_SOURCE, inputs);
     let compile = format!(
         "$ErrorActionPreference = 'Stop'; Add-Type -TypeDefinition (Get-Content -LiteralPath {} -Raw) -OutputAssembly {}",
         literal(&source.display().to_string()),

@@ -20,11 +20,11 @@ echo winpe.cmd begins> "%LOG%"
 start "" /b cmd /c call "%~f0" --logcopy "%~dp0" >nul 2>&1
 ver>> "%LOG%"
 set VIRTIO=
-for %%d in (@@!DRIVE_LETTERS@@) do if exist %%d:\viostor\w11\amd64\viostor.inf set VIRTIO=%%d:
+for %%d in (@@!DRIVE_LETTERS@@) do if exist %%d:\viostor\w11\@@!VIRTIO_ARCH@@\viostor.inf set VIRTIO=%%d:
 echo virtio CD: [%VIRTIO%]>> "%LOG%"
 if "%VIRTIO%"=="" goto novirtio
 echo -- drvload>> "%LOG%"
-drvload %VIRTIO%\viostor\w11\amd64\viostor.inf>> "%LOG%" 2>&1
+drvload %VIRTIO%\viostor\w11\@@!VIRTIO_ARCH@@\viostor.inf>> "%LOG%" 2>&1
 if errorlevel 1 goto drvloadfailed
 set TRIES=0
 :scan

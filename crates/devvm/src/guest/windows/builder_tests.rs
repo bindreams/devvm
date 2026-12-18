@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use super::serial::Serial;
 use super::{Bounds, End, Launched, Stall, Watch, WindowsBuilder, after_kill, verdict};
-use crate::backend::MachineExit;
 use crate::backend::fake::FakeBackend;
+use crate::backend::{MachineExit, VIRTIO_SERIAL_PORT};
 use crate::guest::windows::pins::VIRTIO_WIN;
 use crate::guest::windows::templates;
 use crate::guest::{BaseBuilder, BuildCtx};
@@ -76,6 +76,7 @@ impl Rig {
             &self.iso,
             edition,
             product_key.as_ref(),
+            self.ctx.arch,
             &*self.env.progress,
         )
         .unwrap();
@@ -128,6 +129,7 @@ fn boot_patches_become_overlay_patches_with_the_same_offsets_and_bytes(#[fixture
         &rig.iso,
         None,
         None,
+        rig.ctx.arch,
         &*rig.env.progress,
     )
     .unwrap();
@@ -205,6 +207,7 @@ fn the_blank_disk_is_the_larger_of_64_gib_and_the_recipes_disk(#[fixture(unicode
                     &rig.iso,
                     None,
                     None,
+                    rig.ctx.arch,
                     &*rig.env.progress,
                 )?;
                 *rig.ctx.iso.lock().unwrap() = Some(root);
@@ -226,6 +229,22 @@ fn the_blank_disk_is_the_larger_of_64_gib_and_the_recipes_disk(#[fixture(unicode
         assert_eq!(*disks.lock().unwrap(), [format!("blank size={expected}")], "{disk:?}");
         let _ = std::fs::remove_dir_all(rig.work());
     }
+}
+
+/// The build's architecture picks the answer disk's templates: an arm64 build's guest writes to the port its machine logs.
+#[skuld::test]
+fn an_arm64_build_writes_the_arm64_answer_disk(#[fixture(unicode_home)] home: &Path) {
+    let mut rig = rig_without_a_machine(home, "single-arm64-image.iso");
+    rig.ctx.arch = Arch::Arm64;
+
+    rig.build(None).unwrap_err();
+
+    let files = read_files(&rig.work().join("answer.img"), &["Autounattend.xml", "lib.ps1"]).unwrap();
+    let answer = String::from_utf8(files[0].bytes.clone()).unwrap();
+    assert!(answer.contains(r#"processorArchitecture="arm64""#), "{answer}");
+    assert!(!answer.contains("amd64"), "{answer}");
+    let lib = String::from_utf8(files[1].bytes.clone()).unwrap();
+    assert!(lib.contains(VIRTIO_SERIAL_PORT), "{lib}");
 }
 
 #[skuld::test]
@@ -366,9 +385,9 @@ fn the_definition_hash_is_the_templates() {
             &TestHost,
             Bounds::default(),
         )
-        .definition_hash()
+        .definition_hash(Arch::Arm64)
     };
-    assert_eq!(rig_hash, templates::definition_hash());
+    assert_eq!(rig_hash, templates::definition_hash(Arch::Arm64));
 }
 
 #[skuld::test]

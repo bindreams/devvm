@@ -15,9 +15,9 @@ use crate::guest::fake::FakeGuests;
 use crate::progress::{Event, Outcome, TaskId, Total};
 use crate::recipe::Recipe;
 use crate::recipe::hash::LayerKey;
-use crate::test_support::fixtures::{iso_fixture, unicode_home};
+use crate::test_support::fixtures::{single_image_iso, unicode_home};
 use crate::test_support::host::TestHost;
-use crate::{BuildOptions, ErrorKind, GuestKind, Image};
+use crate::{Arch, BuildOptions, ErrorKind, GuestKind, Image};
 
 fn layer_keys(image: &Image) -> Vec<LayerKey> {
     image.chain.refs().iter().map(|layer| layer.key).collect()
@@ -676,7 +676,7 @@ fn a_copy_step_whose_upload_fails_names_the_step_and_the_upload_and_commits_noth
 
 /// A Windows recipe that copies the fixture ISO to `home` and then takes `steps`.
 fn windows_recipe(home: &Path, steps: &[&str]) -> Recipe {
-    std::fs::copy(iso_fixture("single-image.iso"), home.join("win.iso")).unwrap();
+    std::fs::copy(single_image_iso(Arch::host()), home.join("win.iso")).unwrap();
     let steps: String = steps
         .iter()
         .map(|step| {

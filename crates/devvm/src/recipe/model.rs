@@ -54,7 +54,7 @@ pub enum Source {
     ///
     /// The ISO is read where the recipe says, never copied: keep it at that path, because a rebuild before the base
     /// expires reads it again. A layer is keyed by the ISO's content, so the same bytes at another path are the same
-    /// layer. x64 images only; an image of another architecture is refused.
+    /// layer. The image must be of the guest's architecture (x64 or arm64); one of another is refused.
     ///
     /// `product_key` is installed instead of the generic key devvm knows for the edition. The key the base is installed
     /// with is part of its layer key, so changing it rebuilds the base.

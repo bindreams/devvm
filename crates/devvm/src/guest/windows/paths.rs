@@ -27,9 +27,11 @@ pub(super) fn sftp_path(guest_path: &str, home: &str) -> String {
     }
 }
 
-/// The path as the user would type it for a path the server reports: `/C:/x` is `C:/x`.
+/// The path as the user would type it for a path the server reports: `/C:/x` is `C:/x`. The server reads `/C:` as the
+/// drive's root, so it is `C:/`.
 pub(super) fn user_path(sftp_path: &str) -> String {
     match sftp_path.strip_prefix('/') {
+        Some(rest) if drive_of(rest).is_some_and(|(_, after)| after.is_empty()) => format!("{rest}/"),
         Some(rest) if drive_of(rest).is_some() => rest.to_owned(),
         _ => sftp_path.to_owned(),
     }

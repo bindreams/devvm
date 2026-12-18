@@ -64,8 +64,16 @@ impl Engine {
         self.backends().for_guest(flat.guest)?;
         let store = self.store()?;
         let memo = IsoMemo::new(&self.dirs);
-        let (root, base) = root_of(&flat.root, arch, &|iso, edition, product_key| {
-            key_iso(self.host, &memo, iso, edition, product_key, self.progress.as_ref())
+        let (root, base) = root_of(&flat.root, arch, &|iso, edition, product_key, arch| {
+            key_iso(
+                self.host,
+                &memo,
+                iso,
+                edition,
+                product_key,
+                arch,
+                self.progress.as_ref(),
+            )
         })?;
 
         let build_dir = BuildDir::create(self)?;
@@ -79,7 +87,7 @@ impl Engine {
             disk: flat.resources.disk,
             guest_semantics_version: guest.semantics_version(),
         };
-        let keys = chain_keys(&flat, &ctx, &root.content(), &builder.definition_hash(), &manifests)?;
+        let keys = chain_keys(&flat, &ctx, &root.content(), &builder.definition_hash(arch), &manifests)?;
 
         // The ISO of an ISO root stays held through the root layer's build, which the builder that installs from it ends
         // as soon as the guest's disk has opened it; a root layer that is found takes no ISO, and it is freed below.
@@ -208,10 +216,11 @@ impl BuildRoot {
     }
 }
 
-type KeyIso<'a> = dyn Fn(&std::path::Path, Option<&str>, Option<&ProductKey>) -> Result<IsoRoot> + 'a;
+type KeyIso<'a> = dyn Fn(&std::path::Path, Option<&str>, Option<&ProductKey>, Arch) -> Result<IsoRoot> + 'a;
 
-/// The root of a build, and the base in the words of an `expired-base` error. `iso_root` gives the content hash of an
-/// ISO, the image an edition selects in it and the key that image is installed with, with the ISO held.
+/// The root of a build for guests of `arch`, and the base in the words of an `expired-base` error. `iso_root` gives the
+/// content hash of an ISO, the image of `arch` an edition selects in it and the key that image is installed with, with
+/// the ISO held.
 fn root_of(source: &Source, arch: Arch, iso_root: &KeyIso) -> Result<(BuildRoot, String)> {
     match source {
         Source::DiskImage(pins) => {
@@ -235,7 +244,7 @@ fn root_of(source: &Source, arch: Arch, iso_root: &KeyIso) -> Result<(BuildRoot,
             edition,
             product_key,
         } => {
-            let root = iso_root(path, edition.as_deref(), product_key.as_ref())?;
+            let root = iso_root(path, edition.as_deref(), product_key.as_ref(), arch)?;
             Ok((BuildRoot::Iso(root), format!("Windows ISO {}", path.display())))
         }
         Source::Recipe(_) | Source::Embedded(_) => Err(Error::new(

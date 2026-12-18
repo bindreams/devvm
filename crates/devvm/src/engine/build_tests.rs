@@ -111,7 +111,7 @@ pub(super) fn chained_recipe(dir: &Path, base_steps: &[&str], top_steps: &[&str]
 /// The keys of the layers `recipe` builds, root first, when it has no `copy` step.
 pub(super) fn keys_of(recipe: &Recipe) -> Vec<LayerKey> {
     let flat = recipe.flatten().unwrap();
-    let (root, _) = root_of(&flat.root, Arch::host(), &|_, _, _| unreachable!("no ISO here")).unwrap();
+    let (root, _) = root_of(&flat.root, Arch::host(), &|_, _, _, _| unreachable!("no ISO here")).unwrap();
     let ctx = KeyContext {
         arch: Arch::host(),
         disk: flat.resources.disk,
@@ -122,7 +122,10 @@ pub(super) fn keys_of(recipe: &Recipe) -> Vec<LayerKey> {
         &flat,
         &ctx,
         &root.content(),
-        &FakeGuests.builder(GuestKind::Linux).unwrap().definition_hash(),
+        &FakeGuests
+            .builder(GuestKind::Linux)
+            .unwrap()
+            .definition_hash(Arch::host()),
         &manifests,
     )
     .unwrap()
@@ -208,8 +211,17 @@ fn iso_root(
         edition: edition.map(Into::into),
         product_key: product_key.map(|text| ProductKey::parse(text).unwrap()),
     };
-    root_of(&source, Arch::host(), &|iso, edition, product_key| {
-        crate::iso::key_iso(&TestHost, memo, iso, edition, product_key, &MemoryProgress::default())
+    // The fixture ISOs hold x64 images.
+    root_of(&source, Arch::Amd64, &|iso, edition, product_key, arch| {
+        crate::iso::key_iso(
+            &TestHost,
+            memo,
+            iso,
+            edition,
+            product_key,
+            arch,
+            &MemoryProgress::default(),
+        )
     })
 }
 
@@ -224,7 +236,7 @@ fn a_disk_image_root_is_keyed_by_the_algorithm_its_pin_names() {
             url: "https://h/a.img".to_owned(),
             hash,
         }));
-        root_of(&source, Arch::host(), &|_, _, _| unreachable!("no ISO here"))
+        root_of(&source, Arch::host(), &|_, _, _, _| unreachable!("no ISO here"))
             .unwrap()
             .0
             .content()
@@ -245,7 +257,7 @@ fn an_ipsw_root_is_keyed_by_its_pinned_hash_and_named_by_its_url() {
         url: "https://h/m.ipsw".to_owned(),
         hash: sha.into(),
     });
-    let (root, base) = root_of(&source, Arch::host(), &|_, _, _| unreachable!("no ISO here")).unwrap();
+    let (root, base) = root_of(&source, Arch::host(), &|_, _, _, _| unreachable!("no ISO here")).unwrap();
     assert_eq!(root.content(), RootContent::Ipsw(sha.into()));
     assert_eq!(base, "macOS restore image https://h/m.ipsw");
 }
@@ -886,7 +898,7 @@ fn a_copy_step_passes_the_upfront_check_on_a_windows_guest(#[fixture(unicode_hom
 /// Windows is installed. Nothing starts, as the recipe has no step.
 fn build_with_a_base_that_ends(home: &Path, expires: std::time::SystemTime) -> crate::Error {
     let iso = home.join("windows.iso");
-    std::fs::copy(crate::test_support::fixtures::iso_fixture("single-image.iso"), &iso).unwrap();
+    std::fs::copy(crate::test_support::fixtures::single_image_iso(Arch::host()), &iso).unwrap();
     let engine = engine_with(
         Dirs::under(home),
         &TestHost,

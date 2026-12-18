@@ -35,7 +35,7 @@ use crate::recipe::hash::LayerKey;
 use crate::store::fetch::Fetcher;
 use crate::store::layers::{Generation, LayerDir, LayerMeta};
 use crate::vm::{DEFAULT_CPUS, DEFAULT_MEMORY};
-use crate::{Error, ErrorKind, GuestKind, Network, Result, random};
+use crate::{Arch, Error, ErrorKind, GuestKind, Network, Result, random};
 
 mod serial;
 
@@ -148,8 +148,8 @@ impl BaseBuilder for WindowsBuilder {
         })
     }
 
-    fn definition_hash(&self) -> [u8; 32] {
-        templates::definition_hash()
+    fn definition_hash(&self, arch: Arch) -> [u8; 32] {
+        templates::definition_hash(arch)
     }
 }
 
@@ -440,6 +440,7 @@ impl<'a> Build<'a> {
 
         let password = random_password();
         let files = templates::answer_disk_files(&AnswerInputs {
+            arch: ctx.arch,
             password: &password,
             image_index: install.image().index,
             language: &install.image().language,
@@ -598,7 +599,7 @@ impl<'a> Build<'a> {
             media,
             profile: DeviceProfile {
                 no_reboot: true,
-                ..WindowsGuest.device_profile()
+                ..WindowsGuest.device_profile(arch)
             },
             firmware: None,
             forwards: Vec::new(),

@@ -10,7 +10,7 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, ErrorKind, Result};
+use crate::{Arch, Error, ErrorKind, Result};
 
 #[cfg(test)]
 #[path = "wim_tests.rs"]
@@ -45,6 +45,14 @@ impl WimArch {
             9 => WimArch::X64,
             12 => WimArch::Arm64,
             other => WimArch::Other(other),
+        }
+    }
+
+    /// The architecture of the images a guest of `arch` installs.
+    pub(crate) fn of(arch: Arch) -> WimArch {
+        match arch {
+            Arch::Amd64 => WimArch::X64,
+            Arch::Arm64 => WimArch::Arm64,
         }
     }
 

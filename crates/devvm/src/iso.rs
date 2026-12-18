@@ -12,7 +12,7 @@ use crate::host::{Host, is_absent};
 use crate::progress::Progress;
 use crate::recipe::{GenericKey, ProductKey};
 use crate::text::escape_controls;
-use crate::{Error, ErrorKind, Result, Sha256};
+use crate::{Arch, Error, ErrorKind, Result, Sha256};
 
 mod memo;
 mod udf;
@@ -166,7 +166,7 @@ impl IsoRoot {
     }
 }
 
-/// The content hash of the installer ISO at `iso`, the image `edition` selects in it (refusing one that is not x64)
+/// The content hash of the installer ISO at `iso`, the image `edition` selects in it (refusing one that is not of `arch`)
 /// and the key that image is installed with ([`resolve_product_key`] of the recipe's `product_key`), with the ISO
 /// held. A hash and an image list the memo has for the ISO are used while the ISO is unchanged; otherwise the ISO is
 /// read once, and the memo remembers both.
@@ -176,10 +176,11 @@ pub(crate) fn key_iso(
     iso: &Path,
     edition: Option<&str>,
     product_key: Option<&ProductKey>,
+    arch: Arch,
     progress: &dyn Progress,
 ) -> Result<IsoRoot> {
     let HashedIso { iso, sha256, images } = memo.open(host, iso, progress, &read_images)?;
-    let image = select_image(&images, edition)?.clone();
+    let image = select_image(&images, edition, arch)?.clone();
     let product_key = resolve_product_key(&image, product_key)?;
     Ok(IsoRoot {
         sha256,
@@ -233,8 +234,8 @@ fn read_images(held: &HeldIso) -> Result<Vec<WimImage>> {
 }
 
 /// The image of `images` that a recipe's `edition` selects. The edition is optional when there is one image, and when
-/// it is given it must match. The image must be x64.
-pub(crate) fn select_image<'a>(images: &'a [WimImage], edition: Option<&str>) -> Result<&'a WimImage> {
+/// it is given it must match. The image must be of `arch`.
+pub(crate) fn select_image<'a>(images: &'a [WimImage], edition: Option<&str>, arch: Arch) -> Result<&'a WimImage> {
     let names = || {
         images
             .iter()
@@ -282,14 +283,15 @@ pub(crate) fn select_image<'a>(images: &'a [WimImage], edition: Option<&str>) ->
             }
         }
     };
-    if chosen.arch != WimArch::X64 {
+    if chosen.arch != WimArch::of(arch) {
         return Err(Error::new(
             ErrorKind::NotSupported,
             format!(
-                "image {} `{}` is {}; devvm builds x64 Windows guests only",
+                "image {} `{}` is {}, which cannot be an {} guest",
                 chosen.index,
                 escape_controls(&chosen.name),
-                chosen.arch.describe()
+                chosen.arch.describe(),
+                arch.as_str()
             ),
         ));
     }

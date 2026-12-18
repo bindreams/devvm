@@ -3,6 +3,8 @@
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
+use crate::Arch;
+
 #[path = "fixtures_tests.rs"]
 mod fixtures_tests;
 
@@ -54,6 +56,14 @@ pub fn iso_fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/iso/fixtures")
         .join(name)
+}
+
+/// The ISO fixture with one evaluation image of `arch`, which a build for an `arch` guest accepts.
+pub fn single_image_iso(arch: Arch) -> PathBuf {
+    iso_fixture(match arch {
+        Arch::Amd64 => "single-image.iso",
+        Arch::Arm64 => "single-arm64-image.iso",
+    })
 }
 
 /// The name `bad<invalid>name`, where `<invalid>` is a byte (Unix) or an unpaired surrogate (Windows) that no Unicode
