@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::path::Path;
 
 use block2::RcBlock;
-use devvm_vz_helper::args::{Run, Vm};
+use devvm_vz_helper::args::{Disk, Run, Vm};
 use devvm_vz_helper::leases::LEASES;
 use devvm_vz_helper::protocol::{Event, Provision, Request, VmState};
 use devvm_vz_helper::relay::{LeaseBaseline, Relay, SSH_PORT};
@@ -26,6 +26,8 @@ use super::{Shared, sendable};
 pub(super) struct Machine {
     events: Events,
     vm: Retained<VZVirtualMachine>,
+    /// The VM's extra disks, not the bundle's own.
+    disks: Vec<Disk>,
     state: Cell<State>,
     relay: RefCell<SshRelay>,
     /// The VM's delegate, which it does not retain.
@@ -85,6 +87,7 @@ impl Machine {
         Ok(Machine {
             events,
             vm,
+            disks: run.disks,
             state: Cell::new(State::Created),
             relay: RefCell::new(relay),
             _delegate: delegate,
@@ -132,7 +135,11 @@ impl Machine {
 
     fn started(&self, error: Option<&NSError>, from: ConnectionId) {
         if let Some(error) = error {
-            finish(&self.events, &Failure::ns(error).event(), 1);
+            finish(
+                &self.events,
+                &Failure::ns(error).noting_extra_disks(&self.disks).event(),
+                1,
+            );
         }
         let mut relay = self.relay.borrow_mut();
         match std::mem::replace(&mut *relay, SshRelay::Off) {

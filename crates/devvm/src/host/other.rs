@@ -38,6 +38,10 @@ impl UnixOs for OtherHost {
         Ok(None)
     }
 
+    fn runs_macos_guests(&self) -> bool {
+        false
+    }
+
     fn private_options(&self) -> OpenOptions {
         OpenOptions::new()
     }

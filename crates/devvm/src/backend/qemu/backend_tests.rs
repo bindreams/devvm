@@ -13,7 +13,7 @@ fn a_frozen_qemu_that_could_not_be_killed_is_named_in_the_launch_failure_which_k
         .with_serial_log("/x/serial.log");
     let kill = Error::new(ErrorKind::Io, "cannot kill the VM process 7").with_serial_log("/y/other.log");
 
-    let error = unkilled(error, &kill);
+    let error = unkilled(error, &kill, "QEMU");
 
     assert_eq!(error.kind(), ErrorKind::Io);
     assert_eq!(error.serial_log(), Some(Path::new("/x/serial.log")));

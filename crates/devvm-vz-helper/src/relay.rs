@@ -124,7 +124,7 @@ fn serve(client: TcpStream, lease: &Arc<LeaseWatch>, guest_port: u16) {
     if !upward.relay_to(guest, &client) {
         return;
     }
-    pipe(guest_reader, client);
+    pipe(guest_reader, client, "guest to client");
     let _ = reading.join();
 }
 
@@ -150,17 +150,17 @@ fn end(upward: &Upward, client: &TcpStream, why: Option<&str>) {
     }
 }
 
-/// Copies `from` to `to` until `from` ends, then ends `to`'s writing half.
-fn pipe(mut from: impl Read, mut to: TcpStream) {
-    if let Err(e) = io::copy(&mut from, &mut to)
-        .map(drop)
-        .and_then(|()| to.shutdown(Shutdown::Write))
-        && !matches!(
-            e.kind(),
-            io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
-        )
+/// Copies `from` to `to` until `from` ends, however it ends, then ends `to`'s writing half. An error ending the copy
+/// is logged with `direction` (a reset included: it is how a guest's sshd refuses a connection it cannot serve yet).
+fn pipe(mut from: impl Read, mut to: TcpStream, direction: &str) {
+    if let Err(e) = io::copy(&mut from, &mut to) {
+        crate::log!("relay: {direction}: {e}");
+    }
+    // `NotConnected`: the socket is already gone, so there is nothing left to end.
+    if let Err(e) = to.shutdown(Shutdown::Write)
+        && e.kind() != io::ErrorKind::NotConnected
     {
-        crate::log!("relay: {e}");
+        crate::log!("relay: {direction}: cannot end the connection: {e}");
     }
 }
 
@@ -252,7 +252,7 @@ impl Upward {
                     drop(state);
                     return match read {
                         Ok(n) => {
-                            pipe((&chunk[..n]).chain(client), guest);
+                            pipe((&chunk[..n]).chain(client), guest, "client to guest");
                             CarryOutcome::Ended
                         }
                         Err(e) => {

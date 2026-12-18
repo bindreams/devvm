@@ -1,5 +1,5 @@
 //! The backend contract: properties every `Backend` must have, as functions a backend's own tests call with a
-//! [`ContractTarget`]. The fake backend runs them here; the QEMU backend runs the same ones.
+//! [`ContractTarget`]. The fake backend runs them here; the QEMU and VZ backends run the same ones.
 //!
 //! The machine properties start a frozen process, which Windows and macOS can do, so a backend's tests run them there
 //! only.
@@ -61,6 +61,17 @@ pub(crate) trait ContractTarget {
         Some(1 << 20)
     }
 
+    /// How many machines of this target may run at once; the concurrent launches start this many.
+    fn concurrent_machines(&self) -> u32 {
+        4
+    }
+
+    /// Whether `Machine::shutdown` ends this target's machines. A target whose guest is shut down only from inside (a
+    /// macOS guest) answers `false`, and runs no property that shuts a machine down.
+    fn shuts_down(&self) -> bool {
+        true
+    }
+
     /// Waits until a resumed machine has booted far enough to act on a graceful shutdown. A machine that needs no
     /// guest keeps this default.
     fn await_booted(&self, _machine: &dyn Machine) -> crate::Result<()> {
@@ -69,19 +80,19 @@ pub(crate) trait ContractTarget {
 }
 
 /// A layer store under the test's root, and the parent layer instance disks sit on.
-struct World {
+pub(crate) struct World {
     env: Env,
     parent: ChainLease,
 }
 
-fn world(target: &dyn ContractTarget, root: &Path) -> World {
+pub(crate) fn world(target: &dyn ContractTarget, root: &Path) -> World {
     let env = env(root);
     let parent = target.parent_layer(&env.store);
     World { env, parent }
 }
 
 /// The `n`th spec, with its instance disk made by the backend's own storage.
-fn prepared(target: &dyn ContractTarget, world: &World, root: &Path, n: u32) -> MachineSpec {
+pub(crate) fn prepared(target: &dyn ContractTarget, world: &World, root: &Path, n: u32) -> MachineSpec {
     let spec = target.spec(root, n);
     std::fs::create_dir_all(spec.disk.parent().unwrap()).unwrap();
     target
@@ -97,12 +108,12 @@ fn first_endpoint(machine: &dyn Machine) -> SocketAddr {
 }
 
 /// The leftover files that exist now, to tell a machine's own from the ones that were there before it.
-fn leftovers_before(target: &dyn ContractTarget) -> HashSet<PathBuf> {
+pub(crate) fn leftovers_before(target: &dyn ContractTarget) -> HashSet<PathBuf> {
     target.leftover_files().into_iter().collect()
 }
 
 /// The leftover files that have appeared since `before`.
-fn new_leftovers(target: &dyn ContractTarget, before: &HashSet<PathBuf>) -> Vec<PathBuf> {
+pub(crate) fn new_leftovers(target: &dyn ContractTarget, before: &HashSet<PathBuf>) -> Vec<PathBuf> {
     target
         .leftover_files()
         .into_iter()
@@ -121,7 +132,7 @@ fn assert_names_the_leftovers(target: &dyn ContractTarget, before: &HashSet<Path
     }
 }
 
-fn assert_no_leftovers(target: &dyn ContractTarget, before: &HashSet<PathBuf>, after: &str) {
+pub(crate) fn assert_no_leftovers(target: &dyn ContractTarget, before: &HashSet<PathBuf>, after: &str) {
     let left = new_leftovers(target, before);
     assert!(left.is_empty(), "{after} left {left:?}");
 }
@@ -151,7 +162,7 @@ impl Drop for KillsOnDrop<'_> {
     }
 }
 
-fn is_running(record: &MachineRecord) -> bool {
+pub(crate) fn is_running(record: &MachineRecord) -> bool {
     VmProcess::attach(&record.process).unwrap().is_some()
 }
 
@@ -235,7 +246,12 @@ pub(crate) enum End {
 /// the resume already names the files it creates.
 pub(crate) fn a_running_machine_leaves_no_leftovers_after_kill_or_shutdown(target: &dyn ContractTarget, root: &Path) {
     let world = world(target, root);
-    for (n, end) in [End::Kill, End::Shutdown].into_iter().enumerate() {
+    let ends: &[End] = if target.shuts_down() {
+        &[End::Kill, End::Shutdown]
+    } else {
+        &[End::Kill]
+    };
+    for (n, &end) in ends.iter().enumerate() {
         let spec = prepared(target, &world, root, n as u32);
         let before = leftovers_before(target);
         let mut machine = target.backend().launch(&spec).unwrap();
@@ -381,9 +397,9 @@ pub(crate) fn shutdown_from_another_process_stops_the_machine(target: &dyn Contr
 }
 
 pub(crate) fn concurrent_launches_get_distinct_processes_and_endpoints(target: &dyn ContractTarget, root: &Path) {
-    const COUNT: u32 = 4;
+    let count = target.concurrent_machines();
     let world = world(target, root);
-    let specs: Vec<MachineSpec> = (0..COUNT).map(|n| prepared(target, &world, root, n)).collect();
+    let specs: Vec<MachineSpec> = (0..count).map(|n| prepared(target, &world, root, n)).collect();
     let backend = target.backend();
     let barrier = Barrier::new(specs.len());
 
@@ -414,8 +430,8 @@ pub(crate) fn concurrent_launches_get_distinct_processes_and_endpoints(target: &
     for machine in &mut machines {
         machine.kill().unwrap();
     }
-    assert_eq!(processes.len(), COUNT as usize, "every machine has its own process");
-    assert_eq!(endpoints.len(), COUNT as usize, "every machine has its own endpoint");
+    assert_eq!(processes.len(), count as usize, "every machine has its own process");
+    assert_eq!(endpoints.len(), count as usize, "every machine has its own endpoint");
 }
 
 // Storage =============================================================================================================

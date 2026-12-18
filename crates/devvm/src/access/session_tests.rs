@@ -1,5 +1,4 @@
 use std::io::Write;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -10,7 +9,7 @@ use secrecy::{ExposeSecret, SecretString};
 use crate::access::keys::InstanceKeys;
 use crate::access::session::{
     BootGate, ClientHandler, Connect, Context, Failure, Transport, Watch, WatchEnd, connect_tcp, humanly,
-    is_not_started, not_started,
+    is_not_started, is_vm_exited, not_started, vm_exited,
 };
 use crate::access::{BootBound, ExecEnd, Keepalive, SshSession, SshTarget, VmExit, runtime};
 use crate::contain::VmProcess;
@@ -19,7 +18,7 @@ use crate::exit::{ExitStatus, ExitWidth};
 use crate::progress::NullProgress;
 use crate::test_support::callers::in_every_caller_context;
 use crate::test_support::fixtures::{ChannelProgress, unicode_home};
-use crate::test_support::sshd::{FAST_KEEPALIVE as FAST, Rig, TestSshd};
+use crate::test_support::sshd::{FAST_KEEPALIVE as FAST, Rig, TestSshd, refused_addr};
 use crate::{Error, ErrorKind, Result};
 
 fn finished(session: &SshSession, command: &str) -> (ExitStatus, Vec<u8>, Vec<u8>) {
@@ -32,12 +31,6 @@ fn fingerprint(public: &str) -> String {
         .unwrap()
         .fingerprint(HashAlg::Sha256)
         .to_string()
-}
-
-/// An address nothing listens on.
-fn refused_addr() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
 }
 
 // Streams =============================================================================================================
@@ -211,6 +204,7 @@ fn a_vm_exit_ends_a_running_exec_as_connection_lost(#[fixture(unicode_home)] hom
         let error = running.join().unwrap().unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
         assert!(error.message().contains("VM process exited"), "{error}");
+        assert!(is_vm_exited(&error), "{error}");
         assert_eq!(error.serial_log(), Some(rig.serial_log.as_path()), "{error}");
     });
 }
@@ -252,6 +246,10 @@ fn a_vm_watcher_that_cannot_wait_ends_the_wait_with_its_reason(#[fixture(unicode
         assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
         assert!(error.message().contains("the handle is gone"), "{error}");
         assert!(!error.message().contains("VM process exited"), "{error}");
+        assert!(
+            !is_vm_exited(&error),
+            "a VM that cannot be watched is not one that exited: {error}"
+        );
     });
 }
 
@@ -777,6 +775,16 @@ fn the_boot_gate_follows_changes_while_a_wait_is_in_flight() {
             armed.elapsed()
         );
     });
+}
+
+#[skuld::test]
+fn only_an_error_marked_as_vm_exited_is_vm_exited() {
+    let lost = Error::new(ErrorKind::ConnectionLost, "the VM process exited");
+
+    assert!(!is_vm_exited(&lost));
+    let marked = vm_exited(lost);
+    assert!(is_vm_exited(&marked));
+    assert_eq!(marked.kind(), ErrorKind::ConnectionLost, "the error keeps its kind");
 }
 
 #[skuld::test]

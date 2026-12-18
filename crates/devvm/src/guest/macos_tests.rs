@@ -1,12 +1,14 @@
-use crate::guest::GuestOs;
 use crate::guest::macos::MacosGuest;
+use crate::guest::{GuestOs, Shutdown};
 use crate::recipe::{Setting, Shell, UacMode};
 use crate::{Command, ErrorKind, RunAs};
 
 /// VZ's stop request opens loginwindow's Shut Down dialog, which nothing headless answers; `shutdown` needs root.
 #[skuld::test]
 fn the_shutdown_command_runs_shutdown_as_root() {
-    let command = MacosGuest.shutdown_command();
+    let Shutdown::Command(command) = MacosGuest.shutdown() else {
+        panic!("a macOS guest is shut down from inside");
+    };
     assert_eq!(command.argv, ["shutdown", "-h", "now"]);
     assert_eq!(command.run_as, RunAs::Elevated);
     assert_eq!(command.cwd, None);

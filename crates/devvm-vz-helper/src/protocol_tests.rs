@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use crate::protocol::{Event, Fraction, Password, Provision, Request, VmState};
+use crate::args::Disk;
+use crate::protocol::{
+    Event, Fraction, Password, Provision, Request, VZ_ERROR_DOMAIN, VZ_INVALID_CONFIGURATION, VmState, extra_disks_note,
+};
 
 fn provision() -> Provision {
     Provision {
@@ -136,4 +139,37 @@ fn an_error_of_another_domain_has_no_vz_code() {
             message: "other".to_owned()
         }
     );
+}
+
+#[skuld::test]
+fn a_refused_configuration_of_a_vm_with_extra_disks_is_noted_with_their_paths_and_nothing_else_is() {
+    let disks = [
+        Disk {
+            path: PathBuf::from("/vms/a.img"),
+            read_only: false,
+        },
+        Disk {
+            path: PathBuf::from("/vms/b.img"),
+            read_only: true,
+        },
+    ];
+    let cases: [(&str, i64, &[Disk], Option<&str>); 4] = [
+        (
+            VZ_ERROR_DOMAIN,
+            VZ_INVALID_CONFIGURATION,
+            &disks,
+            Some("a disk may be attached to another running VM: /vms/a.img, /vms/b.img"),
+        ),
+        (VZ_ERROR_DOMAIN, 6, &disks, None),
+        ("NSCocoaErrorDomain", VZ_INVALID_CONFIGURATION, &disks, None),
+        (VZ_ERROR_DOMAIN, VZ_INVALID_CONFIGURATION, &[], None),
+    ];
+    for (domain, code, disks, note) in cases {
+        assert_eq!(
+            extra_disks_note(domain, code, disks).as_deref(),
+            note,
+            "{domain} {code} with {} disks",
+            disks.len()
+        );
+    }
 }

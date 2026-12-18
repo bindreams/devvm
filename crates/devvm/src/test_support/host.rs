@@ -145,6 +145,10 @@ impl Host for TestHost {
         host::current().macos_version()
     }
 
+    fn runs_macos_guests(&self) -> bool {
+        host::current().runs_macos_guests()
+    }
+
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {
         host::current().create_runtime_dir(dir)
     }
@@ -323,6 +327,10 @@ impl Host for NoAccelHost {
         TestHost.macos_version()
     }
 
+    fn runs_macos_guests(&self) -> bool {
+        TestHost.runs_macos_guests()
+    }
+
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {
         TestHost.create_runtime_dir(dir)
     }
@@ -401,6 +409,8 @@ pub struct RecordingHost {
     free_space: Mutex<HashMap<PathBuf, std::result::Result<u64, String>>>,
     /// The containment `detach` says a VM must have, in place of the real host's answer.
     detach_requires: Option<cosca::Containment>,
+    /// The macOS version `macos_version` answers, in place of the real host's.
+    macos: Option<(u32, u32)>,
 }
 
 /// What [`RecordingHost`] saw done to directories, in order.
@@ -429,6 +439,14 @@ impl RecordingHost {
     pub fn without_symlinks() -> RecordingHost {
         RecordingHost {
             no_symlinks: true,
+            ..RecordingHost::default()
+        }
+    }
+
+    /// A host that says it runs macOS `major.minor`, whatever OS the test runs on.
+    pub fn on_macos(major: u32, minor: u32) -> RecordingHost {
+        RecordingHost {
+            macos: Some((major, minor)),
             ..RecordingHost::default()
         }
     }
@@ -706,7 +724,14 @@ impl Host for RecordingHost {
     }
 
     fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
-        TestHost.macos_version()
+        match self.macos {
+            Some(version) => Ok(Some(version)),
+            None => TestHost.macos_version(),
+        }
+    }
+
+    fn runs_macos_guests(&self) -> bool {
+        TestHost.runs_macos_guests()
     }
 
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {
@@ -902,6 +927,10 @@ impl Host for NoGuestReset {
 
     fn macos_version(&self) -> std::io::Result<Option<(u32, u32)>> {
         host::current().macos_version()
+    }
+
+    fn runs_macos_guests(&self) -> bool {
+        host::current().runs_macos_guests()
     }
 
     fn create_runtime_dir(&self, dir: &Path) -> std::io::Result<()> {

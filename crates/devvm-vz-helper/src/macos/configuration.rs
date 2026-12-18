@@ -2,12 +2,17 @@
 //! NAT networking with the machine's MAC, the serial port to the log file, a USB controller for hot-plugged disks, and
 //! a Mac display that no window shows.
 
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
+use std::os::fd::IntoRawFd;
+use std::path::Path;
+
 use devvm_vz_helper::args::{Disk, Vm};
 use objc2::AnyThread;
 use objc2::rc::Retained;
-use objc2_foundation::{NSArray, NSString};
+use objc2_foundation::{NSArray, NSFileHandle, NSString};
 use objc2_virtualization::{
-    VZDiskImageStorageDeviceAttachment, VZFileSerialPortAttachment, VZGraphicsDeviceConfiguration,
+    VZDiskImageStorageDeviceAttachment, VZFileHandleSerialPortAttachment, VZGraphicsDeviceConfiguration,
     VZKeyboardConfiguration, VZMACAddress, VZMacAuxiliaryStorage, VZMacGraphicsDeviceConfiguration,
     VZMacGraphicsDisplayConfiguration, VZMacHardwareModel, VZMacKeyboardConfiguration, VZMacOSBootLoader,
     VZMacPlatformConfiguration, VZMacTrackpadConfiguration, VZNATNetworkDeviceAttachment, VZNetworkDeviceConfiguration,
@@ -16,7 +21,7 @@ use objc2_virtualization::{
     VZVirtioNetworkDeviceConfiguration, VZVirtualMachineConfiguration, VZXHCIControllerConfiguration,
 };
 
-use super::bundle::{Bundle, MachineId, file_url};
+use super::bundle::{Bundle, MachineId, file_url, io_failure};
 use super::failure::Failure;
 
 /// What makes the machine itself, from the bundle.
@@ -33,7 +38,7 @@ pub(super) fn configuration(
     bundle: &Bundle,
     hardware: &Hardware,
 ) -> Result<Retained<VZVirtualMachineConfiguration>, Failure> {
-    let log = file_url(&spec.serial_log)?;
+    let log = serial_log(&spec.serial_log)?;
     // SAFETY: every object below is new and owned here; the setters take values of the types the framework documents,
     // and `validateWithError:` checks the whole before a VM is made from it.
     unsafe {
@@ -68,10 +73,7 @@ pub(super) fn configuration(
             Retained::into_super(trackpad) as Retained<VZPointingDeviceConfiguration>
         ]));
 
-        let boot = Disk {
-            path: bundle.disk(),
-            read_only: false,
-        };
+        let boot = bundle.boot_disk();
         let disks = std::iter::once(&boot)
             .chain(disks)
             .map(block_device)
@@ -92,9 +94,11 @@ pub(super) fn configuration(
             Retained::into_super(network) as Retained<VZNetworkDeviceConfiguration>
         ]));
 
-        let log =
-            VZFileSerialPortAttachment::initWithURL_append_error(VZFileSerialPortAttachment::alloc(), &log, false)
-                .map_err(|e| Failure::ns(&e))?;
+        let log = VZFileHandleSerialPortAttachment::initWithFileHandleForReading_fileHandleForWriting(
+            VZFileHandleSerialPortAttachment::alloc(),
+            None,
+            Some(&log),
+        );
         let serial =
             VZVirtioConsoleDeviceSerialPortConfiguration::init(VZVirtioConsoleDeviceSerialPortConfiguration::alloc());
         serial.setAttachment(Some(&log));
@@ -110,6 +114,32 @@ pub(super) fn configuration(
         config.validateWithError().map_err(|e| Failure::ns(&e))?;
         Ok(config)
     }
+}
+
+/// The serial log at `path`, emptied once locked (`flock`), as a handle the VM's process shares (see `protocol`).
+/// Blocks while another process holds the lock.
+fn serial_log(path: &Path) -> Result<Retained<NSFileHandle>, Failure> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| io_failure("cannot open", path, e))?;
+    loop {
+        match file.lock() {
+            Ok(()) => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_failure("cannot lock", path, e)),
+        }
+    }
+    // Emptied only once locked: a log another process holds is left as it is.
+    file.set_len(0).map_err(|e| io_failure("cannot empty", path, e))?;
+    // The handle owns the descriptor from here, and closes it when deallocated.
+    Ok(NSFileHandle::initWithFileDescriptor_closeOnDealloc(
+        NSFileHandle::alloc(),
+        file.into_raw_fd(),
+        true,
+    ))
 }
 
 fn block_device(disk: &Disk) -> Result<Retained<VZStorageDeviceConfiguration>, Failure> {

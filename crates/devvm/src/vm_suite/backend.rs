@@ -110,6 +110,10 @@ impl Backend for Observing {
         self.inner.attach(rec)
     }
 
+    fn await_gone(&self, rec: &MachineRecord) -> Result<()> {
+        self.inner.await_gone(rec)
+    }
+
     fn storage(&self) -> &dyn Storage {
         self.inner.storage()
     }

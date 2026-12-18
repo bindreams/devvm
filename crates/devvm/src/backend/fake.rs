@@ -405,6 +405,11 @@ impl Backend for FakeBackend {
         }))
     }
 
+    /// Nothing to wait for: the fake machine's process is the whole machine.
+    fn await_gone(&self, _record: &MachineRecord) -> Result<()> {
+        Ok(())
+    }
+
     fn storage(&self) -> &dyn Storage {
         &self.storage
     }
@@ -547,6 +552,10 @@ impl Machine for FakeMachine {
             ));
         }
         ask_to_exit(self.endpoint()?)?;
+        self.await_end()
+    }
+
+    fn await_end(&mut self) -> Result<()> {
         self.vm.wait()?;
         self.remove_leftovers()
     }

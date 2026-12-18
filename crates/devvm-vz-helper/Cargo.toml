@@ -49,7 +49,7 @@ objc2-virtualization = { git = "https://github.com/madsmtm/objc2", rev = "b98d2a
   "VZBootLoader",
   "VZDiskImageStorageDeviceAttachment",
   "VZError",
-  "VZFileSerialPortAttachment",
+  "VZFileHandleSerialPortAttachment",
   "VZGraphicsDeviceConfiguration",
   "VZGraphicsDisplayConfiguration",
   "VZGuestProvisioningOptions",

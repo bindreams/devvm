@@ -8,6 +8,7 @@ use crate::backend::Backends;
 use crate::backend::fake::fake_spec;
 use crate::backend::qemu::sidecar::manifest_entry;
 use crate::backend::qemu::{QemuParts, qemu_parts};
+use crate::config::ConfigFile;
 use crate::contain::Lifetime;
 use crate::engine::engine_tests::{EngineFixture, engine_fixture, engine_with, instance_in, memory};
 use crate::engine::{Engine, ListFilter};
@@ -44,7 +45,13 @@ impl QemuEngine {
         instance_in(&state, "foo", home);
         let (transport, progress) = (Arc::new(RefusingTransport::default()), memory());
         let fetcher = Arc::new(Fetcher::new(dirs.downloads(), transport.clone(), progress.clone()));
-        let QemuParts { by_guest, guests, .. } = qemu_parts(&dirs, fetcher, &TestHost, progress.clone());
+        let QemuParts { by_guest, guests, .. } = qemu_parts(
+            &dirs,
+            Arc::new(ConfigFile::new(&dirs)),
+            fetcher,
+            &TestHost,
+            progress.clone(),
+        );
         let engine = engine_with(
             dirs.clone(),
             &TestHost,

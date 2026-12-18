@@ -14,6 +14,8 @@ use crate::{Error, ErrorKind, Result};
 pub enum Attach {
     /// A machine, whatever process the record names.
     Running,
+    /// A machine at this call, then `Gone`: a VM that ends right after it was found.
+    RunningOnce,
     /// `NotFound`: no such machine runs.
     Gone,
     /// This error.
@@ -70,12 +72,12 @@ impl StubBackend {
         *self.attach.lock().unwrap() = attach;
     }
 
-    /// From now on `shutdown` and `kill` of the machines found fail (and are still counted).
+    /// From now on `shutdown`, `await_end` and `kill` of the machines found fail (and are still counted).
     pub fn fail_stops(&self) {
         *self.stop_fails.lock().unwrap() = true;
     }
 
-    /// `attach`, `shutdown` and `kill` calls so far, in order.
+    /// `attach`, `await_gone`, `shutdown`, `await_end` and `kill` calls so far, in order.
     pub fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
@@ -88,8 +90,14 @@ impl Backend for StubBackend {
 
     fn attach(&self, rec: &MachineRecord) -> Result<Box<dyn Machine>> {
         self.calls.lock().unwrap().push("attach".to_owned());
-        match self.attach.lock().unwrap().clone() {
-            Attach::Running => Ok(Box::new(StubMachine {
+        let mut attach = self.attach.lock().unwrap();
+        let answer = attach.clone();
+        if let Attach::RunningOnce = answer {
+            *attach = Attach::Gone;
+        }
+        drop(attach);
+        match answer {
+            Attach::Running | Attach::RunningOnce => Ok(Box::new(StubMachine {
                 record: rec.clone(),
                 fails: *self.stop_fails.lock().unwrap(),
                 calls: self.calls.clone(),
@@ -99,6 +107,12 @@ impl Backend for StubBackend {
             Attach::Fails(kind) => Err(Error::new(kind, "the stub backend cannot look")),
             Attach::FailsWith(error) => Err(error),
         }
+    }
+
+    /// Counted; the stub's machines are gone once `attach` says so.
+    fn await_gone(&self, _rec: &MachineRecord) -> Result<()> {
+        self.calls.lock().unwrap().push("await_gone".to_owned());
+        Ok(())
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -171,6 +185,10 @@ impl Machine for StubMachine {
 
     fn shutdown(&mut self) -> Result<()> {
         self.stop("shutdown")
+    }
+
+    fn await_end(&mut self) -> Result<()> {
+        self.stop("await_end")
     }
 
     fn kill(&mut self) -> Result<()> {

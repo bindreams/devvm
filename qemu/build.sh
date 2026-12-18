@@ -7,7 +7,7 @@
 # Libraries are bundled afterwards by pe_deps.py (Windows) or macho_deps.py (macOS); THIRD-PARTY.txt and SOURCE.txt by
 # third_party.py.
 # qemu/patches/*.patch are applied to the source in name order: unmerged upstream fixes and devvm's own changes.
-# Delete a patch once the pinned QEMU contains it.
+# Delete a patch once the pinned QEMU contains it. build-macos.sh applies qemu/libslirp-patches/ to libslirp the same way.
 set -Eeuxo pipefail
 exec 2>&1
 
@@ -113,14 +113,19 @@ extract() {
 
 apply_patches() {
     stage "e2: patches"
-    # --forward: a patch the source already contains fails instead of being applied reversed. --fuzz=0: a hunk whose
-    # context moved fails instead of landing in the wrong place.
-    local patch_file patch_sha
-    for patch_file in "$here"/patches/*.patch; do
+    apply_patch_dir patches "$src"
+}
+
+# Apply qemu/<directory>/*.patch to the source tree <tree>, in name order, and record each for BUILD-INFO.txt.
+# --forward: a patch the source already contains fails instead of being applied reversed. --fuzz=0: a hunk whose context
+# moved fails instead of landing in the wrong place.
+apply_patch_dir() {
+    local directory="$1" tree="$2" patch_file patch_sha
+    for patch_file in "$here/$directory"/*.patch; do
         [[ -e "$patch_file" ]] || continue
-        patch -p1 --forward --batch --fuzz=0 --no-backup-if-mismatch -d "$src" -i "$patch_file"
+        patch -p1 --forward --batch --fuzz=0 --no-backup-if-mismatch -d "$tree" -i "$patch_file"
         patch_sha="$(sha256_hex "$patch_file")"
-        applied_patches+=("$(basename "$patch_file") sha256:${patch_sha}")
+        applied_patches+=("$directory/$(basename "$patch_file") sha256:${patch_sha}")
     done
 }
 

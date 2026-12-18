@@ -61,6 +61,8 @@ icu_properties = "2.4.0"
 
 [dev-dependencies]
 skuld = { workspace = true }
+# The helper's protocol types, the contract `backend/vz/control.rs` is held to. A path only, so packaging drops it.
+devvm-vz-helper = { path = "../devvm-vz-helper" }
 # The arguments of the helper `suite-env` (`test_groups/suites.rs`).
 clap = { workspace = true, features = ["derive"] }
 # Virtual time for the boot-gate test (`access/session_tests.rs`).

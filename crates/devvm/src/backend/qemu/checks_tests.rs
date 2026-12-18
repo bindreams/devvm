@@ -10,6 +10,7 @@ use crate::backend::qemu::args::ArchFiles;
 use crate::backend::qemu::sidecar::sidecar_tests::{make_firmware, make_tools};
 use crate::backend::qemu::sidecar::{LazyInstall, ManifestEntry, Source, manifest_entry};
 use crate::config::Config;
+use crate::config::ConfigFile;
 use crate::store::fetch::Fetcher;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::qemu::write_config;
@@ -32,7 +33,15 @@ fn install_over(dirs: &Dirs, entry: crate::Result<ManifestEntry>) -> (LazyInstal
     let progress = Arc::new(MemoryProgress::default());
     let fetcher = Arc::new(Fetcher::new(dirs.downloads(), transport.clone(), progress.clone()));
     let verify = Arc::new(|_: &_, _: &str| panic!("the check never runs a QEMU tool"));
-    let source = Source::new(crate::host::current(), dirs.clone(), fetcher, progress, entry, verify);
+    let source = Source::new(
+        crate::host::current(),
+        dirs.clone(),
+        Arc::new(ConfigFile::new(dirs)),
+        fetcher,
+        progress,
+        entry,
+        verify,
+    );
     (LazyInstall::from_source(source), transport)
 }
 
@@ -41,6 +50,7 @@ fn configure(dirs: &Dirs, qemu_path: &Path) {
         dirs,
         &Config {
             qemu_path: Some(qemu_path.to_path_buf()),
+            ..Config::default()
         },
     );
 }

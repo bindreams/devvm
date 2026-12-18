@@ -1045,6 +1045,12 @@ pub const FAST_KEEPALIVE: Keepalive = Keepalive {
     max_missed: 2,
 };
 
+/// An address nothing listens on.
+pub fn refused_addr() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    listener.local_addr().expect("a bound address")
+}
+
 /// A server together with the keys it accepts, and what a client needs to reach it.
 pub struct Rig {
     pub sshd: TestSshd,

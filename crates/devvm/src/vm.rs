@@ -157,7 +157,7 @@ impl Instance {
         let dir = self.dir();
         let op = dir.op_exclusive()?;
         let record = dir.record()?;
-        let Some(recorded) = record.machine else {
+        let Some(recorded) = &record.machine else {
             return Ok(());
         };
         let backend = self.engine.backends().for_guest(record.guest)?;
@@ -169,8 +169,9 @@ impl Instance {
                 .map_err(EndMachineError::into_error);
         };
         // A machine the backend does not find is not running: the record is stale.
-        if let Some(mut running) = dir.find_machine(&**backend, machine)? {
-            running.shutdown()?;
+        if let Some(mut running) = dir.find_or_await_gone(&op, &**backend, machine)? {
+            let guest = self.engine.guests().os(record.guest)?;
+            ops::shut_down(&self.engine, dir, &op, &*guest, &mut *running)?;
         }
         dir.retire_machine(&op, machine, self.engine.host(), warn)
     }

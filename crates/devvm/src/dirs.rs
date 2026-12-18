@@ -146,6 +146,11 @@ impl Dirs {
         self.cache.join("qemu")
     }
 
+    /// Where the `devvm-vz-helper` builds are extracted.
+    pub fn vz_helper(&self) -> PathBuf {
+        self.cache.join("vz-helper")
+    }
+
     /// The `ssh_config` and `known_hosts` files devvm writes for the system `ssh`.
     pub fn ssh(&self) -> PathBuf {
         self.state.join("ssh")

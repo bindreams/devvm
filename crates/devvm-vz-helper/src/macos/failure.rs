@@ -1,7 +1,11 @@
 //! Why a VM operation failed.
 
-use devvm_vz_helper::protocol::{Event, VZ_ERROR_DOMAIN};
+use devvm_vz_helper::args::Disk;
+use devvm_vz_helper::protocol::{
+    Event, VZ_ERROR_DOMAIN, VZ_INVALID_CONFIGURATION, VZ_VM_LIMIT_EXCEEDED, extra_disks_note,
+};
 use objc2_foundation::NSError;
+use objc2_virtualization::VZErrorCode;
 
 #[derive(Debug)]
 pub(super) enum Failure {
@@ -18,10 +22,28 @@ impl Failure {
             unsafe { objc2_virtualization::VZErrorDomain }.to_string(),
             VZ_ERROR_DOMAIN
         );
+        debug_assert_eq!(VZErrorCode::VirtualMachineLimitExceeded.0 as i64, VZ_VM_LIMIT_EXCEEDED);
         Failure::Ns {
             domain: error.domain().to_string(),
             code: error.code() as i64,
             message: error.localizedDescription().to_string(),
+        }
+    }
+
+    /// The failure, with the paths of the VM's extra `disks` when the framework refused its configuration
+    /// ([`extra_disks_note`]).
+    pub(super) fn noting_extra_disks(self, disks: &[Disk]) -> Failure {
+        debug_assert_eq!(
+            VZErrorCode::InvalidVirtualMachineConfiguration.0 as i64,
+            VZ_INVALID_CONFIGURATION
+        );
+        let note = match &self {
+            Failure::Ns { domain, code, .. } => extra_disks_note(domain, *code, disks),
+            Failure::Helper(_) => None,
+        };
+        match note {
+            Some(note) => self.noted(&note),
+            None => self,
         }
     }
 

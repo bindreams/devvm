@@ -57,6 +57,10 @@ mod test_harness;
 #[cfg(test)]
 mod vm_suite;
 
+/// The contract suite against the VZ backend, and its own tests, where it runs macOS VMs.
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod vz_suite;
+
 /// Counts live heap bytes for `test_support::alloc::peak_bytes`.
 #[cfg(test)]
 #[global_allocator]
@@ -100,6 +104,7 @@ mod test_helpers {
         ),
         ("qemu-launcher", crate::vm_suite::backend::qemu_launcher),
         ("qemu-shutdown", crate::vm_suite::backend::qemu_shutdown),
+        ("vz-launcher", crate::test_support::vz::vz_launcher),
         ("access-heap", crate::access::heap_tests::access_heap),
         ("snapshot-big", crate::copy::heap_tests::snapshot_big),
         ("snapshot-git-env", crate::copy::copy_tests::snapshot_with_git_variables),

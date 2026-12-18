@@ -100,7 +100,7 @@ fn launch_machine(
     if let Some(recorded) = &record.machine {
         match recorded.launched() {
             Some(machine) => {
-                if dir.find_machine(&**backend, machine)?.is_some() {
+                if dir.find_or_await_gone(op, &**backend, machine)?.is_some() {
                     return Ok(None);
                 }
                 // A stale record: the machine is dead, so its leftovers go.

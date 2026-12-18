@@ -27,3 +27,7 @@ pub(super) fn clone_file(_from: &Path, _to: &Path) -> std::io::Result<()> {
 pub(super) fn macos_version() -> std::io::Result<Option<(u32, u32)>> {
     Ok(None)
 }
+
+pub(super) fn runs_macos_guests() -> bool {
+    false
+}

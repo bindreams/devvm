@@ -141,7 +141,10 @@ fn cli_env(#[fixture(vm_group)] _group: &Group) -> Result<CliEnv, String> {
         .and_then(|()| {
             std::fs::write(
                 &config,
-                qemu_dir::config_text(qemu_dir::qemu_path_from_env().as_deref()),
+                qemu_dir::config_text(
+                    qemu_dir::qemu_path_from_env().as_deref(),
+                    qemu_dir::vz_helper_path_from_env().as_deref(),
+                ),
             )
         })
         .map_err(|e| format!("cannot write {}: {e}", config.display()))?;

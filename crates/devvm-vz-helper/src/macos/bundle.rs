@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use devvm_vz_helper::args::Disk;
 use devvm_vz_helper::file::create_new;
 use devvm_vz_helper::mac::MacAddress;
 use objc2::AnyThread;
@@ -42,6 +43,13 @@ impl Bundle {
 
     pub(super) fn disk(&self) -> PathBuf {
         self.0.join("disk.img")
+    }
+
+    pub(super) fn boot_disk(&self) -> Disk {
+        Disk {
+            path: self.disk(),
+            read_only: false,
+        }
     }
 
     pub(super) fn aux(&self) -> PathBuf {
@@ -167,7 +175,7 @@ pub(super) fn file_url(path: &Path) -> Result<Retained<NSURL>, Failure> {
     Ok(NSURL::fileURLWithPath(&NSString::from_str(text)))
 }
 
-fn io_failure(what: &str, path: &Path, error: impl std::fmt::Display) -> Failure {
+pub(super) fn io_failure(what: &str, path: &Path, error: impl std::fmt::Display) -> Failure {
     Failure::Helper(format!("{what} {}: {error}", path.display()))
 }
 

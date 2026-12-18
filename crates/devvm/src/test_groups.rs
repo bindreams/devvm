@@ -4,6 +4,8 @@
 #[macro_use]
 mod shared;
 pub(crate) use shared::*;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) mod macos_vms;
 pub(crate) mod suites;
 
 use crate::host;

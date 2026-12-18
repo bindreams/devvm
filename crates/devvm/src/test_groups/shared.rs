@@ -163,6 +163,11 @@ test_groups! {
 #[allow(dead_code, reason = "only the binaries with macOS VM tests read it")]
 pub(crate) const MACOS_IPSW_VAR: &str = "DEVVM_MACOS_IPSW";
 
+/// Names a bundle with macOS 27 installed (`disk.img`, `aux.img`, `hw.json`), as the helper's install leaves it, which
+/// the `vz_group` group's tests of devvm clone as their layer.
+#[allow(dead_code, reason = "only the binaries with macOS VM tests read it")]
+pub(crate) const MACOS_BUNDLE_VAR: &str = "DEVVM_MACOS_BUNDLE";
+
 /// Names the Windows installer ISO the `windows_guest` group's tests build their base from.
 pub(crate) const WINDOWS_ISO_VAR: &str = "DEVVM_WINDOWS_ISO";
 

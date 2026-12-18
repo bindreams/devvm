@@ -7,6 +7,7 @@ package with two spaces; an entry is `spdx:<expression>` or `<component>:spdx:<e
 """
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
@@ -379,7 +380,6 @@ HOMEBREW = [
     ("gettext", "GPL-3.0-or-later AND LGPL-2.1-or-later", "copyleft"),
     ("pcre2", "BSD-3-Clause", "permissive"),
     ("pixman", "MIT", "permissive"),
-    ("libslirp", "BSD-3-Clause", "permissive"),
     ("dtc", "GPL-2.0-or-later OR BSD-2-Clause", "copyleft"),
 ]
 
@@ -396,7 +396,7 @@ LICENCE_PATHS = [
     ("subprojects/gvdb/LICENSES/LGPL-2.1-or-later.txt", True),
     ("gettext-runtime/intl/COPYING.LIB", True),  # gettext: libintl's own LGPL text
     ("LICENCE.md", True),  # pcre2
-    ("COPYRIGHT", True),  # libslirp
+    ("COPYRIGHT", True),  # libslirp (built from source, its archive is read the same way)
     ("GPL", True),  # dtc
     ("BSD-2-Clause", True),  # dtc
     ("README.license", True),  # dtc
@@ -483,3 +483,32 @@ def test_the_homebrew_source_offer_names_lib_and_the_patches_and_no_windows_mani
     assert third_party.PATCHES_LABEL in text
     assert "lib/" in text
     assert "devvm.manifest" not in text
+
+
+# libslirp, built from source ------------------------------------------------------------------------------------------
+
+
+def test_the_libslirp_pin_names_one_version_in_its_version_url_and_a_sha256():
+    pin = third_party.PIN
+    version = pin["LIBSLIRP_VERSION"]
+    assert pin["LIBSLIRP_URL"].endswith(f"/v{version}/libslirp-v{version}.tar.gz")
+    assert re.fullmatch(r"[0-9a-f]{64}", pin["LIBSLIRP_SHA256"])
+    assert pin["LIBSLIRP_URL"].startswith("https://")
+
+
+def test_libslirp_is_documented_as_built_from_the_pinned_source_not_as_a_homebrew_formula(tmp_path):
+    package = homebrew.libslirp_package()
+    assert (package.name, package.version) == ("libslirp", third_party.PIN["LIBSLIRP_VERSION"])
+    assert (package.licenses, package.klass) == ("BSD-3-Clause", "permissive")
+    assert package.files == ["libslirp.0.dylib"]
+
+    write_third_party(tmp_path, [package], "qemu-1.2.3-1", "o/r", [], homebrew.TEXTS)
+    text = (tmp_path / "THIRD-PARTY.txt").read_text(encoding="utf-8")
+    assert third_party.PIN["LIBSLIRP_URL"] in text
+    assert "qemu/libslirp-patches/*.patch" in text
+    assert "homebrew" not in package.recipe.lower()
+
+
+def test_the_homebrew_source_offer_names_the_libslirp_patches(tmp_path):
+    write_source_offer(tmp_path, [], "qemu-1.2.3-1", "o/r", homebrew.TEXTS)
+    assert "qemu/libslirp-patches/*.patch" in (tmp_path / "SOURCE.txt").read_text(encoding="utf-8")

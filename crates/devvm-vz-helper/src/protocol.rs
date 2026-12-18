@@ -18,14 +18,20 @@
 //!
 //! `kill` answers `stopped` and ends the helper (status 0) in every state but an install in progress, where it removes
 //! the files the install made, answers `error` and ends the helper with status 1. Either end ends the VM: it runs in a
-//! process of Virtualization.framework's that ends with the helper. That process may outlive the helper's last event,
-//! and holds an exclusive lock (`flock`) on `disk.img`, `aux.img` and every disk it was given while it uses them.
-//! However the helper ends (`stopped`, `installed`, `error` or a signal), devvm takes a blocking `flock` on each before
-//! it uses it again.
+//! process of Virtualization.framework's that ends with the helper, and may outlive the helper's last event and the
+//! helper itself. Until it has exited it counts toward the host's limit of two macOS VMs.
+//!
+//! The helper holds `--serial-log` with an exclusive lock (`flock`) from before its VM is made until it exits, and hands
+//! that open file to the VM's process, which holds the lock until it exits. However the helper ends (`stopped`,
+//! `installed`, `error` or a signal), a blocking `flock` on the serial log returns once both processes have exited;
+//! devvm takes one before it counts a VM as ended. A helper whose serial log another process holds locked waits until
+//! it is free.
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+
+use crate::args::Disk;
 
 #[cfg(test)]
 #[path = "protocol_tests.rs"]
@@ -37,6 +43,25 @@ pub const CONNECTION_BOUND: usize = 1 << 20;
 
 /// The value of Virtualization.framework's `VZErrorDomain`.
 pub const VZ_ERROR_DOMAIN: &str = "VZErrorDomain";
+
+/// Virtualization.framework's `VZErrorInvalidVirtualMachineConfiguration`: it refused the VM's configuration.
+pub const VZ_INVALID_CONFIGURATION: i64 = 2;
+
+/// Virtualization.framework's `VZErrorVirtualMachineLimitExceeded`: the host runs as many macOS VMs as it allows.
+pub const VZ_VM_LIMIT_EXCEEDED: i64 = 6;
+
+/// What a failure of `domain` and `code` adds for a VM with the extra `disks`: their paths, when the framework refused
+/// the configuration, since its message names no disk and another running VM may hold one. `None` otherwise.
+pub fn extra_disks_note(domain: &str, code: i64, disks: &[Disk]) -> Option<String> {
+    if domain != VZ_ERROR_DOMAIN || code != VZ_INVALID_CONFIGURATION || disks.is_empty() {
+        return None;
+    }
+    let paths: Vec<_> = disks.iter().map(|disk| disk.path.display().to_string()).collect();
+    Some(format!(
+        "a disk may be attached to another running VM: {}",
+        paths.join(", ")
+    ))
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]

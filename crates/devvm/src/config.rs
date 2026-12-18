@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::lazy::Lazy;
 use crate::{Dirs, Error, ErrorKind, Result};
 
 #[cfg(test)]
@@ -15,17 +16,21 @@ mod config_tests;
 pub struct Config {
     /// Use this QEMU instead of devvm's own build.
     pub qemu_path: Option<PathBuf>,
+    /// Use this `devvm-vz-helper` executable instead of devvm's own build.
+    pub vz_helper_path: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Raw {
-    qemu: Option<RawQemu>,
+    qemu: Option<RawPath>,
+    vz_helper: Option<RawPath>,
 }
 
+/// A section that names a program devvm runs instead of its own build.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawQemu {
+struct RawPath {
     path: Option<PathBuf>,
 }
 
@@ -46,8 +51,33 @@ impl Config {
         let raw: Option<Raw> = yaml_serde::from_str(text).map_err(|e| {
             Error::new(ErrorKind::Config, format!("invalid config {}: {e}", origin.display())).with_source(e)
         })?;
+        let Some(raw) = raw else {
+            return Ok(Config::default());
+        };
         Ok(Config {
-            qemu_path: raw.and_then(|raw| raw.qemu).and_then(|qemu| qemu.path),
+            qemu_path: raw.qemu.and_then(|qemu| qemu.path),
+            vz_helper_path: raw.vz_helper.and_then(|helper| helper.path),
         })
+    }
+}
+
+/// The `config.yaml` of one `Dirs`, read by the first use that succeeds. Every part of devvm that needs a setting reads
+/// it through the one value its engine holds.
+pub(crate) struct ConfigFile {
+    dirs: Dirs,
+    loaded: Lazy<Config>,
+}
+
+impl ConfigFile {
+    pub(crate) fn new(dirs: &Dirs) -> ConfigFile {
+        ConfigFile {
+            dirs: dirs.clone(),
+            loaded: Lazy::new(),
+        }
+    }
+
+    /// The configuration; a failure is not kept, so the next call reads the file again.
+    pub(crate) fn get(&self) -> Result<&Config> {
+        self.loaded.get(|| Config::load(&self.dirs))
     }
 }

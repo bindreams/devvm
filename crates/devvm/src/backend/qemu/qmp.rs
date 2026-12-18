@@ -93,7 +93,7 @@ impl QmpEndpoint {
             return Err(Error::new(
                 ErrorKind::Unavailable,
                 format!(
-                    "the QEMU control socket paths in {} would be {bytes} bytes, over the {max}-byte limit of an \
+                    "the VM control socket paths in {} would be {bytes} bytes, over the {max}-byte limit of an \
                      AF_UNIX path; set XDG_RUNTIME_DIR to a shorter directory",
                     run.display()
                 ),
@@ -102,7 +102,7 @@ impl QmpEndpoint {
         host.create_runtime_dir(run).map_err(|e| {
             Error::io(
                 ErrorKind::Io,
-                format!("cannot use {} for QEMU's control sockets", run.display()),
+                format!("cannot use {} for VM control sockets", run.display()),
                 e,
             )
         })?;
@@ -322,76 +322,7 @@ impl Qmp {
         process: &Arc<dyn ProcessWatch>,
         progress: &dyn Progress,
     ) -> Result<Qmp> {
-        let exited = |when: &str| {
-            Error::new(
-                ErrorKind::ConnectionLost,
-                format!(
-                    "cannot reach QEMU at {}: the QEMU process exited {when}",
-                    ep.path().display()
-                ),
-            )
-        };
-        if process.has_exited()? {
-            return Err(exited("before devvm connected"));
-        }
-        let mut lock = FileLock::open_in_existing_dir(&ep.lock_path())?;
-        let what = format!(
-            "another devvm process to finish with the QEMU control socket {}",
-            ep.path().display()
-        );
-        if !lock.lock_while(
-            Mode::Exclusive,
-            &what,
-            &mut |m| progress.message(m),
-            Some(&mut || process.pause()),
-        )? {
-            return Err(exited("while another devvm process held the control socket"));
-        }
-        let stream = loop {
-            match UnixStream::connect(ep.path()) {
-                Ok(stream) => break stream,
-                Err(e) if is_not_listening(&e) => match process.pause() {
-                    Ok(false) => {}
-                    Ok(true) => return Err(exited("before its control socket accepted a connection")),
-                    Err(e) => return Err(e),
-                },
-                Err(e) => {
-                    return Err(Error::io(
-                        ErrorKind::Io,
-                        format!("cannot connect to the QEMU control socket {}", ep.path().display()),
-                        e,
-                    ));
-                }
-            }
-        };
-        let state = claim
-            .id
-            .compare(host.file_id(&claim.path))
-            .map_err(|e| Error::io(ErrorKind::Io, format!("cannot look at {}", claim.path.display()), e))?;
-        let is = match state {
-            Comparison::Same => None,
-            Comparison::Different => Some("another launch's file"),
-            Comparison::Absent => Some("gone"),
-        };
-        if let Some(is) = is {
-            // The stream and the lock go with this return, unread.
-            return Err(Error::new(
-                ErrorKind::ConnectionLost,
-                format!(
-                    "cannot reach QEMU at {}: claim file {} is {is}: a running QEMU holds its claim, so the machine \
-                     is over or ending",
-                    ep.path().display(),
-                    claim.path.display()
-                ),
-            ));
-        }
-        let link = process.link(stream).map_err(|e| {
-            Error::io(
-                ErrorKind::Io,
-                format!("cannot watch the connection to {}", ep.path().display()),
-                e,
-            )
-        })?;
+        let (link, lock) = connect_control(host, ep, claim, process, progress, "QEMU")?;
         let mut qmp = Qmp {
             reader: BufReader::new(link),
             events: VecDeque::new(),
@@ -663,14 +594,98 @@ impl Qmp {
     }
 }
 
+/// Connects to the control socket of the launch at `ep`, run by `program` (as messages name it), and holds the lock of
+/// its sessions: the connection [`Qmp::connect`] negotiates on, as it describes. Every wait and refusal there is this
+/// function's.
+pub(crate) fn connect_control(
+    host: &dyn Host,
+    ep: &QmpEndpoint,
+    claim: &FileClaim,
+    process: &Arc<dyn ProcessWatch>,
+    progress: &dyn Progress,
+    program: &str,
+) -> Result<(Box<dyn Link>, FileLock)> {
+    let exited = |when: &str| {
+        Error::new(
+            ErrorKind::ConnectionLost,
+            format!(
+                "cannot reach {program} at {}: the {program} process exited {when}",
+                ep.path().display()
+            ),
+        )
+    };
+    if process.has_exited()? {
+        return Err(exited("before devvm connected"));
+    }
+    let mut lock = FileLock::open_in_existing_dir(&ep.lock_path())?;
+    let what = format!(
+        "another devvm process to finish with the {program} control socket {}",
+        ep.path().display()
+    );
+    if !lock.lock_while(
+        Mode::Exclusive,
+        &what,
+        &mut |m| progress.message(m),
+        Some(&mut || process.pause()),
+    )? {
+        return Err(exited("while another devvm process held the control socket"));
+    }
+    let stream = loop {
+        match UnixStream::connect(ep.path()) {
+            Ok(stream) => break stream,
+            Err(e) if is_not_listening(&e) => match process.pause() {
+                Ok(false) => {}
+                Ok(true) => return Err(exited("before its control socket accepted a connection")),
+                Err(e) => return Err(e),
+            },
+            Err(e) => {
+                return Err(Error::io(
+                    ErrorKind::Io,
+                    format!("cannot connect to the {program} control socket {}", ep.path().display()),
+                    e,
+                ));
+            }
+        }
+    };
+    let state = claim
+        .id
+        .compare(host.file_id(&claim.path))
+        .map_err(|e| Error::io(ErrorKind::Io, format!("cannot look at {}", claim.path.display()), e))?;
+    let is = match state {
+        Comparison::Same => None,
+        Comparison::Different => Some("another launch's file"),
+        Comparison::Absent => Some("gone"),
+    };
+    if let Some(is) = is {
+        // The stream and the lock go with this return, unread.
+        return Err(Error::new(
+            ErrorKind::ConnectionLost,
+            format!(
+                "cannot reach {program} at {}: claim file {} is {is}: a running {program} holds its claim, so the \
+                 machine is over or ending",
+                ep.path().display(),
+                claim.path.display()
+            ),
+        ));
+    }
+    let link = process.link(stream).map_err(|e| {
+        Error::io(
+            ErrorKind::Io,
+            format!("cannot watch the connection to {}", ep.path().display()),
+            e,
+        )
+    })?;
+    Ok((link, lock))
+}
+
 /// Whether a read produced a message: nothing read is the end of the stream, and so is a line cut off before its
 /// newline, which is what a QEMU that died in the middle of a write leaves.
-fn is_whole_line(read: usize, line: &str) -> bool {
+pub(crate) fn is_whole_line(read: usize, line: &str) -> bool {
     read > 0 && line.ends_with('\n')
 }
 
 /// Whether a failed read means the peer has gone away.
-fn is_closed(error: &std::io::Error) -> bool {
+pub(crate) fn is_closed(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::BrokenPipe
