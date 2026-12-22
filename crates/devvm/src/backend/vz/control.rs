@@ -38,6 +38,9 @@ pub(crate) enum Request {
     },
     /// End the VM and the helper. Answered by `stopped`.
     Kill,
+    /// Plug the raw image at `disk` into the running VM as a USB mass storage device. Answered by `usb_attached` once
+    /// the VM has it, or by `error`.
+    AttachUsb { disk: String },
 }
 
 /// The account a freshly installed macOS guest is given at its first start, with Remote Login on.
@@ -203,6 +206,23 @@ pub(crate) fn started(next: &mut dyn FnMut() -> Result<Option<Event>>) -> Result
                 ));
             }
         }
+    }
+}
+
+/// Reads the answer to an `attach_usb` that was sent: `usb_attached`, or `error`. A connection that ends first is
+/// `ConnectionLost`.
+pub(crate) fn usb_attached(next: &mut dyn FnMut() -> Result<Option<Event>>) -> Result<()> {
+    match next()? {
+        Some(Event::UsbAttached) => Ok(()),
+        Some(Event::Error { vz_code, message }) => Err(error_of(vz_code, &message)),
+        Some(other) => Err(Error::new(
+            ErrorKind::Internal,
+            format!("the {PROGRAM} answered attach_usb with {other:?}"),
+        )),
+        None => Err(Error::new(
+            ErrorKind::ConnectionLost,
+            format!("the {PROGRAM} closed its control socket before the disk was attached"),
+        )),
     }
 }
 

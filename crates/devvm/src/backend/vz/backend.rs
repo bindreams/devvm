@@ -282,11 +282,18 @@ impl VzBackend {
     }
 }
 
+impl VzBackend {
+    /// [`Backend::launch`] as the VZ machine itself, which can take a disk while it runs ([`VzMachine::attach_usb`]).
+    pub(crate) fn launch_vz(&self, spec: &MachineSpec) -> Result<VzMachine> {
+        let launched = self.launch_helper(spec, &Mode::Run { provision: None })?;
+        Ok(VzMachine::launched(launched, spec.forwards.clone()))
+    }
+}
+
 impl Backend for VzBackend {
     /// [`VzBackend::launch_helper`] to run the bundle's VM.
     fn launch(&self, spec: &MachineSpec) -> Result<Box<dyn Machine>> {
-        let launched = self.launch_helper(spec, &Mode::Run { provision: None })?;
-        Ok(Box::new(VzMachine::launched(launched, spec.forwards.clone())))
+        Ok(Box::new(self.launch_vz(spec)?))
     }
 
     /// A record without a claim is refused: a session is only made against a machine's own files, which the claim says.

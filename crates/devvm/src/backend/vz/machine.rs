@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::backend::{PROGRAM, Started};
-use super::control::{Request, Session, installed, started};
+use super::control::{Request, Session, installed, started, usb_attached};
 use crate::backend::qemu::machine::{printed_since, unreadable_log};
 use crate::backend::qemu::qmp::QmpEndpoint;
 use crate::backend::{
@@ -153,7 +153,7 @@ impl Helper {
 }
 
 /// A helper running a bundle's VM.
-pub(super) struct VzMachine {
+pub(crate) struct VzMachine {
     helper: Helper,
     ssh: Vec<(Endpoint, SocketAddr)>,
     /// `None` for a machine found with `attach`: already running, and not this process's to contain.
@@ -207,6 +207,34 @@ impl VzMachine {
             },
             launch: None,
         })
+    }
+}
+
+impl VzMachine {
+    /// Plugs the raw image `disk` into the running VM as a USB mass storage device, and returns once the VM has it. A
+    /// path that is not UTF-8 is `NotSupported`: the protocol carries text. A disk the helper cannot attach is its
+    /// error; a helper that has exited fails with its output.
+    pub(crate) fn attach_usb(&mut self, disk: &Path) -> Result<()> {
+        let Some(path) = disk.to_str() else {
+            return Err(Error::new(
+                ErrorKind::NotSupported,
+                format!("the {PROGRAM} takes only UTF-8 paths, not {}", disk.display()),
+            ));
+        };
+        let helper = &self.helper;
+        let log_from = self.launch.as_ref().map_or(0, |launch| launch.log_from);
+        let attached = Session::connect(
+            helper.host,
+            &helper.endpoint,
+            &helper.claim,
+            &helper.process,
+            &*helper.progress,
+        )
+        .and_then(|mut session| {
+            session.send(&Request::AttachUsb { disk: path.to_owned() })?;
+            usb_attached(&mut || session.next())
+        });
+        attached.map_err(|e| helper.explain(e, log_from))
     }
 }
 

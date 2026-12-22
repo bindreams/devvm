@@ -5,7 +5,9 @@ use devvm_vz_helper::protocol as helper;
 
 use secrecy::SecretString;
 
-use super::{Event, Provision, Request, TWO_VM_LIMIT, VZ_VM_LIMIT_EXCEEDED, error_of, installed, started};
+use super::{
+    Event, Provision, Request, TWO_VM_LIMIT, VZ_VM_LIMIT_EXCEEDED, error_of, installed, started, usb_attached,
+};
 use crate::ErrorKind;
 
 #[skuld::test]
@@ -30,6 +32,14 @@ fn every_request_devvm_sends_is_the_line_the_helper_reads() {
             },
         ),
         (Request::Kill, helper::Request::Kill),
+        (
+            Request::AttachUsb {
+                disk: "/v/staging bundle/disk.img".to_owned(),
+            },
+            helper::Request::AttachUsb {
+                disk: "/v/staging bundle/disk.img".into(),
+            },
+        ),
     ];
     for (ours, theirs) in cases {
         let line = ours.to_line();
@@ -261,6 +271,32 @@ fn an_install_that_does_not_reach_installed_fails_as_what_ended_it() {
     ];
     for (events, kind, says) in cases {
         let error = installed(&mut reading(events.clone()), &mut |_| {}).expect_err("no install");
+        assert_eq!(error.kind(), kind, "{events:?}: {error}");
+        assert!(error.message().contains(says), "{events:?}: {error}");
+    }
+}
+
+#[skuld::test]
+fn an_attach_ends_at_usb_attached() {
+    usb_attached(&mut reading(vec![Event::UsbAttached])).unwrap();
+}
+
+#[skuld::test]
+fn an_attach_that_does_not_reach_usb_attached_fails_as_what_ended_it() {
+    let cases = [
+        (
+            vec![Event::Error {
+                vz_code: Some(1),
+                message: "the disk image cannot be opened".to_owned(),
+            }],
+            ErrorKind::Io,
+            "the disk image cannot be opened",
+        ),
+        (vec![], ErrorKind::ConnectionLost, "before the disk was attached"),
+        (vec![Event::Running], ErrorKind::Internal, "Running"),
+    ];
+    for (events, kind, says) in cases {
+        let error = usb_attached(&mut reading(events.clone())).expect_err("no attach");
         assert_eq!(error.kind(), kind, "{events:?}: {error}");
         assert!(error.message().contains(says), "{events:?}: {error}");
     }
