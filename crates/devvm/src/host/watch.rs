@@ -1,11 +1,11 @@
 //! Waiting for a process while reading its control socket.
 //!
 //! The reader owns the wait and nothing is ever cancelled or shut down from another thread, so no byte is discarded
-//! and no wakeup can be lost. On Windows a read waits for the socket and for the process together. Elsewhere a read is
-//! a plain blocking read of the stream, and the process is waited on only between the re-checks of `pause`.
+//! and no wakeup can be lost. On Windows a read waits for the socket and for the process together. Elsewhere a read
+//! waits for the stream alone, and the process is waited on only between the re-checks of `pause`.
 
 use std::io::{Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::Result;
 use crate::backend::qemu::uds::UnixStream;
@@ -31,9 +31,10 @@ pub(crate) trait ProcessWatch: Send + Sync {
 /// A read returns what the peer wrote, in order, and blocks until there is more. On Windows, once the process has
 /// exited and the socket holds nothing more, a read ends the stream (`Ok(0)`) whether or not the OS ever delivers the
 /// end of the stream (it can lose it), and a write that cannot finish because the process has exited fails as a closed
-/// connection. Elsewhere the link is the bare stream: a read ends when the peer closes it, so a process that keeps the
-/// socket open after QEMU exits keeps a read waiting.
-pub(crate) trait Link: Read + Write + Send {}
-
-/// A host whose streams always end when the peer's process exits needs nothing but the stream.
-impl<T: Read + Write + Send> Link for T {}
+/// connection. Elsewhere the link watches the stream alone: a read ends when the peer closes it, so a process that keeps
+/// the socket open after QEMU exits keeps a read waiting.
+pub(crate) trait Link: Read + Write + Send {
+    /// From now on a read or a write that still has to wait at `deadline` fails as `TimedOut`; what has arrived by then
+    /// is read first. `None`, which a new link has, waits for as long as it takes.
+    fn set_deadline(&mut self, deadline: Option<Instant>);
+}

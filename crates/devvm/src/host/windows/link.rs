@@ -9,8 +9,9 @@
 use std::io::{Read, Write};
 use std::os::windows::io::{AsRawHandle, AsRawSocket, OwnedHandle};
 use std::sync::Arc;
+use std::time::Instant;
 
-use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Networking::WinSock::{
     FD_CLOSE, FD_READ, FD_WRITE, WSACloseEvent, WSACreateEvent, WSAEVENT, WSAEnumNetworkEvents, WSAEventSelect,
     WSAGetLastError, WSANETWORKEVENTS,
@@ -18,6 +19,7 @@ use windows_sys::Win32::Networking::WinSock::{
 use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
 
 use crate::backend::qemu::uds::UnixStream;
+use crate::host::Link;
 
 #[cfg(test)]
 #[path = "link_tests.rs"]
@@ -31,6 +33,7 @@ pub(super) struct EventLink {
     process: Option<Arc<OwnedHandle>>,
     /// The process has exited. What is left to read is what the socket holds.
     exited: bool,
+    deadline: Option<Instant>,
 }
 
 impl EventLink {
@@ -59,22 +62,35 @@ impl EventLink {
             event,
             exited: process.is_none(),
             process,
+            deadline: None,
         })
     }
 
     /// Returns when the socket has something to report or the process has exited (`self.exited`). Spurious returns are
-    /// fine: the caller tries again.
+    /// fine: the caller tries again. `TimedOut` once the deadline has passed.
     fn wait(&mut self) -> std::io::Result<()> {
+        let millis = match self.deadline {
+            None => INFINITE,
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                // Rounded up: a wait of 0 ms just before the deadline would spin.
+                u32::try_from(left.as_millis() + 1).map_or(INFINITE - 1, |millis| millis.min(INFINITE - 1))
+            }
+        };
         let process = self.process.as_ref().expect("a link to an exited process never waits");
         let handles = [self.event as HANDLE, process.as_raw_handle() as HANDLE];
         // SAFETY: both handles are open; the process handle is owned by the `Arc` held here. The socket is listed first
         // so that, when both are signalled, its bytes are read before the exit is acted on.
-        match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) } {
+        match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, millis) } {
             WAIT_OBJECT_0 => self.reset_event(),
             n if n == WAIT_OBJECT_0 + 1 => {
                 self.exited = true;
                 Ok(())
             }
+            WAIT_TIMEOUT => Ok(()),
             _ => Err(std::io::Error::last_os_error()),
         }
     }
@@ -91,6 +107,12 @@ impl EventLink {
             0 => Ok(()),
             _ => Err(wsa_error()),
         }
+    }
+}
+
+impl Link for EventLink {
+    fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
     }
 }
 

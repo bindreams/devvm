@@ -7,13 +7,15 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::backend::{PROGRAM, Started};
 use super::control::{Request, Session, installed, started};
 use crate::backend::qemu::machine::{printed_since, unreadable_log};
 use crate::backend::qemu::qmp::QmpEndpoint;
 use crate::backend::{
-    Endpoint, FileClaim, Machine, MachineExit, MachineRecord, PRINTED_NOTHING, SshEndpoint, directory_of,
+    AwaitEndOutcome, Endpoint, FileClaim, Machine, MachineExit, MachineRecord, PRINTED_NOTHING, SshEndpoint,
+    directory_of,
 };
 use crate::contain::VmProcess;
 use crate::host::{Host, ProcessWatch};
@@ -131,11 +133,13 @@ impl Helper {
 
     /// The helper exits once its VM has stopped; this returns once its VM's process has exited too
     /// ([`wait_for_vm_end`]).
-    fn await_end(&mut self) -> Result<()> {
-        self.vm.wait()?;
+    fn await_end(&mut self, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
+        if !self.vm.wait_until(deadline)? {
+            return Ok(AwaitEndOutcome::StillRunning);
+        }
         wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log)?;
         self.remove_leftovers();
-        Ok(())
+        Ok(AwaitEndOutcome::Ended)
     }
 
     /// Kills the helper, which ends its VM, and returns once its VM's process has exited too ([`wait_for_vm_end`]).
@@ -238,7 +242,7 @@ impl VzInstall {
         let mut session = self.helper.resume_with(&self.start, self.log_from)?;
         installed(&mut || session.next(), report).map_err(|e| self.helper.explain(e, self.log_from))?;
         drop(session);
-        self.helper.await_end()
+        self.helper.await_end(None).map(drop)
     }
 
     /// Kills the helper, which ends its VM, and returns once its VM's process has exited too.
@@ -317,15 +321,15 @@ impl Machine for VzMachine {
 
     /// `NotSupported`: Virtualization.framework's stop request opens loginwindow's Shut Down dialog, which nothing
     /// headless answers. A macOS guest is shut down from inside ([`crate::guest::Shutdown::Command`]).
-    fn shutdown(&mut self) -> Result<()> {
+    fn request_shutdown(&mut self, _deadline: Option<Instant>) -> Result<()> {
         Err(Error::new(
             ErrorKind::NotSupported,
             "a macOS VM has no power button devvm can press; the guest shuts itself down",
         ))
     }
 
-    fn await_end(&mut self) -> Result<()> {
-        self.helper.await_end()
+    fn await_end(&mut self, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
+        self.helper.await_end(deadline)
     }
 
     fn kill(&mut self) -> Result<()> {

@@ -1,7 +1,8 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{CommandFactory, Parser};
-use devvm::{Arch, Network};
+use devvm::{Arch, Network, StopOptions};
 
 use crate::args::{Cli, Cmd, CpSide, VmFlags, parse_cp_side};
 
@@ -122,7 +123,6 @@ fn every_command_parses() {
             },
         ),
         (vec!["ls", "--all", "--json"], Cmd::Ls { all: true, json: true }),
-        (vec!["stop", "box"], Cmd::Stop { name: "box".into() }),
         (vec!["start", "box"], Cmd::Start { name: "box".into() }),
         (vec!["rm", "box"], Cmd::Rm { name: "box".into() }),
         (
@@ -144,6 +144,63 @@ fn every_command_parses() {
     for (args, expected) in table {
         assert_eq!(parse(&args), expected, "{args:?}");
     }
+}
+
+/// What `devvm stop box <args>` asks of the library.
+fn stop_options(args: &[&str]) -> StopOptions {
+    let full = [&["stop", "box"], args].concat();
+    match parse(&full) {
+        Cmd::Stop { name, flags } => {
+            assert_eq!(name, "box");
+            flags.options()
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[skuld::test]
+fn stop_flags() {
+    let millis = |millis| Some(Duration::from_millis(millis));
+    let table: [(&[&str], Option<Duration>, bool); 14] = [
+        (&[], millis(30_000), false),
+        (&["--timeout", "10s"], millis(10_000), false),
+        (&["--timeout", "1m"], millis(60_000), false),
+        (&["--timeout", "2m30s"], millis(150_000), false),
+        (&["--timeout", "1m 30s"], millis(90_000), false),
+        (&["--timeout", "500ms"], millis(500), false),
+        (&["--timeout", "1.5"], millis(1500), false),
+        (&["--timeout", "45"], millis(45_000), false),
+        (&["--timeout", "0"], millis(0), false),
+        (&["--timeout", "0s", "--kill"], millis(0), true),
+        (&["--no-timeout"], None, false),
+        (&["--no-timeout", "--kill"], None, true),
+        (&["--kill", "--no-kill"], millis(30_000), false),
+        (&["--no-kill", "--kill"], millis(30_000), true),
+    ];
+    for (args, timeout, kill) in table {
+        assert_eq!(stop_options(args), StopOptions { timeout, kill }, "{args:?}");
+    }
+}
+
+#[skuld::test]
+fn a_timeout_that_is_not_a_duration_is_refused_naming_it() {
+    for bad in ["soon", "", "-1", "-1s", "nan", "inf", "1e40", "10 parsecs"] {
+        let full = ["devvm", "stop", "box", &format!("--timeout={bad}")].map(str::to_owned);
+        let error = Cli::try_parse_from(full)
+            .err()
+            .unwrap_or_else(|| panic!("{bad:?} parsed"));
+        let text = error.to_string();
+        assert!(text.contains("is not a duration"), "{bad:?}: {text}");
+        assert!(text.contains(&format!("`{bad}`")), "{bad:?}: {text}");
+    }
+}
+
+#[skuld::test]
+fn stop_refuses_a_timeout_beside_no_timeout() {
+    let error = Cli::try_parse_from(["devvm", "stop", "box", "--timeout", "5", "--no-timeout"])
+        .err()
+        .expect("the flags conflict");
+    assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict, "{error}");
 }
 
 #[skuld::test]

@@ -133,7 +133,8 @@ pub(crate) fn windows_root(path: &str) -> Result<(String, &str)> {
 /// How a guest is shut down gracefully.
 #[derive(Clone, Debug)]
 pub(crate) enum Shutdown {
-    /// By its VM's power button ([`Machine::shutdown`](crate::backend::Machine::shutdown)).
+    /// By its VM's power button
+    /// ([`Machine::request_shutdown`](crate::backend::Machine::request_shutdown)).
     PowerButton,
     /// By this command, run in the guest; the VM then ends by itself
     /// ([`Machine::await_end`](crate::backend::Machine::await_end)).

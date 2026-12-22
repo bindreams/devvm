@@ -9,7 +9,7 @@ use secrecy::{ExposeSecret, SecretString};
 use crate::access::keys::InstanceKeys;
 use crate::access::session::{
     BootGate, ClientHandler, Connect, Context, Failure, Proof, Transport, Watch, WatchEnd, connect_tcp, humanly,
-    is_not_started, is_vm_exited, not_started, vm_exited,
+    is_bound_passed, is_not_started, is_vm_exited, not_started, vm_exited,
 };
 use crate::access::{BootBound, ExecEnd, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit, runtime};
 use crate::contain::VmProcess;
@@ -501,7 +501,7 @@ fn a_boot_bound_that_has_passed_ends_a_connect_naming_the_address_and_the_serial
         .err()
         .expect("the connect fails");
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
-    assert!(error.message().contains("boot bound of 0s"), "{error}");
+    assert!(error.message().contains("it did not happen within 0s"), "{error}");
     assert!(error.message().contains(&rig.sshd.addr().to_string()), "{error}");
     assert_eq!(error.serial_log(), Some(rig.serial_log.as_path()), "{error}");
 }
@@ -541,7 +541,7 @@ fn the_boot_bound_ends_a_connect_with_the_failure_it_last_saw() {
     assert!(error.message().contains(&connect.ctx.addr.to_string()), "{error}");
     assert_eq!(error.serial_log(), Some(Path::new("serial.log")), "{error}");
     assert!(error.message().contains("within 1m 30s"), "{error}");
-    assert!(!error.message().contains("boot bound of"), "{error}");
+    assert!(!error.message().contains("it did not happen"), "{error}");
 }
 
 #[skuld::test]
@@ -561,7 +561,7 @@ fn a_boot_bound_that_passes_during_a_retry_carries_the_failure_of_the_attempt_be
             let limit = Duration::from_secs(3600);
             let bound = BootBound {
                 limit,
-                deadline: (tokio::time::Instant::now() + limit).into_std(),
+                deadline: Some((tokio::time::Instant::now() + limit).into_std()),
             };
             let (messages, mut told) = tokio::sync::mpsc::unbounded_channel();
             let connecting = tokio::spawn(connect.until_up(bound, messages));
@@ -574,7 +574,7 @@ fn a_boot_bound_that_passes_during_a_retry_carries_the_failure_of_the_attempt_be
         .err()
         .expect("the connect fails");
     assert!(
-        !error.message().contains("boot bound of"),
+        !error.message().contains("it did not happen"),
         "the bound ended the connect without the failure of the attempt before it: {error}"
     );
 }
@@ -598,8 +598,27 @@ fn the_connection_to_the_guest_sends_small_writes_at_once() {
 /// connect, so how long the connect took cannot matter.
 pub(crate) fn arm_boot_bound(session: &SshSession, limit: Duration) -> BootBound {
     let bound = BootBound::start(limit).unwrap();
-    session.inner.boot.0.send_replace(Some(bound));
+    session.bound_by(Some(bound));
     bound
+}
+
+/// The command is sent once its channel is open, so a bound that passes before says that nothing was run.
+#[skuld::test]
+fn a_command_whose_bound_passes_before_its_channel_is_open_has_not_started(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::with(home, |options| options.hold_channel_opens = true);
+    let session = rig.connect_with(VmExit::never(), None).expect("connects");
+
+    let error = std::thread::scope(|scope| {
+        let running = scope.spawn(|| session.exec_collect("true"));
+        rig.sshd.wait_for_held_request();
+        arm_boot_bound(&session, Duration::ZERO);
+        running.join().unwrap().unwrap_err()
+    });
+
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    assert!(is_bound_passed(&error), "{error}");
+    assert!(is_not_started(&error), "{error}");
+    assert!(rig.sshd.commands().is_empty(), "{:?}", rig.sshd.commands());
 }
 
 #[skuld::test]
@@ -616,7 +635,7 @@ fn a_booting_session_ends_a_hung_exec_at_the_boot_bound(#[fixture(unicode_home)]
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert!(
         error.message().ends_with(&format!(
-            "boot bound of 200ms (serial log: {})",
+            "it did not happen within 200ms (serial log: {})",
             rig.serial_log.display()
         )),
         "{error}"
@@ -757,7 +776,7 @@ fn a_command_in_flight_when_the_boot_bound_passes_has_its_channel_closed(#[fixtu
         rig.sshd.wait_for_commands(1);
         arm_boot_bound(&session, Duration::ZERO);
         let error = running.join().unwrap().unwrap_err();
-        assert!(error.message().contains("boot bound"), "{error}");
+        assert!(error.message().contains("it did not happen within 0s"), "{error}");
     });
     rig.sshd.wait_for_close_of("hold");
 }
@@ -802,7 +821,7 @@ fn the_boot_gate_follows_changes_while_a_wait_is_in_flight() {
             () = quiet(5) => {}
         }
         // Finishing the boot disarms the wait that is already in flight.
-        gate.finish();
+        gate.set(None);
         tokio::select! {
             _ = &mut passed => panic!("a finished boot was ended by its bound"),
             () = quiet(60) => {}
@@ -813,7 +832,7 @@ fn the_boot_gate_follows_changes_while_a_wait_is_in_flight() {
         let one_second = Duration::from_secs(1);
         gate.0.send_replace(Some(BootBound {
             limit: one_second,
-            deadline: (armed + one_second).into_std(),
+            deadline: Some((armed + one_second).into_std()),
         }));
         tokio::select! {
             _ = &mut passed => panic!("the new bound passed before its deadline"),
@@ -1149,7 +1168,7 @@ fn an_exit_status_that_arrived_is_the_result_and_the_boot_bound_after_it_is_the_
         ExecEnd::FinishedWithLoss { status, lost } => {
             assert_eq!(status, ExitStatus::Code(7));
             assert_eq!(lost.kind(), ErrorKind::ConnectionLost, "{lost}");
-            assert!(lost.message().contains("boot"), "{lost}");
+            assert!(lost.message().contains("it did not happen within"), "{lost}");
         }
         other => panic!("{other:?}"),
     }

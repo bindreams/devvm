@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use cosca::error::RecordErrorKind;
 use cosca::identity::{Liveness, ProcessId, ProcessIdRecord};
@@ -62,12 +63,17 @@ enum State {
     Foreign,
 }
 
-/// Waits for the process `id` names to exit. A process that is gone has exited.
-fn wait_for_exit(id: ProcessId) -> Result<()> {
+/// Waits for the process `id` names to exit, until `deadline` if there is one: whether it has. A process that is gone
+/// has exited.
+fn wait_for_exit(id: ProcessId, deadline: Option<Instant>) -> Result<bool> {
     let waiting = |e: cosca::error::Error| cosca_error(&format!("cannot wait for the VM process {}", id.pid()), e);
     match cosca::Process::open(id).map_err(waiting)? {
-        Some(process) => process.wait().map_err(waiting),
-        None => Ok(()),
+        Some(process) => match deadline {
+            Some(deadline) => process.wait_timeout(deadline.saturating_duration_since(Instant::now())),
+            None => process.wait().map(|()| true),
+        }
+        .map_err(waiting),
+        None => Ok(true),
     }
 }
 
@@ -325,7 +331,13 @@ impl VmProcess {
 
     /// Blocks until the process has exited, with no time limit.
     pub(crate) fn wait(&self) -> Result<()> {
-        wait_for_exit(self.id())
+        wait_for_exit(self.id(), None).map(drop)
+    }
+
+    /// [`VmProcess::wait`] that gives up at `deadline`: whether the process has exited. A deadline that has passed still
+    /// looks once; `None` is no limit.
+    pub(crate) fn wait_until(&self, deadline: Option<Instant>) -> Result<bool> {
+        wait_for_exit(self.id(), deadline)
     }
 
     /// The exit status of the process if it has exited, `None` while it runs: std's `Child::try_wait`. It reads the

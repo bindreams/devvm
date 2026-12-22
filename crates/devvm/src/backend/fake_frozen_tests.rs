@@ -3,11 +3,12 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use super::FakeTarget;
 use crate::ErrorKind;
 use crate::backend::contract::{self, ContractTarget};
-use crate::backend::{Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, Storage};
+use crate::backend::{AwaitEndOutcome, Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, Storage};
 use crate::contain::VmProcess;
 use crate::store::layers::{ChainLease, LayerStore};
 use crate::test_support::fake_vm::{STARTED, answer, connect_when_up};
@@ -99,16 +100,16 @@ impl Machine for Strict {
         self.inner.reset()
     }
 
-    fn shutdown(&mut self) -> crate::Result<()> {
+    fn request_shutdown(&mut self, deadline: Option<Instant>) -> crate::Result<()> {
         assert!(
             self.awaited.lock().unwrap().contains(&self.record().process.pid),
             "shutdown before the boot was awaited"
         );
-        self.inner.shutdown()
+        self.inner.request_shutdown(deadline)
     }
 
-    fn await_end(&mut self) -> crate::Result<()> {
-        self.inner.await_end()
+    fn await_end(&mut self, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
+        self.inner.await_end(deadline)
     }
 
     fn kill(&mut self) -> crate::Result<()> {
@@ -264,12 +265,12 @@ impl Machine for Deleting {
         self.0.reset()
     }
 
-    fn shutdown(&mut self) -> crate::Result<()> {
-        self.0.shutdown()
+    fn request_shutdown(&mut self, deadline: Option<Instant>) -> crate::Result<()> {
+        self.0.request_shutdown(deadline)
     }
 
-    fn await_end(&mut self) -> crate::Result<()> {
-        self.0.await_end()
+    fn await_end(&mut self, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
+        self.0.await_end(deadline)
     }
 
     fn kill(&mut self) -> crate::Result<()> {
@@ -437,7 +438,7 @@ fn the_fake_shuts_down_by_asking_the_vm_and_kill_never_asks(#[fixture(unicode_ho
         let mut machine = target.backend().launch(&spec).unwrap();
         machine.resume().unwrap();
         if n == 0 {
-            machine.shutdown().unwrap();
+            contract::shut_down(&mut *machine).unwrap();
         } else {
             machine.kill().unwrap();
         }
@@ -461,7 +462,7 @@ fn a_fake_machine_that_exited_cleanly_gives_its_status_and_no_output(#[fixture(u
         .unwrap();
     let mut machine = target.backend().launch(&spec).unwrap();
     machine.resume().unwrap();
-    machine.shutdown().unwrap();
+    contract::shut_down(&mut *machine).unwrap();
 
     let exit = machine.try_wait().unwrap().expect("the VM has exited");
 
@@ -524,13 +525,13 @@ fn a_shutdown_before_the_boot_was_awaited_fails_the_strict_target(#[fixture(unic
     let mut machine = backend.launch(&spec).unwrap();
     machine.resume().unwrap();
 
-    let early = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| machine.shutdown()));
+    let early = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| contract::shut_down(&mut *machine)));
     assert!(
         early.is_err(),
         "the strict machine allowed a shutdown before await_booted"
     );
     target.await_booted(&*machine).unwrap();
-    machine.shutdown().expect("a shutdown after the wait is fine");
+    contract::shut_down(&mut *machine).expect("a shutdown after the wait is fine");
 }
 
 #[skuld::test]

@@ -2,9 +2,10 @@
 
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
-use devvm::{Arch, Network};
+use devvm::{Arch, Network, StopOptions};
 
 #[cfg(test)]
 #[path = "args_tests.rs"]
@@ -23,6 +24,51 @@ pub(crate) struct Cli {
 
     #[command(subcommand)]
     pub(crate) command: Cmd,
+}
+
+/// How long `stop` waits, and what it does then.
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
+pub struct StopFlags {
+    /// How long the guest may take to power off (`10s`, `2m30s`, or seconds as `1.5`) [default: 30s].
+    ///
+    /// For a macOS guest, which is shut down over SSH, this covers connecting to it. 0 sends the request and
+    /// does not wait.
+    #[arg(long, value_name = "DURATION", value_parser = parse_timeout, allow_hyphen_values = true)]
+    pub(crate) timeout: Option<Duration>,
+    /// Wait until the guest powers off, however long it takes.
+    #[arg(long, conflicts_with = "timeout")]
+    pub(crate) no_timeout: bool,
+    /// Kill the VM when the time runs out or the guest cannot be asked to shut down. The exit code stays 124 when the
+    /// time ran out.
+    #[arg(long, overrides_with = "no_kill")]
+    pub(crate) kill: bool,
+    /// Leave the VM running when the time runs out (the default).
+    #[arg(long, overrides_with = "kill")]
+    pub(crate) no_kill: bool,
+}
+
+impl StopFlags {
+    pub(crate) fn options(&self) -> StopOptions {
+        let default = StopOptions::default();
+        StopOptions {
+            timeout: if self.no_timeout {
+                None
+            } else {
+                self.timeout.or(default.timeout)
+            },
+            kill: self.kill,
+        }
+    }
+}
+
+/// A duration as `humantime` has it, or a bare number of seconds.
+fn parse_timeout(raw: &str) -> Result<Duration, String> {
+    let refused =
+        |why: &dyn std::fmt::Display| format!("`{raw}` is not a duration (e.g. `10s`, `2m30s`, `1.5`): {why}");
+    match raw.parse::<f64>() {
+        Ok(seconds) => Duration::try_from_secs_f64(seconds).map_err(|e| refused(&e)),
+        Err(_) => humantime::parse_duration(raw).map_err(|e| refused(&e)),
+    }
 }
 
 /// What a new VM gets.
@@ -121,7 +167,14 @@ pub enum Cmd {
         json: bool,
     },
     /// Shut an instance down; its disk is kept.
-    Stop { name: String },
+    ///
+    /// Exits 0 once the guest has powered off. Exits 124 when it has not in time: without --kill the VM is left running,
+    /// and a guest that is only slow still powers off.
+    Stop {
+        name: String,
+        #[command(flatten)]
+        flags: StopFlags,
+    },
     /// Start a stopped instance.
     Start { name: String },
     /// Kill an instance and delete it.

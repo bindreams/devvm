@@ -584,7 +584,7 @@ fn up_ssh_true_cp_both_ways_stop_start_rm(#[fixture(cli_guests)] cli: &Cli) {
     cp_names_the_destination_takes_for_one(&instance, cli);
 
     // The disk is kept across a stop.
-    instance.devvm_ok(&["stop", "cli-life"]);
+    instance.devvm_ok(&["stop", "--no-timeout", "cli-life"]);
     let listed = cli.devvm_ok(&["ls", "--json"]);
     let state = listed
         .lines()

@@ -20,7 +20,9 @@ use crate::backend::qemu::sidecar::sidecar_tests::{Counting, sha_of, zip_with};
 use crate::backend::vz::control::TWO_VM_LIMIT;
 use crate::backend::vz::install::{HELPER, HelperEntry, LazyHelper};
 use crate::backend::vz::storage::{AUX, DISK, HARDWARE};
-use crate::backend::{Backend, Check, Detail, Machine, MachineRecord, MachineSpec, Storage, end_machine};
+use crate::backend::{
+    AwaitEndOutcome, Backend, Check, Detail, Machine, MachineRecord, MachineSpec, Storage, end_machine,
+};
 use crate::config::ConfigFile;
 use crate::contain::{Lifetime, VmProcess};
 use crate::host;
@@ -520,7 +522,7 @@ fn the_end_of_a_machine_waits_for_its_vm_process(inputs: &Inputs, home: &Path, e
         EndPath::AwaitEnd => {
             let mut first = backend.attach(&record).unwrap();
             kill_helper(&record);
-            first.await_end().unwrap();
+            assert_eq!(first.await_end(None).unwrap(), AwaitEndOutcome::Ended);
         }
         EndPath::EndMachine => {
             kill_helper(&record);

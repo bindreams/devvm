@@ -13,6 +13,12 @@ mod fixtures_tests;
 /// spaces split arguments. Spelled with escapes so no editor can normalise `\u{e9}` to `e` + U+0301.
 pub const UNICODE_DIR: &str = "unicode-\u{e9} \u{416} \u{4e16} \u{1f600}";
 
+/// A stop that waits for its guest however long it takes: for a test whose subject is not the timeout.
+pub const TO_THE_END: crate::StopOptions = crate::StopOptions {
+    timeout: None,
+    kill: false,
+};
+
 /// A fresh directory named [`UNICODE_DIR`], removed on drop.
 pub struct UnicodeHome {
     path: PathBuf,

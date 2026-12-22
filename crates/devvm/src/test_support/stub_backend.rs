@@ -4,9 +4,12 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::backend::fake::FakeStorage;
-use crate::backend::{Backend, Check, Detail, Endpoint, Machine, MachineExit, MachineRecord, MachineSpec, Storage};
+use crate::backend::{
+    AwaitEndOutcome, Backend, Check, Detail, Endpoint, Machine, MachineExit, MachineRecord, MachineSpec, Storage,
+};
 use crate::{Error, ErrorKind, Result};
 
 /// What `attach` answers.
@@ -29,7 +32,9 @@ type OnStop = Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>;
 
 pub struct StubBackend {
     attach: Mutex<Attach>,
-    stop_fails: Mutex<bool>,
+    stop_fails: Mutex<Vec<&'static str>>,
+    end: Mutex<AwaitEndOutcome>,
+    deadlines: Arc<Mutex<Vec<Option<Instant>>>>,
     calls: Arc<Mutex<Vec<String>>>,
     on_stop: OnStop,
     storage: FakeStorage,
@@ -51,7 +56,9 @@ impl StubBackend {
     fn answering(attach: Attach, storage: FakeStorage) -> Arc<StubBackend> {
         Arc::new(StubBackend {
             attach: Mutex::new(attach),
-            stop_fails: Mutex::new(false),
+            stop_fails: Mutex::default(),
+            end: Mutex::new(AwaitEndOutcome::Ended),
+            deadlines: Arc::default(),
             calls: Arc::new(Mutex::new(Vec::new())),
             on_stop: OnStop::default(),
             storage,
@@ -72,12 +79,27 @@ impl StubBackend {
         *self.attach.lock().unwrap() = attach;
     }
 
-    /// From now on `shutdown`, `await_end` and `kill` of the machines found fail (and are still counted).
+    /// From now on `request_shutdown`, `await_end` and `kill` of the machines found fail (and are still counted).
     pub fn fail_stops(&self) {
-        *self.stop_fails.lock().unwrap() = true;
+        self.fail(&["request_shutdown", "await_end", "kill"]);
     }
 
-    /// `attach`, `await_gone`, `shutdown`, `await_end` and `kill` calls so far, in order.
+    /// From now on `calls` of the machines found fail (and are still counted).
+    pub fn fail(&self, calls: &[&'static str]) {
+        *self.stop_fails.lock().unwrap() = calls.to_vec();
+    }
+
+    /// From now on `await_end` of the machines found answers `StillRunning`.
+    pub fn never_end(&self) {
+        *self.end.lock().unwrap() = AwaitEndOutcome::StillRunning;
+    }
+
+    /// The deadlines `request_shutdown` and `await_end` were given so far, in order.
+    pub fn deadlines(&self) -> Vec<Option<Instant>> {
+        self.deadlines.lock().unwrap().clone()
+    }
+
+    /// `attach`, `await_gone`, `request_shutdown`, `await_end` and `kill` calls so far, in order.
     pub fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
@@ -99,7 +121,9 @@ impl Backend for StubBackend {
         match answer {
             Attach::Running | Attach::RunningOnce => Ok(Box::new(StubMachine {
                 record: rec.clone(),
-                fails: *self.stop_fails.lock().unwrap(),
+                fails: self.stop_fails.lock().unwrap().clone(),
+                end: *self.end.lock().unwrap(),
+                deadlines: self.deadlines.clone(),
                 calls: self.calls.clone(),
                 on_stop: self.on_stop.clone(),
             })),
@@ -133,7 +157,9 @@ impl Backend for StubBackend {
 
 struct StubMachine {
     record: MachineRecord,
-    fails: bool,
+    fails: Vec<&'static str>,
+    end: AwaitEndOutcome,
+    deadlines: Arc<Mutex<Vec<Option<Instant>>>>,
     calls: Arc<Mutex<Vec<String>>>,
     on_stop: OnStop,
 }
@@ -144,7 +170,7 @@ impl StubMachine {
         if let Some(hook) = self.on_stop.lock().unwrap().as_mut() {
             hook();
         }
-        if self.fails {
+        if self.fails.contains(&call) {
             Err(Error::new(ErrorKind::Io, format!("the stub machine refuses to {call}")))
         } else {
             Ok(())
@@ -183,12 +209,15 @@ impl Machine for StubMachine {
         ))
     }
 
-    fn shutdown(&mut self) -> Result<()> {
-        self.stop("shutdown")
+    fn request_shutdown(&mut self, deadline: Option<Instant>) -> Result<()> {
+        self.deadlines.lock().unwrap().push(deadline);
+        self.stop("request_shutdown")
     }
 
-    fn await_end(&mut self) -> Result<()> {
-        self.stop("await_end")
+    fn await_end(&mut self, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
+        self.deadlines.lock().unwrap().push(deadline);
+        self.stop("await_end")?;
+        Ok(self.end)
     }
 
     fn kill(&mut self) -> Result<()> {

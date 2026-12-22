@@ -22,11 +22,13 @@ use crate::instance::registry::registry_tests::lock_files_in;
 use crate::store::layers::layers_tests::names;
 use crate::test_support::claimed::claimed;
 use crate::test_support::fake_vm::{connect_when_up, started_port};
-use crate::test_support::fixtures::{ChannelProgress, MemoryProgress, stderr_progress, unicode_home};
+use crate::test_support::fixtures::{ChannelProgress, MemoryProgress, TO_THE_END, stderr_progress, unicode_home};
 use crate::test_support::host::{NO_ACCELERATOR, NoAccelHost, TestHost};
 use crate::test_support::sshd::TestSshd;
 use crate::test_support::stub_backend::{Attach, StubBackend};
-use crate::{Command, Dirs, ErrorKind, Guest, GuestKind, Instance, InstanceState, ListFilter, StartOptions};
+use crate::{
+    Command, Dirs, ErrorKind, Guest, GuestKind, Instance, InstanceState, ListFilter, StartOptions, StopOptions,
+};
 
 /// Reads progress messages until `count` of them say `waiting for`: that many commands are provably queued on a lock.
 pub(crate) fn queued(messages: &Receiver<String>, count: usize) {
@@ -117,7 +119,7 @@ fn stop_deletes_the_leftovers_of_a_machine_that_is_already_gone(#[fixture(unicod
     sleeper.finish();
     record_machine(&dir, &machine);
 
-    Instance::open_in(&fx.engine, "foo").unwrap().stop().unwrap();
+    Instance::open_in(&fx.engine, "foo").unwrap().stop(&TO_THE_END).unwrap();
     assert!(!socket.exists());
     assert!(dir.record().unwrap().machine.is_none());
 }
@@ -205,8 +207,8 @@ fn stop_is_idempotent(#[fixture(unicode_home)] home: &Path) {
     let fx = engine_fixture(home, Arc::new(MemoryProgress::default()));
     instance_in(&fx, "foo", home);
     let instance = Instance::open_in(&fx.engine, "foo").unwrap();
-    instance.stop().expect("a stopped instance stops");
-    instance.stop().expect("and again");
+    instance.stop(&TO_THE_END).expect("a stopped instance stops");
+    instance.stop(&TO_THE_END).expect("and again");
 }
 
 #[skuld::test]
@@ -219,7 +221,7 @@ fn stop_and_remove_queued_together_end_with_nothing_left(#[fixture(unicode_home)
     let holder = dir.op_exclusive().unwrap();
 
     let (stopped, removed) = std::thread::scope(|scope| {
-        let a = scope.spawn(move || stopper.stop());
+        let a = scope.spawn(move || stopper.stop(&TO_THE_END));
         let b = scope.spawn(move || remover.remove());
         queued(&messages, 2);
         drop(holder);
@@ -334,9 +336,9 @@ fn stop_shuts_the_machine_down_through_the_backend(#[fixture(unicode_home)] home
     std::fs::write(&socket, b"x").unwrap();
     record_machine(&dir, &dead_machine(vec![socket.clone()]));
 
-    Instance::open_in(&fx.engine, "foo").unwrap().stop().unwrap();
+    Instance::open_in(&fx.engine, "foo").unwrap().stop(&TO_THE_END).unwrap();
 
-    assert_eq!(stub.calls(), ["attach", "shutdown"]);
+    assert_eq!(stub.calls(), ["attach", "request_shutdown", "await_end"]);
     assert!(!socket.exists());
     assert!(dir.record().unwrap().machine.is_none());
 }
@@ -351,7 +353,7 @@ fn stop_of_a_machine_the_backend_reports_gone_awaits_its_end_then_clears_the_rec
     std::fs::write(&socket, b"x").unwrap();
     record_machine(&dir, &dead_machine(vec![socket.clone()]));
 
-    Instance::open_in(&fx.engine, "foo").unwrap().stop().unwrap();
+    Instance::open_in(&fx.engine, "foo").unwrap().stop(&TO_THE_END).unwrap();
 
     assert_eq!(stub.calls(), ["attach", "await_gone"]);
     assert!(!socket.exists());
@@ -390,7 +392,7 @@ fn stop_kills_a_machine_whose_launch_did_not_finish(#[fixture(unicode_home)] hom
     std::fs::write(&socket, b"x").unwrap();
     record_unfinished(&dir, &dead_machine(vec![socket.clone()]));
 
-    Instance::open_in(&fx.engine, "foo").unwrap().stop().unwrap();
+    Instance::open_in(&fx.engine, "foo").unwrap().stop(&TO_THE_END).unwrap();
 
     assert_eq!(stub.calls(), ["attach", "kill"]);
     assert!(!socket.exists());
@@ -436,12 +438,74 @@ fn stop_that_cannot_shut_the_machine_down_keeps_the_record(#[fixture(unicode_hom
 
     let error = Instance::open_in(&fx.engine, "foo")
         .unwrap()
-        .stop()
+        .stop(&TO_THE_END)
         .expect_err("the shutdown fails");
 
-    assert!(error.message().contains("refuses to shutdown"), "{error}");
+    assert!(error.message().contains("refuses to request_shutdown"), "{error}");
     assert_eq!(dir.record().unwrap().machine, Some(launched(machine)));
     assert!(socket.exists());
+}
+
+#[skuld::test]
+fn stop_with_kill_kills_a_machine_that_cannot_be_asked_to_shut_down(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Running);
+    stub.fail(&["request_shutdown"]);
+    let dir = instance_in(&fx, "foo", home);
+    record_machine(&dir, &dead_machine(Vec::new()));
+
+    let error = Instance::open_in(&fx.engine, "foo")
+        .unwrap()
+        .stop(&StopOptions {
+            kill: true,
+            ..StopOptions::default()
+        })
+        .expect_err("the shutdown fails");
+
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    assert!(error.message().contains("refuses to request_shutdown"), "{error}");
+    assert!(error.message().contains("the VM was killed"), "{error}");
+    assert_eq!(stub.calls(), ["attach", "request_shutdown", "kill"]);
+    assert!(dir.record().unwrap().machine.is_none());
+}
+
+#[skuld::test]
+fn stop_whose_kill_fails_names_both_failures_and_keeps_the_record(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Running);
+    stub.never_end();
+    stub.fail(&["kill"]);
+    let dir = instance_in(&fx, "foo", home);
+    record_machine(&dir, &dead_machine(Vec::new()));
+
+    let error = Instance::open_in(&fx.engine, "foo")
+        .unwrap()
+        .stop(&StopOptions {
+            kill: true,
+            ..StopOptions::default()
+        })
+        .expect_err("the kill fails");
+
+    assert_eq!(error.kind(), ErrorKind::Io, "the VM may still run: {error}");
+    assert!(error.message().contains("refuses to kill"), "{error}");
+    assert!(error.message().contains("did not power off within 30s"), "{error}");
+    assert!(dir.record().unwrap().machine.is_some());
+}
+
+/// The request and the wait for the end share one timeout.
+#[skuld::test]
+fn stop_gives_the_request_and_the_wait_the_same_deadline(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Running);
+    let dir = instance_in(&fx, "foo", home);
+    record_machine(&dir, &dead_machine(Vec::new()));
+
+    Instance::open_in(&fx.engine, "foo")
+        .unwrap()
+        .stop(&StopOptions::default())
+        .unwrap();
+
+    let deadlines = stub.deadlines();
+    assert_eq!(deadlines.len(), 2);
+    assert!(deadlines[0].is_some());
+    assert_eq!(deadlines[0], deadlines[1]);
 }
 
 #[skuld::test]
@@ -452,7 +516,7 @@ fn stop_when_the_backend_cannot_look_keeps_the_record(#[fixture(unicode_home)] h
 
     let error = Instance::open_in(&fx.engine, "foo")
         .unwrap()
-        .stop()
+        .stop(&TO_THE_END)
         .expect_err("the machine cannot be looked for");
 
     assert_eq!(error.kind(), ErrorKind::Io);
@@ -470,7 +534,7 @@ fn stop_and_remove_of_an_unreadable_process_record_say_so_on_their_own(#[fixture
     let foo = Instance::open_in(&fx.engine, "foo").unwrap();
 
     for error in [
-        foo.stop()
+        foo.stop(&TO_THE_END)
             .expect_err("a record that cannot be read is not a stopped VM"),
         foo.remove().expect_err("nor is it a VM that is safe to remove"),
     ] {
@@ -522,9 +586,14 @@ fn stop_shuts_the_machine_down_through_the_backend_of_its_guest_kind(#[fixture(u
     for kind in [GuestKind::Linux, GuestKind::Windows] {
         let (fx, stub) = found_by_the_backend_of(home, kind);
 
-        Instance::open_in(&fx.engine, "foo").unwrap().stop().unwrap();
+        Instance::open_in(&fx.engine, "foo").unwrap().stop(&TO_THE_END).unwrap();
 
-        assert_eq!(stub.calls(), ["attach", "shutdown"], "{}", kind.as_str());
+        assert_eq!(
+            stub.calls(),
+            ["attach", "request_shutdown", "await_end"],
+            "{}",
+            kind.as_str()
+        );
     }
 }
 

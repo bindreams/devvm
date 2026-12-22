@@ -3,14 +3,16 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde_json::json;
 
 use super::QemuMachine;
 use crate::Arch;
+use crate::backend::contract::shut_down;
 use crate::backend::fake::{ask_to_crash, ask_to_exit};
 use crate::backend::qemu::qmp::qmp_tests::{Log, Server, Session, serve};
-use crate::backend::{Machine, MachineRecord};
+use crate::backend::{AwaitEndOutcome, Machine, MachineRecord, NEVER_ASKED};
 use crate::contain::{Lifetime, VmProcess};
 use crate::host::{self, ProcessWatch};
 use crate::test_support::fake_vm;
@@ -134,7 +136,7 @@ fn shutdown_against(world: &World, script: impl Fn(&mut Session) + Send + 'stati
     let (server, _) = qemu_ends_after(world, script);
     let mut machine = world.attached();
 
-    machine.shutdown().unwrap();
+    shut_down(&mut machine).unwrap();
 
     server.join().unwrap();
     assert!(
@@ -165,6 +167,61 @@ fn qemu_that_exits_after_the_ack_is_a_shutdown(#[fixture(unicode_home)] home: &P
     });
 }
 
+/// A server for one session that acknowledges the powerdown and does nothing more.
+fn acknowledges_and_stays_up(world: &World) -> Server {
+    let (server, _) = serve(world.sock.listen(), 1, |session, _| {
+        answer_running(session);
+        session.answer(json!({}));
+        assert!(session.command().is_none());
+    });
+    server
+}
+
+/// The guest took the request and stays up: the wait ends at its deadline, and a kill still ends the machine.
+#[skuld::test]
+fn a_guest_that_stays_up_after_the_ack_is_still_running_at_the_deadline(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let server = acknowledges_and_stays_up(&world);
+    let mut machine = world.attached();
+    machine.request_shutdown(None).unwrap();
+
+    let outcome = machine.await_end(Some(Instant::now())).unwrap();
+
+    assert_eq!(outcome, AwaitEndOutcome::StillRunning);
+    assert!(world.handle().is_alive().unwrap(), "the wait ended the VM");
+    machine.kill().unwrap();
+    server.join().unwrap();
+}
+
+#[skuld::test]
+fn a_kill_between_the_request_and_the_wait_removes_the_lock_file(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let server = acknowledges_and_stays_up(&world);
+    let mut machine = world.attached();
+    machine.request_shutdown(None).unwrap();
+
+    machine.kill().unwrap();
+
+    server.join().unwrap();
+    assert!(
+        host::symlink_metadata_if_present(&world.lock_file()).unwrap().is_none(),
+        "the lock file was not removed"
+    );
+}
+
+/// QEMU accepts the session and answers nothing: the request ends at its deadline and says that the guest was not asked.
+#[skuld::test]
+fn a_request_that_qemu_does_not_answer_ends_at_the_deadline(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let _listener = world.sock.listen();
+    let mut machine = world.attached();
+
+    let error = machine.request_shutdown(Some(Instant::now())).unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(error.message().contains(NEVER_ASKED), "{error}");
+}
+
 #[skuld::test]
 fn a_failed_request_with_qemu_gone_is_a_shutdown(#[fixture(unicode_home)] home: &Path) {
     // The request arrives, QEMU exits without a reply: the lost session finds QEMU gone.
@@ -180,7 +237,7 @@ fn shutdown_of_a_machine_that_is_gone_removes_its_leftovers(#[fixture(unicode_ho
     let mut machine = world.attached();
     world.end_qemu();
 
-    machine.shutdown().unwrap();
+    shut_down(&mut machine).unwrap();
 
     assert!(
         host::symlink_metadata_if_present(&world.marker).unwrap().is_none(),
@@ -209,7 +266,7 @@ fn shutdown_waits_for_the_exit_after(home: &Path, script: impl Fn(&mut Session, 
 
     let (result, exited_before_it_returned) = std::thread::scope(|scope| {
         let shutdown = scope.spawn(|| {
-            let result = machine.shutdown();
+            let result = shut_down(&mut machine);
             (result, exited.load(Ordering::SeqCst))
         });
         server.wait().unwrap();
@@ -282,7 +339,7 @@ fn shutdown_fails_while_qemu_lives(
     });
     let mut machine = world.attached_watched(watch.watch());
 
-    let error = machine.shutdown().unwrap_err();
+    let error = shut_down(&mut machine).unwrap_err();
 
     assert_eq!(error.kind(), kind, "{error}");
     assert!(world.qemu.lock().unwrap().is_alive().unwrap(), "the VM was waited for");

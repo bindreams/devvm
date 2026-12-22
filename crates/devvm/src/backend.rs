@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use cosca::identity::ProcessIdRecord;
 use serde::{Deserialize, Serialize};
@@ -326,6 +327,17 @@ pub(crate) struct MachineExit {
     pub output: String,
 }
 
+/// How [`Machine::await_end`] went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AwaitEndOutcome {
+    Ended,
+    /// The deadline passed first; the machine is as it was.
+    StillRunning,
+}
+
+/// What an error adds when nothing of the shutdown request reached the guest.
+pub(crate) const NEVER_ASKED: &str = "the guest was never asked to shut down";
+
 pub(crate) trait Machine: Send {
     fn record(&self) -> MachineRecord;
     fn ssh_endpoints(&self) -> &[(Endpoint, SocketAddr)];
@@ -358,14 +370,16 @@ pub(crate) trait Machine: Send {
     /// process cannot read, and for one that is not resumed.
     fn try_wait(&self) -> Result<Option<MachineExit>>;
 
-    /// Presses the guest's power button; returns after the process has exited and its `leftovers` are deleted.
-    /// `NotSupported` for a machine that has no power button. A guest that shuts down by a command of its own
-    /// ([`GuestOs::shutdown`](crate::guest::GuestOs::shutdown)) is ended by [`Machine::await_end`] instead.
-    fn shutdown(&mut self) -> Result<()>;
+    /// Presses the guest's power button and returns once the press is acknowledged, or the machine is gone or going;
+    /// [`Machine::await_end`] waits for the end. `NotSupported` for a machine that has no power button: its guest shuts
+    /// down by a command of its own ([`GuestOs::shutdown`](crate::guest::GuestOs::shutdown)). `TimedOut` when `deadline`
+    /// passes first; `None` is no limit.
+    fn request_shutdown(&mut self, deadline: Option<Instant>) -> Result<()>;
 
-    /// Waits, with no time limit, for the VM process to exit once the guest was told from inside to shut down; returns
-    /// after its `leftovers` are deleted.
-    fn await_end(&mut self) -> Result<()>;
+    /// Waits for the VM process to exit once the guest was asked to shut down, by [`Machine::request_shutdown`] or from
+    /// inside; `Ended` comes after its `leftovers` are deleted. A `deadline` that has passed already still looks once;
+    /// `None` is no limit.
+    fn await_end(&mut self, deadline: Option<Instant>) -> Result<AwaitEndOutcome>;
 
     /// Kills the machine; returns after the process has exited and its `leftovers` are deleted. A frozen machine never
     /// runs.

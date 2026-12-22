@@ -14,6 +14,7 @@ use crate::GuestKind;
 use crate::engine::Engine;
 use crate::engine::keys::{read_record, running_of};
 use crate::host::{self, is_absent, read_from};
+use crate::test_support::fixtures::TO_THE_END;
 use crate::vm_suite::fixture::Up;
 use crate::vm_suite::waits::{ANSWER_BOUND, awaiting, step};
 
@@ -114,7 +115,7 @@ fn windows_two_instances_have_different_host_keys(#[fixture(windows_base)] base:
     let one = the_one_key(&base.engine, &first);
     // One guest at a time: two of Windows' size would load a hosted runner.
     step("stopping it and booting the second");
-    first.stop().unwrap();
+    first.stop(&TO_THE_END).unwrap();
     let second = Up::new(&base.image, "w-keys-two", &windows_options()).unwrap();
     let two = the_one_key(&base.engine, &second);
 
@@ -128,7 +129,7 @@ fn windows_a_stopped_instance_keeps_its_host_key(#[fixture(windows_base)] base: 
     let key = the_one_key(&base.engine, &up);
 
     step("stopping and starting it");
-    up.stop().unwrap();
+    up.stop(&TO_THE_END).unwrap();
     up.start().unwrap();
 
     assert_eq!(the_one_key(&base.engine, &up), key);

@@ -207,14 +207,21 @@ pub(crate) fn humanly(duration: Duration) -> String {
     jiff::SignedDuration::try_from(duration).map_or_else(|_| format!("{duration:?}"), |signed| format!("{signed:#}"))
 }
 
-/// The failure bound on a booting guest: one deadline, started when the VM is resumed.
+/// The failure bound on a guest that is to answer: one deadline, started when the VM of a booting guest is resumed, or
+/// when a guest is about to be asked to shut down.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BootBound {
     limit: Duration,
-    deadline: Instant,
+    /// `None`: it never passes.
+    deadline: Option<Instant>,
 }
 
 impl BootBound {
+    pub(crate) const UNLIMITED: BootBound = BootBound {
+        limit: Duration::MAX,
+        deadline: None,
+    };
+
     /// Starts the clock. Refuses (kind `internal`) a `limit` too long for the clock to represent.
     pub(crate) fn start(limit: Duration) -> Result<BootBound> {
         let deadline = Instant::now().checked_add(limit).ok_or_else(|| {
@@ -223,11 +230,26 @@ impl BootBound {
                 format!("a boot bound of {} is too long to represent; lower it", humanly(limit)),
             )
         })?;
-        Ok(BootBound { limit, deadline })
+        Ok(BootBound {
+            limit,
+            deadline: Some(deadline),
+        })
     }
 
     pub(crate) fn has_passed(&self) -> bool {
-        Instant::now() >= self.deadline
+        self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Resolves when the bound passes.
+    async fn passes(&self) {
+        match self.deadline {
+            Some(deadline) => sleep_until(deadline.into()).await,
+            None => std::future::pending().await,
+        }
     }
 
     pub(crate) fn limit(&self) -> Duration {
@@ -235,7 +257,7 @@ impl BootBound {
     }
 }
 
-/// The boot bound of a session while the guest is booting. Waits in flight follow changes to it.
+/// The bound of a session, while it has one. Waits in flight follow changes to it.
 struct BootGate(watch::Sender<Option<BootBound>>);
 
 impl BootGate {
@@ -243,9 +265,9 @@ impl BootGate {
         BootGate(watch::channel(bound).0)
     }
 
-    /// From now on no wait is ended by the bound, the ones in flight included.
-    fn finish(&self) {
-        self.0.send_replace(None);
+    /// From now on `bound` is what ends a wait, the ones in flight included.
+    fn set(&self, bound: Option<BootBound>) {
+        self.0.send_replace(bound);
     }
 
     /// Resolves with the bound once its deadline passes; never while there is none.
@@ -256,7 +278,7 @@ impl BootGate {
             match bound {
                 Some(bound) => {
                     tokio::select! {
-                        () = sleep_until(bound.deadline.into()) => return bound,
+                        () = bound.passes() => return bound,
                         _ = receiver.changed() => {}
                     }
                 }
@@ -385,10 +407,8 @@ impl Context {
     }
 
     fn bound_passed(&self, awaiting: &str, limit: Duration) -> Error {
-        self.lost(
-            awaiting,
-            &format!("it did not happen within the boot bound of {}", humanly(limit)),
-        )
+        self.lost(awaiting, &format!("it did not happen within {}", humanly(limit)))
+            .with_source(BoundPassed { reached_guest: true })
     }
 }
 
@@ -414,6 +434,41 @@ pub(super) fn not_started(error: Error) -> Error {
 /// be run again on a new connection: a command that was sent may have run.
 pub(crate) fn is_not_started(error: &Error) -> bool {
     std::error::Error::source(error).is_some_and(|source| source.is::<NotStarted>())
+        || bound_passed(error).is_some_and(|passed| !passed.reached_guest)
+}
+
+/// The source of an error for a wait that a [`BootBound`] ended.
+#[derive(Clone, Copy, Debug)]
+struct BoundPassed {
+    /// Whether anything of the operation may have reached the guest.
+    reached_guest: bool,
+}
+
+impl std::fmt::Display for BoundPassed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the time for it ran out")
+    }
+}
+
+impl std::error::Error for BoundPassed {}
+
+fn bound_passed(error: &Error) -> Option<&BoundPassed> {
+    std::error::Error::source(error).and_then(|source| source.downcast_ref())
+}
+
+/// Whether `error` is of a wait that a [`BootBound`] ended.
+pub(crate) fn is_bound_passed(error: &Error) -> bool {
+    bound_passed(error).is_some()
+}
+
+/// `error` of an operation of which nothing has reached the guest: a passed bound is marked so (see
+/// [`is_not_started`]), and any other error stays as it is.
+pub(super) fn before_the_guest(error: Error) -> Error {
+    if is_bound_passed(&error) {
+        error.with_source(BoundPassed { reached_guest: false })
+    } else {
+        error
+    }
 }
 
 /// The source of an error for a wait that ended because the VM process exited.
@@ -712,13 +767,13 @@ impl Connect {
                         last = Some(failure);
                     }
                 },
-                () = sleep_until(bound.deadline.into()) => return Err(self.out_of_time(last, &awaiting, bound)),
+                () = bound.passes() => return Err(self.out_of_time(last, &awaiting, bound)),
             }
             tokio::select! {
                 biased;
                 end = self.vm.gone() => return Err(self.ctx.vm_ended(&awaiting, &end)),
                 () = sleep(RETRY_PAUSE) => {}
-                () = sleep_until(bound.deadline.into()) => return Err(self.out_of_time(last, &awaiting, bound)),
+                () = bound.passes() => return Err(self.out_of_time(last, &awaiting, bound)),
             }
         }
     }
@@ -728,6 +783,7 @@ impl Connect {
             Some(failure) => failure.into_error(&self.ctx, Some(bound.limit)),
             None => self.ctx.bound_passed(awaiting, bound.limit),
         }
+        .with_source(BoundPassed { reached_guest: false })
     }
 }
 
@@ -821,7 +877,12 @@ impl SshSession {
 
     /// Ends the boot phase: from now on the boot bound no longer ends a wait, one already in flight included.
     pub(crate) fn finish_boot(&self) {
-        self.inner.boot.finish();
+        self.bound_by(None);
+    }
+
+    /// From now on `bound` ends a wait in the boot bound's place, one already in flight included.
+    pub(crate) fn bound_by(&self, bound: Option<BootBound>) {
+        self.inner.boot.set(bound);
     }
 
     /// Runs `command` through the guest's SSH `exec`, copying guest stdout and stderr to `out` and `err` as they

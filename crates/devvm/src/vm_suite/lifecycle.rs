@@ -8,7 +8,7 @@ use super::fixture::{SharedGuest, Up, VmEngine, guest_options, run_ok, shared_gu
 use crate::access::sftp::sftp_tests::tree;
 use crate::host;
 use crate::test_groups::{Group, symlinks};
-use crate::test_support::fixtures::unicode_home;
+use crate::test_support::fixtures::{TO_THE_END, unicode_home};
 use crate::test_support::symlink::symlink;
 use crate::{Command, ErrorKind, Guest, ListFilter};
 
@@ -123,7 +123,7 @@ fn vm_stop_then_start_keeps_the_host_key(#[fixture(vm_engine)] vm: &VmEngine) {
     let up = Up::new(&image, "stop-start", &guest_options()).unwrap();
     let key = host_key(&*up);
 
-    up.stop().unwrap();
+    up.stop(&TO_THE_END).unwrap();
     let error = up.run(&Command::new(["true"])).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     up.start().unwrap();

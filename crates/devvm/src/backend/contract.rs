@@ -16,12 +16,19 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 
-use crate::backend::{Backend, Machine, MachineRecord, MachineSpec, Patch, Storage, Video};
+use crate::backend::{AwaitEndOutcome, Backend, Machine, MachineRecord, MachineSpec, Patch, Storage, Video};
 use crate::contain::VmProcess;
 use crate::host::Accel;
 use crate::store::layers::layers_tests::{Env, env, key, request};
 use crate::store::layers::{Built, ChainLease, LayerStore};
 use crate::{Arch, ErrorKind};
+
+/// Presses the power button of `machine` and waits for its end, however long that takes.
+pub(crate) fn shut_down(machine: &mut dyn Machine) -> crate::Result<()> {
+    machine.request_shutdown(None)?;
+    assert_eq!(machine.await_end(None)?, AwaitEndOutcome::Ended);
+    Ok(())
+}
 
 pub(crate) trait ContractTarget {
     fn backend(&self) -> Arc<dyn Backend>;
@@ -44,7 +51,7 @@ pub(crate) trait ContractTarget {
     /// endpoints may not exist yet.
     fn has_run(&self, spec: &MachineSpec) -> bool;
 
-    /// Whether the machine launched from `spec` was ended by being asked to (`Machine::shutdown`) and not by being
+    /// Whether the machine launched from `spec` was ended by being asked to (`Machine::request_shutdown`) and not by being
     /// killed. Observed from outside the backend: a killed machine never asked. Call only once the machine has ended;
     /// may block until the end is reported.
     fn ended_gracefully(&self, spec: &MachineSpec) -> bool;
@@ -66,7 +73,7 @@ pub(crate) trait ContractTarget {
         4
     }
 
-    /// Whether `Machine::shutdown` ends this target's machines. A target whose guest is shut down only from inside (a
+    /// Whether `Machine::request_shutdown` ends this target's machines. A target whose guest is shut down only from inside (a
     /// macOS guest) answers `false`, and runs no property that shuts a machine down.
     fn shuts_down(&self) -> bool {
         true
@@ -274,7 +281,7 @@ pub(crate) fn a_running_machine_leaves_no_leftovers_after_kill_or_shutdown(targe
         }
         match end {
             End::Kill => machine.kill().unwrap(),
-            End::Shutdown => machine.shutdown().unwrap(),
+            End::Shutdown => shut_down(&mut *machine).unwrap(),
         }
         assert!(
             !is_running(&before_the_run),
@@ -362,7 +369,7 @@ pub(crate) fn shutdown_stops_the_process(target: &dyn ContractTarget, root: &Pat
     accepts_eventually(&record, first_endpoint(&*machine));
     target.await_booted(&*machine).unwrap();
 
-    machine.shutdown().unwrap();
+    shut_down(&mut *machine).unwrap();
     assert!(
         !is_running(&record),
         "shutdown returned while the process was still running"

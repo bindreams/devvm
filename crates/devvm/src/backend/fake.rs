@@ -9,12 +9,13 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use crate::backend::contract::ContractTarget;
+use crate::backend::contract::{self, ContractTarget};
 use crate::backend::{
-    Backend, Check, Detail, DeviceProfile, DiskBus, Endpoint, FileClaim, Machine, MachineExit, MachineRecord,
-    MachineSpec, NetModel, Patch, SerialPort, SshEndpoint, Storage, Video, check_blank_disk_size, check_machine_spec,
-    check_overlay, make_overlay,
+    AwaitEndOutcome, Backend, Check, Detail, DeviceProfile, DiskBus, Endpoint, FileClaim, Machine, MachineExit,
+    MachineRecord, MachineSpec, NetModel, Patch, SerialPort, SshEndpoint, Storage, Video, check_blank_disk_size,
+    check_machine_spec, check_overlay, make_overlay,
 };
 use crate::contain::{Lifetime, VmProcess};
 use crate::host::{self, Accel, Host};
@@ -73,6 +74,7 @@ pub(crate) struct FakeBackend {
     /// Where the machines report their SSH endpoint instead of the fake VM's own port.
     ssh_endpoint: Option<SocketAddr>,
     shutdown_fails: bool,
+    shutdown_ignored: bool,
     launch_fails: bool,
     try_wait_fails: bool,
     kill_fails: bool,
@@ -146,6 +148,7 @@ impl FakeBackend {
             sweep_warning: None,
             ssh_endpoint: None,
             shutdown_fails: false,
+            shutdown_ignored: false,
             launch_fails: false,
             try_wait_fails: false,
             kill_fails: false,
@@ -161,9 +164,16 @@ impl FakeBackend {
         self
     }
 
-    /// A backend whose machines refuse every graceful `shutdown`; `kill` still works.
+    /// A backend whose machines refuse every graceful shutdown; `kill` still works.
     pub(crate) fn with_failing_shutdown(mut self) -> FakeBackend {
         self.shutdown_fails = true;
+        self
+    }
+
+    /// A backend whose guests take the request to power off and stay up.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn with_ignored_shutdown(mut self) -> FakeBackend {
+        self.shutdown_ignored = true;
         self
     }
 
@@ -207,7 +217,7 @@ impl FakeBackend {
     }
 
     /// A backend whose machines report `addr` as their `Endpoint::Normal`, the address of an SSH server a test runs,
-    /// instead of the port of the fake VM process. The fake VM still listens on its own port, which `shutdown` asks.
+    /// instead of the port of the fake VM process. The fake VM still listens on its own port, which a shutdown asks.
     pub(crate) fn with_ssh_endpoint(mut self, addr: SocketAddr) -> FakeBackend {
         self.ssh_endpoint = Some(addr);
         self
@@ -242,7 +252,7 @@ impl FakeBackend {
 
     /// A backend whose machines create files outside their instance directory when they run, as QEMU's control socket
     /// and its lock file are, and name them in their record from the launch on. Under `dir`, one pair per instance.
-    /// With `cleaned_by_kill` false, `kill` and `shutdown` leave the files, like a backend that does not clean up: the
+    /// With `cleaned_by_kill` false, a kill and a shutdown leave the files, like a backend that does not clean up: the
     /// code around the machine must then.
     pub(crate) fn with_leftovers_in(mut self, dir: &Path, cleaned_by_kill: bool) -> FakeBackend {
         self.leftovers = Some(Leftovers {
@@ -369,6 +379,7 @@ impl Backend for FakeBackend {
             host: self.host,
             ssh_endpoint: self.ssh_endpoint,
             shutdown_fails: self.shutdown_fails,
+            shutdown_ignored: self.shutdown_ignored,
             try_wait_fails: self.try_wait_fails,
             kill_fails: self.kill_fails,
             resume_fails: self.resume_fails,
@@ -397,6 +408,7 @@ impl Backend for FakeBackend {
             host: self.host,
             ssh_endpoint: self.ssh_endpoint,
             shutdown_fails: self.shutdown_fails,
+            shutdown_ignored: self.shutdown_ignored,
             try_wait_fails: self.try_wait_fails,
             kill_fails: self.kill_fails,
             resume_fails: self.resume_fails,
@@ -442,7 +454,7 @@ struct FakeMachine {
     state_dir: PathBuf,
     /// The backend's list of launched records and this machine's place in it.
     launched: Option<(Arc<Mutex<Vec<MachineRecord>>>, usize)>,
-    /// Whether `kill` and `shutdown` delete the record's `leftovers`.
+    /// Whether a kill and a shutdown delete the record's `leftovers`.
     cleaned_by_kill: bool,
     resets: Arc<AtomicUsize>,
     /// Found with `attach`: already running, and not this process's to contain.
@@ -452,6 +464,8 @@ struct FakeMachine {
     ssh_endpoint: Option<SocketAddr>,
     /// See [`FakeBackend::with_failing_shutdown`].
     shutdown_fails: bool,
+    /// See [`FakeBackend::with_ignored_shutdown`].
+    shutdown_ignored: bool,
     /// See [`FakeBackend::with_failing_try_wait`].
     try_wait_fails: bool,
     /// See [`FakeBackend::with_failing_kill`].
@@ -543,21 +557,26 @@ impl Machine for FakeMachine {
         Ok(())
     }
 
-    /// Asks the VM over its endpoint to exit, like a guest asked to power off, and waits for the process to be gone.
-    fn shutdown(&mut self) -> Result<()> {
+    /// Asks the VM over its endpoint to exit, like a guest asked to power off.
+    fn request_shutdown(&mut self, _deadline: Option<Instant>) -> Result<()> {
         if self.shutdown_fails {
             return Err(Error::new(
                 ErrorKind::Io,
                 "the fake machine's guest does not power down",
             ));
         }
-        ask_to_exit(self.endpoint()?)?;
-        self.await_end()
+        if self.shutdown_ignored {
+            return Ok(());
+        }
+        ask_to_exit(self.endpoint()?)
     }
 
-    fn await_end(&mut self) -> Result<()> {
-        self.vm.wait()?;
-        self.remove_leftovers()
+    fn await_end(&mut self, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
+        if !self.vm.wait_until(deadline)? {
+            return Ok(AwaitEndOutcome::StillRunning);
+        }
+        self.remove_leftovers()?;
+        Ok(AwaitEndOutcome::Ended)
     }
 
     fn kill(&mut self) -> Result<()> {
@@ -865,7 +884,7 @@ pub(crate) fn fake_shutdown(args: &[String]) {
     FakeTarget::new()
         .await_booted(&*machine)
         .expect("the machine should be booted");
-    machine.shutdown().expect("the machine should shut down");
+    contract::shut_down(&mut *machine).expect("the machine should shut down");
 }
 
 /// Helper `fake-launcher <disk> <serial-log> <instance-id> <leftover-dir>`: launches an `OutlivesOwner` machine, resumes and releases it, prints

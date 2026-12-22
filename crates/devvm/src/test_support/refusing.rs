@@ -3,6 +3,7 @@
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::backend::qemu::uds::UnixStream;
 use crate::host::{Link, ProcessWatch};
@@ -103,6 +104,12 @@ struct FailingLink {
     link: Box<dyn Link>,
     read_error: Arc<Mutex<Option<std::io::ErrorKind>>>,
     write_error: Arc<Mutex<Option<std::io::ErrorKind>>>,
+}
+
+impl Link for FailingLink {
+    fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.link.set_deadline(deadline);
+    }
 }
 
 impl Read for FailingLink {

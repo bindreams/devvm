@@ -6,11 +6,13 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::args::guest_port;
 use super::qmp::{Qmp, QmpEndpoint, VmEnd};
 use crate::backend::{
-    Endpoint, FileClaim, Machine, MachineExit, MachineRecord, PRINTED_NOTHING, SshEndpoint, directory_of,
+    AwaitEndOutcome, Endpoint, FileClaim, Machine, MachineExit, MachineRecord, NEVER_ASKED, PRINTED_NOTHING,
+    SshEndpoint, directory_of,
 };
 use crate::contain::VmProcess;
 use crate::host::{Host, ProcessWatch, read_from};
@@ -73,6 +75,8 @@ pub(super) struct QemuMachine {
     attached: bool,
     /// Whether QEMU has been let run: a frozen machine has no control socket yet.
     resumed: bool,
+    /// The session a powerdown was acknowledged on, for the wait for the end.
+    powering_down: Option<Qmp>,
 }
 
 impl QemuMachine {
@@ -108,6 +112,7 @@ impl QemuMachine {
             progress,
             attached: false,
             resumed: false,
+            powering_down: None,
         }
     }
 
@@ -136,12 +141,27 @@ impl QemuMachine {
             progress,
             attached: true,
             resumed: true,
+            powering_down: None,
         })
     }
 
     /// A session with QEMU. `ConnectionLost` means QEMU is gone or going.
     fn open(&self) -> Result<Qmp> {
         Qmp::connect(self.host, &self.endpoint, &self.claim, &self.process, &*self.progress)
+    }
+
+    /// A session with `deadline`, with a VM that acts on a powerdown request.
+    fn open_for_powerdown(&self, deadline: Option<Instant>) -> Result<Qmp> {
+        let mut qmp = Qmp::connect_until(
+            self.host,
+            &self.endpoint,
+            &self.claim,
+            &self.process,
+            &*self.progress,
+            deadline,
+        )?;
+        qmp.require_state(POWERDOWN_STATES, "shut the VM down", &self.record.serial_log)?;
+        Ok(qmp)
     }
 
     fn connect(&self) -> Result<Qmp> {
@@ -204,26 +224,14 @@ impl QemuMachine {
         }
     }
 
-    /// Sends the powerdown request and returns when QEMU closes the session. A session lost at any point, `open` and
-    /// `query-status` included, is QEMU gone or going, which the caller confirms by waiting for the process.
-    fn power_down(&self) -> Result<()> {
-        match self.request_power_down() {
-            Ok(VmEnd::Exited) => Ok(()),
-            Ok(VmEnd::Paused(state)) => Err(Error::new(
-                ErrorKind::Unavailable,
-                format!("the VM stopped ({state}) while it was shutting down"),
-            )
-            .with_serial_log(&self.record.serial_log)),
-            Err(e) if e.kind() == ErrorKind::ConnectionLost => Ok(()),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn request_power_down(&self) -> Result<VmEnd> {
-        let mut qmp = self.open()?;
-        qmp.require_state(POWERDOWN_STATES, "shut the VM down", &self.record.serial_log)?;
+    /// Sends the powerdown request; the session it was acknowledged on.
+    fn power_down(&self, deadline: Option<Instant>) -> Result<Qmp> {
+        let mut qmp = self.open_for_powerdown(deadline).map_err(|e| match e.kind() {
+            ErrorKind::TimedOut => e.with_step(NEVER_ASKED),
+            _ => e,
+        })?;
         qmp.system_powerdown()?;
-        qmp.wait_for_end()
+        Ok(qmp)
     }
 
     fn remove_leftovers(&self) {
@@ -330,24 +338,48 @@ impl Machine for QemuMachine {
         qmp.system_reset().map_err(|e| self.explain(e))
     }
 
-    /// Asks the guest to power down and waits for the end of the QEMU process. It never escalates to a kill; a VM that is
-    /// paused is an error naming its state, because a paused VM ignores the request. A QEMU that exits while this runs
-    /// has done what was asked, and so has one whose control session is lost: that means it is gone or going. A guest
-    /// that acknowledges the request and never powers off is waited for without end.
-    fn shutdown(&mut self) -> Result<()> {
+    /// Asks the guest to power down over a session that stays open for [`Machine::await_end`]. A VM that is paused is an
+    /// error naming its state, because a paused VM ignores the request. A session lost at any point, its opening
+    /// included, is QEMU gone or going: that is what was asked, and `await_end` confirms it by the process.
+    fn request_shutdown(&mut self, deadline: Option<Instant>) -> Result<()> {
         self.require_resumed("shut the VM down")?;
-        self.power_down()?;
-        // The session, and with it the lock, is gone before the files are deleted.
-        self.await_end()
-    }
-
-    fn await_end(&mut self) -> Result<()> {
-        self.vm.wait()?;
-        self.remove_leftovers();
+        match self.power_down(deadline) {
+            Ok(session) => self.powering_down = Some(session),
+            Err(e) if e.kind() == ErrorKind::ConnectionLost => {}
+            Err(e) => return Err(e),
+        }
         Ok(())
     }
 
+    /// A VM that QEMU stops while the guest shuts down (an I/O error) is an error naming its state: it would never end.
+    fn await_end(&mut self, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
+        // The session, and with it the lock, is gone before the files are deleted.
+        if let Some(mut session) = self.powering_down.take() {
+            session.set_deadline(deadline);
+            match session.wait_for_end() {
+                Ok(VmEnd::Exited) => {}
+                Ok(VmEnd::Paused(state)) => {
+                    return Err(Error::new(
+                        ErrorKind::Unavailable,
+                        format!("the VM stopped ({state}) while it was shutting down"),
+                    )
+                    .with_serial_log(&self.record.serial_log));
+                }
+                // The process says which it is: QEMU gone, or still running.
+                Err(e) if matches!(e.kind(), ErrorKind::ConnectionLost | ErrorKind::TimedOut) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if !self.vm.wait_until(deadline)? {
+            return Ok(AwaitEndOutcome::StillRunning);
+        }
+        self.remove_leftovers();
+        Ok(AwaitEndOutcome::Ended)
+    }
+
     fn kill(&mut self) -> Result<()> {
+        // It holds the lock file, one of the files deleted below.
+        self.powering_down = None;
         self.vm.kill()?;
         self.remove_leftovers();
         Ok(())

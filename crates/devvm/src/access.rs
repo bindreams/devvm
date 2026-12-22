@@ -13,6 +13,6 @@ pub(crate) mod ssh_config;
 
 pub(crate) use exec::ExecEnd;
 pub(crate) use session::{
-    BootBound, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit, WatchEnd, is_not_started, is_vm_exited,
-    vm_exited,
+    BootBound, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit, WatchEnd, humanly, is_bound_passed,
+    is_not_started, is_vm_exited, vm_exited,
 };

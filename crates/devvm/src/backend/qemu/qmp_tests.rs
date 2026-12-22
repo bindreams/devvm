@@ -1,7 +1,9 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -527,6 +529,80 @@ fn connect_waits_for_the_listener() {
         client.join().unwrap().unwrap();
         server.join().unwrap();
     });
+}
+
+/// A process that is seen running once and has exited by the second look, so a wait that outlives its deadline ends with
+/// the exit.
+struct GoneAtTheSecondPause(AtomicBool);
+
+impl ProcessWatch for GoneAtTheSecondPause {
+    fn has_exited(&self) -> crate::Result<bool> {
+        Ok(false)
+    }
+
+    fn pause(&self) -> crate::Result<bool> {
+        Ok(self.0.swap(true, Ordering::SeqCst))
+    }
+
+    fn link(&self, _: crate::backend::qemu::uds::UnixStream) -> std::io::Result<Box<dyn Link>> {
+        unreachable!("nothing listens")
+    }
+}
+
+/// A connect to `sock`, whose process is a [`GoneAtTheSecondPause`], with a deadline that has passed.
+fn connect_too_late(sock: &Sock) -> crate::Error {
+    let process: Arc<dyn ProcessWatch> = Arc::new(GoneAtTheSecondPause(AtomicBool::new(false)));
+    Qmp::connect_until(
+        host::current(),
+        &sock.endpoint,
+        &sock.claim,
+        &process,
+        &MemoryProgress::default(),
+        Some(Instant::now()),
+    )
+    .err()
+    .unwrap()
+}
+
+#[skuld::test]
+fn connect_with_a_deadline_stops_waiting_for_the_listener_there() {
+    let sock = sock();
+
+    let error = connect_too_late(&sock);
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    let path = sock.endpoint.path().display().to_string();
+    assert!(error.message().contains(&path), "{error}");
+}
+
+#[skuld::test]
+fn connect_with_a_deadline_stops_waiting_for_another_session_there() {
+    let sock = sock();
+    let mut held = FileLock::open_in_existing_dir(&sock.endpoint.lock_path()).unwrap();
+    assert!(held.try_lock(Mode::Exclusive).unwrap());
+
+    let error = connect_too_late(&sock);
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(error.message().contains("another devvm process"), "{error}");
+}
+
+/// The server holds its connection open and says nothing until the client has given up.
+#[skuld::test]
+fn a_session_with_a_deadline_ends_a_command_that_has_no_answer_there() {
+    let sock = sock();
+    let (server, _) = serve(sock.listen(), 1, |session, _| {
+        session.expect_command("system_powerdown");
+        assert!(session.command().is_none());
+    });
+    let mut qmp = sock.connect().unwrap();
+    qmp.set_deadline(Some(Instant::now()));
+
+    let error = qmp.system_powerdown().unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    drop(qmp);
+    server.join().unwrap();
 }
 
 #[skuld::test]

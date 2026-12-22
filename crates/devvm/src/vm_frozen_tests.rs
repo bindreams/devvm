@@ -3,13 +3,14 @@ use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::access::keys::InstanceKeys;
 use crate::access::{Keepalive, SshSession, VmExit};
 use crate::backend::contract::KillsOnDrop;
 use crate::backend::fake::FakeBackend;
 use crate::backend::table::table_tests::as_qemu;
-use crate::backend::{Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, Storage};
+use crate::backend::{AwaitEndOutcome, Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, Storage};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::engine_tests::{
@@ -27,11 +28,11 @@ use crate::progress::NullProgress;
 use crate::store::layers::layers_tests::{build_expiring, days, key, names, t0};
 use crate::test_support::claimed::claimed;
 use crate::test_support::fake_vm::{answer, connect_when_up, started_port};
-use crate::test_support::fixtures::{ChannelProgress, MemoryProgress, unicode_home};
+use crate::test_support::fixtures::{ChannelProgress, MemoryProgress, TO_THE_END, unicode_home};
 use crate::test_support::helper;
 use crate::test_support::host::TestHost;
 use crate::vm::vm_tests::{queued, step_name};
-use crate::{Command, ErrorKind, Guest, GuestKind, Instance, InstanceState, ListFilter, StartOptions};
+use crate::{Command, ErrorKind, Guest, GuestKind, Instance, InstanceState, ListFilter, StartOptions, StopOptions};
 
 pub(super) fn memory_fixture(home: &Path) -> EngineFixture {
     engine_fixture(home, Arc::new(MemoryProgress::default()))
@@ -177,10 +178,10 @@ fn stop_then_start_gives_a_new_process(#[fixture(unicode_home)] home: &Path) {
     instance.start().unwrap();
     let first = recorded(&instance).unwrap();
 
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
     assert!(!running(&first), "stop returns after the process has exited");
     assert!(recorded(&instance).is_none(), "a stopped instance names no machine");
-    instance.stop().expect("stopping a stopped instance is Ok");
+    instance.stop(&TO_THE_END).expect("stopping a stopped instance is Ok");
 
     instance.start().unwrap();
     let second = recorded(&instance).unwrap();
@@ -198,7 +199,7 @@ fn stop_then_start_keeps_the_host_key_and_the_ssh_config_valid(#[fixture(unicode
     instance.start().unwrap();
     let keys = key_bytes(dir.path());
 
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
     instance.start().unwrap();
 
     assert_eq!(key_bytes(dir.path()), keys, "the guest keeps its keys across a restart");
@@ -298,7 +299,7 @@ fn ops_work_on_a_machine_started_by_another_process(#[fixture(unicode_home)] hom
         fx.engine.list(ListFilter::All).unwrap()[0].state,
         InstanceState::Running
     );
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
     assert!(!running(&machine));
     assert_eq!(
         fx.engine.list(ListFilter::All).unwrap()[0].state,
@@ -511,12 +512,12 @@ impl Machine for LateMachine {
         self.inner.try_wait()
     }
 
-    fn shutdown(&mut self) -> crate::Result<()> {
-        self.inner.shutdown()
+    fn request_shutdown(&mut self, deadline: Option<Instant>) -> crate::Result<()> {
+        self.inner.request_shutdown(deadline)
     }
 
-    fn await_end(&mut self) -> crate::Result<()> {
-        self.inner.await_end()
+    fn await_end(&mut self, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
+        self.inner.await_end(deadline)
     }
 
     fn kill(&mut self) -> crate::Result<()> {
@@ -583,6 +584,70 @@ fn start_gives_the_seed_the_instance_id(#[fixture(unicode_home)] home: &Path) {
     instance.remove().unwrap();
 }
 
+/// The running instance `foo` whose guest takes the request to power off and stays up, and its machine.
+fn staying_up(home: &Path) -> (EngineFixture, Instance, MachineRecord) {
+    let fx = engine_fixture_from(
+        home,
+        Arc::new(MemoryProgress::default()),
+        Arc::new(crate::engine::NoHooks),
+        FakeBackend::new(&TestHost).with_ignored_shutdown(),
+        |fake| fake,
+    );
+    instance_in(&fx, "foo", home);
+    let instance = Instance::open_in(&fx.engine, "foo").unwrap();
+    instance.start().unwrap();
+    let machine = recorded(&instance).expect("a running machine");
+    (fx, instance, machine)
+}
+
+/// Not waited for, the guest ends in its own time, and the next stop finds it so.
+#[skuld::test]
+fn stop_with_a_timeout_of_zero_leaves_the_vm_and_a_stop_after_its_end_reports_it_stopped(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (_fx, instance, machine) = staying_up(home);
+    let _leak_guard = KillsOnDrop(&machine);
+
+    instance
+        .stop(&StopOptions {
+            timeout: Some(Duration::ZERO),
+            kill: false,
+        })
+        .expect("the request was sent");
+
+    assert!(running(&machine), "nothing ended the VM");
+    assert_eq!(recorded(&instance).as_ref(), Some(&machine));
+
+    VmProcess::attach(&machine.process).unwrap().unwrap().kill().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
+    assert!(recorded(&instance).is_none());
+}
+
+#[skuld::test]
+fn stop_at_its_timeout_leaves_the_vm_running_and_with_kill_ends_it(#[fixture(unicode_home)] home: &Path) {
+    let (_fx, instance, machine) = staying_up(home);
+    let _leak_guard = KillsOnDrop(&machine);
+    let stop = |kill| {
+        instance
+            .stop(&StopOptions {
+                timeout: Some(Duration::from_millis(200)),
+                kill,
+            })
+            .expect_err("the guest stays up")
+    };
+
+    let left = stop(false);
+    assert_eq!(left.kind(), ErrorKind::TimedOut, "{left}");
+    assert!(running(&machine), "the VM was ended without `kill`");
+
+    let killed = stop(true);
+    assert_eq!(killed.kind(), ErrorKind::TimedOut, "{killed}");
+    assert!(!running(&machine), "the VM survived `kill`");
+    assert!(recorded(&instance).is_none());
+    instance.start().expect("a killed instance starts again");
+    instance.remove().unwrap();
+}
+
 #[skuld::test]
 fn stop_deletes_the_leftovers_of_a_running_machine(#[fixture(unicode_home)] home: &Path) {
     let fx = leaking_fixture(home, Arc::new(MemoryProgress::default()));
@@ -596,7 +661,7 @@ fn stop_deletes_the_leftovers_of_a_running_machine(#[fixture(unicode_home)] home
         "the running machine made them"
     );
 
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
 
     assert!(!running(&fx.fake.launched()[0]));
     for leftover in leftovers {
@@ -755,12 +820,12 @@ impl Machine for SpiedMachine {
         self.inner.try_wait()
     }
 
-    fn shutdown(&mut self) -> crate::Result<()> {
-        self.inner.shutdown()
+    fn request_shutdown(&mut self, deadline: Option<Instant>) -> crate::Result<()> {
+        self.inner.request_shutdown(deadline)
     }
 
-    fn await_end(&mut self) -> crate::Result<()> {
-        self.inner.await_end()
+    fn await_end(&mut self, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
+        self.inner.await_end(deadline)
     }
 
     fn kill(&mut self) -> crate::Result<()> {
@@ -869,12 +934,12 @@ impl Machine for NotesOpLockMachine {
         self.inner.try_wait()
     }
 
-    fn shutdown(&mut self) -> crate::Result<()> {
-        self.inner.shutdown()
+    fn request_shutdown(&mut self, deadline: Option<Instant>) -> crate::Result<()> {
+        self.inner.request_shutdown(deadline)
     }
 
-    fn await_end(&mut self) -> crate::Result<()> {
-        self.inner.await_end()
+    fn await_end(&mut self, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
+        self.inner.await_end(deadline)
     }
 
     fn kill(&mut self) -> crate::Result<()> {
@@ -1028,7 +1093,7 @@ fn a_resume_that_fails_with_a_machine_that_cannot_be_killed_keeps_the_record_and
     assert!(text.contains("refused the kill"), "the kill failure is lost: {text}");
     assert!(dir.try_op_exclusive().unwrap().is_some(), "the op lock is released");
     // The next command on the instance finds the machine through the record and ends it.
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
     assert!(!running(&machine));
     assert!(recorded(&instance).is_none());
     instance.remove().unwrap();
@@ -1212,7 +1277,7 @@ fn keys_are_generated_once_and_a_restart_reuses_them_and_the_seed_bytes(#[fixtur
 
     instance.start().unwrap();
     let (keys, first_seed) = (key_bytes(dir.path()), seed());
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
     instance.start().unwrap();
 
     assert_eq!(key_bytes(dir.path()), keys, "a restart reads the keys it made");
@@ -1227,7 +1292,7 @@ fn the_seed_carries_the_instances_keys_and_a_restart_the_same_ones(#[fixture(uni
     let instance = Instance::open_in(&fx.engine, "foo").unwrap();
 
     instance.start().unwrap();
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
     instance.start().unwrap();
 
     let keys = InstanceKeys::read(&dir.path().join("keys")).unwrap();
@@ -1254,7 +1319,7 @@ fn the_seed_names_the_machine_by_its_id_not_its_label_and_a_restart_keeps_the_na
     let instance = Instance::open_in(&fx.engine, "foo").unwrap();
 
     instance.start().unwrap();
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
     instance.start().unwrap();
 
     let seeds = fx.guests.seeds();

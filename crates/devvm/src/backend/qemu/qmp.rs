@@ -10,6 +10,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use qapi::qmp::{self, QapiCapabilities};
 use qapi::{Command, Execute};
@@ -322,7 +323,20 @@ impl Qmp {
         process: &Arc<dyn ProcessWatch>,
         progress: &dyn Progress,
     ) -> Result<Qmp> {
-        let (link, lock) = connect_control(host, ep, claim, process, progress, "QEMU")?;
+        Qmp::connect_until(host, ep, claim, process, progress, None)
+    }
+
+    /// [`Qmp::connect`] given up on at `deadline`, as `TimedOut`: `None` is no limit. The session has the same deadline
+    /// until [`Qmp::set_deadline`].
+    pub(crate) fn connect_until(
+        host: &dyn Host,
+        ep: &QmpEndpoint,
+        claim: &FileClaim,
+        process: &Arc<dyn ProcessWatch>,
+        progress: &dyn Progress,
+        deadline: Option<Instant>,
+    ) -> Result<Qmp> {
+        let (link, lock) = connect_control(host, ep, claim, process, progress, "QEMU", deadline)?;
         let mut qmp = Qmp {
             reader: BufReader::new(link),
             events: VecDeque::new(),
@@ -334,6 +348,12 @@ impl Qmp {
         Ok(qmp)
     }
 
+    /// From now on a command or a wait that has no answer by `deadline` fails as `TimedOut`, after which the session is
+    /// good for nothing: a part of an answer may be lost with it.
+    pub(crate) fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.reader.get_mut().set_deadline(deadline);
+    }
+
     fn lost(&self, what: &str) -> Error {
         Error::new(
             ErrorKind::ConnectionLost,
@@ -342,6 +362,17 @@ impl Qmp {
                 self.endpoint.path().display(),
             ),
         )
+    }
+
+    fn unanswered(&self, source: std::io::Error) -> Error {
+        Error::new(
+            ErrorKind::TimedOut,
+            format!(
+                "QEMU did not answer in time on its control socket {}",
+                self.endpoint.path().display()
+            ),
+        )
+        .with_source(source)
     }
 
     /// Whether the QEMU process is known to have exited.
@@ -369,6 +400,7 @@ impl Qmp {
             // A QEMU that exits resets the connection on Windows instead of closing it: nothing more comes. Any other
             // error, a corrupt line included, is reported as itself even when QEMU has exited since.
             Err(e) if is_closed(&e) || (self.exited() && e.kind() != std::io::ErrorKind::InvalidData) => 0,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(self.unanswered(e)),
             Err(e) => {
                 return Err(Error::io(
                     ErrorKind::Io,
@@ -417,6 +449,9 @@ impl Qmp {
             .and_then(|()| link.write_all(b"\n"))
             .and_then(|()| link.flush())
             .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::TimedOut && !self.exited() {
+                    return self.unanswered(e);
+                }
                 Error::io(
                     if is_closed(&e) || self.exited() {
                         ErrorKind::ConnectionLost
@@ -595,8 +630,8 @@ impl Qmp {
 }
 
 /// Connects to the control socket of the launch at `ep`, run by `program` (as messages name it), and holds the lock of
-/// its sessions: the connection [`Qmp::connect`] negotiates on, as it describes. Every wait and refusal there is this
-/// function's.
+/// its sessions: the connection [`Qmp::connect_until`] negotiates on, as it describes. Every wait and refusal there is
+/// this function's. The link has the `deadline` too.
 pub(crate) fn connect_control(
     host: &dyn Host,
     ep: &QmpEndpoint,
@@ -604,7 +639,15 @@ pub(crate) fn connect_control(
     process: &Arc<dyn ProcessWatch>,
     progress: &dyn Progress,
     program: &str,
+    deadline: Option<Instant>,
 ) -> Result<(Box<dyn Link>, FileLock)> {
+    let too_late = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+    let timed_out = |what: &str| {
+        Error::new(
+            ErrorKind::TimedOut,
+            format!("cannot reach {program} at {} in time: {what}", ep.path().display()),
+        )
+    };
     let exited = |when: &str| {
         Error::new(
             ErrorKind::ConnectionLost,
@@ -622,18 +665,27 @@ pub(crate) fn connect_control(
         "another devvm process to finish with the {program} control socket {}",
         ep.path().display()
     );
+    let mut gone = false;
     if !lock.lock_while(
         Mode::Exclusive,
         &what,
         &mut |m| progress.message(m),
-        Some(&mut || process.pause()),
+        Some(&mut || {
+            gone = process.pause()?;
+            Ok(gone || too_late())
+        }),
     )? {
-        return Err(exited("while another devvm process held the control socket"));
+        return Err(if gone {
+            exited("while another devvm process held the control socket")
+        } else {
+            timed_out("another devvm process holds the control socket")
+        });
     }
     let stream = loop {
         match UnixStream::connect(ep.path()) {
             Ok(stream) => break stream,
             Err(e) if is_not_listening(&e) => match process.pause() {
+                Ok(false) if too_late() => return Err(timed_out("nothing listens there")),
                 Ok(false) => {}
                 Ok(true) => return Err(exited("before its control socket accepted a connection")),
                 Err(e) => return Err(e),
@@ -668,13 +720,14 @@ pub(crate) fn connect_control(
             ),
         ));
     }
-    let link = process.link(stream).map_err(|e| {
+    let mut link = process.link(stream).map_err(|e| {
         Error::io(
             ErrorKind::Io,
             format!("cannot watch the connection to {}", ep.path().display()),
             e,
         )
     })?;
+    link.set_deadline(deadline);
     Ok((link, lock))
 }
 

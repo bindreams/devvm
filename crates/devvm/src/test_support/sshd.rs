@@ -84,6 +84,8 @@ pub struct SshdOptions {
     /// An SFTP `realpath` is never answered: a request in flight on the server, for tests that end the connection
     /// under it.
     pub hold_realpath: bool,
+    /// A channel open is never answered: the client's operation is in flight and nothing of it has been sent.
+    pub hold_channel_opens: bool,
     /// Say that nothing exists, not even `/`, and refuse every `mkdir`: a guest whose file system cannot be asked.
     pub hollow: bool,
     /// What `realpath .` answers, the guest user's home; `None` answers `/`.
@@ -202,7 +204,8 @@ pub(crate) struct State {
     refuse_channels: AtomicUsize,
     /// Fired to end every connection with a reset (`RST`) instead of an orderly close.
     reset: Notify,
-    /// How many requests are held (see [`SshdOptions::hold_realpath`] and the `stall-on-data` script).
+    /// How many requests are held (see [`SshdOptions::hold_realpath`], [`SshdOptions::hold_channel_opens`] and the
+    /// `stall-on-data` script).
     pub(crate) held: AtomicUsize,
     pub(crate) held_notify: Notify,
     _temp: Option<tempfile::TempDir>,
@@ -397,7 +400,8 @@ impl TestSshd {
         );
     }
 
-    /// Blocks until the server holds a request (see [`SshdOptions::hold_realpath`]) or has stopped on data it was sent
+    /// Blocks until the server holds a request (see [`SshdOptions::hold_realpath`] and
+    /// [`SshdOptions::hold_channel_opens`]) or has stopped on data it was sent
     /// (the `stall-on-data` script).
     pub fn wait_for_held_request(&self) {
         wait_until(&self.state.held_notify, || self.state.held.load(Ordering::SeqCst) > 0);
@@ -594,6 +598,7 @@ async fn accept_loop(listener: std::net::TcpListener, state: Arc<State>) {
             index,
             client,
             channels: HashMap::new(),
+            held_opens: Vec::new(),
             drop_now: Arc::new(Notify::new()),
             reading_stdin: HashSet::new(),
             stalling: HashSet::new(),
@@ -632,6 +637,8 @@ struct Connection {
     /// The client key trusted when this connection was accepted (see `accept_loop`).
     client: PublicKey,
     channels: HashMap<ChannelId, Channel<Msg>>,
+    /// The unanswered replies of [`SshdOptions::hold_channel_opens`]: dropping one would answer it.
+    held_opens: Vec<russh::server::ChannelOpenHandle>,
     /// Fired by the `drop-connection` script: the TCP connection is dropped without a word.
     drop_now: Arc<Notify>,
     /// Channels running `read-stdin`: they end when the client sends EOF.
@@ -660,6 +667,12 @@ impl Handler for Connection {
         reply: russh::server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.state.options.hold_channel_opens {
+            self.held_opens.push(reply);
+            self.state.held.fetch_add(1, Ordering::SeqCst);
+            self.state.held_notify.notify_waiters();
+            return Ok(());
+        }
         let refuse = &self.state.refuse_channels;
         let mut left = refuse.load(Ordering::SeqCst);
         let refused = loop {

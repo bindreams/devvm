@@ -284,7 +284,7 @@ fn a_boot_id_that_stayed_unreadable_names_the_last_failed_read_the_bound_and_the
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     for part in [
         "boot-0",
-        "boot bound of 1m 30s",
+        "it did not happen within 1m 30s",
         "; the last read failed (io: reading the guest's boot id with `cat` ended with exit code 1)",
     ] {
         assert!(error.message().contains(part), "{part}: {error}");
@@ -338,5 +338,5 @@ fn a_boot_id_that_stayed_the_old_one_names_no_failed_read(#[fixture(unicode_home
     let error = boot_id_unchanged(&target, "boot-0", bound, None);
 
     assert!(!error.message().contains("the last read failed"), "{error}");
-    assert!(error.message().contains("boot bound of 1m 30s"), "{error}");
+    assert!(error.message().contains("it did not happen within 1m 30s"), "{error}");
 }

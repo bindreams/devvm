@@ -10,6 +10,7 @@ use crate::engine::keys::{read_record, running_of};
 use crate::engine::ready::reconnect_after_reset;
 use crate::guest::GuestOs;
 use crate::guest::windows::WindowsGuest;
+use crate::test_support::fixtures::TO_THE_END;
 use crate::vm_suite::fixture::Up;
 use crate::vm_suite::waits::{awaiting, step};
 use crate::{Command, ErrorKind, ExitStatus, Guest, Instance, RunAs};
@@ -41,7 +42,7 @@ pub(super) fn restart(engine: &Arc<Engine>, up: &Up, kind: Restart) {
     let _watch = awaiting(format!("the restart by {kind:?}"), BOOT_BOUND);
     match kind {
         Restart::StopStart => {
-            up.stop().unwrap();
+            up.stop(&TO_THE_END).unwrap();
             up.start().unwrap();
         }
         Restart::InPlace => restart_in_place(engine, up),

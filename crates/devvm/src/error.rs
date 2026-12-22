@@ -29,6 +29,8 @@ pub enum ErrorKind {
     StatusFile,
     NoExitStatus,
     ConnectionLost,
+    /// The guest did not shut down within the time `stop` was given; with `kill`, the VM has been killed since.
+    TimedOut,
     /// The guest presented a host key other than the pinned one.
     HostKey,
     /// The VM's process record cannot be checked on this host; `InstanceDir::find_machine` adds the step by hand.
@@ -58,6 +60,7 @@ impl ErrorKind {
             ErrorKind::StatusFile => "status-file",
             ErrorKind::NoExitStatus => "no-exit-status",
             ErrorKind::ConnectionLost => "connection-lost",
+            ErrorKind::TimedOut => "timed-out",
             ErrorKind::HostKey => "host-key",
             ErrorKind::ProcessRecord => "process-record",
             ErrorKind::Unavailable => "unavailable",

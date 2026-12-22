@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -85,6 +86,27 @@ pub struct StartOptions {
     /// Bytes.
     pub memory: Option<u64>,
     pub network: Network,
+}
+
+/// How long [`Instance::stop`](crate::Instance::stop) waits for the guest to power off, and what it does then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StopOptions {
+    /// Counted from when the machine is found. A guest that is shut down by a command over SSH is connected to within
+    /// it. `None`, or a time too long for the clock, waits until the guest powers off. Zero sends the request and does
+    /// not wait.
+    pub timeout: Option<Duration>,
+    /// Kill the VM when the time runs out or the guest cannot be asked to shut down.
+    pub kill: bool,
+}
+
+impl Default for StopOptions {
+    /// 30 seconds, without a kill.
+    fn default() -> StopOptions {
+        StopOptions {
+            timeout: Some(Duration::from_secs(30)),
+            kill: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]

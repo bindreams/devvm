@@ -7,7 +7,7 @@ use russh::{Channel, ChannelMsg, Sig};
 use tokio::sync::mpsc;
 
 use crate::access::runtime;
-use crate::access::session::{Inner, Watch};
+use crate::access::session::{Inner, Watch, before_the_guest};
 use crate::exit::ExitStatus;
 use crate::{Error, ErrorKind, Result};
 
@@ -174,6 +174,11 @@ pub(super) async fn run_exec(inner: Arc<Inner>, command: String, events: mpsc::S
             run(&inner, &command, &awaiting, &events, &arrived, &mut channel),
         )
         .await;
+    // A bound that passed and no channel: `run` was dropped before it had opened one.
+    let outcome = match channel {
+        None => outcome.map_err(before_the_guest),
+        Some(_) => outcome,
+    };
     if let Some(channel) = channel {
         // russh's `Channel` sends no close when dropped: the guest command would keep an output pipe that nobody reads.
         // The close joins the session's bounded queue of outgoing messages, which nothing drains while the peer holds

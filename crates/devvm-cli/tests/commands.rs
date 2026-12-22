@@ -259,7 +259,7 @@ fn commands_that_name_no_instance_exit_125_not_found() {
 }
 
 #[skuld::test]
-fn stop_of_a_stopped_instance_does_nothing() {
+fn stop_of_a_stopped_instance_reports_it_stopped() {
     let home = home();
     let cwd = home.project("a");
     home.seed("box", &id(1), &cwd, "none");
@@ -273,7 +273,11 @@ fn stop_of_a_stopped_instance_does_nothing() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "");
-    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("instance box is stopped"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 // Output ==============================================================================================================

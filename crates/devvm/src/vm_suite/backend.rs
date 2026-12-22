@@ -341,11 +341,8 @@ pub(crate) fn qemu_launcher(args: &[String]) {
 pub(crate) fn qemu_shutdown(args: &[String]) {
     let backend = backend_over(Path::new(&args[0]), host::current(), Path::new(&args[2]));
     let record: MachineRecord = serde_json::from_str(&args[1]).expect("the argument is a machine record");
-    backend
-        .attach(&record)
-        .expect("the machine should be attachable")
-        .shutdown()
-        .expect("the machine should shut down");
+    let mut machine = backend.attach(&record).expect("the machine should be attachable");
+    contract::shut_down(&mut *machine).expect("the machine should shut down");
 }
 
 // The contract on a guest =============================================================================================
@@ -886,7 +883,7 @@ fn vm_qemu_a_frozen_machine_cannot_be_reset_or_shut_down_and_does_not_hang(
     let mut machine = target.backend().launch(&spec).unwrap();
 
     assert_eq!(machine.reset().unwrap_err().kind(), ErrorKind::Internal);
-    assert_eq!(machine.shutdown().unwrap_err().kind(), ErrorKind::Internal);
+    assert_eq!(machine.request_shutdown(None).unwrap_err().kind(), ErrorKind::Internal);
     machine.kill().unwrap();
 }
 
@@ -1047,7 +1044,7 @@ fn vm_qemu_shutdown_of_a_paused_machine_fails_naming_the_state_and_returns(
     let record = machine.record();
     session_of(&record).stop().unwrap();
 
-    let error = machine.shutdown().unwrap_err();
+    let error = machine.request_shutdown(None).unwrap_err();
 
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert!(error.message().contains("paused"), "{error}");

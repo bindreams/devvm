@@ -33,10 +33,13 @@ pub(crate) fn connect_ready(
     Ok(session)
 }
 
+/// The status of a wait for the guest to answer.
+pub(crate) const WAITING_FOR_SSH: &str = "waiting for SSH";
+
 /// The task of a wait for the guest of `name` to answer, `verb`-ing it.
 fn waiting_for_ssh<'a>(engine: &'a Engine, verb: &str, name: &InstanceName) -> Task<'a> {
     let task = engine.progress().task(format!("{verb} {name}"), Total::Unknown);
-    task.status("waiting for SSH");
+    task.status(WAITING_FOR_SSH);
     task
 }
 
@@ -183,7 +186,7 @@ pub(super) fn boot_id_unchanged(
     let error = Error::new(
         ErrorKind::ConnectionLost,
         format!(
-            "waiting for the boot id of {} to differ from {old_id}: it did not happen within the boot bound of {}",
+            "waiting for the boot id of {} to differ from {old_id}: it did not happen within {}",
             target.addr,
             crate::access::session::humanly(bound.limit()),
         ),
