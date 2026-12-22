@@ -8,7 +8,7 @@ use crate::test_support::host::TestHost;
 use crate::test_support::stub_backend::StubBackend;
 use crate::{ErrorKind, GuestKind};
 
-/// The table of QEMU's guests, with `backend` in QEMU's place: what a Windows host has.
+/// The table of QEMU's guests, with `backend` in QEMU's place.
 pub(crate) fn as_qemu(backend: Arc<dyn Backend>) -> Backends {
     Backends::new(qemu::by_guest(backend)).unwrap()
 }

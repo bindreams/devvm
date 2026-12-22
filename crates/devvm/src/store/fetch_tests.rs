@@ -206,6 +206,79 @@ fn fetch_verifies_publishes_and_reuses(#[fixture(unicode_home)] home: &Path) {
     assert_eq!(transport.requests().len(), 1, "a verified entry needs no request");
 }
 
+// Seeding from a local file ===========================================================================================
+
+#[skuld::test]
+fn a_local_copy_of_the_artifact_is_published_and_reused_without_a_request(#[fixture(unicode_home)] home: &Path) {
+    let data = bytes(300_000, 2);
+    let transport = Script::serving(data.clone());
+    let setup = setup(home, transport.clone());
+    let artifact = artifact(&data);
+    let local = home.join("local.img");
+    std::fs::write(&local, &data).unwrap();
+
+    let path = setup.fetcher.seed(&artifact, &local).unwrap();
+    assert_eq!(path, setup.fetcher.entry_path(&artifact));
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+    assert_eq!(std::fs::read(&local).unwrap(), data, "the local file stays");
+    assert_eq!(
+        listing(&setup.downloads),
+        vec![artifact.cache_key(), format!("{}.lock", artifact.cache_key())]
+    );
+
+    assert_eq!(setup.fetcher.fetch(&artifact).unwrap(), path);
+    assert_eq!(transport.requests().len(), 0);
+}
+
+#[skuld::test]
+fn a_read_only_local_copy_is_published_as_a_writable_entry(#[fixture(unicode_home)] home: &Path) {
+    let data = bytes(300_000, 4);
+    let setup = setup(home, Script::serving(data.clone()));
+    let artifact = artifact(&data);
+    let local = home.join("local.img");
+    std::fs::write(&local, &data).unwrap();
+    let mut read_only = std::fs::metadata(&local).unwrap().permissions();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&local, read_only).unwrap();
+
+    let path = setup.fetcher.seed(&artifact, &local).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+    assert!(!std::fs::metadata(&path).unwrap().permissions().readonly());
+}
+
+#[skuld::test]
+fn a_local_file_that_is_not_the_pinned_artifact_is_a_checksum_error_publishing_nothing(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let data = bytes(300_000, 3);
+    let setup = setup(home, Script::serving(data.clone()));
+    let artifact = artifact(&data);
+    let local = home.join("local.img");
+    std::fs::write(&local, bytes(300_000, 4)).unwrap();
+
+    let error = setup.fetcher.seed(&artifact, &local).unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Checksum, "{error}");
+    assert!(error.message().contains(&local.display().to_string()), "{error}");
+    assert_eq!(
+        listing(&setup.downloads),
+        vec![format!("{}.lock", artifact.cache_key())]
+    );
+}
+
+#[skuld::test]
+fn seeding_an_artifact_already_published_keeps_it_and_reads_no_local_file(#[fixture(unicode_home)] home: &Path) {
+    let data = bytes(300_000, 5);
+    let setup = setup(home, Script::serving(data.clone()));
+    let artifact = artifact(&data);
+    let path = setup.fetcher.fetch(&artifact).unwrap();
+
+    let seeded = setup.fetcher.seed(&artifact, &home.join("not-there.img")).unwrap();
+
+    assert_eq!(seeded, path);
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+}
+
 #[skuld::test]
 fn a_sha512_artifact_is_verified_published_and_reused(#[fixture(unicode_home)] home: &Path) {
     let data = bytes(300_000, 1);

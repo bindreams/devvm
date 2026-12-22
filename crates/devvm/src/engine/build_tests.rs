@@ -364,6 +364,31 @@ fn a_build_with_no_backend_fails_before_the_iso_is_read(#[fixture(unicode_home)]
     assert!(!dirs.iso_memo().exists());
 }
 
+/// A host without Virtualization.framework has no macOS builder either: the build names the host, not this build of
+/// devvm.
+#[skuld::test]
+fn a_macos_guest_on_a_host_without_vz_gets_the_for_guest_refusal(#[fixture(unicode_home)] home: &Path) {
+    let engine = engine_with(
+        Dirs::under(home),
+        &TestHost,
+        as_qemu(Arc::new(FakeBackend::new(&TestHost))),
+        qemu_guests(home),
+        memory(),
+    );
+    let recipe = Recipe::embedded("macos-27").unwrap();
+
+    let error = engine.build(&recipe, &BuildOptions::default()).err().unwrap();
+
+    assert_eq!(error.kind(), ErrorKind::NotSupported, "{error}");
+    assert_eq!(
+        error.message(),
+        format!(
+            "macos guests cannot run on {} hosts in this build of devvm",
+            std::env::consts::OS
+        )
+    );
+}
+
 fn linux() -> Arc<dyn GuestOs> {
     FakeGuests.os(GuestKind::Linux).unwrap()
 }
@@ -934,6 +959,36 @@ fn a_base_born_within_ten_days_is_expired_base_naming_date_and_iso(#[fixture(uni
         error.message().contains(&crate::store::layers::date_text(expires)),
         "{error}"
     );
+}
+
+/// A base builder boots its guest under the engine's boot bound, as every other boot does.
+#[skuld::test]
+fn a_base_is_built_under_the_engines_boot_bound(#[fixture(unicode_home)] home: &Path) {
+    let iso = home.join("windows.iso");
+    std::fs::copy(crate::test_support::fixtures::single_image_iso(Arch::host()), &iso).unwrap();
+    let bounds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let bound = std::time::Duration::from_secs(1234);
+    let engine = crate::engine::engine_tests::engine_with_bound(
+        Dirs::under(home),
+        &TestHost,
+        as_qemu(Arc::new(FakeBackend::new(&TestHost))),
+        Arc::new(crate::guest::fake::BoundRecordingGuests(bounds.clone())),
+        memory(),
+        bound,
+        Arc::new(crate::engine::NoHooks),
+    );
+    let recipe = Recipe::parse(
+        &format!(
+            "from: {{ iso: {} }}\nsteps: []\n",
+            serde_json::to_string(iso.to_str().unwrap()).unwrap()
+        ),
+        &home.join("r.devvm.yaml"),
+    )
+    .unwrap();
+
+    engine.build(&recipe, &BuildOptions::default()).unwrap();
+
+    assert_eq!(*bounds.lock().unwrap(), [bound]);
 }
 
 #[skuld::test]

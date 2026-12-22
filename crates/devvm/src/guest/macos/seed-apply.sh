@@ -1,20 +1,25 @@
 #!/bin/sh
-# Applies the seed devvm attaches to every instance, a FAT volume labelled CIDATA: the client's authorized key, the
-# hostname, the host key pair. launchd runs it as root at every boot (devvm.seed.plist). It also grows the boot APFS
-# container into the room an instance disk has beyond its base's.
+# Applies the seed devvm attaches to every instance: the client's authorized key, the hostname, the host key pair. The
+# seed is a tar archive written to the raw disk, with no file system for Disk Arbitration to mount; its first member,
+# empty, is named $marker. launchd runs this as root at every boot (devvm.seed.plist).
+#
+# The disk stays attached: an internal disk with no volume refuses `diskutil eject`. Its device node, like every disk's,
+# is root:operator 0640, and operator has no member but root.
 #
 # sshd's only host key is the one this writes under /var/run, which macOS empties at boot, so sshd refuses every
 # connection of a boot until this has run. The key is written after the report: once devvm connects, the report it reads
-# is there. Without a host key nobody can read that report, so its lines also go to the console.
+# is there. Without a host key nobody can read that report, so its lines also go to the console: the virtio console,
+# which devvm keeps as the instance's serial log (/dev/console does not reach it).
 set -eu
 
 account=user
 keys=/var/run/devvm
 status=/var/run/devvm/seed-status
-# The seed holds the private host key, and FAT has no owners: it is mounted where only root can reach it.
-mount_parent=/var/run/devvm/seed
-mount_point=/var/run/devvm/seed/volume
-console=/dev/console
+# The seed's files, the private host key among them, are read into a directory only root can open.
+seed=/var/run/devvm/seed
+devices=/dev
+console=/dev/cu.virtio
+marker=devvm-seed
 
 # Runs "$@", its output in the log only when it fails.
 quietly() {
@@ -25,61 +30,35 @@ quietly() {
     return 1
 }
 
-# Prints the device of the whole disk whose volume is labelled CIDATA. Returns 1 while no disk carries it, and 2 when
-# diskutil cannot list the disks.
+# Prints the raw device of the first whole disk whose first archive member is named $marker; returns 1 while no disk
+# is. A disk that cannot be read is passed over.
 seed_device() {
-    disks=$(diskutil list -plist) || return 2
-    i=0
-    while disk=$(printf '%s' "$disks" | plutil -extract "WholeDisks.$i" raw -o - - 2>/dev/null); do
-        name=$(diskutil info -plist "$disk" | plutil -extract VolumeName raw -o - - 2>/dev/null) || name=
-        if [ "$name" = CIDATA ]; then
-            printf '/dev/%s\n' "$disk"
+    for device in "$devices"/rdisk*; do
+        case ${device##*/} in
+            rdisk*s*) continue ;;
+        esac
+        # The member's name is the first 100 bytes of its header, padded with NULs.
+        name=$(head -c 100 "$device" 2>/dev/null | tr -d '\000')
+        if [ "$name" = "$marker" ]; then
+            printf '%s\n' "$device"
             return 0
         fi
-        i=$((i + 1))
     done
     return 1
 }
 
 # The disk can appear after launchd starts this daemon. The wait has no end of its own: devvm's bound on the boot is
-# the failure bound. The log says why it waits once for each new reason.
+# the failure bound. The log says once that it waits.
 wait_for_seed() {
     said=
-    while :; do
-        found=0
-        device=$(seed_device) || found=$?
-        case $found in
-            0) break ;;
-            1) reason="waiting for the seed disk" ;;
-            *) reason="cannot list the disks" ;;
-        esac
-        if [ "$reason" != "$said" ]; then
-            printf 'devvm.seed: %s\n' "$reason" >&2
-            said=$reason
+    until device=$(seed_device); do
+        if [ -z "$said" ]; then
+            printf 'devvm.seed: waiting for the seed disk\n' >&2
+            said=1
         fi
         sleep 1
     done
     printf '%s\n' "$device"
-}
-
-# Where the volume on the disk "$1" is mounted; empty while it is not.
-mount_point_of() {
-    diskutil info -plist "$1" | plutil -extract MountPoint raw -o - -
-}
-
-# Mounts the seed on the disk "$1" at $mount_point. Disk Arbitration may have mounted it world-readable, and
-# `diskutil mount` does not move a mounted volume: unmount until it is here, by force so an open file cannot keep the key
-# readable.
-mount_seed() {
-    # Whether the seed is at $mount_point is asked of the file system: diskutil names a mount point by another spelling
-    # (/private/var for /var, decomposed accents).
-    while [ "$(stat -f %Sd "$mount_point")" != "${1#/dev/}" ]; do
-        mounted=$(mount_point_of "$1") || return 1
-        if [ -n "$mounted" ]; then
-            quietly diskutil unmount force "$1" || return 1
-        fi
-        quietly diskutil mount readOnly -mountPoint "$mount_point" "$1" || return 1
-    done
 }
 
 install_authorized_key() {
@@ -95,17 +74,6 @@ set_hostname() {
     scutil --set HostName "$name" || return 1
     scutil --set LocalHostName "$name" || return 1
     scutil --set ComputerName "$name" || return 1
-}
-
-# A container at its largest refuses to be resized (-69743), so it grows only when the disk has room past it.
-grow_disk() {
-    container=$(diskutil info -plist / | plutil -extract APFSContainerReference raw -o - -) || return 1
-    limits=$(diskutil apfs resizeContainer "$container" limits -plist) || return 1
-    current=$(printf '%s' "$limits" | plutil -extract CurrentSize raw -o - -) || return 1
-    largest=$(printf '%s' "$limits" | plutil -extract MaximumSize raw -o - -) || return 1
-    if [ "$current" -lt "$largest" ]; then
-        diskutil apfs resizeContainer "$container" 0 || return 1
-    fi
 }
 
 # Copies stdin to a new file beside "$2" with mode "$1" and prints its path. Renamed over "$2", it appears whole: sshd
@@ -149,19 +117,6 @@ note() {
 "
 }
 
-# Writes "$1" to the log and the console.
-say() {
-    printf 'devvm.seed: %s\n' "$1" >&2
-    printf 'devvm.seed: %s\n' "$1" >> "$console"
-}
-
-# Under a root-only mount point, a seed left attached exposes nothing: log the failure, do not report it.
-eject_seed() {
-    if ! quietly diskutil eject "$1"; then
-        say "cannot eject the seed"
-    fi
-}
-
 # Runs the command "$2" and on, noting "cannot $1" when it fails.
 attempt() {
     what=$1
@@ -171,20 +126,12 @@ attempt() {
     fi
 }
 
-# A seed the daemon cannot mount privately may be mounted where anyone can read it: it is ejected, files open there or
-# not.
-eject_seed_by_force() {
-    attempt "eject the seed" quietly diskutil eject force "$1"
-}
-
-# Mounts the seed on the disk "$1" at $mount_point, applies it and stages the host key.
+# Reads the seed on the device "$1" into $seed, applies it and stages the host key.
 apply_seed() {
-    if ! mount_seed "$1"; then
-        note "mount the seed"
-        eject_seed_by_force "$1"
+    if ! quietly bsdtar -x -f "$1" -C "$seed"; then
+        note "read the seed"
         return 0
     fi
-    seed=$mount_point
     attempt "install the authorized key of $account" install_authorized_key
     attempt "set the hostname" set_hostname
     attempt "read the host key" stage_host_key
@@ -203,25 +150,21 @@ publish_report() {
     report | put 644 "$status"
 }
 
-# Makes the directories of the report, the keys and the seed's mount point; notes the first it cannot make.
+# Makes the directories of the report, the keys and the seed's files; notes the first it cannot make.
 make_dirs() {
     if ! mkdir -p -m 755 "$keys"; then
         note "make $keys"
         return 1
     fi
-    for dir in "$mount_parent" "$mount_point"; do
-        if ! mkdir -p -m 700 "$dir"; then
-            note "make $dir"
-            return 1
-        fi
-    done
+    if ! mkdir -p -m 700 "$seed"; then
+        note "make $seed"
+        return 1
+    fi
 }
 
 main() {
     problems=
     host_key=
-    seed=
-    attempt "grow the disk" grow_disk
     device=$(wait_for_seed)
     if make_dirs; then
         apply_seed "$device"
@@ -229,11 +172,6 @@ main() {
         if [ -n "$host_key" ]; then
             attempt "install the host key" install_host_key
         fi
-        if [ -n "$seed" ]; then
-            eject_seed "$device"
-        fi
-    else
-        eject_seed_by_force "$device"
     fi
     report | sed 's/^/devvm.seed: /' >&2
     if [ -n "$problems" ]; then
