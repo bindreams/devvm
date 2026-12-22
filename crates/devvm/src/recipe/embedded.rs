@@ -11,6 +11,8 @@ mod embedded_tests;
 const RECIPES: &[(&str, &str)] = &[
     ("ubuntu-24.04", include_str!("embedded/ubuntu-24.04.devvm.yaml")),
     ("macos-27", include_str!("embedded/macos-27.devvm.yaml")),
+    ("macos-26", include_str!("embedded/macos-26.devvm.yaml")),
+    ("macos-15", include_str!("embedded/macos-15.devvm.yaml")),
 ];
 
 /// The names of the embedded recipes.

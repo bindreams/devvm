@@ -40,15 +40,17 @@ fn embedded_pins_are_dated_release_urls() {
 }
 
 #[skuld::test]
-fn the_macos_27_recipe_is_a_macos_guest_from_apples_restore_image() {
-    let flat = Recipe::embedded("macos-27").unwrap().flatten().unwrap();
-    assert_eq!(flat.guest, crate::GuestKind::Macos);
-    let Source::Ipsw(pin) = flat.root else {
-        panic!("the macOS 27 base is an IPSW: {:?}", flat.root);
-    };
-    assert!(
-        pin.url.starts_with("https://updates.cdn-apple.com/") && pin.url.ends_with("_Restore.ipsw"),
-        "{}",
-        pin.url
-    );
+fn the_macos_recipes_are_macos_guests_from_apples_restore_images() {
+    for name in ["macos-27", "macos-26", "macos-15"] {
+        let flat = Recipe::embedded(name).unwrap().flatten().unwrap();
+        assert_eq!(flat.guest, crate::GuestKind::Macos, "{name}");
+        let Source::Ipsw(pin) = flat.root else {
+            panic!("{name} is not from an IPSW: {:?}", flat.root);
+        };
+        assert!(
+            pin.url.starts_with("https://updates.cdn-apple.com/") && pin.url.ends_with("_Restore.ipsw"),
+            "{name}: {}",
+            pin.url
+        );
+    }
 }

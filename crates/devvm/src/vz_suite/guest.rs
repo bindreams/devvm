@@ -1,7 +1,8 @@
 //! macOS guests through the engine: the `macos-27` base built from the restore image `DEVVM_MACOS_IPSW` names, once per
 //! test process, and instances of it reached over devvm's own SSH path, the helper's relay named in the machine record.
+//! The `macos-26` and `macos-15` bases are built from the images `DEVVM_MACOS_26_IPSW` and `DEVVM_MACOS_15_IPSW` name.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{Alone, Inputs, Recording, Slot, alone, inputs, vm_pids, vz_slot};
@@ -18,7 +19,7 @@ use crate::progress::NullProgress;
 use crate::recipe::{Recipe, Source};
 use crate::store::fetch::{Artifact, Fetcher, HttpTransport};
 use crate::store::layers::SystemClock;
-use crate::test_groups::{Group, MACOS_IPSW_VAR, vz_group};
+use crate::test_groups::{Group, MACOS_15_IPSW_VAR, MACOS_26_IPSW_VAR, MACOS_IPSW_VAR, vz_group};
 use crate::test_support::fixtures::stderr_progress;
 use crate::test_support::qemu::{socket_dir, write_config};
 use crate::vm_suite::fixture::{Roots, Up, run_ok, run_ok_as};
@@ -61,7 +62,9 @@ fn macos_engine(
     let fetcher = Arc::new(Fetcher::new(dirs.downloads(), Arc::new(transport), progress.clone()));
     // The download the recipe pins is the restore image the group names, checked against the pin once: the cache is
     // shared between runs.
-    fetcher.seed(&macos_27_artifact(), &ipsw.0).map_err(|e| e.to_string())?;
+    fetcher
+        .seed(&artifact_of("macos-27"), &ipsw.0)
+        .map_err(|e| e.to_string())?;
 
     let QemuParts { by_guest, guests } = host_parts(
         dirs,
@@ -87,10 +90,10 @@ fn macos_engine(
     Ok(MacosEngine { engine, roots })
 }
 
-/// The pin of the embedded `macos-27` recipe, as the fetcher keys it.
-fn macos_27_artifact() -> Artifact {
-    let Source::Ipsw(pin) = Recipe::embedded("macos-27").unwrap().flatten().unwrap().root else {
-        panic!("macos-27 starts from a restore image");
+/// The pin of the embedded recipe `name`, as the fetcher keys it.
+fn artifact_of(name: &str) -> Artifact {
+    let Source::Ipsw(pin) = Recipe::embedded(name).unwrap().flatten().unwrap().root else {
+        panic!("{name} starts from a restore image");
     };
     Artifact {
         url: pin.url,
@@ -98,17 +101,39 @@ fn macos_27_artifact() -> Artifact {
     }
 }
 
+/// The `macos-26` and `macos-15` restore images in the cache of [`macos_engine`].
+struct OlderIpsws;
+
+#[skuld::fixture(scope = process)]
+fn older_ipsws(#[fixture(macos_engine)] vm: &MacosEngine) -> Result<OlderIpsws, String> {
+    let transport = HttpTransport::new().map_err(|e| format!("an HTTP client: {e}"))?;
+    let fetcher = Fetcher::new(vm.roots.dirs.downloads(), Arc::new(transport), stderr_progress());
+    for (var, recipe) in [(MACOS_26_IPSW_VAR, "macos-26"), (MACOS_15_IPSW_VAR, "macos-15")] {
+        let path =
+            std::env::var_os(var).ok_or_else(|| format!("the test needs {var} to name the {recipe} restore image"))?;
+        fetcher
+            .seed(&artifact_of(recipe), Path::new(&path))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(OlderIpsws)
+}
+
 impl MacosEngine {
     /// The `macos-27` base, built the first time in a test process and found in the store afterwards.
     fn base(&self) -> Image {
+        self.image("macos-27")
+    }
+
+    /// The image of the embedded recipe `name`, built the first time in a test process.
+    fn image(&self, name: &str) -> Image {
         let recipe = Recipe::parse(
-            "from: macos-27\nsteps: []\n",
+            &format!("from: {name}\nsteps: []\n"),
             &self.roots.dirs.state.join("macos.devvm.yaml"),
         )
         .unwrap();
         self.engine
             .build(&recipe, &BuildOptions::default())
-            .unwrap_or_else(|e| panic!("cannot build the macos-27 base: {e}"))
+            .unwrap_or_else(|e| panic!("cannot build the {name} base: {e}"))
     }
 }
 
@@ -268,4 +293,26 @@ fn vm_a_third_macos_instance_is_refused_with_the_two_vm_message_and_leaves_no_in
         .collect();
     names.sort();
     assert_eq!(names, ["mac-one", "mac-two"]);
+}
+
+/// A base of a release before macOS 27 is made by editing its installed disk from a guest of the `macos-27` base. An
+/// instance of it runs that release, answers SSH as the user and as root, and does again once stopped and started.
+#[skuld::test]
+fn vm_macos_26_and_15_bases_build_and_answer_ssh_after_a_reboot(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(macos_engine)] vm: &MacosEngine,
+    #[fixture(older_ipsws)] _ipsws: &OlderIpsws,
+) {
+    for (recipe, release) in [("macos-26", "26.6.2\n"), ("macos-15", "15.6.1\n")] {
+        let image = vm.image(recipe);
+        let up = Up::new(&image, &format!("mac-{recipe}"), &options()).unwrap();
+
+        assert_eq!(run_ok(&*up, &["sw_vers", "-productVersion"]), release, "{recipe}");
+        assert_eq!(run_ok(&*up, &["whoami"]), "user\n", "{recipe}");
+        assert_eq!(run_ok_as(&*up, RunAs::Elevated, &["whoami"]), "root\n", "{recipe}");
+        up.stop().unwrap();
+        up.start().unwrap();
+        assert_eq!(run_ok(&*up, &["whoami"]), "user\n", "{recipe}");
+        assert_eq!(run_ok_as(&*up, RunAs::Elevated, &["whoami"]), "root\n", "{recipe}");
+    }
 }

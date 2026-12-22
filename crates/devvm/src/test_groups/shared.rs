@@ -163,6 +163,12 @@ test_groups! {
 #[allow(dead_code, reason = "only the binaries with macOS VM tests read it")]
 pub(crate) const MACOS_IPSW_VAR: &str = "DEVVM_MACOS_IPSW";
 
+/// Name the macOS 26 and 15 restore images the `vz_group` group's test of those releases installs from.
+#[allow(dead_code, reason = "only the binaries with macOS VM tests read them")]
+pub(crate) const MACOS_26_IPSW_VAR: &str = "DEVVM_MACOS_26_IPSW";
+#[allow(dead_code, reason = "only the binaries with macOS VM tests read them")]
+pub(crate) const MACOS_15_IPSW_VAR: &str = "DEVVM_MACOS_15_IPSW";
+
 /// Names a bundle with macOS 27 installed (`disk.img`, `aux.img`, `hw.json`), as the helper's install leaves it, which
 /// the `vz_group` group's tests of devvm clone as their layer.
 #[allow(dead_code, reason = "only the binaries with macOS VM tests read it")]

@@ -1,0 +1,7 @@
+# macOS 26.6.2 (25G83), Apple's restore image for virtual Macs. Apple publishes no SHA-256: this one was computed from a
+# download whose SHA-1 is 4833c12d9d8d330d47216edbcaaf8cb4b926c99a and whose size is 19772231540 bytes. A guest of the
+# macos-27 base sets it up (macOS 26 takes no provisioning), so building it builds macos-27 too.
+from:
+  ipsw:
+    url: https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw
+    sha256: 885503b7f4b06609e9a512f2befd40f59730640a3f1233e3892d60affdd51c95

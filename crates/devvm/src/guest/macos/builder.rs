@@ -1,7 +1,8 @@
 //! Building the root layer of a macOS guest from Apple's restore image, on a macOS 27 host: the helper installs macOS
-//! into a bundle, its first start gives the guest a build-only account with Remote Login on, and over SSH as that
-//! account the build installs the seed daemon, passwordless `sudo` and an sshd that takes only the instance's keys. The
-//! guest then shuts itself down, and the bundle is the layer.
+//! into a bundle, and the guest gets a build-only account with Remote Login on. macOS 27 and later get it from the first
+//! start's provisioning; older releases from an edit of the installed disk, plugged into a guest of the `macos-27` base.
+//! Over SSH as that account the build installs the seed daemon, passwordless `sudo` and an sshd that takes only the
+//! instance's keys. The guest then shuts itself down, and the bundle is the layer.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,27 +11,30 @@ use std::time::SystemTime;
 use secrecy::{ExposeSecret, SecretString};
 
 use super::MacosGuest;
+use super::restore_image::{FirstBoot, first_boot, restore_image_version};
 use super::seed::{APPLY_SCRIPT, APPLY_SCRIPT_PATH, DAEMON, DAEMON_PATH, SSHD_CONFIG, SSHD_CONFIG_PATH};
-use crate::access::{BootBound, Keepalive, PasswordTarget, SshSession, VmExit};
+use crate::access::keys::InstanceKeys;
+use crate::access::{BootBound, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit};
 use crate::backend::vz::backend::{VzBackend, check_vz_spec};
 use crate::backend::vz::checks::macos_27;
 use crate::backend::vz::control::Provision;
+use crate::backend::vz::machine::VzMachine;
 use crate::backend::vz::storage::DISK;
 use crate::backend::{Backend, Endpoint, Machine, MachineRecord, MachineSpec};
 use crate::contain::{Lifetime, VmProcess};
 use crate::engine::build_dir::record_machine;
 use crate::engine::keys::SSH_USER;
 use crate::exit::ExitStatus;
-use crate::guest::{BaseBuilder, BuildCtx, GuestOs};
+use crate::guest::{BaseBuilder, BuildCtx, GuestOs, SeedKeys, SeedSpec};
 use crate::host::Host;
 use crate::instance::record::InstanceId;
 use crate::progress::{Progress, Task, Total};
 use crate::recipe::hash::{Framer, LayerKey};
 use crate::recipe::{Pin, Source};
 use crate::store::fetch::{Artifact, Fetcher};
-use crate::store::layers::{Generation, LayerDir, LayerMeta};
+use crate::store::layers::{ChainLease, Generation, LayerDir, LayerMeta};
 use crate::vm::{DEFAULT_CPUS, DEFAULT_MEMORY, shut_down_by_command};
-use crate::{Arch, Command, Error, ErrorKind, GuestKind, Network, Result, random};
+use crate::{Arch, Command, Error, ErrorKind, GuestKind, Network, Result, RunAs, random};
 
 #[cfg(test)]
 #[path = "builder_tests.rs"]
@@ -38,6 +42,19 @@ mod builder_tests;
 
 /// The directory of the build's own files below [`BuildCtx::work`]; the bundle the guest is installed into is in it.
 const WORK_DIR: &str = "macos-base";
+
+/// The bundle of the guest that edits the installed disk, below [`WORK_DIR`].
+const EDIT_DIR: &str = "edit";
+
+/// The embedded recipe whose guest edits the disk of a release older than macOS 27.
+const EDITOR_BASE: &str = "macos-27";
+
+/// Run as root in the [`EDITOR_BASE`] guest with the installed disk plugged in, given the guest directory that holds
+/// the build password and the account to make.
+const EDIT: &str = include_str!("edit.sh");
+
+/// The guest directory the edit's files and the build password are copied to.
+const GUEST_EDIT: &str = "~/.devvm-edit";
 
 /// The disk of a base whose recipe sets no `resources.disk`, sparse: the size the helper's install was measured with.
 /// macOS keeps its Recovery container after the system's, where nothing in the guest can move it (`diskutil` refuses
@@ -178,7 +195,7 @@ impl BaseBuilder for MacosBuilder {
             .str("devvm macos base definition 1")
             .u32(MacosGuest.semantics_version())
             .u64(BASE_DISK);
-        framer.str(INSTALL).str(PROVISION);
+        framer.str(INSTALL).str(PROVISION).str(EDIT);
         for (path, mode, text) in files() {
             framer.str(path).str(mode).str(&text);
         }
@@ -207,29 +224,53 @@ impl<'a> Build<'a> {
         })
     }
 
-    /// Installs macOS from `pin`'s image, provisions it and commits the bundle into `staging`. Everything that can
-    /// refuse the build without the image refuses before it downloads.
+    /// Installs macOS from `pin`'s image, gives it the build-only account, sets it up and commits the bundle into
+    /// `staging`. Everything that can refuse the build without the image refuses before it downloads. A release older
+    /// than macOS 27 first has the [`EDITOR_BASE`] base built, or found, before it is installed.
     fn run(self, pin: &Pin, staging: &LayerDir) -> Result<()> {
         let disk = self.work.join(DISK);
         let size = base_disk_size(self.ctx.resources.disk)?;
-        let install = self.spec(&disk, "install.log", false)?;
-        let first_boot = self.spec(&disk, "serial.log", true)?;
+        let install = self.spec(&self.work, "install.log", false)?;
+        let set_up = self.spec(&self.work, "serial.log", true)?;
         check_vz_spec(&install)?;
-        check_vz_spec(&first_boot)?;
+        check_vz_spec(&set_up)?;
         let ipsw = self.builder.fetcher.fetch(&Artifact {
             url: pin.url.clone(),
             hash: pin.hash,
         })?;
+        let editor = match first_boot(restore_image_version(&ipsw)?) {
+            FirstBoot::Provisioned => None,
+            FirstBoot::EditedOffline => Some(self.ctx.base(EDITOR_BASE)?),
+        };
         create_disk(&disk, size)?;
         self.install(&install, &ipsw)?;
-        self.provision(&first_boot)?;
+        let password = SecretString::from(hex::encode(random::bytes::<16>()));
+        let machine = match editor {
+            None => {
+                self.task.status("first boot");
+                self.builder.backend.launch_provisioned(
+                    &set_up,
+                    Provision {
+                        user: SSH_USER.to_owned(),
+                        password: password.clone(),
+                    },
+                )?
+            }
+            Some(editor) => {
+                self.edit(&editor, &disk, &password)?;
+                drop(editor);
+                self.task.status("first boot");
+                self.builder.backend.launch(&set_up)?
+            }
+        };
+        self.set_up(machine, password)?;
         self.builder.backend.storage().commit_layer(&disk, staging)?;
         self.task.finish();
         Ok(())
     }
 
-    /// The spec of a launch of the bundle that holds `disk`, writing `serial_log`, relaying SSH when `ssh`.
-    fn spec(&self, disk: &Path, serial_log: &str, ssh: bool) -> Result<MachineSpec> {
+    /// The spec of a launch of the bundle `dir`, writing `serial_log` there, relaying SSH when `ssh`.
+    fn spec(&self, dir: &Path, serial_log: &str, ssh: bool) -> Result<MachineSpec> {
         let arch = self.ctx.arch;
         let accel = self
             .builder
@@ -238,18 +279,18 @@ impl<'a> Build<'a> {
             .map_err(|unavailable| Error::new(ErrorKind::Unavailable, unavailable.to_string()))?;
         Ok(MachineSpec {
             id: InstanceId::random(),
-            dir: self.work.clone(),
+            dir: dir.to_owned(),
             arch,
             accel,
             cpus: self.ctx.resources.cpus.unwrap_or(DEFAULT_CPUS),
             memory: self.ctx.resources.memory.unwrap_or(DEFAULT_MEMORY),
             network: Network::Nat,
-            disk: disk.to_owned(),
+            disk: dir.join(DISK),
             media: Vec::new(),
             profile: MacosGuest.device_profile(arch),
             firmware: None,
             forwards: if ssh { vec![Endpoint::Normal] } else { Vec::new() },
-            serial_log: self.work.join(serial_log),
+            serial_log: dir.join(serial_log),
             lifetime: Lifetime::DiesWithOwner,
         })
     }
@@ -268,18 +309,84 @@ impl<'a> Build<'a> {
         }
     }
 
-    /// Boots the installed disk of `spec` with a build-only account, installs the seed daemon, passwordless `sudo` and
-    /// devvm's sshd configuration over SSH as that account, and returns once the guest has shut itself down.
-    fn provision(&self, spec: &MachineSpec) -> Result<()> {
-        self.task.status("first boot");
-        let password = SecretString::from(hex::encode(random::bytes::<16>()));
-        let mut machine = self.builder.backend.launch_provisioned(
-            spec,
-            Provision {
-                user: SSH_USER.to_owned(),
-                password: password.clone(),
+    /// Makes the build-only account on the installed `disk`, with `password`, from a guest of `editor` (the
+    /// [`EDITOR_BASE`] base) it is plugged into, and returns once that guest has shut down and its VM's process has
+    /// ended, so the disk is free.
+    fn edit(&self, editor: &ChainLease, disk: &Path, password: &SecretString) -> Result<()> {
+        self.task
+            .status(format!("starting a {EDITOR_BASE} guest to edit the installed disk"));
+        let dir = self.work.join(EDIT_DIR);
+        create_dir(&dir)?;
+        let mut spec = self.spec(&dir, "serial.log", true)?;
+        self.builder
+            .backend
+            .storage()
+            .create_instance_disk(editor.tip().dir(), &spec.disk, None)?;
+        let keys = InstanceKeys::generate()?;
+        let seed_dir = dir.join("seed");
+        create_dir(&seed_dir)?;
+        let seed = MacosGuest.instance_seed(
+            self.builder.host,
+            &SeedSpec {
+                hostname: spec.id.hostname(),
+                dir: seed_dir,
+                instance_id: spec.id,
+                keys: SeedKeys {
+                    client_public: keys.client_public.clone(),
+                    host_private: keys.host_private.clone(),
+                    host_public: keys.host_public.clone(),
+                },
             },
         )?;
+        spec.media.push(seed.media);
+        let mut machine = self.builder.backend.launch_vz(&spec)?;
+        let record = machine.record();
+        let edited = self
+            .record(&record)
+            .and_then(|()| machine.resume())
+            .and_then(|()| self.connect_with_key(&machine, &record, &keys))
+            .and_then(|session| {
+                MacosGuest.wait_ready(&session)?;
+                session.finish_boot();
+                self.task.status("editing the installed disk");
+                machine.attach_usb(disk)?;
+                run_edit(
+                    &session,
+                    self.builder.host,
+                    &*self.ctx.progress,
+                    &dir.join("staging"),
+                    password,
+                )?;
+                self.task.status(format!("shutting the {EDITOR_BASE} guest down"));
+                shut_down_by_command(&MacosGuest, &session, &MacosGuest::shutdown_command(), &mut machine)
+            });
+        match edited {
+            Ok(()) => Ok(()),
+            Err(error) => Err(after_kill(error, machine.kill())),
+        }
+    }
+
+    /// A session as the guest account to the [`EDITOR_BASE`] guest of `machine`, which takes `keys`, once it answers.
+    fn connect_with_key(&self, machine: &VzMachine, record: &MachineRecord, keys: &InstanceKeys) -> Result<SshSession> {
+        SshSession::connect(
+            &SshTarget {
+                addr: ssh_address(machine)?,
+                user: SSH_USER.to_owned(),
+                client_private: keys.client_private.clone(),
+                host_public: keys.host_public.clone(),
+                serial_log: record.serial_log.clone(),
+            },
+            Keepalive::STANDARD,
+            VmExit::watch(vm_process(record)?)?,
+            Some(BootBound::start(self.ctx.boot_bound)?),
+            &*self.ctx.progress,
+        )
+    }
+
+    /// Boots `machine`, the installed disk, whose build-only account has `password`; installs the seed daemon,
+    /// passwordless `sudo` and devvm's sshd configuration over SSH as that account, and returns once the guest has shut
+    /// itself down.
+    fn set_up(&self, mut machine: Box<dyn Machine>, password: SecretString) -> Result<()> {
         let record = machine.record();
         let provisioned = self
             .record(&record)
@@ -305,32 +412,15 @@ impl<'a> Build<'a> {
 
     /// A session as the build-only account to the guest of `machine`, once it answers.
     fn connect(&self, machine: &dyn Machine, record: &MachineRecord, password: SecretString) -> Result<SshSession> {
-        let Some((_, addr)) = machine
-            .ssh_endpoints()
-            .iter()
-            .find(|(endpoint, _)| *endpoint == Endpoint::Normal)
-        else {
-            return Err(Error::new(
-                ErrorKind::Internal,
-                "the machine of the macOS base reports no SSH endpoint",
-            ));
-        };
-        let Some(process) = VmProcess::attach(&record.process)? else {
-            return Err(Error::new(
-                ErrorKind::ConnectionLost,
-                "the VM process of the macOS base exited before its first boot answered",
-            )
-            .with_serial_log(&record.serial_log));
-        };
         SshSession::connect_with_password(
             &PasswordTarget {
-                addr: *addr,
+                addr: ssh_address(machine)?,
                 user: SSH_USER.to_owned(),
                 password,
                 serial_log: record.serial_log.clone(),
             },
             Keepalive::STANDARD,
-            VmExit::watch(process)?,
+            VmExit::watch(vm_process(record)?)?,
             Some(BootBound::start(self.ctx.boot_bound)?),
             &*self.ctx.progress,
         )
@@ -339,6 +429,36 @@ impl<'a> Build<'a> {
     fn record(&self, machine: &MachineRecord) -> Result<()> {
         record_machine(self.builder.host, &self.ctx.work, GuestKind::Macos, machine)
     }
+}
+
+/// The loopback address that reaches the SSH port of the guest of `machine`.
+fn ssh_address(machine: &dyn Machine) -> Result<std::net::SocketAddr> {
+    machine
+        .ssh_endpoints()
+        .iter()
+        .find(|(endpoint, _)| *endpoint == Endpoint::Normal)
+        .map(|(_, addr)| *addr)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::Internal,
+                "the machine of a macOS build reports no SSH endpoint",
+            )
+        })
+}
+
+/// The VM process of the machine `record` names, for a session's watch: `ConnectionLost` once it has exited.
+fn vm_process(record: &MachineRecord) -> Result<VmProcess> {
+    VmProcess::attach(&record.process)?.ok_or_else(|| {
+        Error::new(
+            ErrorKind::ConnectionLost,
+            "the VM process of a macOS build exited before its guest answered",
+        )
+        .with_serial_log(&record.serial_log)
+    })
+}
+
+fn create_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir(dir).map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", dir.display()), e))
 }
 
 /// The empty, sparse `disk` the install writes, of `size` bytes.
@@ -354,9 +474,9 @@ fn create_disk(disk: &Path, size: u64) -> Result<()> {
         })
 }
 
-/// Installs [`files`] as root through `sudo`, which reads `password`. The files and `password` are written to the new
-/// host directory `staging` and copied over SFTP to [`GUEST_STAGING`]: the command, which errors quote and the guest's
-/// `ps` shows, names only paths and modes. The guest has booted, so `session`'s boot bound ends nothing from here on.
+/// Installs [`files`] as root through `sudo`, which reads `password`. The files and `password` are copied to
+/// [`GUEST_STAGING`] ([`copy_to_guest`]): the command, which errors quote and the guest's `ps` shows, names only paths and
+/// modes. The guest has booted, so `session`'s boot bound ends nothing from here on.
 fn install_files(
     session: &SshSession,
     host: &dyn Host,
@@ -365,36 +485,95 @@ fn install_files(
     password: &SecretString,
 ) -> Result<()> {
     session.finish_boot();
-    let write = |name: &str, bytes: &[u8], private: bool| {
-        let path = staging.join(name);
-        let written = if private {
-            host.write_private(&path, bytes).map(drop)
-        } else {
-            std::fs::write(&path, bytes)
-        };
-        written.map_err(|e| Error::io(ErrorKind::Io, format!("cannot write {}", path.display()), e))
-    };
-    std::fs::create_dir(staging)
-        .map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", staging.display()), e))?;
-    let staged = (|| -> Result<Vec<String>> {
-        write("password", format!("{}\n", password.expose_secret()).as_bytes(), true)?;
-        write("provision", PROVISION.as_bytes(), false)?;
-        let mut argv = vec![
+    let password = format!("{}\n", password.expose_secret());
+    let files = files();
+    let mut copied: Vec<(String, &[u8], bool)> = vec![
+        ("password".to_owned(), password.as_bytes(), true),
+        ("provision".to_owned(), PROVISION.as_bytes(), false),
+    ];
+    for (n, (_, _, text)) in files.iter().enumerate() {
+        copied.push((n.to_string(), text.as_bytes(), false));
+    }
+    let guest_dir = copy_to_guest(session, host, progress, staging, GUEST_STAGING, &copied)?;
+    let mut argv = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        INSTALL.to_owned(),
+        "devvm-install".to_owned(),
+        guest_dir,
+        SSH_USER.to_owned(),
+        SUDOERS_PATH.to_owned(),
+    ];
+    for (path, mode, _) in &files {
+        argv.extend([(*path).to_owned(), (*mode).to_owned()]);
+    }
+    run_checked(
+        session,
+        &Command::new(argv),
+        "the macOS base cannot install its files as root",
+    )
+}
+
+/// Runs [`EDIT`] as root in the [`EDITOR_BASE`] guest of `session`, with `password` for the account it makes; the
+/// script and the password are copied to [`GUEST_EDIT`] ([`copy_to_guest`]).
+fn run_edit(
+    session: &SshSession,
+    host: &dyn Host,
+    progress: &dyn Progress,
+    staging: &Path,
+    password: &SecretString,
+) -> Result<()> {
+    let password = format!("{}\n", password.expose_secret());
+    let guest_dir = copy_to_guest(
+        session,
+        host,
+        progress,
+        staging,
+        GUEST_EDIT,
+        &[
+            ("password".to_owned(), password.as_bytes(), true),
+            ("edit".to_owned(), EDIT.as_bytes(), false),
+        ],
+    )?;
+    let command = Command {
+        run_as: RunAs::Elevated,
+        ..Command::new([
             "sh".to_owned(),
-            "-c".to_owned(),
-            INSTALL.to_owned(),
-            "devvm-install".to_owned(),
-        ];
-        let sftp = session.sftp()?;
-        let (guest_dir, _) = sftp.expanded(GUEST_STAGING)?;
-        argv.extend([guest_dir.clone(), SSH_USER.to_owned(), SUDOERS_PATH.to_owned()]);
-        for (n, (path, mode, text)) in files().iter().enumerate() {
-            write(&n.to_string(), text.as_bytes(), false)?;
-            argv.extend([(*path).to_owned(), (*mode).to_owned()]);
+            format!("{guest_dir}/edit"),
+            guest_dir,
+            SSH_USER.to_owned(),
+        ])
+    };
+    run_checked(session, &command, "the installed disk cannot be edited")
+}
+
+/// Copies `files` (name, contents, whether private) to the guest directory `guest_dir`, as the guest's SFTP server
+/// expands it, which it returns. They are written first to the new host directory `staging` (a private one as
+/// [`Host::write_private`] writes it), which is removed whether or not the copy succeeded.
+fn copy_to_guest(
+    session: &SshSession,
+    host: &dyn Host,
+    progress: &dyn Progress,
+    staging: &Path,
+    guest_dir: &str,
+    files: &[(String, &[u8], bool)],
+) -> Result<String> {
+    create_dir(staging)?;
+    let copied = (|| -> Result<String> {
+        for (name, bytes, private) in files {
+            let path = staging.join(name);
+            let written = if *private {
+                host.write_private(&path, bytes).map(drop)
+            } else {
+                std::fs::write(&path, bytes)
+            };
+            written.map_err(|e| Error::io(ErrorKind::Io, format!("cannot write {}", path.display()), e))?;
         }
+        let sftp = session.sftp()?;
+        let (guest_dir, _) = sftp.expanded(guest_dir)?;
         let guest: Arc<dyn GuestOs> = Arc::new(MacosGuest);
         sftp.copy_in(staging, &guest_dir, host, &guest, progress)?;
-        Ok(argv)
+        Ok(guest_dir)
     })();
     // The password leaves the host once copied, whether or not the copy succeeded.
     let removed = std::fs::remove_dir_all(staging).map_err(|e| {
@@ -407,21 +586,23 @@ fn install_files(
             e,
         )
     });
-    let argv = match (staged, removed) {
-        (Ok(argv), removed) => removed.map(|()| argv)?,
-        (Err(e), Ok(())) => return Err(e),
-        (Err(e), Err(left)) => {
-            return Err(e.with_step_naming(&left, |left| format!("cleaning up failed as well: {left}")));
-        }
-    };
-    let output = session.exec_collect(&MacosGuest.wrap(&Command::new(argv))?)?;
+    match (copied, removed) {
+        (Ok(guest_dir), removed) => removed.map(|()| guest_dir),
+        (Err(e), Ok(())) => Err(e),
+        (Err(e), Err(left)) => Err(e.with_step_naming(&left, |left| format!("cleaning up failed as well: {left}"))),
+    }
+}
+
+/// Runs `command` over `session`; another status than 0 is `unavailable`: `what`, the status and the command's stderr.
+fn run_checked(session: &SshSession, command: &Command, what: &str) -> Result<()> {
+    let output = session.exec_collect(&MacosGuest.wrap(command)?)?;
     if output.status == ExitStatus::Code(0) {
         return Ok(());
     }
     Err(Error::new(
         ErrorKind::Unavailable,
         format!(
-            "the macOS base cannot install its files as root: the command ended with {}: {}",
+            "{what}: the command ended with {}: {}",
             output.status.describe(),
             output.stderr_lossy().trim()
         ),
