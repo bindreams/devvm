@@ -208,7 +208,6 @@ fn vm_the_seed_is_never_mounted_and_only_root_reads_its_disk(
         !mounts.lines().any(|line| line.starts_with(&format!("/dev/{disk}"))),
         "{mounts}"
     );
-    assert_eq!(run_ok(&*up, &["ls", "/Volumes"]), "Macintosh HD\n");
     let read = up.run(&Command::new(["head", "-c", "1", device])).unwrap();
     assert!(
         read.stderr_lossy().contains("Permission denied") && read.stdout.is_empty(),

@@ -21,7 +21,7 @@ use crate::test_support::fixtures::{MemoryProgress, iso_fixture, unicode_home};
 use crate::test_support::helper;
 use crate::test_support::host::{NO_ACCELERATOR, NoAccelHost, RecordingHost, TestHost};
 use crate::test_support::transport::RefusingTransport;
-use crate::{Dirs, Unavailable};
+use crate::{Arch, Dirs, Unavailable};
 
 fn passing(name: &str) -> Check {
     Check {
@@ -413,7 +413,16 @@ fn no_iso_line_exists_while_no_iso_was_keyed(#[fixture(unicode_home)] home: &Pat
 /// A copy of the fixture ISO `name` at `iso`, keyed into `memo`.
 fn keyed(memo: &IsoMemo, iso: &Path, name: &str) {
     std::fs::copy(iso_fixture(name), iso).unwrap();
-    key_iso(&TestHost, memo, iso, None, None, &MemoryProgress::default()).unwrap();
+    key_iso(
+        &TestHost,
+        memo,
+        iso,
+        None,
+        None,
+        Arch::Amd64,
+        &MemoryProgress::default(),
+    )
+    .unwrap();
 }
 
 #[skuld::test]

@@ -13,7 +13,7 @@ use super::storage::{DISK, VzStorage};
 use crate::backend::qemu::backend::{abandon_launch, log_length};
 use crate::backend::qemu::qmp::{QmpEndpoint, Reservation};
 use crate::backend::{
-    Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, MediaFormat, MediaKind, Storage,
+    Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, MediaFormat, MediaKind, SerialPort, Storage,
     check_machine_spec, directory_of,
 };
 use crate::contain::{VmCommand, VmProcess};
@@ -145,6 +145,9 @@ pub(crate) fn check_vz_spec(spec: &MachineSpec) -> Result<()> {
     }
     if spec.forwards.contains(&Endpoint::Elevated) {
         return refuse("a macOS guest has no elevated SSH endpoint: it elevates with sudo".to_owned());
+    }
+    if spec.profile.serial != SerialPort::Uart {
+        return refuse("a macOS guest logs its own serial port; it has no virtio-serial log".to_owned());
     }
     if spec.firmware.is_some() {
         return refuse("a macOS guest boots from its own NVRAM; it takes no firmware".to_owned());

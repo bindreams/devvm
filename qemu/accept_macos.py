@@ -1,14 +1,35 @@
 """The macOS part of accept.py: QMP over a Unix socket, and QEMU children with nothing on PATH but the zip's `bin`."""
 
+import hashlib
+import os
 import shutil
+import signal
 import socket
 import tempfile
 from pathlib import Path
+
+from third_party import PATCHES_LABEL, PIN
 
 EXE = ""
 ACCEL = "hvf"
 NATIVE = "qemu-system-aarch64"  # the emulator of the host's architecture, which the accelerator serves
 DEPS_SCRIPT = "macho_deps.py"
+
+
+def pause(process):
+    """Hold QEMU's main loop, which accepts connections, and return once QEMU has stopped: SIGSTOP alone is
+    asynchronous. The wait reaps nothing (`WNOWAIT`), so an exit stays `process`'s to collect. `os.waitid` is in macOS
+    builds of Python from 3.13, hence accept.py's floor."""
+    os.kill(process.pid, signal.SIGSTOP)
+    info = os.waitid(os.P_PID, process.pid, os.WSTOPPED | os.WEXITED | os.WNOWAIT)
+    assert info.si_code == os.CLD_STOPPED, f"QEMU ended instead of stopping (si_code {info.si_code}, status {info.si_status})"
+
+
+def resume(process):
+    os.kill(process.pid, signal.SIGCONT)
+
+
+PAUSE_AND_RESUME = (pause, resume)
 
 
 def deps_args(pin: dict[str, str]) -> list[str]:
@@ -37,7 +58,29 @@ def unix_mode(info) -> int:
     return mode
 
 
-FIRST_CHECKS = []
+def libslirp_is_the_pinned_source_build(z):
+    """lib/libslirp.0.dylib holds the pinned version with the build's suffix as its version string
+    (`slirp_version_string`), which no Homebrew bottle does: the library is the one build-macos.sh builds, patched."""
+    expected = f"{PIN['LIBSLIRP_VERSION']}{PIN['LIBSLIRP_VERSION_SUFFIX']}".encode() + b"\0"
+    dylib = z.root / "lib" / "libslirp.0.dylib"
+    assert expected in dylib.read_bytes(), f"{dylib.name} does not hold the version string {expected[:-1].decode()!r}"
+
+
+def build_info_lists_the_libslirp_patches(z):
+    """BUILD-INFO.txt's patches line lists every file of qemu/libslirp-patches/ with its hash, and the directory holds
+    at least one: the build applied what the repository carries."""
+    directory = Path(__file__).parent / "libslirp-patches"
+    patches = sorted(directory.glob("*.patch"))
+    assert patches, f"{directory} holds no patch"
+    lines = (z.root / "BUILD-INFO.txt").read_text(encoding="utf-8").splitlines()
+    line = next((text for text in lines if text.startswith(PATCHES_LABEL)), None)
+    assert line is not None, f"BUILD-INFO.txt has no {PATCHES_LABEL!r} line"
+    for patch in patches:
+        entry = f"libslirp-patches/{patch.name} sha256:{hashlib.sha256(patch.read_bytes()).hexdigest()}"
+        assert entry in line, f"BUILD-INFO.txt does not list {entry}: {line}"
+
+
+FIRST_CHECKS = [libslirp_is_the_pinned_source_build, build_info_lists_the_libslirp_patches]
 
 
 class Endpoint:

@@ -1,5 +1,5 @@
-//! The base build's serial log: the markers the guest writes to COM1 and the rule that lets a build go on after a
-//! guest exit.
+//! The base build's serial log: the markers the guest writes to its serial port (COM1, or the virtio-serial port on
+//! arm64) and the rule that lets a build go on after a guest exit.
 //!
 //! A marker is a line that starts with a fixed prefix. Only the prefix and the numbers after it are ever read as
 //! meaning; the text after `DEVVM-BASE-FAILED=` is localized and only echoed.

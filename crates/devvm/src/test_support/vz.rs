@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::backend::vz::backend::VzBackend;
 use crate::backend::vz::install::LazyHelper;
 use crate::backend::vz::storage::{DISK, VzStorage};
-use crate::backend::{DeviceProfile, DiskBus, Endpoint, MachineSpec, NetModel, Video};
+use crate::backend::{DeviceProfile, DiskBus, Endpoint, MachineSpec, NetModel, SerialPort, Video};
 use crate::contain::Lifetime;
 use crate::host::{self, Accel};
 use crate::instance::record::InstanceId;
@@ -47,6 +47,7 @@ pub fn spec_in(dir: &Path, id: InstanceId, lifetime: Lifetime) -> MachineSpec {
             disk: DiskBus::Virtio,
             net: NetModel::Virtio,
             video: Video::None,
+            serial: SerialPort::Uart,
             no_reboot: false,
         },
         firmware: None,

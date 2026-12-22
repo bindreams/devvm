@@ -6,7 +6,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::backend::{
-    DiskBus, Endpoint, MachineSpec, Media, MediaKind, NetModel, Video, check_machine_spec, directory_of,
+    DiskBus, Endpoint, MachineSpec, Media, MediaKind, NetModel, SerialPort, VIRTIO_SERIAL_PORT, Video,
+    check_machine_spec, directory_of,
 };
 use crate::host::Accel;
 use crate::{Arch, Error, ErrorKind, Result};
@@ -143,7 +144,16 @@ pub(crate) fn build_args(spec: &MachineSpec, paths: &LaunchPaths) -> Result<Vec<
         "-chardev",
         format!("file,id=ser0,path={}", escape_option_value(&spec.serial_log)?),
     );
-    args.pair("-serial", "chardev:ser0");
+    match spec.profile.serial {
+        SerialPort::Uart => args.pair("-serial", "chardev:ser0"),
+        SerialPort::Virtio => {
+            args.pair("-device", "virtio-serial-pci,id=vser");
+            args.pair(
+                "-device",
+                format!("virtserialport,bus=vser.0,chardev=ser0,name={VIRTIO_SERIAL_PORT}"),
+            );
+        }
+    }
 
     // Firmware.
     if let Some(code) = &paths.code {
@@ -169,12 +179,27 @@ pub(crate) fn build_args(spec: &MachineSpec, paths: &LaunchPaths) -> Result<Vec<
     );
     let system_disk = system_disk_device(spec.profile.disk, disk_boot_index, &mut args);
     args.pair("-device", system_disk);
-    if media.iter().any(|medium| medium.kind == MediaKind::UsbDisk) {
+    let cdrom_bus = CdromBus::of(spec.arch);
+    let on_usb = |medium: &Media| {
+        medium.kind == MediaKind::UsbDisk || (medium.kind == MediaKind::Cdrom && cdrom_bus == CdromBus::Usb)
+    };
+    let usb_media: Vec<&&Media> = media.iter().filter(|medium| on_usb(medium)).collect();
+    if let Some(over) = usb_media.get(XHCI_DEVICES) {
+        return Err(Error::new(
+            ErrorKind::Usage,
+            format!(
+                "{} is USB medium number {}: the machine's USB controller takes at most {XHCI_DEVICES} USB media",
+                over.path.display(),
+                XHCI_DEVICES + 1
+            ),
+        ));
+    }
+    if !usb_media.is_empty() {
         args.pair("-device", XHCI);
     }
     let mut cdroms = 0;
     for (index, medium) in media.iter().enumerate() {
-        medium_args(&mut args, index, medium, cdroms)?;
+        medium_args(&mut args, index, medium, cdrom_bus, cdroms)?;
         if medium.kind == MediaKind::Cdrom {
             cdroms += 1;
         }
@@ -199,6 +224,7 @@ pub(crate) fn build_args(spec: &MachineSpec, paths: &LaunchPaths) -> Result<Vec<
     match spec.profile.video {
         Video::None => {}
         Video::Vga => args.pair("-device", "VGA"),
+        Video::Ramfb => args.pair("-device", "ramfb"),
     }
     Ok(args.0)
 }
@@ -237,15 +263,37 @@ fn system_disk_device(bus: DiskBus, boot_index: u32, args: &mut Args) -> String 
     }
 }
 
-/// The one USB controller every [`MediaKind::UsbDisk`] sits on.
+/// The one USB controller every [`MediaKind::UsbDisk`], and every CD-ROM on [`CdromBus::Usb`], sits on.
 const XHCI: &str = "qemu-xhci,id=xhci";
+
+/// The `usb-storage` devices [`XHCI`] takes, measured with QEMU 11.1.2; the 40th fails the launch ("a bus with no free
+/// ports").
+const XHCI_DEVICES: usize = 39;
 
 /// q35's built-in AHCI controller is the bus `ide`: [`AHCI_PORTS`] ports, one unit each.
 const AHCI_PORTS: usize = 6;
 
-/// `Cdrom` is `ide-cd` on the AHCI port after the `cdroms` before it; `Disk` is virtio-blk; `UsbDisk` is removable
-/// `usb-storage` on [`XHCI`].
-fn medium_args(args: &mut Args, index: usize, medium: &Media, cdroms: usize) -> Result<()> {
+/// Where a machine's CD-ROMs sit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CdromBus {
+    /// q35's built-in AHCI controller.
+    Ahci,
+    /// [`XHCI`]: `virt` has no IDE bus, and its firmware boots no CD on an added AHCI controller.
+    Usb,
+}
+
+impl CdromBus {
+    fn of(arch: Arch) -> CdromBus {
+        match arch {
+            Arch::Amd64 => CdromBus::Ahci,
+            Arch::Arm64 => CdromBus::Usb,
+        }
+    }
+}
+
+/// `Cdrom` is `ide-cd` on the AHCI port after the `cdroms` before it, or `usb-storage` on [`XHCI`]; `Disk` is
+/// virtio-blk; `UsbDisk` is removable `usb-storage` on [`XHCI`].
+fn medium_args(args: &mut Args, index: usize, medium: &Media, bus: CdromBus, cdroms: usize) -> Result<()> {
     let file = escape_option_value(&medium.path)?;
     let readonly = if medium.readonly { ",readonly=on" } else { "" };
     let boot = medium
@@ -254,19 +302,23 @@ fn medium_args(args: &mut Args, index: usize, medium: &Media, cdroms: usize) -> 
     let format = medium.format.name();
     let (drive, device) = match medium.kind {
         MediaKind::Cdrom => {
-            if cdroms >= AHCI_PORTS {
-                return Err(Error::new(
-                    ErrorKind::Usage,
-                    format!(
-                        "{} is CD-ROM number {}: the machine's AHCI controller has {AHCI_PORTS} ports, one CD-ROM each, so at most {AHCI_PORTS} CD-ROMs can be attached",
-                        medium.path.display(),
-                        cdroms + 1
-                    ),
-                ));
-            }
+            let device = match bus {
+                CdromBus::Usb => format!("usb-storage,drive=m{index},bus=xhci.0{boot}"),
+                CdromBus::Ahci if cdroms >= AHCI_PORTS => {
+                    return Err(Error::new(
+                        ErrorKind::Usage,
+                        format!(
+                            "{} is CD-ROM number {}: the machine's AHCI controller has {AHCI_PORTS} ports, one CD-ROM each, so at most {AHCI_PORTS} CD-ROMs can be attached",
+                            medium.path.display(),
+                            cdroms + 1
+                        ),
+                    ));
+                }
+                CdromBus::Ahci => format!("ide-cd,drive=m{index},bus=ide.{cdroms}{boot}"),
+            };
             (
                 format!("if=none,id=m{index},file={file},format={format},media=cdrom{readonly}"),
-                format!("ide-cd,drive=m{index},bus=ide.{cdroms}{boot}"),
+                device,
             )
         }
         MediaKind::Disk => (

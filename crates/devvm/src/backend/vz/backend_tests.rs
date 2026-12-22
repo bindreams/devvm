@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use super::{Mode, check_vz_spec, helper_args};
 use crate::backend::fake::fake_spec;
-use crate::backend::{Endpoint, Firmware, MachineSpec, Media, MediaFormat, MediaKind, Video};
+use crate::backend::{Endpoint, Firmware, MachineSpec, Media, MediaFormat, MediaKind, SerialPort, Video};
 use crate::contain::Lifetime;
 use crate::{Arch, ErrorKind, Network};
 
@@ -39,7 +39,7 @@ type Change = fn(&mut MachineSpec);
 
 #[skuld::test]
 fn what_the_helper_cannot_run_is_not_supported_naming_it() {
-    let cases: [(&str, Change, &str); 7] = [
+    let cases: [(&str, Change, &str); 8] = [
         ("amd64", |spec| spec.arch = Arch::Amd64, "arm64"),
         ("network none", |spec| spec.network = Network::None, "issues/251"),
         (
@@ -64,6 +64,11 @@ fn what_the_helper_cannot_run_is_not_supported_naming_it() {
             "/inst/seed.img",
         ),
         ("VGA", |spec| spec.profile.video = Video::Vga, "VGA"),
+        (
+            "a virtio-serial log",
+            |spec| spec.profile.serial = SerialPort::Virtio,
+            "virtio-serial",
+        ),
     ];
     for (what, change, says) in cases {
         let mut spec = spec();

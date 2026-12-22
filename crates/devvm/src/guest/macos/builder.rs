@@ -30,7 +30,7 @@ use crate::recipe::{Pin, Source};
 use crate::store::fetch::{Artifact, Fetcher};
 use crate::store::layers::{Generation, LayerDir, LayerMeta};
 use crate::vm::{DEFAULT_CPUS, DEFAULT_MEMORY, shut_down_by_command};
-use crate::{Command, Error, ErrorKind, GuestKind, Network, Result, random};
+use crate::{Arch, Command, Error, ErrorKind, GuestKind, Network, Result, random};
 
 #[cfg(test)]
 #[path = "builder_tests.rs"]
@@ -172,7 +172,7 @@ impl BaseBuilder for MacosBuilder {
     }
 
     /// Every file the build installs and how it installs them, the default disk and the guest's semantics version.
-    fn definition_hash(&self) -> [u8; 32] {
+    fn definition_hash(&self, _arch: Arch) -> [u8; 32] {
         let mut framer = Framer::unkeyed();
         framer
             .str("devvm macos base definition 1")
@@ -246,7 +246,7 @@ impl<'a> Build<'a> {
             network: Network::Nat,
             disk: disk.to_owned(),
             media: Vec::new(),
-            profile: MacosGuest.device_profile(),
+            profile: MacosGuest.device_profile(arch),
             firmware: None,
             forwards: if ssh { vec![Endpoint::Normal] } else { Vec::new() },
             serial_log: self.work.join(serial_log),

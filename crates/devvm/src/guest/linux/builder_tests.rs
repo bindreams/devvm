@@ -281,8 +281,8 @@ fn the_builders_definition_hash_is_the_hash_of_the_real_seed_and_follows_its_inp
     #[fixture(unicode_home)] home: &Path,
 ) {
     let builder = builder(home);
-    let hash = builder.definition_hash();
-    assert_eq!(hash, builder.definition_hash(), "stable");
+    let hash = builder.definition_hash(Arch::host());
+    assert_eq!(hash, builder.definition_hash(Arch::host()), "stable");
 
     // The builder hashes `seed_files` of its probe together with the guest's semantics version, nothing less.
     let probe = probe_spec();

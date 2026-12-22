@@ -388,4 +388,4 @@ namespace Devvm
             }
         }
     }
-}
+@@!NATIVE_SERIAL@@}

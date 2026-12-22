@@ -7,6 +7,7 @@ EXE = ".exe"
 ACCEL = "whpx"
 NATIVE = "qemu-system-x86_64"  # the emulator of the host's architecture, which the accelerator serves
 DEPS_SCRIPT = "pe_deps.py"
+PAUSE_AND_RESUME = None  # accept.py reports the forwarded-port burst check as skipped
 ERROR_PIPE_BUSY = 231
 
 

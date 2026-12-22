@@ -182,9 +182,10 @@ jobs:
           fi
           echo "label=macos-${DARWIN_MIN_MACOS}" >> "$GITHUB_OUTPUT"
 
-  # Homebrew supplies the build tools and libraries; the libraries are bundled into lib/ and every executable is signed
-  # ad hoc, so the zip references no Homebrew path. Homebrew is a rolling repository: the versions are recorded in
-  # BUILD-INFO.txt, not pinned.
+  # Homebrew supplies the build tools and libraries, except libslirp, which build-macos.sh builds from the pinned source
+  # (qemu/libslirp-patches/README.md). The libraries are bundled into lib/ and every executable is signed ad hoc, so the
+  # zip references no Homebrew path. Homebrew is a rolling repository: the versions are recorded in BUILD-INFO.txt, not
+  # pinned.
   build-macos:
     name: Build (macos)
     needs: macos-runner
@@ -214,7 +215,7 @@ jobs:
       # version Homebrew's formula states), so they are upgraded.
       - name: Install the build tools and libraries
         env:
-          LIBRARIES: glib pixman libslirp dtc
+          LIBRARIES: glib pixman dtc
         run: |
           set -euo pipefail
           read -ra libraries <<< "$LIBRARIES"
