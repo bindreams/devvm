@@ -53,7 +53,8 @@ const TAILED: &str = "the serial log";
 
 /// `error` whose serial log is `serial`: the log copied to `logs` ([`keep_copy`]), the error's path set to the copy and
 /// the copy's last lines added. A copy that fails is told in the error, which keeps its first failure and gets the last
-/// lines of the original. An error that names another file is returned as it is and no file is made.
+/// lines of the original. An error that names another file, or a log that is not there, is returned as it is and no file
+/// is made.
 ///
 /// Call it while no one can remove or replace `serial`: for an instance's log, under its op lock.
 pub(crate) fn keep_serial_log(
@@ -67,7 +68,8 @@ pub(crate) fn keep_serial_log(
         return error;
     }
     match keep_copy(logs, clock, serial, warn) {
-        Ok(copy) => error.with_log_tail(TAILED, &copy).with_serial_log(copy),
+        Ok(Some(copy)) => error.with_log_tail(TAILED, &copy).with_serial_log(copy),
+        Ok(None) => error,
         Err(e) => error
             .with_step(format_args!("the serial log was not kept: {e}"))
             .with_log_tail(TAILED, serial),

@@ -768,6 +768,19 @@ fn a_copy_that_fails_is_named_and_the_first_error_stays(#[fixture(unicode_home)]
     assert_eq!(std::fs::read_to_string(&logs).unwrap(), "not a directory");
 }
 
+#[skuld::test]
+fn a_serial_log_that_was_never_made_adds_nothing_to_the_error(#[fixture(unicode_home)] home: &Path) {
+    let serial = home.join("instance").join("serial.log");
+    let logs = home.join("logs");
+    let error = Error::new(ErrorKind::ConnectionLost, "the VM process exited").with_serial_log(&serial);
+    let before = error.message().to_owned();
+
+    let error = kept(&logs, &serial, error, &mut Vec::new());
+
+    assert_eq!(error.message(), before);
+    assert!(files_in(&logs).is_empty(), "{:?}", files_in(&logs));
+}
+
 /// The system clock, which a copy is named by. Once the logs directory of `engine` exists, which a copy makes first, each
 /// read notes whether another command could take the op lock of the instance `foo`.
 pub(super) struct LockProbe {

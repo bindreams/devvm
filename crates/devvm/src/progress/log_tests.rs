@@ -360,6 +360,7 @@ pub(super) fn copy_of(dir: &Path, source: &Path, warnings: &mut Vec<String>) -> 
     keep_copy(dir, &FixedClock(noon()), source, &mut |warning| {
         warnings.push(warning.to_owned())
     })
+    .map(|copy| copy.expect("the source is there"))
 }
 
 #[skuld::test]
@@ -450,7 +451,9 @@ fn keeping_a_copy_prunes_old_copies_and_the_old_logs_of_processes_that_are_gone(
     let recent_copy = put("devvm-20261110T000000Z-8-eeee.serial.log", 5);
     let source = source_of(home, b"x");
 
-    let copy = keep_copy_with(&dir, &FixedClock(noon()), &source, &mut |_| {}, &|pid| pid == 7).unwrap();
+    let copy = keep_copy_with(&dir, &FixedClock(noon()), &source, &mut |_| {}, &|pid| pid == 7)
+        .unwrap()
+        .expect("the source is there");
 
     assert!(
         running_log.exists(),
@@ -518,7 +521,7 @@ fn a_prune_warning_goes_to_warn_and_the_copy_is_still_made(#[fixture(unicode_hom
     );
     drop(held);
 
-    let copy = copy.unwrap();
+    let copy = copy.unwrap().expect("the source is there");
     assert_eq!(std::fs::read(copy).unwrap(), b"kept");
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(
@@ -528,11 +531,9 @@ fn a_prune_warning_goes_to_warn_and_the_copy_is_still_made(#[fixture(unicode_hom
 }
 
 #[skuld::test]
-fn a_source_that_is_not_there_is_an_error_naming_it_and_makes_no_file(#[fixture(unicode_home)] home: &Path) {
+fn a_source_that_is_not_there_is_no_copy_and_makes_no_file(#[fixture(unicode_home)] home: &Path) {
     let dir = home.join("logs");
-    let source = home.join("absent.log");
-    let error = copy_of(&dir, &source, &mut Vec::new()).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
-    assert!(error.to_string().contains(&source.display().to_string()), "{error}");
+    let copy = keep_copy(&dir, &FixedClock(noon()), &home.join("absent.log"), &mut |_| {}).unwrap();
+    assert_eq!(copy, None);
     assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none());
 }

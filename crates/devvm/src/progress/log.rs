@@ -167,13 +167,14 @@ impl FileLog {
 
 /// Copies `source` to a new `devvm-<UTC time>-<pid>-<4 hex>.serial.log` in `dir` (made if missing), pruning old logs
 /// first as [`FileLog::create`] does. Prune problems go to `warn`. The copy is the user's alone and streamed. An
-/// unreadable `source` makes no file; a copy that fails half way is removed. Returns the copy's path.
+/// unreadable `source` makes no file; a copy that fails half way is removed. Returns the copy's path; `None`, with no
+/// file made, when `source` is not there ([`is_absent`]).
 pub(crate) fn keep_copy(
     dir: &Path,
     clock: &dyn Clock,
     source: &Path,
     warn: &mut dyn FnMut(&str),
-) -> std::io::Result<PathBuf> {
+) -> std::io::Result<Option<PathBuf>> {
     keep_copy_with(dir, clock, source, warn, &process_is_alive)
 }
 
@@ -184,8 +185,12 @@ pub(crate) fn keep_copy_with(
     source: &Path,
     warn: &mut dyn FnMut(&str),
     alive: &dyn Fn(u32) -> bool,
-) -> std::io::Result<PathBuf> {
-    let mut from = File::open(source).map_err(|e| failed(format_args!("cannot read {}", source.display()), e))?;
+) -> std::io::Result<Option<PathBuf>> {
+    let mut from = match File::open(source) {
+        Ok(from) => from,
+        Err(e) if is_absent(&e) => return Ok(None),
+        Err(e) => return Err(failed(format_args!("cannot read {}", source.display()), e)),
+    };
     std::fs::create_dir_all(dir).map_err(|e| failed(format_args!("cannot create {}", dir.display()), e))?;
     for warning in prune(dir, clock.now(), alive) {
         warn(&warning);
@@ -204,7 +209,7 @@ pub(crate) fn keep_copy_with(
             e,
         ));
     }
-    Ok(path)
+    Ok(Some(path))
 }
 
 /// Makes a uniquely named file ending in `suffix` in `dir`, the user's alone, holding `first`; returns it open. The name
