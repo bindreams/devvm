@@ -74,9 +74,9 @@ const AMD64: Tools = Tools {
         sha256: "7c74e03b20a75b59715847439d046a6214b1863ee79b187872980f139bb4a05f",
     },
     ssh_broker: Pin {
-        what: "ssh-broker 0.2.0",
-        url: "https://github.com/bindreams/ssh-broker/releases/download/v0.2.0/ssh-broker-x86_64-pc-windows-msvc.exe",
-        sha256: "985bc5dcb48ca3dc0009f2cb5f190eb6da140b0ee8b8b9b9fd757118bb452dfa",
+        what: "ssh-broker 0.2.1",
+        url: "https://github.com/bindreams/ssh-broker/releases/download/v0.2.1/ssh-broker-x86_64-pc-windows-msvc.exe",
+        sha256: "b8ff8cc0af8e5abd3b6d5da1cf945ab67d3178de8bc8eba7addc810b7f42f97a",
     },
 };
 
@@ -91,7 +91,6 @@ const ARM64: Tools = Tools {
         url: "https://github.com/PowerShell/PowerShell/releases/download/v7.7.0/PowerShell-7.7.0-win-arm64.zip",
         sha256: "5dc7440cd98f0ba786a44d7db9205df5058474fd4db143caf7171e8375f34f75",
     },
-    // Earliest release with an arm64 build.
     ssh_broker: Pin {
         what: "ssh-broker 0.2.1",
         url: "https://github.com/bindreams/ssh-broker/releases/download/v0.2.1/ssh-broker-aarch64-pc-windows-msvc.exe",

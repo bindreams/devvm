@@ -63,11 +63,13 @@ fn restart_in_place(engine: &Arc<Engine>, instance: &Instance) {
     let restart = Command::new(["shutdown", "/r", "/f", "/t", "0"]);
     match ran(instance, "shutdown /r", &restart) {
         Ok(output) => {
-            // The restart can break the shim's agent connection.
+            // The restart can break the shim's agent connection, which ssh-broker names on stderr. An empty stderr is
+            // taken too: the guest going down can leave the line unwritten or unsent.
             let said = |text: &str| output.stderr_lossy().contains(text);
+            let silent = output.stderr.is_empty();
             let agent_broke = match output.status {
-                ExitStatus::Code(254) => output.stderr.is_empty() || said(AGENT_CONNECTION_FAILED),
-                ExitStatus::Code(255) => output.stderr.is_empty() || said(AGENT_ENDED) || said(AGENT_CLOSED),
+                ExitStatus::Code(254) => silent || said(AGENT_CONNECTION_FAILED),
+                ExitStatus::Code(255) => silent || said(AGENT_ENDED) || said(AGENT_CLOSED),
                 _ => false,
             };
             if !agent_broke {

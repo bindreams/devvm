@@ -45,7 +45,7 @@ fn the_pins_are_the_measured_releases() {
         tools
             .ssh_broker
             .url
-            .ends_with("/v0.2.0/ssh-broker-x86_64-pc-windows-msvc.exe")
+            .ends_with("/v0.2.1/ssh-broker-x86_64-pc-windows-msvc.exe")
     );
 }
 
