@@ -160,6 +160,7 @@ fn vm_with_machine(fx: &EngineFixture, machine: Option<Box<dyn Machine>>) -> Vm 
         }),
         machine: Mutex::new(machine),
         session: Mutex::new(None),
+        kept: Mutex::new(None),
     }
 }
 
@@ -190,6 +191,7 @@ fn a_vm_whose_instance_is_not_owned_cannot_be_handed_over(#[fixture(unicode_home
         instance: Some(instance),
         machine: Mutex::new(Some(stub_machine(&stub))),
         session: Mutex::new(None),
+        kept: Mutex::new(None),
     };
 
     let error = vm
@@ -311,6 +313,7 @@ fn vm_over(session: SshSession, instance: Instance) -> Vm {
         instance: Some(instance),
         machine: Mutex::new(None),
         session: Mutex::new(Some(session)),
+        kept: Mutex::new(None),
     }
 }
 
@@ -654,6 +657,7 @@ fn kept(logs: &Path, serial: &Path, error: Error, warned: &mut Vec<String>) -> E
         logs,
         &SystemClock,
         serial,
+        &mut None,
         &mut |warning| warned.push(warning.to_owned()),
         error,
     )
@@ -779,6 +783,35 @@ fn a_serial_log_that_was_never_made_adds_nothing_to_the_error(#[fixture(unicode_
 
     assert_eq!(error.message(), before);
     assert!(files_in(&logs).is_empty(), "{:?}", files_in(&logs));
+}
+
+#[skuld::test]
+fn the_failures_of_a_vm_share_one_copy_until_its_serial_log_grows(#[fixture(unicode_home)] home: &Path) {
+    let (fx, _, vm) = probed_vm(home);
+    let logs = fx.env.dirs.logs();
+    let serial = vm.instance().dir().serial_log();
+    let fail = || {
+        vm.run(&Command::new(["close-no-status"]))
+            .expect_err("the channel closes with no status")
+    };
+    std::fs::write(&serial, "boot\n").unwrap();
+
+    let (first, second) = (fail(), fail());
+
+    assert_eq!(text_of_copy(&fx, &first), "boot\n");
+    assert_eq!(second.serial_log(), first.serial_log());
+    assert_eq!(second.message(), first.message(), "the same tail");
+    assert_eq!(files_in(&logs).len(), 1, "{:?}", files_in(&logs));
+
+    std::fs::write(&serial, "boot\nlogin:\n").unwrap();
+    let third = fail();
+    assert_eq!(text_of_copy(&fx, &third), "boot\nlogin:\n");
+    assert_eq!(text_of_copy(&fx, &first), "boot\n", "the first error's copy stays");
+    assert_eq!(files_in(&logs).len(), 2, "{:?}", files_in(&logs));
+
+    // A copy that was removed is made again.
+    std::fs::remove_file(third.serial_log().unwrap()).unwrap();
+    assert_eq!(text_of_copy(&fx, &fail()), "boot\nlogin:\n");
 }
 
 /// The system clock, which a copy is named by. Once the logs directory of `engine` exists, which a copy makes first, each

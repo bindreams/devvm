@@ -1,7 +1,7 @@
 //! Images, and the VMs started from them.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::access::sftp::Sftp;
@@ -12,7 +12,7 @@ use crate::engine::Engine;
 use crate::engine::keys::read_record;
 use crate::exit::{ExitStatus, Output};
 use crate::guest::GuestOs;
-use crate::host::Unavailable;
+use crate::host::{Unavailable, look_failed, symlink_metadata_if_present};
 use crate::instance::dir::{OpExclusive, OpHeld, OpShared};
 use crate::instance::name::InstanceName;
 use crate::instance::record::InstanceRecord;
@@ -56,24 +56,48 @@ const TAILED: &str = "the serial log";
 /// lines of the original. An error that names another file, or a log that is not there, is returned as it is and no file
 /// is made.
 ///
+/// `last` is the copy an earlier call for `serial` made, or `None`, and is set to the one the error names. A copy as long
+/// as the log is of the same log, since a log only grows: it is named again and no other is made.
+///
 /// Call it while no one can remove or replace `serial`: for an instance's log, under its op lock.
 pub(crate) fn keep_serial_log(
     logs: &Path,
     clock: &dyn Clock,
     serial: &Path,
+    last: &mut Option<PathBuf>,
     warn: &mut dyn FnMut(&str),
     error: Error,
 ) -> Error {
     if error.serial_log() != Some(serial) {
         return error;
     }
-    match keep_copy(logs, clock, serial, warn) {
-        Ok(Some(copy)) => error.with_log_tail(TAILED, &copy).with_serial_log(copy),
+    let copy = match last.take() {
+        Some(copy) => same_length(&copy, serial).and_then(|same| match same {
+            true => Ok(Some(copy)),
+            false => keep_copy(logs, clock, serial, warn),
+        }),
+        None => keep_copy(logs, clock, serial, warn),
+    };
+    match copy {
+        Ok(Some(copy)) => {
+            *last = Some(copy.clone());
+            error.with_log_tail(TAILED, &copy).with_serial_log(copy)
+        }
         Ok(None) => error,
         Err(e) => error
             .with_step(format_args!("the serial log was not kept: {e}"))
             .with_log_tail(TAILED, serial),
     }
+}
+
+/// Whether both files are there and equally long.
+fn same_length(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let length = |path: &Path| -> std::io::Result<Option<u64>> {
+        symlink_metadata_if_present(path)
+            .map(|meta| meta.map(|meta| meta.len()))
+            .map_err(|e| look_failed(path, e))
+    };
+    Ok(matches!((length(a)?, length(b)?), (Some(a), Some(b)) if a == b))
 }
 
 /// A built image: the layers a VM starts from. While the handle lives, garbage collection keeps those layers.
@@ -134,6 +158,7 @@ impl Image {
             }),
             machine: Mutex::new(None),
             session: Mutex::new(None),
+            kept: Mutex::new(None),
         };
         let started = {
             // Released before `vm` drops, which takes it to destroy the instance, and the serial log with it.
@@ -215,6 +240,8 @@ pub struct Vm {
     /// connection may still look alive while it is to the old boot. An operation connects again for a session that is
     /// `None` or no longer alive, and once more when the session it found cannot open a channel (`on_session`).
     session: Mutex<Option<SshSession>>,
+    /// The copy of the serial log made last ([`keep_serial_log`]); locked while one is made.
+    kept: Mutex<Option<PathBuf>>,
 }
 
 impl Vm {
@@ -404,6 +431,7 @@ impl Vm {
                 &engine.dirs().logs(),
                 &**engine.clock(),
                 &instance.dir().serial_log(),
+                &mut self.kept.lock().unwrap_or_else(PoisonError::into_inner),
                 &mut |warning| engine.progress().warn(warning),
                 error,
             )
