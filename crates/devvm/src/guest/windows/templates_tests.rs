@@ -13,6 +13,7 @@ use crate::guest::windows::elevate::{self, caller_script};
 use crate::guest::windows::pins::{Pin, VIRTIO_WIN, all, tools};
 use crate::guest::windows::wrap::{BROKER_EXE, PWSH_EXE, literal};
 use crate::media::SeedFile;
+use crate::media::archive::MARKER;
 use crate::recipe::ProductKey;
 use crate::{Arch, ErrorKind};
 
@@ -787,12 +788,11 @@ fn every_download_is_checked_against_its_pin_before_it_is_used() {
 }
 
 #[skuld::test]
-fn user_scripts_use_driveinfo_never_get_volume_and_the_serial_mutex_has_an_everyone_acl() {
+fn user_scripts_never_get_volume_and_the_serial_mutex_has_an_everyone_acl() {
     for (name, text) in TEMPLATES {
         assert!(!text.contains("Get-Volume"), "{name}");
     }
     let lib = rendered("lib.ps1");
-    assert!(lib.contains("[System.IO.DriveInfo]::GetDrives()"));
     // The mutex is made by whichever process is first, SYSTEM or `user`, under one name.
     assert!(lib.contains("S-1-1-0") && lib.contains("MutexAccessRule") && lib.contains("'Global\\devvm-serial'"));
     assert!(lib.contains("MutexAcl]::Create") && lib.contains("Mutex]::new($false, $name, [ref]$created, $security)"));
@@ -935,8 +935,8 @@ fn the_boot_task_starts_sshd_last_after_the_agent() {
 #[skuld::test]
 fn the_boot_task_names_the_computer_from_the_seed_and_restarts_before_anything_else_of_the_boot() {
     let task = rendered("boot-task.ps1");
-    let call = "$restarting = Set-ComputerNameFromSeed $disk $renamedFile";
-    assert_before(&task, "Find-VolumeRoot 'CIDATA'", call);
+    let call = "$restarting = Set-ComputerNameFromSeed $files['meta.json'] $renamedFile";
+    assert_before(&task, "Read-Seed $seedNames", call);
     assert_before(&task, call, "DEVVM-SEED-WRITTEN");
     assert_before(&task, call, "Start-Service");
     // Inside the try: a failure of the rename is sent as DEVVM-BOOT-FAILED.
@@ -1110,10 +1110,36 @@ fn the_boot_task_waits_for_a_connect_to_the_agent_socket_not_for_a_process() {
 }
 
 #[skuld::test]
-fn the_boot_task_waits_for_the_answer_disk_with_no_cap() {
+fn the_boot_task_waits_for_the_seed_disk_with_no_cap() {
     let task = rendered("boot-task.ps1");
     // The disk may appear after the boot has started; the host's boot bound ends a wait that never gets there.
-    assert!(task.contains("while (-not ($disk = Find-VolumeRoot 'CIDATA')) { Start-Sleep -Milliseconds 200 }"));
+    assert!(task.contains("while (-not ($files = Read-Seed $seedNames)) { Start-Sleep -Milliseconds 200 }"));
+}
+
+/// The seed's files are read from the raw disk into memory and written only to their targets, with their ACLs.
+#[skuld::test]
+fn the_boot_task_finds_the_seed_by_the_archive_marker_and_keeps_its_files_in_memory() {
+    let task = rendered("boot-task.ps1");
+    let find = section(
+        &task,
+        "function Read-Seed(",
+        "
+}
+",
+    );
+    assert!(find.contains(&format!("$marker = {}", literal(MARKER))), "{find}");
+    assert!(find.contains("foreach ($disk in Get-Disk)"), "{find}");
+    assert!(task.contains("Write-Whole $target $files[$name]"), "{task}");
+    for volume in [
+        "CIDATA",
+        "DriveInfo",
+        "Find-VolumeRoot",
+        "ExtractToDirectory",
+        "ReadAllBytes(",
+    ] {
+        assert!(!task.contains(volume), "{volume}");
+    }
+    assert!(!rendered("lib.ps1").contains("Find-VolumeRoot"));
 }
 
 #[skuld::test]
@@ -1633,7 +1659,7 @@ fn the_x64_definition_hash_is_unchanged() {
     // Pinned: changing it rebuilds every existing x64 Windows base.
     assert_eq!(
         hex::encode(definition_hash(Arch::Amd64)),
-        "f5ab1b3be958a81ec42cebe8d6eb6ef0118d9fe2e44cd71130c24ef2e77527e8"
+        "81f10ef19a9ae22c94d35c76c21a04f34fcdf9e1f8972b1266e39dab89291d0c"
     );
 }
 

@@ -15,6 +15,7 @@ use super::{BOOT_ID_FILE, UTF8_OUTPUT, WindowsGuest};
 use crate::backend::{SerialPort, VIRTIO_SERIAL_PORT};
 use crate::guest::GuestOs;
 use crate::media::SeedFile;
+use crate::media::archive::MARKER;
 use crate::recipe::ProductKey;
 use crate::recipe::hash::Framer;
 use crate::{Arch, Error, ErrorKind, Result};
@@ -346,6 +347,7 @@ pub(super) fn values(inputs: &AnswerInputs) -> Vec<(&'static str, String)> {
         ("PWSH_EXE", PWSH_EXE.to_owned()),
         ("BROKER_EXE", BROKER_EXE.to_owned()),
         ("BOOT_ID_FILE", BOOT_ID_FILE.to_owned()),
+        ("SEED_MARKER", MARKER.to_owned()),
         ("UTF8_OUTPUT", UTF8_OUTPUT.to_owned()),
         ("EB_ROOT", ROOT.to_owned()),
         ("EB_TASK", TASK.to_owned()),

@@ -1,14 +1,15 @@
 //! The Windows guest: commands run as PowerShell 7 through ssh-broker's agent in the user's session, an elevated one at
-//! High through a scheduled-task helper, and the per-instance seed is a read-only USB disk the boot task applies.
+//! High through a scheduled-task helper, and the per-instance seed is an archive on a read-only raw disk, which the boot
+//! task reads and applies.
 //!
 //! The base image's bootstrap, the boot task and the helper's runner are the base builder's (the templates it embeds);
 //! this is what the host knows of the guest they make.
 
 use crate::access::SshSession;
-use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, SerialPort, Video};
+use crate::backend::{DeviceProfile, DiskBus, NetModel, SerialPort, Video};
 use crate::guest::{GuestOs, Readiness, SEED_IMAGE, SeedMedia, SeedSpec, Shutdown};
 use crate::host::{Host, names};
-use crate::media::write_cidata_image;
+use crate::media::archive::write_seed_archive;
 use crate::recipe::{Setting, Shell, UacMode};
 use crate::{Arch, Command, Error, ErrorKind, Result, RunAs};
 
@@ -46,14 +47,7 @@ impl GuestOs for WindowsGuest {
     }
 
     fn instance_seed(&self, host: &dyn Host, spec: &SeedSpec) -> Result<SeedMedia> {
-        let media = write_cidata_image(
-            host,
-            &seed::seed_files(spec)?,
-            MediaKind::UsbDisk,
-            true,
-            0,
-            &spec.dir.join(SEED_IMAGE),
-        )?;
+        let media = write_seed_archive(host, &seed::seed_files(spec)?, &spec.dir.join(SEED_IMAGE))?;
         Ok(SeedMedia { media })
     }
 

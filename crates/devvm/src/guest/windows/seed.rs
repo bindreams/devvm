@@ -1,4 +1,4 @@
-//! The per-instance seed of a Windows guest: the files the boot task reads from the `CIDATA` disk and applies.
+//! The per-instance seed of a Windows guest: the files the boot task reads from the seed archive's raw disk and applies.
 
 use secrecy::ExposeSecret;
 use serde::Serialize;
@@ -9,7 +9,7 @@ use crate::{Error, ErrorKind, Result};
 
 #[cfg(test)]
 #[path = "seed_tests.rs"]
-mod seed_tests;
+pub(super) mod seed_tests;
 
 #[derive(Serialize)]
 struct MetaData<'a> {
