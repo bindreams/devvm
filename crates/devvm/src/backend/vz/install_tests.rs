@@ -79,6 +79,23 @@ fn the_pinned_zip_is_downloaded_once_and_its_helper_is_the_one_run(#[fixture(uni
 }
 
 #[skuld::test]
+fn a_helper_that_is_gone_from_its_install_is_put_back(#[fixture(unicode_home)] home: &Path) {
+    let dirs = Dirs::under(home);
+    let zip = helper_zip(b"the helper", 0o755);
+    let transport = Counting::serving(zip.clone());
+    let path = helper(&dirs, Some(pinning(&zip)), transport.clone()).get().unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    assert_eq!(
+        helper(&dirs, Some(pinning(&zip)), transport.clone()).get().unwrap(),
+        path
+    );
+
+    assert_eq!(std::fs::read(&path).unwrap(), b"the helper");
+    assert_eq!(transport.gets(), 1);
+}
+
+#[skuld::test]
 fn a_zip_without_the_helper_is_refused_naming_it_and_nothing_is_published(#[fixture(unicode_home)] home: &Path) {
     let dirs = Dirs::under(home);
     let zip = zip_of(&[("bin/something-else".to_owned(), b"x".to_vec())]);

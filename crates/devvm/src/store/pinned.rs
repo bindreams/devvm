@@ -3,8 +3,8 @@
 //!
 //! On disk, under the program's cache directory:
 //!
-//! - `<version>-<12 hex of the zip sha256>/`: a published install. It exists only once complete, because it is
-//!   published by one rename of a finished extraction directory;
+//! - `<version>-<12 hex of the zip sha256>/`: a published install. It is published whole, by one rename of a finished
+//!   extraction directory, and holds a list of its files; one that has lost a file since is repaired in place ([`files`]);
 //! - `.extract-<random>/`: an extraction in progress; only a killed extraction leaves one behind;
 //! - `.extract.lock`: one OS lock around extraction and publication.
 
@@ -19,6 +19,12 @@ use crate::progress::{Progress, Total};
 use crate::store::fetch::{Artifact, Fetcher};
 use crate::store::lock::{FileLock, Mode};
 use crate::{Error, ErrorKind, Result, Sha256};
+
+mod files;
+
+#[cfg(test)]
+#[path = "pinned_tests.rs"]
+mod pinned_tests;
 
 /// One release zip: what a manifest pins for one target.
 pub(crate) struct PinnedZip<'a> {
@@ -58,8 +64,8 @@ pub(crate) fn manifest_table<T: DeserializeOwned>(text: &str, file: &str, triple
 }
 
 /// The install of `zip` under `root`: its published directory, downloaded through `fetcher` and extracted first when
-/// it is not there. `check` is handed the finished extraction before it is published; what it refuses is never
-/// published.
+/// it is not there or lacks a file. `check` is handed the finished extraction before anything of it is published; what
+/// it refuses is never published.
 pub(crate) fn install(
     host: &dyn Host,
     fetcher: &Fetcher,
@@ -69,7 +75,7 @@ pub(crate) fn install(
     check: &dyn Fn(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
     let published = zip.published(root);
-    if published.is_dir() {
+    if files::is_complete(&published)? {
         return Ok(published);
     }
     let file = fetcher.fetch(&zip.artifact())?;
@@ -84,7 +90,7 @@ pub(crate) fn install(
     )?;
     // No extraction runs without the lock, so every `.extract-*` directory is a killed extraction's leftover.
     remove_stale_extractions(root)?;
-    if published.is_dir() {
+    if files::is_complete(&published)? {
         return Ok(published);
     }
 
@@ -99,21 +105,20 @@ pub(crate) fn install(
                 e,
             )
         })?;
-    extract(host, &file, staging.path())?;
+    let files = extract(host, &file, staging.path())?;
     check(staging.path())?;
-    // Publishing happens only under the extraction lock, after the re-check above: nobody else has published it.
-    debug_assert!(
-        !published.is_dir(),
-        "{} appeared under the extraction lock",
-        published.display()
-    );
-    std::fs::rename(staging.path(), &published).map_err(|e| {
-        Error::io(
-            ErrorKind::Io,
-            format!("cannot publish {} as {}", zip.program, published.display()),
-            e,
-        )
-    })?;
+    files::write_list(staging.path(), &files)?;
+    if published.is_dir() {
+        files::repair(host, staging.path(), &published, &files)?;
+    } else {
+        std::fs::rename(staging.path(), &published).map_err(|e| {
+            Error::io(
+                ErrorKind::Io,
+                format!("cannot publish {} as {}", zip.program, published.display()),
+                e,
+            )
+        })?;
+    }
     task.finish();
     Ok(published)
 }
@@ -137,9 +142,9 @@ fn remove_stale_extractions(root: &Path) -> Result<()> {
 }
 
 /// Unpacks `zip` into `dest`, each file with the permission bits its entry records (`0644` when it records none) less the
-/// umask. An entry that would land outside `dest`, a symbolic link, and two entries of one name are refused; an entry
+/// umask, and returns their paths in `dest`. An entry that would land outside `dest`, a symbolic link, and two entries of one name are refused; an entry
 /// landing on a file already extracted (a name differing only in case, on a case-insensitive volume) fails.
-fn extract(host: &dyn Host, zip: &Path, dest: &Path) -> Result<()> {
+fn extract(host: &dyn Host, zip: &Path, dest: &Path) -> Result<Vec<PathBuf>> {
     let store = |what: String, source: &dyn std::fmt::Display| {
         Error::new(
             ErrorKind::Store,
@@ -157,6 +162,7 @@ fn extract(host: &dyn Host, zip: &Path, dest: &Path) -> Result<()> {
             format!("{} holds two entries of one name", zip.display()),
         ));
     }
+    let mut files = Vec::new();
     for index in 0..archive.len() {
         let mut entry = archive
             .by_index(index)
@@ -177,7 +183,7 @@ fn extract(host: &dyn Host, zip: &Path, dest: &Path) -> Result<()> {
                 format!("{} holds the symbolic link {name:?}", zip.display()),
             ));
         }
-        let target = dest.join(relative);
+        let target = dest.join(&relative);
         if entry.is_dir() {
             std::fs::create_dir_all(&target)
                 .map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", target.display()), e))?;
@@ -198,6 +204,7 @@ fn extract(host: &dyn Host, zip: &Path, dest: &Path) -> Result<()> {
                 e,
             )
         })?;
+        files.push(relative);
     }
-    Ok(())
+    Ok(files)
 }
