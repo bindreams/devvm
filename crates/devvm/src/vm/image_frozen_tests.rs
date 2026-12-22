@@ -341,13 +341,7 @@ fn a_failed_start_of_a_transient_vm_names_a_serial_log_that_exists_after_the_ins
 ) {
     // The guest writes its console, then its VM process dies before it is ready.
     let script: GuestScript = Arc::new(|_, spec, power| {
-        std::fs::write(
-            &spec.serial_log,
-            "booting
-kernel panic
-",
-        )
-        .unwrap();
+        std::fs::write(&spec.serial_log, "booting\nkernel panic\n").unwrap();
         power.crash();
     });
     let fx = engine_fixture_from(
@@ -364,17 +358,6 @@ kernel panic
     nothing_is_left(&fx);
     let copy = error.serial_log().expect("the error names the serial log");
     assert_eq!(copy.parent(), Some(fx.env.dirs.logs().as_path()), "{error}");
-    assert_eq!(
-        std::fs::read_to_string(copy).unwrap(),
-        "booting
-kernel panic
-"
-    );
-    assert!(
-        error.message().ends_with(
-            "booting
-kernel panic"
-        ),
-        "{error}"
-    );
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "booting\nkernel panic\n");
+    assert!(error.message().ends_with("booting\nkernel panic"), "{error}");
 }

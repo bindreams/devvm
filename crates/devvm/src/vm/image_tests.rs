@@ -675,12 +675,7 @@ fn files_in(dir: &Path) -> Vec<std::path::PathBuf> {
 
 #[skuld::test]
 fn an_error_about_the_serial_log_names_a_kept_copy_that_survives_the_instance(#[fixture(unicode_home)] home: &Path) {
-    let serial = serial_in(
-        home,
-        "boot
-login:
-",
-    );
+    let serial = serial_in(home, "boot\nlogin:\n");
     let logs = home.join("logs");
     let error = Error::new(ErrorKind::ConnectionLost, "the VM process exited")
         .with_source(std::io::Error::other("cause"))
@@ -693,12 +688,7 @@ login:
     assert_ne!(copy, serial);
     assert_eq!(copy.parent(), Some(logs.as_path()));
     assert!(copy.to_str().unwrap().ends_with(".serial.log"), "{}", copy.display());
-    assert_eq!(
-        std::fs::read_to_string(&copy).unwrap(),
-        "boot
-login:
-"
-    );
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "boot\nlogin:\n");
     assert_eq!(error.kind(), ErrorKind::ConnectionLost);
     assert!(std::error::Error::source(&error).is_some(), "the source stays");
 }
@@ -706,33 +696,15 @@ login:
 #[skuld::test]
 fn the_error_ends_with_the_end_of_the_serial_log_and_names_the_kept_copy(#[fixture(unicode_home)] home: &Path) {
     let lines: Vec<String> = (1..=45).map(|n| format!("line {n}")).collect();
-    let serial = serial_in(
-        home,
-        &lines.join(
-            "
-",
-        ),
-    );
+    let serial = serial_in(home, &lines.join("\n"));
     let error = Error::new(ErrorKind::ConnectionLost, "the VM process exited").with_serial_log(&serial);
 
     let error = kept(&home.join("logs"), &serial, error, &mut Vec::new());
 
     let tail: Vec<String> = (26..=45).map(|n| format!("line {n}")).collect();
     assert!(error.message().starts_with("the VM process exited"), "{error}");
-    assert!(
-        error.message().contains(&tail.join(
-            "
-"
-        )),
-        "{error}"
-    );
-    assert!(
-        !error.message().contains(
-            "line 25
-"
-        ),
-        "{error}"
-    );
+    assert!(error.message().contains(&tail.join("\n")), "{error}");
+    assert!(!error.message().contains("line 25\n"), "{error}");
     assert!(error.message().ends_with("line 45"), "{error}");
     assert_ne!(error.serial_log(), Some(serial.as_path()), "the error names the copy");
     assert!(error.serial_log().unwrap().exists());
@@ -740,10 +712,7 @@ fn the_error_ends_with_the_end_of_the_serial_log_and_names_the_kept_copy(#[fixtu
 
 #[skuld::test]
 fn an_error_about_another_file_is_untouched_and_makes_no_file(#[fixture(unicode_home)] home: &Path) {
-    let serial = serial_in(
-        home, "boot
-",
-    );
+    let serial = serial_in(home, "boot\n");
     let logs = home.join("logs");
     let other = home.join("other.log");
     let about_another = Error::new(ErrorKind::ConnectionLost, "lost").with_serial_log(&other);
@@ -772,12 +741,7 @@ fn an_error_about_another_file_is_untouched_and_makes_no_file(#[fixture(unicode_
 
 #[skuld::test]
 fn a_copy_that_fails_is_named_and_the_first_error_stays(#[fixture(unicode_home)] home: &Path) {
-    let serial = serial_in(
-        home,
-        "boot
-login:
-",
-    );
+    let serial = serial_in(home, "boot\nlogin:\n");
     // The logs directory is a file: nothing can be made in it.
     let logs = home.join("logs");
     std::fs::write(&logs, "not a directory").unwrap();
@@ -791,13 +755,7 @@ login:
     assert!(error.message().starts_with("the VM process exited; "), "{error}");
     assert!(error.message().contains("the serial log was not kept: "), "{error}");
     assert!(error.message().contains(&logs.display().to_string()), "{error}");
-    assert!(
-        error.message().ends_with(
-            "boot
-login:"
-        ),
-        "{error}"
-    );
+    assert!(error.message().ends_with("boot\nlogin:"), "{error}");
     assert_eq!(
         error.serial_log(),
         Some(serial.as_path()),
