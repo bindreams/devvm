@@ -965,7 +965,7 @@ fn a_base_born_within_ten_days_is_expired_base_naming_date_and_iso(#[fixture(uni
 #[skuld::test]
 fn a_base_is_built_under_the_engines_boot_bound(#[fixture(unicode_home)] home: &Path) {
     let iso = home.join("windows.iso");
-    std::fs::copy(crate::test_support::fixtures::iso_fixture("single-image.iso"), &iso).unwrap();
+    std::fs::copy(crate::test_support::fixtures::single_image_iso(Arch::host()), &iso).unwrap();
     let bounds = Arc::new(std::sync::Mutex::new(Vec::new()));
     let bound = std::time::Duration::from_secs(1234);
     let engine = crate::engine::engine_tests::engine_with_bound(
