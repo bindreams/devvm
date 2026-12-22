@@ -68,8 +68,11 @@ function Save-ComputerName {
 function Read-Seed([string[]]$Names) {
     $marker = @@SEED_MARKER@@
     foreach ($disk in Get-Disk) {
-        $stream = [IO.FileStream]::new($disk.Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite, 0)
+        # A disk that cannot be opened or read yet is passed over: the caller's next poll tries it again.
+        $image = $null
+        $stream = $null
         try {
+            $stream = [IO.FileStream]::new($disk.Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite, 0)
             $sector = [byte[]]::new($disk.LogicalSectorSize)
             $stream.ReadExactly($sector, 0, $sector.Length)
             # A member's name is the first 100 bytes of its header, padded with NULs.
@@ -77,11 +80,13 @@ function Read-Seed([string[]]$Names) {
                 $image = [byte[]]::new($disk.Size)
                 $stream.Position = 0
                 $stream.ReadExactly($image, 0, $image.Length)
-                return , (Read-SeedArchive $image $Names)
             }
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            continue
         } finally {
-            $stream.Dispose()
+            if ($stream) { $stream.Dispose() }
         }
+        if ($image) { return , (Read-SeedArchive $image $Names) }
     }
 }
 

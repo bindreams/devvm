@@ -1067,12 +1067,17 @@ fn disk_of(dir: &std::path::Path, number: usize, bytes: &[u8]) -> String {
 /// Returns `none`, `threw:<message>`, or each file it read as `<name>=<hex>`.
 fn read_seed(disks: &[&[u8]]) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
-    let task = write_shipped(dir.path(), "boot-task.ps1");
     let listed: Vec<String> = disks
         .iter()
         .enumerate()
         .map(|(number, bytes)| disk_of(dir.path(), number, bytes))
         .collect();
+    read_seed_listed(dir.path(), &listed)
+}
+
+/// [`read_seed`] with `Get-Disk` listing the disk objects `listed`, in a test directory `dir`.
+fn read_seed_listed(dir: &std::path::Path, listed: &[String]) -> Vec<String> {
+    let task = write_shipped(dir, "boot-task.ps1");
     let names: Vec<String> = seed_members().iter().map(|(name, _)| literal(name)).collect();
     let script = r#"$ErrorActionPreference = 'Stop'
 @@SHIPPED@@function Get-Disk { @@DISKS@@ }
@@ -1151,6 +1156,23 @@ fn archive_after(marker: (EntryType, &[u8]), rest: &[Member]) -> Vec<u8> {
             .map(|(name, kind, bytes)| (name.as_str(), *kind, bytes.as_slice())),
     );
     archive(&members)
+}
+
+/// A disk that cannot be opened or read yet is passed over; the next poll tries it again.
+#[skuld::test]
+fn a_disk_that_cannot_be_opened_or_read_is_passed_over(#[fixture(pwsh_wrap)] _group: &Group) {
+    let dir = tempfile::tempdir().unwrap();
+    let absent = format!(
+        "[pscustomobject]@{{ Number = 0; Path = {}; Size = [uint64]{}; LogicalSectorSize = [uint32]512 }}",
+        literal(&dir.path().join("absent").display().to_string()),
+        1 << 20
+    );
+    let listed = [
+        absent,
+        disk_of(dir.path(), 1, b""),
+        disk_of(dir.path(), 2, &seed_image()),
+    ];
+    assert_eq!(read_seed_listed(dir.path(), &listed), seed_read());
 }
 
 #[skuld::test]
