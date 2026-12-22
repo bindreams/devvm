@@ -13,7 +13,7 @@ use crate::engine::keys::read_record;
 use crate::exit::{ExitStatus, Output};
 use crate::guest::GuestOs;
 use crate::host::Unavailable;
-use crate::instance::dir::OpShared;
+use crate::instance::dir::{OpExclusive, OpHeld, OpShared};
 use crate::instance::name::InstanceName;
 use crate::instance::record::InstanceRecord;
 use crate::instance::registry::{NewInstance, Owned};
@@ -48,9 +48,14 @@ mod image_linux_tests;
 pub(crate) const DEFAULT_CPUS: u32 = 2;
 pub(crate) const DEFAULT_MEMORY: u64 = 4 << 30;
 
+/// What a tail of the serial log is called.
+const TAILED: &str = "the serial log";
+
 /// `error` whose serial log is `serial`: the log copied to `logs` ([`keep_copy`]), the error's path set to the copy and
-/// the last lines of the original added. A copy that fails is told in the error, which keeps its first failure. An
-/// error that names another file is returned as it is and no file is made.
+/// the copy's last lines added. A copy that fails is told in the error, which keeps its first failure and gets the last
+/// lines of the original. An error that names another file is returned as it is and no file is made.
+///
+/// Call it while no one can remove or replace `serial`: for an instance's log, under its op lock.
 pub(crate) fn keep_serial_log(
     logs: &Path,
     clock: &dyn Clock,
@@ -62,10 +67,11 @@ pub(crate) fn keep_serial_log(
         return error;
     }
     match keep_copy(logs, clock, serial, warn) {
-        Ok(copy) => error.with_serial_log(copy),
-        Err(e) => error.with_step(format_args!("the serial log was not kept: {e}")),
+        Ok(copy) => error.with_log_tail(TAILED, &copy).with_serial_log(copy),
+        Err(e) => error
+            .with_step(format_args!("the serial log was not kept: {e}"))
+            .with_log_tail(TAILED, serial),
     }
-    .with_log_tail("the serial log", serial)
 }
 
 /// A built image: the layers a VM starts from. While the handle lives, garbage collection keeps those layers.
@@ -127,8 +133,12 @@ impl Image {
             machine: Mutex::new(None),
             session: Mutex::new(None),
         };
-        // While `vm` lives: its drop destroys the instance, and the serial log with it.
-        let Started { machine, session } = vm.kept(vm.instance().start_with(lifetime))?.ok_or_else(|| {
+        let started = {
+            // Released before `vm` drops, which takes it to destroy the instance, and the serial log with it.
+            let op = vm.instance().dir().op_exclusive()?;
+            vm.kept(&op, vm.instance().start_with(&op, lifetime))?
+        };
+        let Started { machine, session } = started.ok_or_else(|| {
             Error::new(
                 ErrorKind::Internal,
                 format!("the new instance {} is already running", vm.name()),
@@ -341,9 +351,11 @@ impl Vm {
     /// Runs `f` with an SFTP session to the guest, over the connection that found it ready, under the shared op lock
     /// that keeps `stop`, `remove` and `reboot` from ending the machine while `f` uses it.
     pub(crate) fn with_sftp<T>(&self, f: impl FnOnce(&Sftp) -> Result<T>) -> Result<T> {
+        let op = self.instance().dir().op_shared()?;
         self.kept(
-            self.reached()
-                .and_then(|(_, session, op)| f(&self.on_session(&op, &session, SshSession::sftp)?)),
+            &op,
+            self.reached(&op)
+                .and_then(|(_, session)| f(&self.on_session(&op, &session, SshSession::sftp)?)),
         )
     }
 
@@ -351,39 +363,38 @@ impl Vm {
     /// The VM is not running afterwards, and the handle can no longer run anything. A shutdown that fails leaves the
     /// machine for the drop to kill: it is never forced here.
     pub(crate) fn shutdown(&self) -> Result<()> {
-        self.kept(self.shut_down())
+        let op = self.instance().dir().op_exclusive()?;
+        self.kept(&op, self.shut_down(&op))
     }
 
-    fn shut_down(&self) -> Result<()> {
+    fn shut_down(&self, op: &OpExclusive) -> Result<()> {
         let instance = self.instance();
         let dir = instance.dir();
-        let op = dir.op_exclusive()?;
         let mut slot = self.machine.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(machine) = slot.as_mut() else {
             return Err(Error::new(ErrorKind::Internal, "this VM is no longer running"));
         };
         // A connection to a guest that shuts down is of no further use.
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        let record = read_record(&instance.engine, dir, &op)?;
+        let record = read_record(&instance.engine, dir, op)?;
         let guest = instance.engine.guests().os(record.guest)?;
-        ops::shut_down(&instance.engine, dir, &op, &*guest, &mut **machine)?;
+        ops::shut_down(&instance.engine, dir, op, &*guest, &mut **machine)?;
         let dead = slot.take().expect("the machine was just shut down").record();
-        dir.retire_machine(&op, &dead, instance.engine.host(), &mut warn_for(&instance.engine, dir))
+        dir.retire_machine(op, &dead, instance.engine.host(), &mut warn_for(&instance.engine, dir))
     }
 
-    fn rebooted(&self) -> Result<()> {
+    fn rebooted(&self, op: &OpExclusive) -> Result<()> {
         let instance = self.instance();
-        let dir = instance.dir();
-        let op = dir.op_exclusive()?;
-        let session = ops::reboot(&instance.engine, dir, &op);
+        let session = ops::reboot(&instance.engine, instance.dir(), op);
         // After a failed reboot the old session can still look alive while it points at the old boot: drop it.
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session.as_ref().ok().cloned();
         session.map(drop)
     }
 
-    /// `result`, with the serial log an error names copied beside the run's log ([`keep_serial_log`]): the log goes
-    /// with the instance, and the error is read after it.
-    fn kept<T>(&self, result: Result<T>) -> Result<T> {
+    /// `result` of an operation that still holds `_op`, with the serial log an error names copied beside the run's log
+    /// ([`keep_serial_log`]): the log goes with the instance, and the error is read after it. Under the lock no other
+    /// command removes the instance or puts another in its place.
+    fn kept<T>(&self, _op: &impl OpHeld, result: Result<T>) -> Result<T> {
         result.map_err(|error| {
             let instance = self.instance();
             let engine = &instance.engine;
@@ -397,12 +408,10 @@ impl Vm {
         })
     }
 
-    /// The guest, the session and the shared op lock for one operation.
-    fn reached(&self) -> Result<(Arc<dyn GuestOs>, SshSession, OpShared)> {
+    /// The guest and the session for one operation, which holds `op`.
+    fn reached(&self, op: &OpShared) -> Result<(Arc<dyn GuestOs>, SshSession)> {
         let instance = self.instance();
-        let dir = instance.dir();
-        let op = dir.op_shared()?;
-        let record = read_record(&instance.engine, dir, &op)?;
+        let record = read_record(&instance.engine, instance.dir(), op)?;
         let guest = instance.engine.guests().os(record.guest)?;
         let cached = self
             .session
@@ -413,9 +422,9 @@ impl Vm {
             .cloned();
         let session = match cached {
             Some(session) => session,
-            None => self.connect_and_cache(&record, &op)?,
+            None => self.connect_and_cache(&record, op)?,
         };
-        Ok((guest, session, op))
+        Ok((guest, session))
     }
 
     /// A new connection to the guest `record` names, which becomes the cached session: the one stored last stays.
@@ -430,7 +439,7 @@ impl Vm {
     /// of it reached the guest ([`is_not_started`]) is run once more on a new connection, which replaces the cached
     /// one. Any other failure is the result: a command that was sent is never run again. When the new connection cannot
     /// be made, the result is that failure, kind kept, with the first one named after it. `op` is the lock `reached`
-    /// returned.
+    /// was given.
     fn on_session<T>(
         &self,
         op: &OpShared,
@@ -458,45 +467,41 @@ impl Vm {
         self.connect_and_cache(&record, op)
     }
 
+    /// Runs `attempt` on the guest and its session ([`Vm::on_session`]) under the shared op lock, and keeps the serial
+    /// log of a failure.
+    fn on_guest<T>(&self, mut attempt: impl FnMut(&Arc<dyn GuestOs>, &SshSession) -> Result<T>) -> Result<T> {
+        let op = self.instance().dir().op_shared()?;
+        self.kept(
+            &op,
+            self.reached(&op)
+                .and_then(|(guest, session)| self.on_session(&op, &session, |session| attempt(&guest, session))),
+        )
+    }
+
     /// Runs `cmd` in the guest, writing its output to `out` and `err` as it arrives. As [`Instance::run_to`].
     pub fn run_to(&self, cmd: &Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<ExitStatus> {
-        self.kept(self.reached().and_then(|(guest, session, op)| {
-            let engine = &self.instance().engine;
-            self.on_session(&op, &session, |session| {
-                ops::run_to(engine, &*guest, session, cmd, &mut *out, &mut *err)
-            })
-        }))
+        let engine = &self.instance().engine;
+        self.on_guest(|guest, session| ops::run_to(engine, &**guest, session, cmd, &mut *out, &mut *err))
     }
 }
 
 impl Guest for Vm {
     fn run(&self, cmd: &Command) -> Result<Output> {
-        self.kept(
-            self.reached().and_then(|(guest, session, op)| {
-                self.on_session(&op, &session, |session| ops::run(&*guest, session, cmd))
-            }),
-        )
+        self.on_guest(|guest, session| ops::run(&**guest, session, cmd))
     }
 
     fn reboot(&self) -> Result<()> {
-        self.kept(self.rebooted())
+        let op = self.instance().dir().op_exclusive()?;
+        self.kept(&op, self.rebooted(&op))
     }
 
     fn copy_in(&self, src: &Path, dest: &str) -> Result<()> {
-        self.kept(self.reached().and_then(|(guest, session, op)| {
-            let engine = &self.instance().engine;
-            self.on_session(&op, &session, |session| {
-                ops::copy_in(engine, &guest, session, src, dest)
-            })
-        }))
+        let engine = &self.instance().engine;
+        self.on_guest(|guest, session| ops::copy_in(engine, guest, session, src, dest))
     }
 
     fn copy_out(&self, src: &str, dest: &Path) -> Result<()> {
-        self.kept(self.reached().and_then(|(guest, session, op)| {
-            let engine = &self.instance().engine;
-            self.on_session(&op, &session, |session| {
-                ops::copy_out(engine, &guest, session, src, dest)
-            })
-        }))
+        let engine = &self.instance().engine;
+        self.on_guest(|guest, session| ops::copy_out(engine, guest, session, src, dest))
     }
 }

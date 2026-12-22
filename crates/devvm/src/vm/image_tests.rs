@@ -1,20 +1,23 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::SystemTime;
 
 use super::keep_serial_log;
 use crate::access::keys::InstanceKeys;
 use crate::access::{Keepalive, SshSession, VmExit, runtime};
+use crate::backend::table::table_tests::as_qemu;
 use crate::backend::{Backend, Machine};
 use crate::engine::engine_tests::{
     EngineFixture, dead_machine, engine_fixture, engine_fixture_for, image_for, image_of, image_with, is_there,
-    stub_fixture, write_conf,
+    record_machine, running_machine, stub_fixture, write_conf,
 };
 use crate::engine::keys::{ensure_keys, read_target};
+use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, NoHooks};
 use crate::instance::expiry::expiry_tests::running_expiring;
 use crate::instance::record::{MarkerRead, Owner, RECORD_FILE, read_marker};
 use crate::recipe::Resources;
-use crate::store::layers::SystemClock;
 use crate::store::layers::layers_tests::{days, names, t0};
+use crate::store::layers::{Clock, SystemClock};
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::TestHost;
 use crate::test_support::stub_backend::{Attach, StubBackend};
@@ -467,7 +470,7 @@ fn each_operation_that_failed_on_the_same_stale_session_makes_its_own_new_connec
     let fx = engine_fixture(home, memory());
     let instance = short_bound_instance(&fx, home);
     let vm = vm_over(reached(&instance), instance);
-    let (_, _, op) = vm.reached().unwrap();
+    let op = vm.instance().dir().op_shared().unwrap();
     let before = fx.server.connections();
 
     vm.reconnect(&op).unwrap();
@@ -483,7 +486,7 @@ fn a_failed_reconnect_leaves_no_cached_session(#[fixture(unicode_home)] home: &P
     let fx = engine_fixture(home, memory());
     let instance = short_bound_instance(&fx, home);
     let vm = vm_over(reached(&instance), instance);
-    let (_, _, op) = vm.reached().unwrap();
+    let op = vm.instance().dir().op_shared().unwrap();
     let dir = vm.instance().dir();
     // A record that cannot be read: the reconnect fails before a connection is tried.
     let file = dir.path().join(RECORD_FILE);
@@ -763,4 +766,109 @@ fn a_copy_that_fails_is_named_and_the_first_error_stays(#[fixture(unicode_home)]
     );
     assert!(std::error::Error::source(&error).is_some(), "the source stays");
     assert_eq!(std::fs::read_to_string(&logs).unwrap(), "not a directory");
+}
+
+/// The system clock, which a copy is named by. Once the logs directory of `engine` exists, which a copy makes first, each
+/// read notes whether another command could take the op lock of the instance `foo`.
+pub(super) struct LockProbe {
+    engine: Arc<Engine>,
+    locked: Mutex<Vec<bool>>,
+}
+
+impl LockProbe {
+    pub(super) fn new(engine: Arc<Engine>) -> Arc<LockProbe> {
+        Arc::new(LockProbe {
+            engine,
+            locked: Mutex::default(),
+        })
+    }
+
+    /// Fails unless a copy was made since the last call, with the op lock held all through.
+    pub(super) fn assert_copied_under_the_lock(&self, what: &str) {
+        let locked = std::mem::take(&mut *self.locked.lock().unwrap());
+        assert!(!locked.is_empty(), "{what}: no copy was made");
+        assert!(
+            locked.iter().all(|&held| held),
+            "{what}: the lock was free while the log was copied"
+        );
+    }
+}
+
+impl Clock for LockProbe {
+    fn now(&self) -> SystemTime {
+        if is_there(&self.engine.dirs().logs()) {
+            let other = Instance::open_in(&self.engine, "foo").unwrap();
+            let free = other.dir().try_op_exclusive().unwrap();
+            self.locked.lock().unwrap().push(free.is_none());
+        }
+        SystemClock.now()
+    }
+}
+
+/// A `Vm` over the running instance `foo`, whose machine is the stub's and whose errors name the instance's serial log;
+/// the fixture its server belongs to, and the probe that is its engine's clock.
+fn probed_vm(home: &Path) -> (EngineFixture, Arc<LockProbe>, Vm) {
+    let (fx, stub, progress) = stub_fixture(home, Attach::Running);
+    let instance = running_instance(&fx, home);
+    let mut machine = running_machine(home, fx.server.addr());
+    machine.serial_log = instance.dir().serial_log();
+    record_machine(instance.dir(), &machine);
+    let probe = LockProbe::new(fx.engine.clone());
+    let engine = Engine::with_parts(EngineParts {
+        dirs: fx.env.dirs.clone(),
+        host: &TestHost,
+        backends: as_qemu(stub.clone()),
+        guests: fx.guests.clone(),
+        clock: probe.clone(),
+        progress,
+        hooks: Arc::new(NoHooks),
+        boot_bound: DEFAULT_BOOT_BOUND,
+    });
+    let instance = Instance::open_in(&engine, "foo").unwrap();
+    let vm = vm_over(reached(&instance), instance);
+    *vm.machine.lock().unwrap() = Some(stub.attach(&machine).unwrap());
+    (fx, probe, vm)
+}
+
+/// The text of the copy `error` names, which is in the logs directory of `fx`.
+fn text_of_copy(fx: &EngineFixture, error: &Error) -> String {
+    let copy = error.serial_log().expect("the error names the serial log");
+    assert_eq!(copy.parent(), Some(fx.env.dirs.logs().as_path()), "{error}");
+    std::fs::read_to_string(copy).unwrap()
+}
+
+#[skuld::test]
+fn every_operation_of_a_vm_that_fails_keeps_its_serial_log_before_another_command_gets_the_instance(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (fx, probe, vm) = probed_vm(home);
+    fx.guests.shuts_down_by("exit 0");
+    let serial = vm.instance().dir().serial_log();
+    let file = home.join("file.txt");
+    std::fs::write(&file, "x").unwrap();
+    let echo = Command::new(["echo", "hi"]);
+    type Operation<'a> = &'a dyn Fn(&Vm) -> crate::Result<()>;
+    let operations: [(&str, Operation); 7] = [
+        ("run", &|vm| vm.run(&echo).map(drop)),
+        ("run_to", &|vm| {
+            vm.run_to(&echo, &mut std::io::sink(), &mut std::io::sink()).map(drop)
+        }),
+        ("copy_in", &|vm| vm.copy_in(&file, "/file.txt")),
+        ("copy_out", &|vm| vm.copy_out("/file.txt", &home.join("back.txt"))),
+        ("with_sftp", &|vm| vm.with_sftp(|sftp| sftp.home()).map(drop)),
+        ("reboot", &|vm| vm.reboot()),
+        ("shutdown", &|vm| vm.shutdown()),
+    ];
+    for (name, operation) in operations {
+        let console = format!("the console at {name}\n");
+        std::fs::write(&serial, &console).unwrap();
+        // The connection lives and opens no channel, neither at once nor on a new connection.
+        fx.server.refuse_channel_opens(2);
+
+        let error = operation(&vm).expect_err(name);
+
+        fx.server.refuse_channel_opens(0);
+        assert_eq!(text_of_copy(&fx, &error), console, "{name}");
+        probe.assert_copied_under_the_lock(name);
+    }
 }
