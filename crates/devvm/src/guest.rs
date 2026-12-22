@@ -13,7 +13,7 @@ use crate::instance::record::InstanceId;
 use crate::iso::IsoRoot;
 use crate::progress::Progress;
 use crate::recipe::{Resources, Setting, Shell, Source};
-use crate::store::layers::{Clock, LayerDir, LayerMeta};
+use crate::store::layers::{ChainLease, Clock, LayerDir, LayerMeta};
 use crate::{Arch, Command, Dirs, Error, ErrorKind, GuestKind, Result};
 
 #[cfg(test)]
@@ -222,6 +222,19 @@ pub(crate) struct BuildCtx {
     /// The held ISO of an ISO root, which the build takes: it is read once, by the builder that installs from it, which
     /// keeps it held until the guest's disk has opened it. `None` for any other root, and once taken.
     pub iso: Mutex<Option<IsoRoot>>,
+    /// What [`BuildCtx::base`] asks the engine.
+    pub bases: Arc<Bases>,
+}
+
+/// Builds the image of the embedded recipe named first, for the architecture second, and leases its layers.
+pub(crate) type Bases = dyn Fn(&str, Arch) -> Result<ChainLease> + Send + Sync;
+
+impl BuildCtx {
+    /// The layers of the embedded recipe `embedded` for this build's architecture, built first when the store does not
+    /// have them, and leased: garbage collection does not take them while the lease is held.
+    pub(crate) fn base(&self, embedded: &str) -> Result<ChainLease> {
+        (self.bases)(embedded, self.arch)
+    }
 }
 
 /// The `recipe` error of a guest of `kind` that does not have `setting`.

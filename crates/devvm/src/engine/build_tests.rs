@@ -3,28 +3,31 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::access::keys::InstanceKeys;
+use crate::backend::fake::LAYER_DISK;
 use crate::backend::fake::{FakeBackend, FakeStorage};
 use crate::backend::table::table_tests::{as_qemu, no_backends, routed};
 use crate::backend::{Backend, Backends};
 use crate::engine::build::{LINE_CHUNK, Lines, Tail, guest_destination, root_of};
 use crate::engine::engine_tests::{engine_with, is_there, memory};
 use crate::engine::{Engine, ListFilter};
+use crate::guest::fake::FakeBaseBuilder;
 use crate::guest::fake::{FakeGuests, ServedGuests};
 use crate::guest::linux::{LinuxBuilder, QemuGuests};
 use crate::guest::windows::builder::{Bounds, WindowsBuilder};
-use crate::guest::{GuestOs, Guests};
+use crate::guest::{BaseBuilder, BuildCtx, GuestOs, Guests};
 use crate::host::symlink_metadata_if_present;
 use crate::progress::{Event, Level, NullProgress};
 use crate::recipe::hash::{KeyContext, LayerKey, chain_keys};
-use crate::recipe::{ProductKey, Recipe};
+use crate::recipe::{ProductKey, Recipe, Source};
 use crate::store::fetch::{Fetcher, HttpTransport};
+use crate::store::layers::{LayerDir, LayerMeta, LayerRef};
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::TestHost;
 use crate::test_support::sshd::{SshdOptions, TestSshd};
-use crate::{Arch, BuildOptions, Dirs, ErrorKind, GuestKind};
+use crate::{Arch, BuildOptions, Dirs, ErrorKind, GuestKind, Result};
 
 // Fixtures ============================================================================================================
 
@@ -1007,4 +1010,83 @@ fn step_output_has_no_colour_escapes_for_the_progress_or_the_tail() {
     drop(lines);
     assert_eq!(tail.text(), "error: boom");
     assert_eq!(progress.messages(), ["error: boom"]);
+}
+
+// A base built from another ===========================================================================================
+
+/// Guests whose base builder records the restore image of each root it builds, and builds one that is not `needs`'s own
+/// from the layers of the embedded recipe `needs`, recording which layer it was leased.
+struct NeedingGuests {
+    needs: &'static str,
+    built: Mutex<Vec<String>>,
+    leased: Mutex<Vec<LayerRef>>,
+}
+
+impl Guests for Arc<NeedingGuests> {
+    fn os(&self, kind: GuestKind) -> Result<Arc<dyn GuestOs>> {
+        FakeGuests.os(kind)
+    }
+
+    fn builder(&self, _kind: GuestKind) -> Result<Arc<dyn BaseBuilder>> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+impl BaseBuilder for Arc<NeedingGuests> {
+    fn build_base(&self, src: &Source, ctx: &BuildCtx, staging: &LayerDir) -> Result<LayerMeta> {
+        let Source::Ipsw(pin) = src else {
+            panic!("a macOS root is a restore image: {src:?}");
+        };
+        if *src != Recipe::embedded(self.needs).unwrap().flatten().unwrap().root {
+            let base = ctx.base(self.needs)?;
+            assert!(
+                base.tip().dir().path().join(LAYER_DISK).is_file(),
+                "the leased base has no disk"
+            );
+            self.leased.lock().unwrap().push(base.tip().layer_ref());
+        }
+        self.built.lock().unwrap().push(pin.url.to_string());
+        FakeBaseBuilder::default().build_base(src, ctx, staging)
+    }
+
+    fn definition_hash(&self, _arch: Arch) -> [u8; 32] {
+        [7; 32]
+    }
+}
+
+/// The restore image the embedded recipe `name` installs.
+fn ipsw_url(name: &str) -> String {
+    match Recipe::embedded(name).unwrap().flatten().unwrap().root {
+        Source::Ipsw(pin) => pin.url.to_string(),
+        other => panic!("{name} starts from {other:?}"),
+    }
+}
+
+#[skuld::test]
+fn a_26_base_build_builds_the_27_base_first_and_reuses_it(#[fixture(unicode_home)] home: &Path) {
+    let guests = Arc::new(NeedingGuests {
+        needs: "macos-27",
+        built: Mutex::default(),
+        leased: Mutex::default(),
+    });
+    let engine = engine_with(
+        Dirs::under(home),
+        &TestHost,
+        routed(GuestKind::Macos, Arc::new(FakeBackend::new(&TestHost))),
+        Arc::new(guests.clone()),
+        memory(),
+    );
+    let arm64 = BuildOptions {
+        arch: Some(Arch::Arm64),
+    };
+
+    engine.build(&Recipe::embedded("macos-26").unwrap(), &arm64).unwrap();
+    engine.build(&Recipe::embedded("macos-15").unwrap(), &arm64).unwrap();
+    let base_27 = engine.build(&Recipe::embedded("macos-27").unwrap(), &arm64).unwrap();
+
+    assert_eq!(
+        *guests.built.lock().unwrap(),
+        [ipsw_url("macos-27"), ipsw_url("macos-26"), ipsw_url("macos-15")]
+    );
+    assert_eq!(*guests.leased.lock().unwrap(), [base_27.chain.tip().layer_ref(); 2]);
 }
