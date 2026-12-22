@@ -1052,20 +1052,22 @@ $log.Add('not found: ' + (Test-RemovalPending ([IO.FileNotFoundException]::new('
 
 // The boot task's seed ================================================================================================
 
+/// A disk as the boot task's `Get-Disk` lists it.
+fn disk_object(path: &std::path::Path, size: usize, sector: usize) -> String {
+    format!(
+        "[pscustomobject]@{{ Path = {}; Size = [uint64]{size}; LogicalSectorSize = [uint32]{sector} }}",
+        literal(&path.display().to_string())
+    )
+}
+
 /// A disk the boot task's `Get-Disk` lists: a file of the test's holding `bytes`, with sectors of 512 bytes.
 fn disk_of(dir: &std::path::Path, number: usize, bytes: &[u8]) -> String {
     let path = dir.join(format!("disk{number}"));
     std::fs::write(&path, bytes).unwrap();
-    format!(
-        "[pscustomobject]@{{ Number = {number}; Path = {}; Size = [uint64]{}; LogicalSectorSize = [uint32]512 }}",
-        literal(&path.display().to_string()),
-        bytes.len()
-    )
+    disk_object(&path, bytes.len(), 512)
 }
 
-/// `Read-Seed` of the boot task as shipped, polled twice for the seed's file names, with `Get-Disk` listing `disks` in
-/// order. Returns each line it sent as `sent:<line>`, then `none`, `threw:<message>`, or each file it read as
-/// `<name>=<hex>`.
+/// [`read_seed_polled`] with `Get-Disk` listing files that hold `disks`, in order.
 fn read_seed(disks: &[&[u8]]) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let listed: Vec<String> = disks
@@ -1073,26 +1075,29 @@ fn read_seed(disks: &[&[u8]]) -> Vec<String> {
         .enumerate()
         .map(|(number, bytes)| disk_of(dir.path(), number, bytes))
         .collect();
-    read_seed_listed(dir.path(), &listed)
+    read_seed_polled(dir.path(), &listed.join("; "), "")
 }
 
-/// [`read_seed`] with `Get-Disk` listing the disk objects `listed`, in a test directory `dir`.
-fn read_seed_listed(dir: &std::path::Path, listed: &[String]) -> Vec<String> {
+/// `Read-Seed` of the boot task as shipped, polled twice for the seed's file names, with `get_disk` as the body of
+/// `Get-Disk` and `between` run between the polls. Returns each line it sent as `sent:<line>`, then what the second
+/// poll gave: `none`, or each file as `<name>=<hex>`; or `threw:<message>`.
+fn read_seed_polled(dir: &std::path::Path, get_disk: &str, between: &str) -> Vec<String> {
     let task = write_shipped(dir, "boot-task.ps1");
     let names: Vec<String> = seed_members().iter().map(|(name, _)| literal(name)).collect();
     let script = r#"$ErrorActionPreference = 'Stop'
-@@SHIPPED@@function Get-Disk { @@DISKS@@ }
+@@SHIPPED@@function Get-Disk { @@GET_DISK@@ }
 function Send-Line([string]$Text) { [Console]::Out.WriteLine("sent:$Text") }
 try {
     $unread = [Collections.Generic.HashSet[string]]::new()
-    # Two polls, as the boot task's wait makes them: an error is sent at the first only.
     $files = Read-Seed @(@@NAMES@@) $unread
+    @@BETWEEN@@
     $files = Read-Seed @(@@NAMES@@) $unread
     if ($null -eq $files) { 'none' } else { foreach ($name in $files.Keys) { "$name=$([Convert]::ToHexString($files[$name]).ToLowerInvariant())" } }
 } catch { "threw:$($_.Exception.Message)" }
 "#
     .replace("@@NAMES@@", &names.join(", "))
-    .replace("@@DISKS@@", &listed.join(", "))
+    .replace("@@GET_DISK@@", get_disk)
+    .replace("@@BETWEEN@@", between)
     .replace(
         "@@SHIPPED@@",
         &shipped_functions(&task, &["Read-SeedArchive", "Read-Seed"]),
@@ -1103,6 +1108,11 @@ try {
         .lines()
         .map(str::to_owned)
         .collect()
+}
+
+/// The lines `read` sent, and the rest of it.
+fn sent_and_read(read: Vec<String>) -> (Vec<String>, Vec<String>) {
+    read.into_iter().partition(|line| line.starts_with("sent:"))
 }
 
 /// The image of the seed devvm writes for an instance.
@@ -1132,8 +1142,7 @@ fn seed_read() -> Vec<String> {
         .collect()
 }
 
-/// A ustar archive of `members`, each a name, a type and contents, padded as devvm pads its own: one devvm does not
-/// write.
+/// A ustar archive of `members`, padded as devvm's is, for archives devvm does not write.
 fn archive(members: &[(&str, EntryType, &[u8])]) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
     for (name, kind, bytes) in members {
@@ -1150,7 +1159,7 @@ fn archive(members: &[(&str, EntryType, &[u8])]) -> Vec<u8> {
     image
 }
 
-/// A member of an archive written by hand: its name, type and contents.
+/// A member of an archive written by hand.
 type Member = (String, EntryType, Vec<u8>);
 
 /// [`archive`] of `marker`, a member named [`MARKER`], then `rest`.
@@ -1163,31 +1172,77 @@ fn archive_after(marker: (EntryType, &[u8]), rest: &[Member]) -> Vec<u8> {
     archive(&members)
 }
 
-/// A disk that cannot be opened or read yet is passed over; the next poll tries it again.
 #[skuld::test]
 fn a_disk_that_cannot_be_opened_or_read_is_passed_over(#[fixture(pwsh_wrap)] _group: &Group) {
     let dir = tempfile::tempdir().unwrap();
-    let absent = format!(
-        "[pscustomobject]@{{ Number = 0; Path = {}; Size = [uint64]{}; LogicalSectorSize = [uint32]512 }}",
-        literal(&dir.path().join("absent").display().to_string()),
-        1 << 20
-    );
+    // Opening a directory as a file is refused as an access denial.
+    let refused = dir.path().join("refused");
+    std::fs::create_dir(&refused).unwrap();
+    let no_sectors = dir.path().join("no-sectors");
+    std::fs::write(&no_sectors, [0; 512]).unwrap();
     let listed = [
-        absent,
+        disk_object(&dir.path().join("absent"), 1 << 20, 512),
+        disk_object(&refused, 1 << 20, 512),
         disk_of(dir.path(), 1, b""),
+        disk_object(&no_sectors, 512, 0),
         disk_of(dir.path(), 2, &seed_image()),
     ];
-    let read = read_seed_listed(dir.path(), &listed);
-    let (sent, files): (Vec<_>, Vec<_>) = read.into_iter().partition(|line| line.starts_with("sent:"));
+    let (sent, files) = sent_and_read(read_seed_polled(dir.path(), &listed.join("; "), ""));
     assert_eq!(files, seed_read());
     // Each unreadable disk is named once, though both polls fail on it.
-    assert_eq!(sent.len(), 2, "{sent:?}");
-    for (disk, line) in ["absent", "disk1"].iter().zip(&sent) {
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    for (disk, line) in ["absent", "refused", "disk1", "no-sectors"].iter().zip(&sent) {
         assert!(
             line.starts_with("sent:DEVVM-WARNING=the disk ") && line.contains(disk),
             "{sent:?}"
         );
     }
+}
+
+#[skuld::test]
+fn a_seed_disk_that_cannot_be_opened_at_one_poll_is_read_at_the_next(#[fixture(pwsh_wrap)] _group: &Group) {
+    let dir = tempfile::tempdir().unwrap();
+    let image = seed_image();
+    let early = dir.path().join("early");
+    std::fs::write(&early, &image).unwrap();
+    let late = dir.path().join("late");
+    let appear = format!(
+        "[IO.File]::Move({}, {})",
+        literal(&early.display().to_string()),
+        literal(&late.display().to_string())
+    );
+    let listed = disk_object(&late, image.len(), 512);
+    let (sent, files) = sent_and_read(read_seed_polled(dir.path(), &listed, &appear));
+    assert_eq!(files, seed_read());
+    assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
+#[skuld::test]
+fn disks_of_the_seed_that_cannot_be_listed_at_one_poll_are_read_at_the_next(#[fixture(pwsh_wrap)] _group: &Group) {
+    let dir = tempfile::tempdir().unwrap();
+    let get_disk = format!(
+        "if (-not $listable) {{ throw 'the provider failed' }}; {}",
+        disk_of(dir.path(), 0, &seed_image())
+    );
+    let (sent, files) = sent_and_read(read_seed_polled(dir.path(), &get_disk, "$listable = $true"));
+    assert_eq!(files, seed_read());
+    assert_eq!(
+        sent,
+        ["sent:DEVVM-WARNING=the disks cannot be listed: the provider failed"]
+    );
+}
+
+/// The archive is whole in the part that can be read, but the disk is not.
+#[skuld::test]
+fn a_seed_disk_read_only_in_part_gives_nothing(#[fixture(pwsh_wrap)] _group: &Group) {
+    let dir = tempfile::tempdir().unwrap();
+    let image = seed_image();
+    let path = dir.path().join("short");
+    std::fs::write(&path, &image).unwrap();
+    let listed = disk_object(&path, image.len() * 2, 512);
+    let (sent, files) = sent_and_read(read_seed_polled(dir.path(), &listed, ""));
+    assert_eq!(files, ["none"]);
+    assert_eq!(sent.len(), 1, "{sent:?}");
 }
 
 #[skuld::test]

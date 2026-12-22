@@ -15,6 +15,8 @@ use super::{
 };
 use crate::engine::Engine;
 use crate::engine::keys::{read_record, running_of};
+use crate::guest::windows::seed;
+use crate::guest::windows::wrap::literal;
 use crate::host::{self, is_absent, read_from};
 use crate::media::archive::MARKER;
 use crate::vm_suite::fixture::Up;
@@ -240,12 +242,15 @@ const SEED_DISKS: &str = r#"foreach ($disk in Get-Disk) {
     $stream = [IO.FileStream]::new($disk.Path, 'Open', 'Read', 'ReadWrite', 0)
     try { $sector = [byte[]]::new($disk.LogicalSectorSize); $stream.ReadExactly($sector, 0, $sector.Length) } finally { $stream.Dispose() }
     if ([Text.Encoding]::ASCII.GetString($sector, 0, 100).TrimEnd([char]0) -ceq '@@MARKER@@') {
-        "$($disk.Number) $($disk.Path) $(@(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue).Count)"
+        "$($disk.Number) $($disk.Path) $(@(Get-Partition -ErrorAction Stop | Where-Object DiskNumber -eq $disk.Number).Count)"
     }
 }"#;
 
-/// Prints, one line each, every path below a ready volume's root named as a seed file, then what opening each of
-/// `@@DEVICES@@` for reading ends in: `opened`, or the type of the exception.
+/// The private host key as the boot task writes it for sshd.
+const SSHD_KEY: &str = r"C:\ProgramData\ssh\ssh_host_ed25519_key";
+
+/// Prints, one line each, every path below a ready volume's root with a name in `@@NAMES@@`, then what opening each
+/// of `@@FILES@@` for reading ends in: `opened`, or the type of the exception.
 const USER_READS: &str = r#"foreach ($drive in [IO.DriveInfo]::GetDrives()) {
     if (-not $drive.IsReady) { continue }
     foreach ($name in @(@@NAMES@@)) {
@@ -253,14 +258,14 @@ const USER_READS: &str = r#"foreach ($drive in [IO.DriveInfo]::GetDrives()) {
         if (Test-Path -LiteralPath $path) { "on a volume: $path" }
     }
 }
-foreach ($device in @(@@DEVICES@@)) {
-    try { [IO.File]::Open($device, 'Open', 'Read', 'ReadWrite').Dispose(); "$device opened" }
-    catch { "$device $($_.Exception.GetBaseException().GetType().FullName)" }
+foreach ($file in @(@@FILES@@)) {
+    try { [IO.File]::Open($file, 'Open', 'Read', 'ReadWrite').Dispose(); "$file opened" }
+    catch { "$file $($_.Exception.GetBaseException().GetType().FullName)" }
 }"#;
 
 /// The user's commands run at Medium integrity, as `devvm exec` runs them; none of them can read the private host key
 /// the seed carries: no volume holds the seed's files, and the seed disk, which an elevated command reads, refuses to
-/// open for them by either of its names.
+/// open for them by either of its names, as does the copy of the key that sshd reads.
 #[skuld::test]
 fn windows_the_users_commands_cannot_read_the_seed(#[fixture(shared_windows_guest)] guest: &SharedWindowsGuest) {
     assert_eq!(facts(&guest.vm, RunAs::User), user_facts());
@@ -271,27 +276,24 @@ fn windows_the_users_commands_cannot_read_the_seed(#[fixture(shared_windows_gues
     };
     assert_eq!(partitions, "0", "the seed disk has partitions: {found}");
 
-    let quoted = |text: &str| format!("'{}'", text.replace('\'', "''"));
     let raw = format!(r"\\.\PhysicalDrive{number}");
-    let devices = [raw.as_str(), path].map(quoted).join(", ");
-    let names = [
-        "meta.json",
-        "ssh_host_ed25519_key",
-        "ssh_host_ed25519_key.pub",
-        "authorized_keys",
-    ]
-    .map(quoted)
-    .join(", ");
+    let listed = |texts: &[&str]| texts.iter().map(|text| literal(text)).collect::<Vec<_>>().join(", ");
+    // `Windows` is on C:, so a search that finds nothing at all fails.
+    let names: Vec<&str> = seed::names().chain(["Windows"]).collect();
     let read = printed(
         &guest.vm,
-        &USER_READS.replace("@@NAMES@@", &names).replace("@@DEVICES@@", &devices),
+        &USER_READS
+            .replace("@@NAMES@@", &listed(&names))
+            .replace("@@FILES@@", &listed(&[&raw, path, SSHD_KEY])),
     );
 
     assert_eq!(
         read.lines().map(str::trim).collect::<Vec<_>>(),
         [
+            r"on a volume: C:\Windows".to_owned(),
             format!("{raw} System.UnauthorizedAccessException"),
             format!("{path} System.UnauthorizedAccessException"),
+            format!("{SSHD_KEY} System.UnauthorizedAccessException"),
         ]
     );
 }

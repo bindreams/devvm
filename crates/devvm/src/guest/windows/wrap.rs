@@ -164,7 +164,7 @@ try {{ Remove-Item Function:Find-Program; $c = {}; if ($c) {{ $w = '{POWERSHELL_
 
 /// `text` as a PowerShell single-quoted string. PowerShell reads U+2018 to U+201B as a single quote too, so each is
 /// doubled like `'`.
-pub(super) fn literal(text: &str) -> String {
+pub(crate) fn literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('\'');
     for c in text.chars() {

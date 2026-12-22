@@ -1,5 +1,5 @@
 # The boot task: PowerShell 7 as SYSTEM, at every boot. It names the computer after the instance, applies the instance's
-# seed (Read-Seed), makes C: as large as the disk, and starts sshd last, once the agent of ssh-broker answers.
+# seed, makes C: as large as the disk, and starts sshd last, once the agent of ssh-broker answers.
 # sshd is a Manual service, so a failed step leaves it stopped (fail closed).
 $ErrorActionPreference = 'Stop'
 @@!UTF8_OUTPUT@@
@@ -11,14 +11,10 @@ $bootIdFile = @@BOOT_ID_FILE@@
 # The name the last boot restarted for: a boot that still has another name finds that the rename did not take.
 $renamedFile = Join-Path @@DEVVM_DIR@@ 'renamed-to'
 $ssh = 'C:\ProgramData\ssh'
-# The seed's files and where each goes; an administrator's keys are read from administrators_authorized_keys.
-$seed = [ordered]@{
-    'ssh_host_ed25519_key'     = 'ssh_host_ed25519_key'
-    'ssh_host_ed25519_key.pub' = 'ssh_host_ed25519_key.pub'
-    'authorized_keys'          = 'administrators_authorized_keys'
-}
+# The seed's files for sshd, each with its name in $ssh.
+$seed = [ordered]@{ @@!SEED_SSHD_TABLE@@ }
 # The seed's members after its marker.
-$seedNames = @('meta.json') + @($seed.Keys)
+$seedNames = @(@@SEED_META@@) + @($seed.Keys)
 
 # A file's bytes on the disk, whole or not at all: a temp file next to it, created with its ACL (nothing inherited, so no
 # one else can open it and no byte is written before the ACL holds), flushed to the disk, then renamed over the target,
@@ -62,18 +58,26 @@ function Save-ComputerName {
 }
 
 # The seed's files by name, read from devvm's seed archive on a raw disk. With no file system on it, Windows gives the
-# disk no volume, and only an administrator can open the disk itself. The archive's first member is empty and named
-# $marker: each disk's first sector is read to find it, and the seed disk is then read whole from its start, since a raw
-# disk reads only whole sectors. Nothing while no disk holds the seed. Each distinct error of a disk that cannot be read
-# is sent once, recorded in $Unread, which the caller keeps across polls.
+# disk no volume, and only an administrator can open the disk itself. The seed disk is the one whose archive starts
+# with the member $marker. It is read into memory, since a raw disk reads only whole sectors. Nothing while no disk holds
+# the seed. A failure to list the disks or to read one may pass, so the caller polls again: each distinct one is sent
+# once, and the caller keeps $Unread across polls.
 function Read-Seed([string[]]$Names, [Collections.Generic.HashSet[string]]$Unread) {
     $marker = @@SEED_MARKER@@
-    foreach ($disk in Get-Disk) {
-        # A disk that cannot be opened or read yet is passed over: the caller's next poll tries it again.
+    try { $disks = @(Get-Disk -ErrorAction Stop) } catch {
+        $failure = "the disks cannot be listed: $($_.Exception.Message)"
+        if ($Unread.Add($failure)) { Send-Line "DEVVM-WARNING=$failure" }
+        return
+    }
+    foreach ($disk in $disks) {
         $image = $null
         $stream = $null
         try {
             $stream = [IO.FileStream]::new($disk.Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite, 0)
+            # A tar header is 512 bytes.
+            if ($disk.LogicalSectorSize -lt 512 -or $disk.Size -lt $disk.LogicalSectorSize) {
+                throw [IO.IOException]::new("Windows reports $($disk.Size) bytes in sectors of $($disk.LogicalSectorSize)")
+            }
             $sector = [byte[]]::new($disk.LogicalSectorSize)
             $stream.ReadExactly($sector, 0, $sector.Length)
             # A member's name is the first 100 bytes of its header, padded with NULs.
@@ -83,8 +87,8 @@ function Read-Seed([string[]]$Names, [Collections.Generic.HashSet[string]]$Unrea
                 $stream.ReadExactly($image, 0, $image.Length)
             }
         } catch [IO.IOException], [UnauthorizedAccessException] {
-            $unreadable = "$($disk.Path): $($_.Exception.Message)"
-            if ($Unread.Add($unreadable)) { Send-Line "DEVVM-WARNING=the disk $unreadable" }
+            $failure = "the disk $($disk.Path): $($_.Exception.Message)"
+            if ($Unread.Add($failure)) { Send-Line "DEVVM-WARNING=$failure" }
             continue
         } finally {
             if ($stream) { $stream.Dispose() }
@@ -183,7 +187,7 @@ try {
     while (-not ($files = Read-Seed $seedNames $unread)) { Start-Sleep -Milliseconds 200 }
 
     # A boot that renames restarts and ends here: the seed, the boot id and sshd are the next boot's, which has the name.
-    $restarting = Set-ComputerNameFromSeed $files['meta.json'] $renamedFile
+    $restarting = Set-ComputerNameFromSeed $files[@@SEED_META@@] $renamedFile
     if ($restarting -isnot [bool]) { throw "Set-ComputerNameFromSeed answered $restarting, not a bool" }
     if ($restarting) { exit 0 }
 

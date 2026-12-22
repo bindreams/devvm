@@ -5,7 +5,6 @@ use secrecy::SecretString;
 use super::seed_files;
 use crate::backend::{MediaFormat, MediaKind};
 use crate::guest::windows::WindowsGuest;
-use crate::guest::windows::templates::TEMPLATES;
 use crate::guest::{GuestOs, SeedKeys, SeedSpec};
 use crate::instance::record::InstanceId;
 use crate::media::archive::MARKER;
@@ -117,27 +116,6 @@ fn the_seed_is_the_archive_of_the_seed_files_on_a_read_only_disk_written_as_a_pr
             .into_iter()
             .map(|file| (file.name, file.bytes)),
     );
-    assert_eq!(read, written);
-}
-
-/// The boot task reads the members it names and refuses a seed with any other, so the two lists are one.
-#[skuld::test]
-fn the_boot_task_reads_exactly_the_seed_files() {
-    let task = TEMPLATES.iter().find(|(name, _)| *name == "boot-task.ps1").unwrap().1;
-    assert!(task.contains("$seedNames = @('meta.json') + @($seed.Keys)"), "{task}");
-    let map = &task[task.find("$seed = [ordered]@{").unwrap()..];
-    let map = &map[..map.find("\n}").unwrap()];
-    let mut read = vec!["meta.json".to_owned()];
-    read.extend(
-        map.lines()
-            .skip(1)
-            .map(|line| line.trim().split('\'').nth(1).unwrap().to_owned()),
-    );
-    let written: Vec<String> = seed_files(&spec(Path::new(""), 1))
-        .unwrap()
-        .into_iter()
-        .map(|file| file.name)
-        .collect();
     assert_eq!(read, written);
 }
 

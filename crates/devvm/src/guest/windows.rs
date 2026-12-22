@@ -21,7 +21,7 @@ mod extract;
 mod paths;
 mod pins;
 pub(crate) mod ready;
-mod seed;
+pub(crate) mod seed;
 mod templates;
 pub(crate) mod wrap;
 
