@@ -241,7 +241,9 @@ impl Instance {
     /// already ended: the error then names its status.
     pub fn run_to(&self, cmd: &Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<ExitStatus> {
         let (guest, session, _op) = self.reached()?;
-        ops::run_to(&self.engine, &*guest, &session, cmd, out, err)
+        ops::run_to(&*guest, &session, cmd, out, err, &|lost| {
+            self.engine.progress().warn(lost.message())
+        })
     }
 }
 

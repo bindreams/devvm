@@ -21,7 +21,7 @@ use crate::store::layers::{Clock, SystemClock};
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::TestHost;
 use crate::test_support::stub_backend::{Attach, StubBackend};
-use crate::vm::ops::ops_tests::{running_instance, short_bound_instance};
+use crate::vm::ops::ops_tests::{Tell, running_instance, short_bound_instance};
 use crate::vm::{Guest, Handle, ops};
 use crate::{
     Command, Dirs, Error, ErrorKind, GuestKind, Image, Instance, InstanceState, ListFilter, StartOptions, Vm,
@@ -719,29 +719,25 @@ fn the_error_ends_with_the_end_of_the_serial_log_and_names_the_kept_copy(#[fixtu
 
 #[skuld::test]
 fn an_error_about_another_file_is_untouched_and_makes_no_file(#[fixture(unicode_home)] home: &Path) {
-    let serial = serial_in(home, "boot\n");
-    let logs = home.join("logs");
+    let (fx, _, vm) = probed_vm(home);
+    let serial = vm.instance().dir().serial_log();
+    std::fs::write(&serial, "boot\n").unwrap();
+    let op = vm.instance().dir().op_shared().unwrap();
+    let kept = |error: Error| vm.kept(&op, Err::<(), _>(error)).unwrap_err();
+    let logs = fx.env.dirs.logs();
     let other = home.join("other.log");
     let about_another = Error::new(ErrorKind::ConnectionLost, "lost").with_serial_log(&other);
-    let before = about_another.clone();
-    let about_none = Error::new(ErrorKind::Io, "no log");
 
-    let about_another = kept(&logs, &serial, about_another, &mut Vec::new());
-    let about_none = kept(&logs, &serial, about_none, &mut Vec::new());
+    let after = kept(about_another.clone());
 
-    assert_eq!(about_another.serial_log(), Some(other.as_path()));
-    assert_eq!(about_another.message(), before.message());
-    assert_eq!(about_none.message(), "no log");
+    assert_eq!(after.serial_log(), Some(other.as_path()));
+    assert_eq!(after.message(), about_another.message());
+    assert_eq!(kept(Error::new(ErrorKind::Io, "no log")).message(), "no log");
     assert!(files_in(&logs).is_empty(), "{:?}", files_in(&logs));
 
     // An error that already names a kept copy is another file's: a second pass keeps nothing more.
-    let first = kept(
-        &logs,
-        &serial,
-        Error::new(ErrorKind::Io, "lost").with_serial_log(&serial),
-        &mut Vec::new(),
-    );
-    let again = kept(&logs, &serial, first.clone(), &mut Vec::new());
+    let first = kept(Error::new(ErrorKind::Io, "lost").with_serial_log(&serial));
+    let again = kept(first.clone());
     assert_eq!(again.message(), first.message());
     assert_eq!(files_in(&logs).len(), 1, "{:?}", files_in(&logs));
 }
@@ -854,6 +850,12 @@ impl Clock for LockProbe {
 /// A `Vm` over the running instance `foo`, whose machine is the stub's and whose errors name the instance's serial log;
 /// the fixture its server belongs to, and the probe that is its engine's clock.
 fn probed_vm(home: &Path) -> (EngineFixture, Arc<LockProbe>, Vm) {
+    let (fx, probe, _, vm) = probed_vm_telling(home);
+    (fx, probe, vm)
+}
+
+/// [`probed_vm`] with the progress it reports to.
+fn probed_vm_telling(home: &Path) -> (EngineFixture, Arc<LockProbe>, Arc<MemoryProgress>, Vm) {
     let (fx, stub, progress) = stub_fixture(home, Attach::Running);
     let instance = running_instance(&fx, home);
     let mut machine = running_machine(home, fx.server.addr());
@@ -866,14 +868,14 @@ fn probed_vm(home: &Path) -> (EngineFixture, Arc<LockProbe>, Vm) {
         backends: as_qemu(stub.clone()),
         guests: fx.guests.clone(),
         clock: probe.clone(),
-        progress,
+        progress: progress.clone(),
         hooks: Arc::new(NoHooks),
         boot_bound: DEFAULT_BOOT_BOUND,
     });
     let instance = Instance::open_in(&engine, "foo").unwrap();
     let vm = vm_over(reached(&instance), instance);
     *vm.machine.lock().unwrap() = Some(stub.attach(&machine).unwrap());
-    (fx, probe, vm)
+    (fx, probe, progress, vm)
 }
 
 /// The text of the copy `error` names, which is in the logs directory of `fx`.
@@ -917,4 +919,41 @@ fn every_operation_of_a_vm_that_fails_keeps_its_serial_log_before_another_comman
         assert_eq!(text_of_copy(&fx, &error), console, "{name}");
         probe.assert_copied_under_the_lock(name);
     }
+}
+
+#[skuld::test]
+fn a_loss_reported_as_a_warning_names_a_kept_copy_of_the_serial_log(#[fixture(unicode_home)] home: &Path) {
+    let (fx, probe, progress, vm) = probed_vm_telling(home);
+    std::fs::write(vm.instance().dir().serial_log(), "boot\nlogin:\n").unwrap();
+    let (session, end, _) = session_with_a_watcher_to_end(vm.instance());
+    *vm.session.lock().unwrap() = Some(session);
+    let (told, heard) = mpsc::channel();
+
+    // The status arrives, then output, then the VM exits under the command: a loss after the status.
+    let status = std::thread::scope(|scope| {
+        let run = scope.spawn(|| {
+            vm.run_to(
+                &Command::new(["status-then-marker"]),
+                &mut Tell(told),
+                &mut std::io::sink(),
+            )
+        });
+        assert_eq!(heard.recv().unwrap(), b"marker\n");
+        end.send(Ok(())).unwrap();
+        run.join().unwrap()
+    });
+
+    status.expect("the command's status stands");
+    probe.assert_copied_under_the_lock("run_to");
+    let logs = fx.env.dirs.logs();
+    let copies = files_in(&logs);
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), "boot\nlogin:\n");
+    let warnings = progress.warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("the VM process exited"), "{warnings:?}");
+    assert!(
+        warnings[0].ends_with(&format!("(serial log: {})", copies[0].display())),
+        "a warning is one line, so the end of the log is not in it: {warnings:?}"
+    );
 }

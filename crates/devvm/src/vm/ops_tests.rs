@@ -49,7 +49,7 @@ fn recorded(instance: &Instance) -> Option<MachineRecord> {
 }
 
 /// A writer that tells a channel every chunk it is given.
-struct Tell(mpsc::Sender<Vec<u8>>);
+pub(crate) struct Tell(pub(crate) mpsc::Sender<Vec<u8>>);
 
 impl Write for Tell {
     fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {

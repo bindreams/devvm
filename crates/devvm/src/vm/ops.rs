@@ -25,20 +25,19 @@ pub(super) fn run(guest: &dyn GuestOs, session: &SshSession, cmd: &Command) -> R
 }
 
 /// Runs `cmd`, writing its output to `out` and `err` as it arrives. The command's status is the result: what could not
-/// be carried after it (`FinishedWithLoss`) goes to the progress channel, and a host writer that closed is an `io`
-/// error.
+/// be carried after it (`FinishedWithLoss`) goes to `warn`, and a host writer that closed is an `io` error.
 pub(super) fn run_to(
-    engine: &Engine,
     guest: &dyn GuestOs,
     session: &SshSession,
     cmd: &Command,
     out: &mut dyn Write,
     err: &mut dyn Write,
+    warn: &dyn Fn(Error),
 ) -> Result<ExitStatus> {
     match session.exec(&guest.wrap(cmd)?, out, err)? {
         ExecEnd::Finished(status) => Ok(status),
         ExecEnd::FinishedWithLoss { status, lost } => {
-            engine.progress().warn(lost.message());
+            warn(lost);
             Ok(status)
         }
         ExecEnd::HostOutputClosed { error, status, lost } => {

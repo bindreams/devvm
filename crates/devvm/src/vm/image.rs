@@ -48,18 +48,8 @@ mod image_linux_tests;
 pub(crate) const DEFAULT_CPUS: u32 = 2;
 pub(crate) const DEFAULT_MEMORY: u64 = 4 << 30;
 
-/// What a tail of the serial log is called.
-const TAILED: &str = "the serial log";
-
-/// `error` whose serial log is `serial`: the log copied to `logs` ([`keep_copy`]), the error's path set to the copy and
-/// the copy's last lines added. A copy that fails is told in the error, which keeps its first failure and gets the last
-/// lines of the original. An error that names another file, or a log that is not there, is returned as it is and no file
-/// is made.
-///
-/// `last` is the copy an earlier call for `serial` made, or `None`, and is set to the one the error names. A copy as long
-/// as the log is of the same log, since a log only grows: it is named again and no other is made.
-///
-/// Call it while no one can remove or replace `serial`: for an instance's log, under its op lock.
+/// [`copy_serial_log`], with the last lines of the copy added to the error, or those of the original when no copy was
+/// made of it.
 pub(crate) fn keep_serial_log(
     logs: &Path,
     clock: &dyn Clock,
@@ -68,9 +58,27 @@ pub(crate) fn keep_serial_log(
     warn: &mut dyn FnMut(&str),
     error: Error,
 ) -> Error {
-    if error.serial_log() != Some(serial) {
-        return error;
-    }
+    let error = copy_serial_log(logs, clock, serial, last, warn, error);
+    let named = error.serial_log().unwrap_or(serial).to_owned();
+    error.with_log_tail("the serial log", &named)
+}
+
+/// `error` of the guest whose serial log is `serial`: the log copied to `logs` ([`keep_copy`]) and the error's path set
+/// to the copy. A copy that fails is told in the error, which keeps its first failure. The error for a log that is not
+/// there is returned as it is, and no file is made.
+///
+/// `last` is the copy an earlier call for `serial` made, or `None`, and is set to the one the error names. A copy as long
+/// as the log is of the same log, since a log only grows: it is named again and no other is made.
+///
+/// Call it while no one can remove or replace `serial`: for an instance's log, under its op lock.
+fn copy_serial_log(
+    logs: &Path,
+    clock: &dyn Clock,
+    serial: &Path,
+    last: &mut Option<PathBuf>,
+    warn: &mut dyn FnMut(&str),
+    error: Error,
+) -> Error {
     let copy = match last.take() {
         Some(copy) => same_length(&copy, serial).and_then(|same| match same {
             true => Ok(Some(copy)),
@@ -81,14 +89,15 @@ pub(crate) fn keep_serial_log(
     match copy {
         Ok(Some(copy)) => {
             *last = Some(copy.clone());
-            error.with_log_tail(TAILED, &copy).with_serial_log(copy)
+            error.with_serial_log(copy)
         }
         Ok(None) => error,
-        Err(e) => error
-            .with_step(format_args!("the serial log was not kept: {e}"))
-            .with_log_tail(TAILED, serial),
+        Err(e) => error.with_step(format_args!("the serial log was not kept: {e}")),
     }
 }
+
+/// [`keep_serial_log`] or [`copy_serial_log`].
+type KeepLog = fn(&Path, &dyn Clock, &Path, &mut Option<PathBuf>, &mut dyn FnMut(&str), Error) -> Error;
 
 /// Whether both files are there and equally long.
 fn same_length(a: &Path, b: &Path) -> std::io::Result<bool> {
@@ -420,22 +429,30 @@ impl Vm {
         session.map(drop)
     }
 
-    /// `result` of an operation that still holds `_op`, with the serial log an error names copied beside the run's log
-    /// ([`keep_serial_log`]): the log goes with the instance, and the error is read after it. Under the lock no other
-    /// command removes the instance or puts another in its place.
-    fn kept<T>(&self, _op: &impl OpHeld, result: Result<T>) -> Result<T> {
-        result.map_err(|error| {
-            let instance = self.instance();
-            let engine = &instance.engine;
-            keep_serial_log(
-                &engine.dirs().logs(),
-                &**engine.clock(),
-                &instance.dir().serial_log(),
-                &mut self.kept.lock().unwrap_or_else(PoisonError::into_inner),
-                &mut |warning| engine.progress().warn(warning),
-                error,
-            )
-        })
+    /// `result` of an operation that still holds `op`, with the serial log an error names copied beside the run's log
+    /// and its end added ([`keep_serial_log`]).
+    fn kept<T>(&self, op: &impl OpHeld, result: Result<T>) -> Result<T> {
+        result.map_err(|error| self.keep_with(op, error, keep_serial_log))
+    }
+
+    /// `error` of an operation that still holds `_op`, through `keep` when it names this VM's serial log: the log goes
+    /// with the instance, and the error is read after it. Under the lock no other command removes the instance or puts
+    /// another in its place.
+    fn keep_with(&self, _op: &impl OpHeld, error: Error, keep: KeepLog) -> Error {
+        let instance = self.instance();
+        let engine = &instance.engine;
+        let serial = instance.dir().serial_log();
+        if error.serial_log() != Some(&serial) {
+            return error;
+        }
+        keep(
+            &engine.dirs().logs(),
+            &**engine.clock(),
+            &serial,
+            &mut self.kept.lock().unwrap_or_else(PoisonError::into_inner),
+            &mut |warning| engine.progress().warn(warning),
+            error,
+        )
     }
 
     /// The guest and the session for one operation, which holds `op`.
@@ -499,25 +516,40 @@ impl Vm {
 
     /// Runs `attempt` on the guest and its session ([`Vm::on_session`]) under the shared op lock, and keeps the serial
     /// log of a failure.
-    fn on_guest<T>(&self, mut attempt: impl FnMut(&Arc<dyn GuestOs>, &SshSession) -> Result<T>) -> Result<T> {
+    fn on_guest<T>(
+        &self,
+        mut attempt: impl FnMut(&OpShared, &Arc<dyn GuestOs>, &SshSession) -> Result<T>,
+    ) -> Result<T> {
         let op = self.instance().dir().op_shared()?;
         self.kept(
             &op,
             self.reached(&op)
-                .and_then(|(guest, session)| self.on_session(&op, &session, |session| attempt(&guest, session))),
+                .and_then(|(guest, session)| self.on_session(&op, &session, |session| attempt(&op, &guest, session))),
         )
     }
 
     /// Runs `cmd` in the guest, writing its output to `out` and `err` as it arrives. As [`Instance::run_to`].
     pub fn run_to(&self, cmd: &Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<ExitStatus> {
         let engine = &self.instance().engine;
-        self.on_guest(|guest, session| ops::run_to(engine, &**guest, session, cmd, &mut *out, &mut *err))
+        self.on_guest(|op, guest, session| {
+            // A warning is one line, so it names the log and holds no lines of it.
+            let warn = &|lost| {
+                engine
+                    .progress()
+                    .warn(self.keep_with(op, lost, copy_serial_log).message())
+            };
+            ops::run_to(&**guest, session, cmd, &mut *out, &mut *err, warn)
+        })
     }
 }
 
 impl Guest for Vm {
     fn run(&self, cmd: &Command) -> Result<Output> {
-        self.on_guest(|guest, session| ops::run(&**guest, session, cmd))
+        self.on_guest(|op, guest, session| {
+            let mut output = ops::run(&**guest, session, cmd)?;
+            output.loss = output.loss.map(|lost| self.keep_with(op, lost, keep_serial_log));
+            Ok(output)
+        })
     }
 
     fn reboot(&self) -> Result<()> {
@@ -527,11 +559,11 @@ impl Guest for Vm {
 
     fn copy_in(&self, src: &Path, dest: &str) -> Result<()> {
         let engine = &self.instance().engine;
-        self.on_guest(|guest, session| ops::copy_in(engine, guest, session, src, dest))
+        self.on_guest(|_, guest, session| ops::copy_in(engine, guest, session, src, dest))
     }
 
     fn copy_out(&self, src: &str, dest: &Path) -> Result<()> {
         let engine = &self.instance().engine;
-        self.on_guest(|guest, session| ops::copy_out(engine, guest, session, src, dest))
+        self.on_guest(|_, guest, session| ops::copy_out(engine, guest, session, src, dest))
     }
 }
