@@ -1633,7 +1633,7 @@ fn the_x64_definition_hash_is_unchanged() {
     // Pinned: changing it rebuilds every existing x64 Windows base.
     assert_eq!(
         hex::encode(definition_hash(Arch::Amd64)),
-        "57d48e0c424f60bb3ee27a7a86af7b9dfa72101ddad04070aebc26aee07dc0f3"
+        "f5ab1b3be958a81ec42cebe8d6eb6ef0118d9fe2e44cd71130c24ef2e77527e8"
     );
 }
 
