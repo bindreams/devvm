@@ -15,10 +15,11 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::Result;
 use crate::contain::{Lifetime, VmCommand, VmProcess};
-use crate::host::{self, Hold, Host};
+use crate::host::{self, HeldFile, Host};
 use crate::test_support::helper;
 
 #[cfg(windows)]
@@ -67,31 +68,22 @@ pub fn forget_earlier_runs(state_dir: &Path) -> std::io::Result<()> {
 
 /// Spawns the fake VM frozen on `host`, with `state_dir` for its `started` file and its log.
 pub fn spawn_frozen(host: &dyn Host, state_dir: &Path, lifetime: Lifetime) -> Result<VmProcess> {
-    spawn_command(host, state_dir, lifetime, None)
+    spawn_frozen_holding(host, state_dir, lifetime, Vec::new())
 }
 
-/// `spawn_frozen`, with `hold` given to the VM.
+/// `spawn_frozen`, with `holds` given to the VM.
 pub fn spawn_frozen_holding(
     host: &dyn Host,
     state_dir: &Path,
     lifetime: Lifetime,
-    hold: Box<dyn Hold>,
-) -> Result<VmProcess> {
-    spawn_command(host, state_dir, lifetime, Some(hold))
-}
-
-fn spawn_command(
-    host: &dyn Host,
-    state_dir: &Path,
-    lifetime: Lifetime,
-    hold: Option<Box<dyn Hold>>,
+    holds: Vec<Arc<dyn HeldFile>>,
 ) -> Result<VmProcess> {
     let command = VmCommand {
         args: vec![state_dir.into()],
         clear_env: false,
         env: vec![(helper::HELPER_VAR.into(), "fake-vm".into())],
         cwd: None,
-        hold,
+        holds,
     };
     VmProcess::spawn_frozen(host, &helper::exe(), command, lifetime, &log(state_dir))
 }

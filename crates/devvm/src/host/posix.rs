@@ -11,7 +11,7 @@ use cosca::identity::ProcessId;
 
 use super::names::{posix_problem, unix_run_dir};
 use super::{
-    Accel, ChangeDirModeError, Entry, FileId, Hold, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome,
+    Accel, ChangeDirModeError, Entry, FileId, HeldFile, Hold, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome,
     ProcessWatch, SystemDirs, Unavailable, after_failed_write, create_new_with, look_failed, nearest_existing_dir,
 };
 use crate::exit::ExitWidth;
@@ -323,6 +323,10 @@ impl<M: UnixOs> Host for M {
 
     fn hold_existing(&self, path: &Path) -> std::io::Result<HoldOutcome> {
         hold::existing(self, path)
+    }
+
+    fn hold_shared(&self, path: &Path, create: bool) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
+        hold::shared(self, path, create)
     }
 
     /// A delete is one `unlink` here, so nobody is ever half way through one.

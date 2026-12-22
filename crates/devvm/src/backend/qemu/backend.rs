@@ -85,7 +85,7 @@ impl QemuBackend {
             clear_env: true,
             env: install.environment(self.host.system_dirs().as_ref())?,
             cwd: Some(cwd),
-            hold: Some(hold),
+            holds: vec![Arc::<dyn Hold>::from(hold)],
         };
         // Every launch in a directory appends to its `qemu.log`: this one's output begins where the file ends now.
         let log = qemu_log(&spec.dir);

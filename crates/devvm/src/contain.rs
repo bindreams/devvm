@@ -2,11 +2,12 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use cosca::error::RecordErrorKind;
 use cosca::identity::{Liveness, ProcessId, ProcessIdRecord};
 
-use crate::host::{Hold, Host};
+use crate::host::{HeldFile, Host};
 use crate::{Error, ErrorKind, Result};
 
 #[cfg(test)]
@@ -137,9 +138,13 @@ pub(crate) struct VmCommand {
     pub(crate) clear_env: bool,
     pub(crate) env: Vec<(OsString, OsString)>,
     pub(crate) cwd: Option<PathBuf>,
-    /// A hold the process keeps until it exits. This process's own copy goes once the process has it.
-    pub(crate) hold: Option<Box<dyn Hold>>,
+    /// The holds the process keeps until it exits. This process's own references to them go once the process has them.
+    pub(crate) holds: Vec<Arc<dyn HeldFile>>,
 }
+
+/// The first of the descriptors a VM process has its holds at off Windows, one after another in the order of
+/// [`VmCommand::holds`]: the first after its stdio.
+const FIRST_HOLD_FD: i32 = 3;
 
 impl VmProcess {
     /// Starts the program at `program` frozen: the process exists and has an identity, and has not run. Record the
@@ -179,7 +184,7 @@ impl VmProcess {
             clear_env,
             env,
             cwd,
-            hold,
+            holds,
         } = command;
         let mut cmd = cosca::Command::new();
         cmd.arg(program).args(args);
@@ -190,9 +195,9 @@ impl VmProcess {
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
-        let giving = |e| Error::io(ErrorKind::Io, "cannot give the VM process its hold", e);
-        if let Some(hold) = &hold {
-            hold.pass_to_spawn(&mut cmd).map_err(giving)?;
+        let giving = |e| Error::io(ErrorKind::Io, "cannot give the VM process a hold", e);
+        for (descriptor, hold) in (FIRST_HOLD_FD..).zip(&holds) {
+            hold.pass_to_spawn(&mut cmd, descriptor).map_err(giving)?;
         }
         cmd.executable(program).contain();
         let file = std::fs::OpenOptions::new()
@@ -217,7 +222,7 @@ impl VmProcess {
                 ),
             ));
         };
-        if let Some(hold) = hold {
+        for hold in holds {
             hold.share_with(id).map_err(giving)?;
         }
         Ok(VmProcess {

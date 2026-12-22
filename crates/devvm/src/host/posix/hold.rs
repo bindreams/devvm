@@ -1,4 +1,4 @@
-//! A hold off Windows: an exclusive `flock`, which belongs to the open file and so to every duplicate of it.
+//! A hold off Windows: a `flock`, which belongs to the open file and so to every duplicate of it.
 
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -7,16 +7,18 @@ use cosca::identity::ProcessId;
 
 use super::UnixOs;
 use crate::host::{
-    FileId, Hold, HoldOutcome, after_failed_write, is_a_link, is_absent, new_name, refused_as_link,
+    FileId, HeldFile, Hold, HoldOutcome, after_failed_write, is_a_link, is_absent, new_name, refused_as_link,
     symlink_metadata_if_present,
 };
 
-/// The descriptor a process given a hold has it at. The program does not know it is there.
-const HOLD_FD: i32 = 3;
+/// An open file with a `flock` on it, exclusive or shared.
+#[derive(Debug)]
+struct FlockedFile(File);
 
+/// The exclusive hold.
 #[derive(Debug)]
 struct FlockHold {
-    file: File,
+    held: FlockedFile,
     path: PathBuf,
     /// Read from the descriptor when the hold was taken; `None` for a host that cannot tell files apart.
     id: Option<FileId>,
@@ -26,7 +28,7 @@ impl FlockHold {
     fn of(file: File, path: &Path, host: &dyn UnixOs) -> std::io::Result<FlockHold> {
         let id = host.identity(&file.metadata()?);
         Ok(FlockHold {
-            file,
+            held: FlockedFile(file),
             path: path.to_owned(),
             id,
         })
@@ -117,16 +119,30 @@ pub(super) fn existing(host: &dyn UnixOs, path: &Path) -> std::io::Result<HoldOu
     }
 }
 
-impl Hold for FlockHold {
+/// Holds the file at `path` shared unless somebody holds it exclusively, through [`open_refusing_links`].
+pub(super) fn shared(host: &dyn UnixOs, path: &Path, create: bool) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
+    let file = match open_refusing_links(host, path, create) {
+        Ok(file) => file,
+        Err(e) if !create && is_absent(&e) => return Ok(HoldOutcome::Absent),
+        Err(e) => return Err(e),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(HoldOutcome::Taken(Box::new(FlockedFile(file)))),
+        Err(TryLockError::WouldBlock) => Ok(HoldOutcome::Busy),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+impl HeldFile for FlockedFile {
     fn file(&self) -> &File {
-        &self.file
+        &self.0
     }
 
-    /// A duplicate of the file at the child's descriptor [`HOLD_FD`]: the lock belongs to the open file, so the
-    /// duplicate keeps it. The copy here is close-on-exec, as every file std opens is.
-    fn pass_to_spawn(&self, cmd: &mut cosca::Command) -> std::io::Result<()> {
-        let duplicate = self.file.try_clone()?;
-        cmd.fd(HOLD_FD, cosca::Stdio::from_file(duplicate))
+    /// A duplicate of the file: the lock belongs to the open file, so the duplicate keeps it. The program does not know
+    /// it is there. The copy here is close-on-exec, as every file std opens is.
+    fn pass_to_spawn(&self, cmd: &mut cosca::Command, descriptor: i32) -> std::io::Result<()> {
+        let duplicate = self.0.try_clone()?;
+        cmd.fd(descriptor, cosca::Stdio::from_file(duplicate))
             .map(drop)
             .map_err(std::io::Error::other)
     }
@@ -135,7 +151,23 @@ impl Hold for FlockHold {
     fn share_with(&self, _process: ProcessId) -> std::io::Result<()> {
         Ok(())
     }
+}
 
+impl HeldFile for FlockHold {
+    fn file(&self) -> &File {
+        self.held.file()
+    }
+
+    fn pass_to_spawn(&self, cmd: &mut cosca::Command, descriptor: i32) -> std::io::Result<()> {
+        self.held.pass_to_spawn(cmd, descriptor)
+    }
+
+    fn share_with(&self, process: ProcessId) -> std::io::Result<()> {
+        self.held.share_with(process)
+    }
+}
+
+impl Hold for FlockHold {
     fn id(&self) -> std::io::Result<FileId> {
         self.id
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Unsupported, "this build cannot tell files apart"))

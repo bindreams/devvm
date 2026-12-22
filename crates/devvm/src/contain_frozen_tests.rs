@@ -3,12 +3,13 @@
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
+use std::sync::Arc;
 
 use cosca::identity::ProcessIdRecord;
 
 use crate::backend::fake::{ask_to_crash, ask_to_exit};
 use crate::contain::{Lifetime, VmProcess};
-use crate::host::HoldOutcome;
+use crate::host::{HeldFile, Hold, HoldOutcome};
 use crate::test_support::fake_vm::{self, STARTED, await_port, connect_when_up, first_record, frozen};
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::helper;
@@ -55,25 +56,41 @@ fn a_vm_the_hosts_detach_refuses_never_runs(#[fixture(unicode_home)] home: &Path
     assert!(!home.join(STARTED).exists(), "a refused VM never ran");
 }
 
-/// The hold a launch gives its VM is the VM's alone once the launch has it: the file stays held while the VM lives, and
-/// is free once it is gone. It is what keeps a sweep off a running VM's files.
+/// The holds a launch gives its VM are the VM's alone once the launch has let go: the files stay held while the VM
+/// lives, and are free once it is gone. An exclusive one keeps a sweep off a running VM's files; a shared one, a cleanup
+/// off the build the VM runs from.
 #[skuld::test]
-fn a_hold_given_to_a_vm_keeps_its_file_held_until_the_vm_is_gone(#[fixture(unicode_home)] home: &Path) {
-    let path = home.join("x.sock.hold");
-    let hold = host::current().hold_new(&path).unwrap();
+fn holds_given_to_a_vm_keep_their_files_held_until_the_vm_is_gone(#[fixture(unicode_home)] home: &Path) {
+    let host = host::current();
+    let (exclusive, shared) = (home.join("x.sock.hold"), home.join("build.lock"));
+    let holds: Vec<Arc<dyn HeldFile>> = vec![
+        Arc::<dyn Hold>::from(host.hold_new(&exclusive).unwrap()),
+        match host.hold_shared(&shared, true).unwrap() {
+            HoldOutcome::Taken(hold) => Arc::from(hold),
+            other => panic!("nobody else holds the file: {other:?}"),
+        },
+    ];
 
-    let mut vm = fake_vm::spawn_frozen_holding(host::current(), home, Lifetime::DiesWithOwner, hold).unwrap();
+    // The spawn takes the only references this process has.
+    let mut vm = fake_vm::spawn_frozen_holding(host, home, Lifetime::DiesWithOwner, holds).unwrap();
 
-    let held = || matches!(host::current().hold_existing(&path).unwrap(), HoldOutcome::Busy);
-    assert!(held(), "the frozen VM holds the file");
+    let held = |path: &Path| matches!(host.hold_existing(path).unwrap(), HoldOutcome::Busy);
+    assert!(held(&exclusive) && held(&shared), "the frozen VM holds the files");
     vm.resume().unwrap();
     connect_when_up(&vm, await_port(&vm, home));
-    assert!(held(), "the running VM holds the file");
-    vm.kill().unwrap();
+    assert!(held(&exclusive) && held(&shared), "the running VM holds the files");
     assert!(
-        matches!(host::current().hold_existing(&path).unwrap(), HoldOutcome::Taken(_)),
-        "the file is free once the VM is gone"
+        matches!(host.hold_shared(&shared, false).unwrap(), HoldOutcome::Taken(_)),
+        "the VM's hold is shared"
     );
+    vm.kill().unwrap();
+    for path in [&exclusive, &shared] {
+        assert!(
+            matches!(host.hold_existing(path).unwrap(), HoldOutcome::Taken(_)),
+            "{} is free once the VM is gone",
+            path.display()
+        );
+    }
 }
 
 #[skuld::test]
