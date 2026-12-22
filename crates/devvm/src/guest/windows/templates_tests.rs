@@ -1113,7 +1113,7 @@ fn the_boot_task_waits_for_a_connect_to_the_agent_socket_not_for_a_process() {
 fn the_boot_task_waits_for_the_seed_disk_with_no_cap() {
     let task = rendered("boot-task.ps1");
     // The disk may appear after the boot has started; the host's boot bound ends a wait that never gets there.
-    assert!(task.contains("while (-not ($files = Read-Seed $seedNames)) { Start-Sleep -Milliseconds 200 }"));
+    assert!(task.contains("while (-not ($files = Read-Seed $seedNames $unread)) { Start-Sleep -Milliseconds 200 }"));
 }
 
 /// The seed's files are read from the raw disk into memory and written only to their targets, with their ACLs.
@@ -1659,7 +1659,7 @@ fn the_x64_definition_hash_is_unchanged() {
     // Pinned: changing it rebuilds every existing x64 Windows base.
     assert_eq!(
         hex::encode(definition_hash(Arch::Amd64)),
-        "da7f4893effda6621a94361618d96ce1d499702e8a47839249c609648e9c4c5b"
+        "3995ab23b971ffb93fc8859414805548ff2722cb48fe20176f433852d1bc92b4"
     );
 }
 

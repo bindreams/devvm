@@ -64,8 +64,9 @@ function Save-ComputerName {
 # The seed's files by name, read from devvm's seed archive on a raw disk. With no file system on it, Windows gives the
 # disk no volume, and only an administrator can open the disk itself. The archive's first member is empty and named
 # $marker: each disk's first sector is read to find it, and the seed disk is then read whole from its start, since a raw
-# disk reads only whole sectors. Nothing while no disk holds the seed.
-function Read-Seed([string[]]$Names) {
+# disk reads only whole sectors. Nothing while no disk holds the seed. Each distinct error of a disk that cannot be read
+# is sent once, recorded in $Unread, which the caller keeps across polls.
+function Read-Seed([string[]]$Names, [Collections.Generic.HashSet[string]]$Unread) {
     $marker = @@SEED_MARKER@@
     foreach ($disk in Get-Disk) {
         # A disk that cannot be opened or read yet is passed over: the caller's next poll tries it again.
@@ -82,6 +83,8 @@ function Read-Seed([string[]]$Names) {
                 $stream.ReadExactly($image, 0, $image.Length)
             }
         } catch [IO.IOException], [UnauthorizedAccessException] {
+            $unreadable = "$($disk.Path): $($_.Exception.Message)"
+            if ($Unread.Add($unreadable)) { Send-Line "DEVVM-WARNING=the disk $unreadable" }
             continue
         } finally {
             if ($stream) { $stream.Dispose() }
@@ -176,7 +179,8 @@ try {
     Remove-StaleRequests $root
 
     # The disk may appear after the boot has started.
-    while (-not ($files = Read-Seed $seedNames)) { Start-Sleep -Milliseconds 200 }
+    $unread = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    while (-not ($files = Read-Seed $seedNames $unread)) { Start-Sleep -Milliseconds 200 }
 
     # A boot that renames restarts and ends here: the seed, the boot id and sshd are the next boot's, which has the name.
     $restarting = Set-ComputerNameFromSeed $files['meta.json'] $renamedFile

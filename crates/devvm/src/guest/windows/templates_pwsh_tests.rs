@@ -1063,8 +1063,9 @@ fn disk_of(dir: &std::path::Path, number: usize, bytes: &[u8]) -> String {
     )
 }
 
-/// `Read-Seed` of the boot task as shipped, asked for the seed's file names, with `Get-Disk` listing `disks` in order.
-/// Returns `none`, `threw:<message>`, or each file it read as `<name>=<hex>`.
+/// `Read-Seed` of the boot task as shipped, polled twice for the seed's file names, with `Get-Disk` listing `disks` in
+/// order. Returns each line it sent as `sent:<line>`, then `none`, `threw:<message>`, or each file it read as
+/// `<name>=<hex>`.
 fn read_seed(disks: &[&[u8]]) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let listed: Vec<String> = disks
@@ -1081,8 +1082,12 @@ fn read_seed_listed(dir: &std::path::Path, listed: &[String]) -> Vec<String> {
     let names: Vec<String> = seed_members().iter().map(|(name, _)| literal(name)).collect();
     let script = r#"$ErrorActionPreference = 'Stop'
 @@SHIPPED@@function Get-Disk { @@DISKS@@ }
+function Send-Line([string]$Text) { [Console]::Out.WriteLine("sent:$Text") }
 try {
-    $files = Read-Seed @(@@NAMES@@)
+    $unread = [Collections.Generic.HashSet[string]]::new()
+    # Two polls, as the boot task's wait makes them: an error is sent at the first only.
+    $files = Read-Seed @(@@NAMES@@) $unread
+    $files = Read-Seed @(@@NAMES@@) $unread
     if ($null -eq $files) { 'none' } else { foreach ($name in $files.Keys) { "$name=$([Convert]::ToHexString($files[$name]).ToLowerInvariant())" } }
 } catch { "threw:$($_.Exception.Message)" }
 "#
@@ -1172,7 +1177,17 @@ fn a_disk_that_cannot_be_opened_or_read_is_passed_over(#[fixture(pwsh_wrap)] _gr
         disk_of(dir.path(), 1, b""),
         disk_of(dir.path(), 2, &seed_image()),
     ];
-    assert_eq!(read_seed_listed(dir.path(), &listed), seed_read());
+    let read = read_seed_listed(dir.path(), &listed);
+    let (sent, files): (Vec<_>, Vec<_>) = read.into_iter().partition(|line| line.starts_with("sent:"));
+    assert_eq!(files, seed_read());
+    // Each unreadable disk is named once, though both polls fail on it.
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    for (disk, line) in ["absent", "disk1"].iter().zip(&sent) {
+        assert!(
+            line.starts_with("sent:DEVVM-WARNING=the disk ") && line.contains(disk),
+            "{sent:?}"
+        );
+    }
 }
 
 #[skuld::test]
