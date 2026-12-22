@@ -537,6 +537,17 @@ fn after_failed_write(
     }
 }
 
+/// The major and minor numbers of a macOS product version: `27.2.1` is `(27, 2)`, `27` is `(27, 0)`.
+pub(crate) fn major_minor(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = match parts.next() {
+        Some(minor) => minor.parse().ok()?,
+        None => 0,
+    };
+    Some((major, minor))
+}
+
 /// The host this binary runs on.
 pub(crate) fn current() -> &'static dyn Host {
     static CURRENT: Current = Current;

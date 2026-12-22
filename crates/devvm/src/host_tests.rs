@@ -2,7 +2,9 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::OtherHost;
-use super::{Comparison, FileId, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome, current, host_exit_width};
+use super::{
+    Comparison, FileId, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome, current, host_exit_width, major_minor,
+};
 use crate::Arch;
 use crate::exit::ExitWidth;
 use crate::test_groups::{Group, PINNED_CHILD, acp_1252, symlinks};
@@ -1289,4 +1291,13 @@ fn read_from_a_file_that_is_not_there_is_the_absent_error(#[fixture(unicode_home
     let error = super::read_from(&home.join("not-there.log"), 0).unwrap_err();
 
     assert!(super::is_absent(&error), "{error}");
+}
+
+#[skuld::test]
+fn a_product_version_is_read_to_its_major_and_minor_numbers() {
+    assert_eq!(major_minor("27.2.1"), Some((27, 2)));
+    assert_eq!(major_minor("15.6"), Some((15, 6)));
+    assert_eq!(major_minor("27"), Some((27, 0)));
+    assert_eq!(major_minor(""), None);
+    assert_eq!(major_minor("27.x"), None);
 }

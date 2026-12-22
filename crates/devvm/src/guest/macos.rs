@@ -11,6 +11,7 @@ use crate::{Arch, Command, GuestKind, Result, RunAs};
 
 pub(crate) mod builder;
 mod ready;
+mod restore_image;
 pub(crate) mod seed;
 
 #[cfg(test)]
