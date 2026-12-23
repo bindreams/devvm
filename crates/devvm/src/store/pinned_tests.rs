@@ -427,6 +427,55 @@ fn a_file_that_cannot_be_looked_at_is_left_alone_and_does_not_keep_the_others_fr
     assert!(!warning.contains("is missing"), "{warning}");
 }
 
+#[skuld::test]
+fn a_build_whose_only_lack_is_a_file_that_cannot_be_looked_at_is_not_extracted_again(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let world = world(home);
+    let published = world.install().unwrap();
+    let unseen = published.join("share/deep/a.fd");
+    std::fs::remove_file(&unseen).unwrap();
+    symlink(&unseen, &unseen);
+
+    assert_eq!(world.install().unwrap(), published);
+
+    assert_eq!(world.extractions(), 1, "a repair leaves such a file alone");
+    assert!(world.warning(&published).contains("cannot look at"));
+}
+
+#[skuld::test]
+fn a_list_that_names_other_files_than_the_zip_is_replaced(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let published = world.install().unwrap();
+    std::fs::write(published.join(super::files::LIST), r#"["bin/tool","bin/x.dll"]"#).unwrap();
+
+    assert_eq!(world.install().unwrap(), published);
+    assert_eq!(world.install().unwrap(), published);
+
+    assert_whole(&published, None);
+    assert_eq!(world.extractions(), 2, "one repair");
+    assert_eq!(world.used_as_it_is(), Vec::<String>::new());
+}
+
+/// A cleaner takes a file, and the list while the zip is extracted.
+#[skuld::test]
+fn a_list_that_goes_during_the_extraction_is_written_again(#[fixture(unicode_home)] home: &Path) {
+    let mut world = world(home);
+    let published = world.install().unwrap();
+    std::fs::remove_file(published.join("share/b.fd")).unwrap();
+    let list = published.join(super::files::LIST);
+    world.check = Box::new(move |_| {
+        std::fs::remove_file(&list).unwrap();
+        Ok(())
+    });
+
+    assert_eq!(world.install().unwrap(), published);
+
+    assert_whole(&published, None);
+    assert_eq!(world.used_as_it_is(), Vec::<String>::new());
+}
+
 /// The list cannot be read or written, and a file cannot be put back.
 #[skuld::test]
 fn a_repair_that_fails_in_more_than_one_way_names_each(#[fixture(unicode_home)] home: &Path) {

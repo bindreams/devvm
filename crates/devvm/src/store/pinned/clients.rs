@@ -1,7 +1,8 @@
 //! The programs that use a cache of pinned builds, and the build each one needs: one file per program in `.clients/`,
 //! named by a hash of the program's path. A cleanup keeps every build one of them names.
 //!
-//! `.clients/.lock` is held to read, write or remove any of the files. Nobody waits for another lock while holding it.
+//! `.clients/.lock` is held to read, write or remove any of the files. Nobody waits for another lock,
+//! or looks at a program that may be on a slow drive, while holding it.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::host::{Host, is_absent, remove_tree, sweep};
+use crate::host::{Host, is_absent, remove_if_present, remove_tree, sweep};
 use crate::instance::record::{is_write_file_temporary, write_file};
 use crate::progress::Progress;
 use crate::store::lock::{FileLock, Mode};
@@ -74,33 +75,49 @@ pub(super) fn register(
 
 /// The names of the builds that the programs using `root` need. The file of a program that is not there any more is
 /// removed. A file that cannot be read is an error: which build its program needs is not known.
+///
+/// A look at a program can take long (one on a network drive), so the lock is not held for it. Only a program that was
+/// just found to be gone is looked at again under the lock, as it may have been installed and recorded since.
 pub(super) fn needed(progress: &dyn Progress, root: &Path) -> Result<HashSet<String>> {
     let dir = root.join(DIR);
+    let (gone, there): (Vec<_>, Vec<_>) = recorded(progress, &dir)?
+        .into_iter()
+        .partition(|(_, client)| is_gone(Path::new(&client.program)));
+    let mut needed: HashSet<String> = there.into_iter().map(|(_, client)| client.build).collect();
+    if gone.is_empty() {
+        return Ok(needed);
+    }
     let _lock = lock(&dir, progress)?;
+    for (path, client) in gone {
+        if !is_gone(Path::new(&client.program)) {
+            needed.insert(read(&path)?.build);
+        } else if let Err(e) = remove_if_present(&path) {
+            progress.warn(&format!("cannot remove {}: {e}", path.display()));
+        }
+    }
+    Ok(needed)
+}
+
+/// Every client file in `dir`, with what it says.
+fn recorded(progress: &dyn Progress, dir: &Path) -> Result<Vec<(PathBuf, Client)>> {
+    let _lock = lock(dir, progress)?;
     // A write under way holds the lock, so a temporary file is a killed writer's.
-    for warning in sweep(&dir, &is_write_file_temporary, &remove_tree)? {
+    for warning in sweep(dir, &is_write_file_temporary, &remove_tree)? {
         progress.warn(&warning);
     }
     let listing = |e| Error::io(ErrorKind::Io, format!("cannot list {}", dir.display()), e);
-    let mut needed = HashSet::new();
-    for entry in std::fs::read_dir(&dir).map_err(listing)? {
+    let mut recorded = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(listing)? {
         let path = entry.map_err(listing)?.path();
-        if !path
+        if path
             .file_name()
             .is_some_and(|name| name.to_string_lossy().ends_with(SUFFIX))
         {
-            continue;
+            let client = read(&path)?;
+            recorded.push((path, client));
         }
-        let client = read(&path)?;
-        if is_gone(Path::new(&client.program)) {
-            if let Err(e) = std::fs::remove_file(&path) {
-                progress.warn(&format!("cannot remove {}: {e}", path.display()));
-            }
-            continue;
-        }
-        needed.insert(client.build);
     }
-    Ok(needed)
+    Ok(recorded)
 }
 
 fn read(path: &PathBuf) -> Result<Client> {

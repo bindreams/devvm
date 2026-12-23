@@ -179,8 +179,15 @@ impl Cache<'_> {
             return Ok(install);
         }
         // Without this look an install that a cleanup is looking at, and may keep, would be downloaded again.
-        if let (install, BuildState::Whole) = self.find_locked(published, &self.lock(zip)?)? {
-            return Ok(install);
+        match self.find_locked(published, &self.lock(zip)?)? {
+            (install, BuildState::Whole) => return Ok(install),
+            (_, state) if state.is_beyond_repair() => {
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    "a repair does not touch a file that it cannot look at",
+                ));
+            }
+            _ => {}
         }
         let file = self.fetcher.fetch(&zip.artifact())?;
 
@@ -190,10 +197,10 @@ impl Cache<'_> {
         for warning in sweep(self.root, &|name| name.starts_with(EXTRACTION_PREFIX), &remove_tree)? {
             self.progress.warn(&warning);
         }
-        let (install, state) = self.find_locked(published, &lock)?;
-        if let BuildState::Whole = state {
-            return Ok(install);
-        }
+        let install = match self.find_locked(published, &lock)? {
+            (install, BuildState::Whole) => return Ok(install),
+            (install, _) => install,
+        };
 
         let task = self
             .progress
@@ -212,7 +219,7 @@ impl Cache<'_> {
         check(staging.path())?;
         files::write_list(staging.path(), &files)?;
         if files::is_published(published)? {
-            files::repair(self.host, self.progress, staging.path(), published, files, &state)?;
+            files::repair(self.host, self.progress, staging.path(), published, files)?;
             self.register(published);
         } else {
             std::fs::rename(staging.path(), published)

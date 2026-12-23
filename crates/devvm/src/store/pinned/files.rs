@@ -39,6 +39,13 @@ pub(crate) enum Lack {
     Unseen(std::io::Error),
 }
 
+impl BuildState {
+    /// Whether all that it lacks are files that cannot be looked at, which [`repair`] leaves alone.
+    pub(super) fn is_beyond_repair(&self) -> bool {
+        matches!(self, BuildState::Lacks(files) if files.iter().all(|file| matches!(file.lack, Lack::Unseen(_))))
+    }
+}
+
 impl fmt::Display for BuildState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -120,7 +127,7 @@ pub(super) fn is_published(dir: &Path) -> Result<bool> {
     }
 }
 
-/// Makes the install `published`, which is in `state`, whole from `staging`, a checked extraction of the same zip with
+/// Makes the install `published` whole from `staging`, a checked extraction of the same zip with
 /// its list, whose files are `files`: the missing ones are moved in, and those that are there are not touched, so a
 /// program that runs from the install keeps running. Nor is one that cannot be looked at, which may be there. The list
 /// goes first, so an install whose repair fails says what it lacks. A warning says what the install lacked.
@@ -134,13 +141,17 @@ pub(super) fn repair(
     staging: &Path,
     published: &Path,
     files: Vec<PathBuf>,
-    state: &BuildState,
 ) -> Result<()> {
-    let lacked = lacked(published, files);
     let mut found = Vec::new();
     let mut failures = Vec::new();
-    if let BuildState::Unlisted(cause) = state {
-        found.push(cause.message().to_owned());
+    let unlisted = match read_list(published) {
+        Ok(listed) if listed == files => None,
+        Ok(_) => Some(format!("{LIST} is not the list of its files")),
+        Err(cause) => Some(cause.message().to_owned()),
+    };
+    let lacked = lacked(published, files);
+    if let Some(cause) = unlisted {
+        found.push(cause);
         if let Err(e) = host.replace_file(&staging.join(LIST), &published.join(LIST)) {
             failures.push(Error::io(ErrorKind::Io, format!("cannot write {LIST}"), e));
         }
