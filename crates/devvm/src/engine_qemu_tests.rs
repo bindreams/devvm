@@ -286,6 +286,30 @@ fn a_mac_older_than_qemu_needs_is_refused_before_a_build_downloads_anything(#[fi
 }
 
 #[skuld::test]
+fn a_build_that_can_have_no_qemu_fails_with_the_error_that_says_why(#[fixture(unicode_home)] home: &Path) {
+    let invalid = Error::io(
+        ErrorKind::Internal,
+        "the embedded manifest is invalid",
+        std::io::Error::other("no such key"),
+    );
+    let qemu = QemuEngine::pinning(home, &TestHost, Err(invalid));
+
+    let error = qemu
+        .engine
+        .build(&recipe_from(home, "ubuntu-24.04"), &BuildOptions::default())
+        .err()
+        .unwrap();
+
+    assert_eq!(
+        (error.kind(), error.message()),
+        (ErrorKind::Internal, "the embedded manifest is invalid: no such key")
+    );
+    let source = std::error::Error::source(&error).expect("the error beneath stays");
+    assert_eq!(source.to_string(), "no such key");
+    assert!(qemu.downloads().is_empty(), "{:?}", qemu.downloads());
+}
+
+#[skuld::test]
 fn a_mac_that_qemu_runs_on_builds(#[fixture(unicode_home)] home: &Path) {
     for (n, version) in [(26, 0), (27, 3)].into_iter().enumerate() {
         assert_the_build_gets_to_the_base_image(&QemuEngine::on_macos(&home.join(n.to_string()), version));

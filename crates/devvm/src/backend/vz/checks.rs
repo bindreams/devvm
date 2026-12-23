@@ -1,21 +1,16 @@
-//! The lines of `devvm doctor` about macOS guests. None of them is asked by `availability`: macOS guests are what a Mac
-//! runs beside Linux and Windows guests, so a Mac that cannot run them still runs VMs.
+//! The lines of `devvm doctor` about macOS guests.
 
 use super::install::{HELPER, HelperSource, LazyHelper};
 use crate::Result;
-use crate::backend::{Check, Detail};
+use crate::backend::Check;
 use crate::host::{Host, require_macos};
 
 #[cfg(test)]
 #[path = "checks_tests.rs"]
 mod checks_tests;
 
-/// The lines for [`Detail::Full`]; none for [`Detail::Brief`], which is what `availability` asks.
-pub(super) fn vz_checks(helper: &LazyHelper, host: &dyn Host, detail: Detail) -> Vec<Check> {
-    match detail {
-        Detail::Brief => Vec::new(),
-        Detail::Full => vec![helper_check(helper), macos_check(&host.macos_version())],
-    }
+pub(super) fn vz_checks(helper: &LazyHelper, host: &dyn Host) -> Vec<Check> {
+    vec![helper_check(helper), macos_check(&host.macos_version())]
 }
 
 /// Where the helper comes from, without downloading it; failing when it cannot be had.

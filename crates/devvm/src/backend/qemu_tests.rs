@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::qemu_parts;
 use crate::Dirs;
-use crate::backend::{Backends, Detail};
+use crate::backend::Backends;
 use crate::config::ConfigFile;
 use crate::store::fetch::Fetcher;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
@@ -19,10 +19,7 @@ fn the_qemu_backend_has_the_one_qemu_check_and_downloads_nothing_for_it(#[fixtur
     let parts = qemu_parts(&dirs, Arc::new(ConfigFile::new(&dirs)), fetcher, &TestHost, progress);
 
     let backends = Backends::new(parts.by_guest).unwrap();
-    let checks: Vec<_> = backends
-        .all()
-        .flat_map(|backend| backend.checks(Detail::Full))
-        .collect();
+    let checks: Vec<_> = backends.all().flat_map(|backend| backend.checks()).collect();
 
     assert_eq!(checks.len(), 1, "{checks:?}");
     assert_eq!(checks[0].name, "qemu");

@@ -10,8 +10,8 @@ use crate::ErrorKind;
 use crate::access::RequestError;
 use crate::backend::contract::{self, ContractTarget};
 use crate::backend::{
-    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, Detail, Endpoint, KillOutcome, Machine, MachineRecord,
-    MachineSpec, RequestBounds, Storage,
+    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, Endpoint, KillOutcome, Machine, MachineRecord, MachineSpec,
+    RequestBounds, Storage,
 };
 use crate::contain::VmProcess;
 use crate::store::layers::{ChainLease, LayerStore};
@@ -58,8 +58,12 @@ impl Backend for EndpointsAfterResume {
         self.0.sweep(warn);
     }
 
-    fn checks(&self, detail: Detail) -> Vec<Check> {
-        self.0.checks(detail)
+    fn check_available(&self) -> crate::Result<()> {
+        self.0.check_available()
+    }
+
+    fn checks(&self) -> Vec<Check> {
+        self.0.checks()
     }
 
     fn can_save_memory(&self) -> bool {
@@ -243,8 +247,12 @@ impl Backend for DeletesLeftoversOnResume {
         self.0.sweep(warn);
     }
 
-    fn checks(&self, detail: Detail) -> Vec<Check> {
-        self.0.checks(detail)
+    fn check_available(&self) -> crate::Result<()> {
+        self.0.check_available()
+    }
+
+    fn checks(&self) -> Vec<Check> {
+        self.0.checks()
     }
 
     fn can_save_memory(&self) -> bool {

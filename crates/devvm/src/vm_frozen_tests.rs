@@ -11,8 +11,8 @@ use crate::backend::contract::KillsOnDrop;
 use crate::backend::fake::{FakeBackend, ask_to_exit};
 use crate::backend::table::table_tests::as_qemu;
 use crate::backend::{
-    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, Detail, Endpoint, KillOutcome, Machine, MachineRecord,
-    MachineSpec, RequestBounds, Storage,
+    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, Endpoint, KillOutcome, Machine, MachineRecord, MachineSpec,
+    RequestBounds, Storage,
 };
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
@@ -478,8 +478,12 @@ impl Backend for LateRecords {
         self.0.sweep(warn);
     }
 
-    fn checks(&self, detail: Detail) -> Vec<Check> {
-        self.0.checks(detail)
+    fn check_available(&self) -> crate::Result<()> {
+        self.0.check_available()
+    }
+
+    fn checks(&self) -> Vec<Check> {
+        self.0.checks()
     }
 
     fn can_save_memory(&self) -> bool {
@@ -843,8 +847,12 @@ impl Backend for Spied {
         self.inner.sweep(warn);
     }
 
-    fn checks(&self, detail: Detail) -> Vec<Check> {
-        self.inner.checks(detail)
+    fn check_available(&self) -> crate::Result<()> {
+        self.inner.check_available()
+    }
+
+    fn checks(&self) -> Vec<Check> {
+        self.inner.checks()
     }
 
     fn can_save_memory(&self) -> bool {
@@ -969,8 +977,12 @@ impl Backend for NotesOpLock {
         self.inner.sweep(warn);
     }
 
-    fn checks(&self, detail: Detail) -> Vec<Check> {
-        self.inner.checks(detail)
+    fn check_available(&self) -> crate::Result<()> {
+        self.inner.check_available()
+    }
+
+    fn checks(&self) -> Vec<Check> {
+        self.inner.checks()
     }
 
     fn can_save_memory(&self) -> bool {

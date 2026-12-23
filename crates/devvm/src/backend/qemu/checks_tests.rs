@@ -3,9 +3,8 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256 as Sha2};
 
-use super::qemu_check;
+use super::{check_available, qemu_check};
 use crate::Sha256;
-use crate::backend::Detail;
 use crate::backend::qemu::args::ArchFiles;
 use crate::backend::qemu::sidecar::sidecar_tests::{make_firmware, make_tools};
 use crate::backend::qemu::sidecar::{Download, LazyInstall, ManifestEntry, Source, manifest_entry};
@@ -17,7 +16,7 @@ use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::RecordingHost;
 use crate::test_support::qemu::write_config;
 use crate::test_support::transport::RefusingTransport;
-use crate::{Arch, Dirs};
+use crate::{Arch, Dirs, ErrorKind};
 
 const VERSION: &str = "11.1.2";
 
@@ -87,7 +86,7 @@ fn a_manifest_build_for_the_triple_passes_the_qemu_check_without_downloading(#[f
     let dirs = Dirs::under(home);
     let (install, transport) = install_over(&dirs, Ok(pinned()));
 
-    let check = qemu_check(&install, Detail::Full);
+    let check = qemu_check(&install);
 
     assert_eq!(check.name, "qemu");
     let detail = check
@@ -104,30 +103,29 @@ fn a_mac_older_than_the_build_needs_fails_the_qemu_check_unless_it_has_a_qemu_of
     #[fixture(unicode_home)] home: &Path,
 ) {
     let dirs = Dirs::under(home);
-    let outcomes = |major, minor| {
+    let line = |major, minor| {
         let (install, transport) = install_on_macos(&dirs, major, minor);
-        let outcomes = [Detail::Brief, Detail::Full].map(|detail| qemu_check(&install, detail).outcome);
+        let line = qemu_check(&install).outcome;
+        let available = check_available(&install).map_err(|e| (e.kind(), e.message().to_owned()));
+        let refusal = line.clone().err().map(|why| (ErrorKind::Unavailable, why));
+        assert_eq!(available.err(), refusal, "a build is refused with the text of the line");
         assert!(transport.asked().is_empty(), "{:?}", transport.asked());
-        outcomes
+        line
     };
 
     let refusal = "devvm's QEMU needs macOS 26 or later; this Mac runs macOS 15.6";
-    assert_eq!(outcomes(15, 6), [Err(refusal.to_owned()), Err(refusal.to_owned())]);
+    assert_eq!(line(15, 6), Err(refusal.to_owned()));
     for (major, minor) in [(26, 0), (27, 3)] {
-        for outcome in outcomes(major, minor) {
-            let line = outcome.expect("the build runs on this macOS");
-            assert!(line.contains(VERSION), "{line}");
-        }
+        let line = line(major, minor).expect("the build runs on this macOS");
+        assert!(line.contains(VERSION), "{line}");
     }
 
     let bin = home.join("qemu").join("bin");
     make_tools(&bin);
     make_firmware(&bin.join("share"));
     configure(&dirs, &bin);
-    for outcome in outcomes(15, 6) {
-        let line = outcome.expect("devvm's own build is not used");
-        assert!(line.contains(&bin.display().to_string()), "{line}");
-    }
+    let line = line(15, 6).expect("devvm's own build is not used");
+    assert!(line.contains(&bin.display().to_string()), "{line}");
 }
 
 #[skuld::test]
@@ -146,9 +144,7 @@ fn a_configured_qemu_path_that_is_accepted_passes_and_names_its_hash(#[fixture(u
     configure(&dirs, &bin);
     let (install, transport) = install_over(&dirs, Ok(pinned()));
 
-    let detail = qemu_check(&install, Detail::Full)
-        .outcome
-        .expect("the configured path is accepted");
+    let detail = qemu_check(&install).outcome.expect("the configured path is accepted");
 
     assert!(detail.contains(&bin.display().to_string()), "{detail}");
     assert!(
@@ -163,7 +159,7 @@ fn a_configured_qemu_path_that_is_accepted_passes_and_names_its_hash(#[fixture(u
 }
 
 /// An unreadable system emulator costs only the hash, not the pass.
-pub(super) fn brief_and_full_agree_on_an_emulator_that_cannot_be_read(
+pub(super) fn an_emulator_that_cannot_be_read_is_available_without_a_hash(
     home: &Path,
     make_unreadable: impl FnOnce(&Path),
 ) {
@@ -180,39 +176,15 @@ pub(super) fn brief_and_full_agree_on_an_emulator_that_cannot_be_read(
     configure(&dirs, &bin);
     let (install, _) = install_over(&dirs, Ok(pinned()));
 
-    let brief = qemu_check(&install, Detail::Brief);
-    let full = qemu_check(&install, Detail::Full);
-
-    assert!(brief.outcome.is_ok(), "{brief:?}");
-    let full = full.outcome.expect("the hash is information, not a verdict");
+    check_available(&install).expect("a launch accepts it");
+    let full = qemu_check(&install)
+        .outcome
+        .expect("the hash is information, not a verdict");
     assert!(full.contains("unavailable"), "{full}");
     assert!(
         full.contains(&system.display().to_string()),
         "the hash failure names the file: {full}"
     );
-}
-
-#[skuld::test]
-fn a_brief_qemu_check_passes_without_a_hash(#[fixture(unicode_home)] home: &Path) {
-    let dirs = Dirs::under(home);
-    let bin = home.join("qemu").join("bin");
-    make_tools(&bin);
-    make_firmware(&bin.join("share"));
-    let system = bin.join(format!(
-        "{}{}",
-        ArchFiles::of(Arch::host()).system,
-        std::env::consts::EXE_SUFFIX
-    ));
-    std::fs::write(&system, b"the configured qemu").unwrap();
-    configure(&dirs, &bin);
-    let (install, _) = install_over(&dirs, Ok(pinned()));
-
-    let detail = qemu_check(&install, Detail::Brief)
-        .outcome
-        .expect("the configured path is accepted");
-
-    assert!(detail.contains(&bin.display().to_string()), "{detail}");
-    assert!(!detail.contains("sha256"), "{detail}");
 }
 
 #[skuld::test]
@@ -223,9 +195,7 @@ fn a_configured_path_that_is_not_accepted_fails_naming_the_path(#[fixture(unicod
     configure(&dirs, &empty);
     let (install, _) = install_over(&dirs, Ok(pinned()));
 
-    let why = qemu_check(&install, Detail::Full)
-        .outcome
-        .expect_err("the directory holds no QEMU");
+    let why = qemu_check(&install).outcome.expect_err("the directory holds no QEMU");
 
     assert!(why.contains(&empty.display().to_string()), "{why}");
     assert!(why.contains("qemu-img"), "{why}");
@@ -241,16 +211,13 @@ fn a_configured_path_removed_after_a_passing_check_fails_the_next_check_of_the_s
     make_firmware(&bin.join("share"));
     configure(&dirs, &bin);
     let (install, _) = install_over(&dirs, Ok(pinned()));
-    qemu_check(&install, Detail::Brief)
-        .outcome
-        .expect("the configured path is accepted");
+    check_available(&install).expect("the configured path is accepted");
 
     std::fs::remove_dir_all(&bin).unwrap();
 
-    let why = qemu_check(&install, Detail::Brief)
-        .outcome
-        .expect_err("the directory is gone");
-    assert!(why.contains(&bin.display().to_string()), "{why}");
+    let error = check_available(&install).expect_err("the directory is gone");
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+    assert!(error.message().contains(&bin.display().to_string()), "{error}");
 }
 
 #[skuld::test]
@@ -258,9 +225,7 @@ fn no_build_for_the_triple_and_no_path_fails_the_qemu_check_naming_the_triple(#[
     let dirs = Dirs::under(home);
     let (install, transport) = install_over(&dirs, manifest_entry("riscv64-unknown-plan9"));
 
-    let why = qemu_check(&install, Detail::Full)
-        .outcome
-        .expect_err("no build for this triple");
+    let why = qemu_check(&install).outcome.expect_err("no build for this triple");
 
     assert!(why.contains("riscv64-unknown-plan9"), "{why}");
     assert!(transport.asked().is_empty());
@@ -274,7 +239,7 @@ fn a_configuration_that_cannot_be_read_fails_the_qemu_check_naming_the_file(#[fi
     std::fs::write(&file, "qemu: [not, a, mapping]").unwrap();
     let (install, _) = install_over(&dirs, Ok(pinned()));
 
-    let why = qemu_check(&install, Detail::Full)
+    let why = qemu_check(&install)
         .outcome
         .expect_err("the configuration is unreadable");
 

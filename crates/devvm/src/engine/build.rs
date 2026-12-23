@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use super::Engine;
 use super::build_dir::BuildDir;
-use crate::backend::Detail;
 use crate::copy::{self, Snapshot};
 use crate::error::LastLines;
 use crate::exit::ExitStatus;
@@ -64,10 +63,7 @@ impl Engine {
         // A host that cannot run the guest has no builder for it either: the refusal names the host.
         let backend = self.backends().for_guest(flat.guest)?;
         // Before anything is downloaded or an ISO is hashed.
-        let checks = backend.checks(Detail::Brief);
-        if let Some(missing) = checks.into_iter().find_map(|check| check.outcome.err()) {
-            return Err(Error::new(ErrorKind::Unavailable, missing));
-        }
+        backend.check_available()?;
         let builder = self.guests.builder(flat.guest)?;
         let store = self.store()?;
         let memo = IsoMemo::new(&self.dirs);

@@ -9,8 +9,8 @@ use std::time::Instant;
 use crate::access::RequestError;
 use crate::backend::fake::FakeStorage;
 use crate::backend::{
-    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, Detail, Endpoint, KillOutcome, Machine, MachineExit,
-    MachineRecord, MachineSpec, RequestBounds, Storage,
+    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, Endpoint, KillOutcome, Machine, MachineExit, MachineRecord,
+    MachineSpec, RequestBounds, Storage,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -219,7 +219,11 @@ impl Backend for StubBackend {
     /// The stub's machines leave no files.
     fn sweep(&self, _warn: &mut dyn FnMut(String)) {}
 
-    fn checks(&self, _detail: Detail) -> Vec<Check> {
+    fn check_available(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn checks(&self) -> Vec<Check> {
         Vec::new()
     }
 

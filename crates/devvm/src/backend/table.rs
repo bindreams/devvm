@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::backend::{Backend, Check, Detail};
+use crate::backend::{Backend, Check};
 use crate::{Error, ErrorKind, GuestKind, Result};
 
 #[cfg(test)]
@@ -56,18 +56,32 @@ impl Backends {
             .map(|(_, (_, backend))| backend)
     }
 
-    /// The `detail` lines of each backend in order, or the one line that says there is none.
-    pub(crate) fn checks(&self, detail: Detail) -> Vec<Check> {
-        let mut backends = self.all().peekable();
-        if backends.peek().is_none() {
+    /// [`Backend::check_available`] of each backend in order, up to the first that fails; `NotSupported` when there is none.
+    pub(crate) fn check_available(&self) -> Result<()> {
+        if self.by_guest.is_empty() {
+            return Err(no_backend());
+        }
+        self.all().try_for_each(|backend| backend.check_available())
+    }
+
+    /// The lines of each backend in order, or the one line that says there is none.
+    pub(crate) fn checks(&self) -> Vec<Check> {
+        if self.by_guest.is_empty() {
             return vec![Check {
                 name: "backend".to_owned(),
-                outcome: Err(format!(
-                    "no guests can run on {} hosts in this build of devvm",
-                    std::env::consts::OS
-                )),
+                outcome: Err(no_backend().message().to_owned()),
             }];
         }
-        backends.flat_map(|backend| backend.checks(detail)).collect()
+        self.all().flat_map(|backend| backend.checks()).collect()
     }
+}
+
+fn no_backend() -> Error {
+    Error::new(
+        ErrorKind::NotSupported,
+        format!(
+            "no guests can run on {} hosts in this build of devvm",
+            std::env::consts::OS
+        ),
+    )
 }

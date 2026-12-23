@@ -64,26 +64,18 @@ pub(crate) trait Backend: Send + Sync {
     /// such files does nothing.
     fn sweep(&self, warn: &mut dyn FnMut(String));
 
+    /// Fails with the first piece missing without which the host runs none of this backend's machines: what a build asks
+    /// before it downloads anything, and `availability`. Costs no more than a look; nothing is downloaded or started. A
+    /// backend whose guests a host may lack while it runs others (macOS guests) answers `Ok`.
+    fn check_available(&self) -> Result<()>;
+
     /// What `devvm doctor` asks about this backend: one line per piece the backend needs, in the order to show them. A
-    /// line is a [`Check`] that passes or fails; none of them fails the call. A failing [`Detail::Brief`] line is also
-    /// what `availability` reports and what fails a build, so a backend states what is missing once. Nothing is
-    /// downloaded or started. `detail` says what a passing line may spend to say what it found; whether it passes does
-    /// not depend on it. A backend whose guests a host may lack while it runs others (macOS guests) gives no `Brief`
-    /// lines.
-    fn checks(&self, detail: Detail) -> Vec<Check>;
+    /// line is a [`Check`] that passes or fails; none of them fails the call. The line of a piece that
+    /// [`Backend::check_available`] asks for fails when that does, with its message. Nothing is downloaded or started.
+    fn checks(&self) -> Vec<Check>;
 
     /// Whether this backend can save a running machine's memory.
     fn can_save_memory(&self) -> bool;
-}
-
-/// What a passing [`Check`] may spend to say what it found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Detail {
-    /// Nothing that costs more than a look: what `availability` and a build ask, only of the pieces without which the
-    /// host runs no VMs.
-    Brief,
-    /// Everything the line can say, a hash of a large file included: what `devvm doctor` prints.
-    Full,
 }
 
 /// One line of `devvm doctor`: what was asked, and either what was found (`Ok`) or what is wrong (`Err`).

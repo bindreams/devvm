@@ -2,7 +2,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::{macos_27, macos_check, vz_checks};
-use crate::backend::Detail;
 use crate::backend::qemu::sidecar::sidecar_tests::Counting;
 use crate::backend::vz::install::{HELPER, HelperEntry, LazyHelper};
 use crate::config::{Config, ConfigFile};
@@ -68,12 +67,11 @@ fn helper(dirs: &Dirs, entry: Option<HelperEntry>) -> LazyHelper {
 }
 
 #[skuld::test]
-fn availability_is_asked_nothing_and_doctor_gets_the_helper_and_the_macos_lines(#[fixture(unicode_home)] home: &Path) {
+fn doctor_gets_the_helper_and_the_macos_lines(#[fixture(unicode_home)] home: &Path) {
     let dirs = Dirs::under(home);
     let helper = helper(&dirs, None);
 
-    assert_eq!(vz_checks(&helper, &TestHost, Detail::Brief), Vec::new());
-    let names: Vec<String> = vz_checks(&helper, &TestHost, Detail::Full)
+    let names: Vec<String> = vz_checks(&helper, &TestHost)
         .into_iter()
         .map(|check| check.name)
         .collect();
@@ -83,7 +81,7 @@ fn availability_is_asked_nothing_and_doctor_gets_the_helper_and_the_macos_lines(
 #[skuld::test]
 fn the_helper_line_names_where_the_helper_comes_from_or_fails_naming_the_setting(#[fixture(unicode_home)] home: &Path) {
     let dirs = Dirs::under(home);
-    let line = |helper: &LazyHelper| vz_checks(helper, &TestHost, Detail::Full).remove(0).outcome;
+    let line = |helper: &LazyHelper| vz_checks(helper, &TestHost).remove(0).outcome;
 
     let error = line(&helper(&dirs, None)).unwrap_err();
     assert!(error.contains("vz_helper.path"), "{error}");

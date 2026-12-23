@@ -1,8 +1,8 @@
 //! The one line of `devvm doctor` that is about QEMU.
 
 use super::args::ArchFiles;
-use super::sidecar::{LazyInstall, configured};
-use crate::backend::{Check, Detail};
+use super::sidecar::{LazyInstall, ManifestEntry, QemuInstall, configured};
+use crate::backend::Check;
 use crate::store::fetch::hash_file;
 use crate::{Arch, Result, Sha256};
 
@@ -18,37 +18,52 @@ mod checks_unix_tests;
 #[path = "checks_windows_tests.rs"]
 mod checks_windows_tests;
 
-/// Whether QEMU can be had: the line that `doctor` prints and `availability` reports, and that fails a build. It passes
-/// when the manifest has a build that runs on this host, which a launch downloads if it is not cached, or when the
-/// configured `qemu.path` is accepted by the check a launch applies (`configured`). Only [`Detail::Full`] hashes the
-/// configured QEMU, which reads the whole executable.
-pub(super) fn qemu_check(install: &LazyInstall, detail: Detail) -> Check {
-    Check {
-        name: "qemu".to_owned(),
-        outcome: qemu_outcome(install, detail).map_err(|e| e.message().to_owned()),
+/// Where QEMU comes from.
+enum QemuSource<'a> {
+    Configured(QemuInstall),
+    Pinned(&'a ManifestEntry),
+}
+
+/// Where a launch gets QEMU from, without downloading it, or why it can have none. A configured `qemu.path` is checked as
+/// a launch checks it (`configured`), on every call.
+fn qemu_source(install: &LazyInstall) -> Result<QemuSource<'_>> {
+    match &install.config()?.qemu_path {
+        Some(dir) => configured(dir, Arch::host()).map(QemuSource::Configured),
+        None => install.entry().map(QemuSource::Pinned),
     }
 }
 
-fn qemu_outcome(install: &LazyInstall, detail: Detail) -> Result<String> {
-    let Some(dir) = &install.config()?.qemu_path else {
-        let entry = install.entry()?;
-        return Ok(format!(
+/// Whether QEMU can be had: the error of the `qemu` line, whole.
+pub(super) fn check_available(install: &LazyInstall) -> Result<()> {
+    qemu_source(install).map(drop)
+}
+
+/// Whether QEMU can be had: the line that `doctor` prints. It passes when the manifest has a build that runs on this
+/// host, which a launch downloads if it is not cached, or when the configured `qemu.path` is accepted by the check a
+/// launch applies (`configured`). It hashes the configured QEMU, which reads the whole executable.
+pub(super) fn qemu_check(install: &LazyInstall) -> Check {
+    Check {
+        name: "qemu".to_owned(),
+        outcome: qemu_source(install)
+            .map(|source| describe(&source))
+            .map_err(|e| e.message().to_owned()),
+    }
+}
+
+fn describe(source: &QemuSource<'_>) -> String {
+    match source {
+        QemuSource::Pinned(entry) => format!(
             "QEMU {}, zip sha256 {}, downloaded on first use if not cached",
             entry.qemu_version, entry.sha256
-        ));
-    };
-    // Validated on every call, never cached.
-    let qemu = configured(dir, Arch::host())?;
-    match detail {
-        Detail::Brief => Ok(format!("QEMU in {}", qemu.bin.display())),
-        Detail::Full => {
+        ),
+        QemuSource::Configured(qemu) => {
             let system = ArchFiles::of(Arch::host()).system;
             // Informational.
             let hash = match hash_file(&qemu.tool(&system)) {
                 Ok(bytes) => Sha256::from_bytes(bytes).to_string(),
                 Err(e) => format!("unavailable ({})", e.message()),
             };
-            Ok(format!("QEMU in {}, {system} sha256 {hash}", qemu.bin.display()))
+            format!("QEMU in {}, {system} sha256 {hash}", qemu.bin.display())
         }
     }
 }

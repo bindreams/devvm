@@ -14,7 +14,7 @@ use super::storage::{DISK, VzStorage};
 use crate::backend::qemu::backend::{abandon_launch, log_length};
 use crate::backend::qemu::qmp::{QmpEndpoint, Reservation};
 use crate::backend::{
-    AwaitGoneOutcome, Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, MediaFormat, MediaKind,
+    AwaitGoneOutcome, Backend, Check, Endpoint, Machine, MachineRecord, MachineSpec, MediaFormat, MediaKind,
     SerialPort, Storage, check_machine_spec, directory_of,
 };
 use crate::contain::{VmCommand, VmProcess};
@@ -338,8 +338,13 @@ impl Backend for VzBackend {
     /// engine has it; the sweep covers both backends' launches, which are named alike). One sweep per reap.
     fn sweep(&self, _warn: &mut dyn FnMut(String)) {}
 
-    fn checks(&self, detail: Detail) -> Vec<Check> {
-        vz_checks(&self.helper, self.host, detail)
+    /// Always `Ok`: a Mac that cannot run macOS guests still runs Linux and Windows guests.
+    fn check_available(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn checks(&self) -> Vec<Check> {
+        vz_checks(&self.helper, self.host)
     }
 
     /// The helper does not save a running machine's memory.
