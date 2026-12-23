@@ -42,7 +42,7 @@ impl Rig {
         );
     }
 
-    /// The error names a copy beside the logs of devvm's runs, the only one, that holds `text`.
+    /// The error names the only file in the logs directory, which holds `text`, and no build file.
     fn assert_keeps_the_serial_log(&self, error: &Error, text: &str) {
         let logs = self.ctx.dirs.logs();
         let copy = error
@@ -1110,7 +1110,7 @@ fn a_build_that_fails_after_its_last_launch_keeps_the_serial_log(#[fixture(unico
 fn a_build_whose_machine_cannot_be_resumed_keeps_its_serial_log(#[fixture(unicode_home)] home: &Path) {
     let backend = FakeBackend::new(&TestHost).with_failing_resume();
     let (rig, _) = rig(home, "single-image.iso", backend, Bounds::default());
-    // What the VM wrote before its resume was said to fail.
+    // What the VM wrote before the failed resume.
     std::fs::create_dir_all(rig.work()).unwrap();
     std::fs::write(rig.serial_log(1), "firmware line\r\n").unwrap();
 

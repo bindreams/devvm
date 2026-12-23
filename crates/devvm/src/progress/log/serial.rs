@@ -1,4 +1,4 @@
-//! Keeping the serial log of a guest that goes with its failure.
+//! Copies of serial logs that outlive their guests.
 
 use std::path::{Path, PathBuf};
 
@@ -10,8 +10,7 @@ use crate::store::layers::Clock;
 #[path = "serial_tests.rs"]
 mod serial_tests;
 
-/// [`copy_serial_log`], with the last lines of the copy added to the error, or those of the original when no copy was
-/// made of it.
+/// [`copy_serial_log`], with the last lines of `serial` added to the error.
 pub(crate) fn keep_serial_log(
     logs: &Path,
     clock: &dyn Clock,
@@ -20,14 +19,12 @@ pub(crate) fn keep_serial_log(
     warn: &mut dyn FnMut(&str),
     error: Error,
 ) -> Error {
-    let error = copy_serial_log(logs, clock, serial, last, warn, error);
-    let named = error.serial_log().unwrap_or(serial).to_owned();
-    error.with_log_tail("the serial log", &named)
+    copy_serial_log(logs, clock, serial, last, warn, error).with_log_tail("the serial log", serial)
 }
 
 /// `error` of the guest whose serial log is `serial`: the log copied to `logs` ([`keep_copy`]) and the error's path set
-/// to the copy. A failed copy is added to the error, after the original failure. The error for a log that is not there names
-/// none.
+/// to the copy. A failed copy is added to the error, after the original failure; the error then names the earlier copy,
+/// if any. The error for a log that is not there names none.
 ///
 /// `last` is this launch's earlier copy, if any: it is extended ([`extend_copy`]) or, if it cannot be, replaced by a new
 /// one, with a warning when that is for an error. On return it is the copy the error names, or `None` when there is none.
@@ -41,7 +38,8 @@ pub(crate) fn copy_serial_log(
     warn: &mut dyn FnMut(&str),
     error: Error,
 ) -> Error {
-    let extended = last.take().filter(|copy| {
+    let earlier = last.take();
+    let extended = earlier.clone().filter(|copy| {
         extend_copy(copy, serial).unwrap_or_else(|e| {
             warn(&e.to_string());
             false
@@ -57,7 +55,15 @@ pub(crate) fn copy_serial_log(
             error.with_serial_log(copy)
         }
         Ok(None) => error.without_serial_log(),
-        Err(e) => error.with_step(format_args!("the serial log was not kept: {e}")),
+        Err(e) => {
+            *last = earlier.filter(|copy| copy.is_file());
+            // The guest may be removed next, and its log with it.
+            let error = match last {
+                Some(copy) => error.with_serial_log(&*copy),
+                None => error.without_serial_log(),
+            };
+            error.with_step(format_args!("the serial log was not kept: {e}"))
+        }
     }
 }
 

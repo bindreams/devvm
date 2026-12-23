@@ -12,7 +12,7 @@ use crate::contain::VmProcess;
 use crate::engine::engine_tests::{
     EngineFixture, engine_fixture, engine_fixture_from, engine_with_bound, image_of, leaking_fixture,
 };
-use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, NoHooks};
+use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, LaunchHooks, LaunchStep, NoHooks};
 use crate::guest::fake::ServedGuests;
 use crate::instance::name::InstanceName;
 use crate::instance::record::{MarkerRead, Owner, read_marker};
@@ -441,7 +441,7 @@ fn a_first_start_whose_guest_refuses_the_key_until_the_boot_bound_leaves_its_ser
     #[fixture(unicode_home)] home: &Path,
 ) {
     let fx = booting_fixture(home);
-    // A guest that never applied its seed: its keys reach another server, so the one that answers trusts none of them.
+    // A guest that never applied its seed: the server that answers trusts none of the instance's keys.
     let engine = engine_with_bound(
         fx.env.dirs.clone(),
         &TestHost,
@@ -453,6 +453,30 @@ fn a_first_start_whose_guest_refuses_the_key_until_the_boot_bound_leaves_its_ser
     );
 
     assert_first_starts_leave_their_serial_logs(&fx, &engine);
+}
+
+/// Writes to a machine's console before its resume, as a VM does that runs although its resume is reported to fail.
+struct Booting;
+
+impl LaunchHooks for Booting {
+    fn reached(&self, step: LaunchStep, machine: &MachineRecord) {
+        if step == LaunchStep::Recorded {
+            std::fs::write(&machine.serial_log, "booting\n").unwrap();
+        }
+    }
+}
+
+#[skuld::test]
+fn a_first_start_whose_machine_cannot_be_resumed_leaves_its_serial_log(#[fixture(unicode_home)] home: &Path) {
+    let fx = engine_fixture_from(
+        home,
+        Arc::new(MemoryProgress::default()),
+        Arc::new(Booting),
+        FakeBackend::new(&TestHost).with_failing_resume(),
+        |fake| fake,
+    );
+
+    assert_first_starts_leave_their_serial_logs(&fx, &fx.engine);
 }
 
 #[skuld::test]

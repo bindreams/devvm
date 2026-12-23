@@ -170,11 +170,12 @@ fn launch_machine(
         return Err(match kill_unrecorded(engine, dir, &mut *machine) {
             Ok(()) => e,
             Err(kill) => survivor(e, kill, "it was never recorded, so nothing can find it"),
-        });
+        }
+        .of_guest(&spec.serial_log));
     }
     engine.hooks().reached(LaunchStep::Recorded, &machine_record);
     if let Err(e) = machine.resume() {
-        return Err(abandon(engine, dir, op, &mut *machine, e));
+        return Err(abandon(engine, dir, op, &mut *machine, e).of_guest(&spec.serial_log));
     }
     let running = machine.record();
     engine.hooks().reached(LaunchStep::Resumed, &running);
@@ -214,7 +215,7 @@ fn await_ready(
     guest: &dyn GuestOs,
     running: &MachineRecord,
 ) -> Result<SshSession> {
-    let target = target_for(dir.name(), running, keys)?;
+    let target = target_for(dir.name(), running, keys).map_err(|e| e.of_guest(&running.serial_log))?;
     if let Err(e) = write_ssh_entry(engine, dir, &target) {
         warn_for(engine, dir)(format!("cannot write the ssh configuration: {}", e.message()));
     }

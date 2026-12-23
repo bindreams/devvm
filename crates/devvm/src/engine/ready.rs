@@ -41,10 +41,7 @@ pub(crate) fn naming_the_serial_log(
     target: &SshTarget,
     wait: impl FnOnce() -> Result<SshSession>,
 ) -> Result<SshSession> {
-    wait().map_err(|error| match error.serial_log() {
-        Some(_) => error,
-        None => error.with_serial_log(&target.serial_log),
-    })
+    wait().map_err(|error| error.of_guest(&target.serial_log))
 }
 
 /// The task of a wait for the guest of `name` to answer, `verb`-ing it.
@@ -204,8 +201,7 @@ pub(super) fn boot_id_unchanged(
             target.addr,
             crate::access::session::humanly(bound.limit()),
         ),
-    )
-    .with_serial_log(&target.serial_log);
+    );
     match last_failed_read {
         Some(read) => error.with_step_naming(read, |read| format!("the last read failed ({read})")),
         None => error,

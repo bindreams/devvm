@@ -423,6 +423,7 @@ fn a_failed_reconnect_returns_its_own_error_with_the_first_failure_named(#[fixtu
     let instance = short_bound_instance(&fx, home);
     let vm = vm_over(reached(&instance), instance);
     vm.run(&Command::new(["echo", "before"])).unwrap();
+    std::fs::write(vm.instance().dir().serial_log(), "boot\n").unwrap();
     fx.server.refuse_channel_opens(1);
     // The machine is gone from the record, so a new connection cannot be made.
     let dir = vm.instance().dir();
@@ -438,7 +439,7 @@ fn a_failed_reconnect_returns_its_own_error_with_the_first_failure_named(#[fixtu
         error.serial_log().is_some(),
         "the first failure's serial log stays: {error}"
     );
-    assert_eq!(error.message().matches("serial log").count(), 1, "{error}");
+    assert_eq!(error.message().matches("(serial log: ").count(), 1, "{error}");
 }
 
 #[skuld::test]
@@ -661,28 +662,38 @@ fn files_in(dir: &Path) -> Vec<std::path::PathBuf> {
 }
 
 #[skuld::test]
-fn an_error_about_another_file_is_untouched_and_makes_no_file(#[fixture(unicode_home)] home: &Path) {
+fn an_error_that_names_no_log_or_a_kept_copy_is_untouched(#[fixture(unicode_home)] home: &Path) {
     let (fx, _, vm) = probed_vm(home);
     let serial = vm.instance().dir().serial_log();
     std::fs::write(&serial, "boot\n").unwrap();
     let op = vm.instance().dir().op_shared().unwrap();
     let kept = |error: Error| vm.kept(&op, Err::<(), _>(error)).unwrap_err();
     let logs = fx.env.dirs.logs();
-    let other = home.join("other.log");
-    let about_another = Error::new(ErrorKind::ConnectionLost, "lost").with_serial_log(&other);
 
-    let after = kept(about_another.clone());
-
-    assert_eq!(after.serial_log(), Some(other.as_path()));
-    assert_eq!(after.message(), about_another.message());
     assert_eq!(kept(Error::new(ErrorKind::Io, "no log")).message(), "no log");
     assert!(files_in(&logs).is_empty(), "{:?}", files_in(&logs));
 
-    // An error that already names a kept copy is another file's: a second pass keeps nothing more.
+    // A second pass keeps nothing more: the error already names a copy.
     let first = kept(Error::new(ErrorKind::Io, "lost").with_serial_log(&serial));
     let again = kept(first.clone());
     assert_eq!(again.message(), first.message());
     assert_eq!(files_in(&logs).len(), 1, "{:?}", files_in(&logs));
+}
+
+/// The command that launched the machine can have been given the state directory by another path.
+#[skuld::test]
+fn a_serial_log_that_is_named_by_another_spelling_of_its_path_is_kept(#[fixture(unicode_home)] home: &Path) {
+    let (fx, _, vm) = probed_vm(home);
+    let dir = vm.instance().dir().path();
+    std::fs::write(vm.instance().dir().serial_log(), "boot\n").unwrap();
+    let op = vm.instance().dir().op_shared().unwrap();
+    let spelled = dir.join("..").join(dir.file_name().unwrap()).join("serial.log");
+    assert_ne!(spelled, vm.instance().dir().serial_log());
+
+    let error = Error::new(ErrorKind::ConnectionLost, "lost").with_serial_log(spelled);
+    let error = vm.kept(&op, Err::<(), _>(error)).unwrap_err();
+
+    assert_eq!(text_of_copy(&fx, &error), "boot\n");
 }
 
 #[skuld::test]
@@ -709,7 +720,6 @@ fn the_failures_of_a_vm_share_one_copy_that_grows_with_its_serial_log(#[fixture(
     assert!(third.message().ends_with("login:"), "{third}");
     assert_eq!(files_in(&logs).len(), 1, "{:?}", files_in(&logs));
 
-    // A copy that was removed is made again.
     std::fs::remove_file(third.serial_log().unwrap()).unwrap();
     assert_eq!(text_of_copy(&fx, &fail()), "boot\nlogin:\n");
 }

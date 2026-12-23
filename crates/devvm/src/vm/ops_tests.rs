@@ -389,6 +389,7 @@ fn stop_fails_naming_the_status_of_a_failed_shutdown_command_and_leaves_the_mach
 
     let error = instance.stop().expect_err("the guest refused to shut down");
 
+    assert_eq!(error.serial_log(), Some(home.join("serial.log").as_path()), "{error}");
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert!(error.message().contains("exit code 3"), "{error}");
     assert!(error.message().contains("exit 3"), "names the command: {error}");

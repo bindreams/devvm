@@ -216,7 +216,7 @@ fn keep_copy_with(
 
 /// Brings `copy`, which [`keep_copy`] made, up to date with `source`: when `source` begins with all that `copy` holds,
 /// the rest is appended and the answer is true. False, with nothing changed, when it does not (`source` is another log
-/// by now) or when either file is not there. An append that fails leaves `copy` a shorter beginning of `source`.
+/// by now) or when either file is not there. An append that fails leaves `copy` a beginning of `source`.
 fn extend_copy(copy: &Path, source: &Path) -> std::io::Result<bool> {
     let open = |path: &Path, options: &OpenOptions| match options.open(path) {
         Ok(file) => Ok(Some(file)),

@@ -111,7 +111,7 @@ impl Image {
             kept: Mutex::new(None),
         };
         let started = {
-            // Released before `vm` drops, which takes it to destroy the instance, and the serial log with it.
+            // Released before `vm` drops: the drop takes this lock to destroy the instance.
             let op = vm.instance().dir().op_exclusive()?;
             vm.kept(&op, vm.instance().start_with(&op, lifetime))?
         };
@@ -376,14 +376,16 @@ impl Vm {
         result.map_err(|error| self.keep_with(op, error, keep_serial_log))
     }
 
-    /// `error` of an operation that still holds `_op`, through `keep` when it names this VM's serial log: the log is
-    /// removed with the instance, possibly before the error is read. Under the lock no other command removes the instance or puts
-    /// another in its place.
+    /// `error` of an operation that still holds `_op`, through `keep` when it is about the guest (it names a serial log),
+    /// unless it names a copy already: the log is removed with the instance, possibly before the error is read. Under the
+    /// lock no other command removes the instance or puts another in its place.
     fn keep_with(&self, _op: &impl OpHeld, error: Error, keep: KeepLog) -> Error {
         let instance = self.instance();
         let engine = &instance.engine;
-        let serial = instance.dir().serial_log();
-        if error.serial_log() != Some(&serial) {
+        let logs = engine.dirs().logs();
+        // Any other log is this guest's, whatever the path says: the machine's record has the path as the command that
+        // launched it spelled it.
+        if error.serial_log().is_none_or(|log| log.starts_with(&logs)) {
             return error;
         }
         // Each launch empties the log, and another command can have launched the instance since the last copy. A launch
@@ -398,9 +400,9 @@ impl Vm {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         let mut last = kept.take().and_then(|(of, copy)| (Some(of) == launch).then_some(copy));
         let error = keep(
-            &engine.dirs().logs(),
+            &logs,
             &**engine.clock(),
-            &serial,
+            &instance.dir().serial_log(),
             &mut last,
             &mut |warning| engine.progress().warn(warning),
             error,

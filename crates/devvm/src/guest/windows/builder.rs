@@ -524,7 +524,7 @@ impl<'a> Build<'a> {
         let end = self.wait(&mut *machine, &mut reader);
         // The VM is gone, killed or exited: this removes what it left outside its directory.
         let killed = machine.kill();
-        // Every error from here on goes through `fail`, so each names a kept copy of this launch's serial log.
+        // Every error from here on goes through `fail`.
         self.conclude(number, end, killed, &mut reader)
             .map_err(|error| self.fail(error, log))
     }

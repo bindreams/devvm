@@ -78,13 +78,37 @@ fn a_copy_that_fails_is_named_and_the_first_error_stays(#[fixture(unicode_home)]
     assert!(error.message().contains("the serial log was not kept: "), "{error}");
     assert!(error.message().contains(&logs.display().to_string()), "{error}");
     assert!(error.message().ends_with("boot\nlogin:"), "{error}");
-    assert_eq!(
-        error.serial_log(),
-        Some(serial.as_path()),
-        "the log it could not keep is still named"
-    );
+    assert_eq!(error.serial_log(), None, "the log goes with the guest");
     assert!(std::error::Error::source(&error).is_some(), "the source stays");
     assert_eq!(std::fs::read_to_string(&logs).unwrap(), "not a directory");
+}
+
+#[skuld::test]
+fn when_no_copy_can_be_made_the_error_names_the_earlier_one(#[fixture(unicode_home)] home: &Path) {
+    // Not the beginning of the serial log, so it cannot be extended.
+    let serial = serial_in(home, "boot\nlogin:\n");
+    let earlier = home.join("earlier.serial.log");
+    std::fs::write(&earlier, "another text").unwrap();
+    let logs = home.join("logs");
+    std::fs::write(&logs, "not a directory").unwrap();
+    let mut last = Some(earlier.clone());
+
+    let error = keep_serial_log(
+        &logs,
+        &SystemClock,
+        &serial,
+        &mut last,
+        &mut |_| {},
+        Error::new(ErrorKind::ConnectionLost, "lost").with_serial_log(&serial),
+    );
+
+    assert_eq!(error.serial_log(), Some(earlier.as_path()), "{error}");
+    assert_eq!(last, Some(earlier));
+    assert!(error.message().contains("the serial log was not kept: "), "{error}");
+    assert!(
+        error.message().ends_with("boot\nlogin:"),
+        "the end of the log itself: {error}"
+    );
 }
 
 /// The guest's directory goes with the failure, so a path in it leads nowhere.

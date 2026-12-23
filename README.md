@@ -123,9 +123,8 @@ devvm rm dev
   `XDG_STATE_HOME` says otherwise, on every OS). A failed command prints `log: <path>` before its error line, with
   `(incomplete: <error>)` after it when a write to the log failed. Only the user can read a log, and logs older than 14
   days are removed when a new one is made, unless their command is still running.
-- An error can name the guest's serial log. When the failed command also removes the guest (`run`, `build`, or an `up`
-  that was creating the instance), that is a copy in the same `logs` directory, `devvm-...serial.log`, kept as long
-  as a log is.
+- When a failed command also removes the guest (`run`, `build`, or an `up` that was creating the instance), the serial
+  log its error names is a copy, `devvm-...serial.log` in the same `logs` directory, kept as long as a log is.
 - A Ctrl-C or a crash (a panic) can leave the last frame of the progress bars on screen above the error line.
 
 ### A project in a recipe

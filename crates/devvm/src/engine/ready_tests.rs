@@ -268,9 +268,7 @@ fn a_vm_process_that_is_already_gone_is_connection_lost_naming_the_endpoint(#[fi
 }
 
 #[skuld::test]
-fn a_boot_id_that_stayed_unreadable_names_the_last_failed_read_the_bound_and_the_serial_log(
-    #[fixture(unicode_home)] home: &Path,
-) {
+fn a_boot_id_that_stayed_unreadable_names_the_last_failed_read_and_the_bound(#[fixture(unicode_home)] home: &Path) {
     let fx = engine_fixture(home, memory());
     let target = target_at(&fx, home);
     let read = Error::new(
@@ -289,8 +287,6 @@ fn a_boot_id_that_stayed_unreadable_names_the_last_failed_read_the_bound_and_the
     ] {
         assert!(error.message().contains(part), "{part}: {error}");
     }
-    assert_eq!(error.serial_log(), Some(target.serial_log.as_path()), "{error}");
-    assert_eq!(error.message().matches("serial log").count(), 1, "{error}");
 }
 
 #[skuld::test]
