@@ -8,14 +8,15 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::access::keys::InstanceKeys;
 use crate::access::session::{
-    BootGate, ClientHandler, Connect, Context, Failure, Proof, Transport, Watch, WatchEnd, connect_tcp, humanly,
-    is_not_started, is_vm_exited, not_started, vm_exited,
+    BootEnd, BootGate, ClientHandler, Connect, Console, Context, Failure, Proof, RETRY_PAUSE, Transport, Watch,
+    WatchEnd, connect_tcp, humanly, is_dead_end, is_not_started, is_vm_exited, not_started, vm_exited,
 };
-use crate::access::{BootBound, ExecEnd, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit, runtime};
+use crate::access::{Boot, BootBound, ExecEnd, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit, runtime};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::exit::{ExitStatus, ExitWidth};
 use crate::progress::NullProgress;
+use crate::serial_log::serial_log_tests::append;
 use crate::test_support::callers::in_every_caller_context;
 use crate::test_support::fixtures::{ChannelProgress, unicode_home};
 use crate::test_support::sshd::{FAST_KEEPALIVE as FAST, Rig, TestSshd, refused_addr};
@@ -339,7 +340,7 @@ fn connect_retries_while_refused_and_stops_when_the_vm_exits(#[fixture(unicode_h
                 &target,
                 Keepalive::STANDARD,
                 vm,
-                Some(BootBound::start(Duration::from_secs(3600)).unwrap()),
+                Some(Boot::of_launch(BootBound::start(Duration::from_secs(3600)).unwrap())),
                 &*progress,
             )
         });
@@ -598,7 +599,7 @@ fn the_connection_to_the_guest_sends_small_writes_at_once() {
 /// connect, so how long the connect took cannot matter.
 pub(crate) fn arm_boot_bound(session: &SshSession, limit: Duration) -> BootBound {
     let bound = BootBound::start(limit).unwrap();
-    session.inner.boot.0.send_replace(Some(bound));
+    session.inner.boot.bound.send_replace(Some(bound));
     bound
 }
 
@@ -610,7 +611,10 @@ fn a_booting_session_ends_a_hung_exec_at_the_boot_bound(#[fixture(unicode_home)]
         .connect_with(VmExit::never(), Some(BootBound::start(one_hour).unwrap()))
         .expect("connects within the bound");
     // The bound a connect was given is the session's.
-    assert_eq!(session.inner.boot.0.borrow().map(|bound| bound.limit), Some(one_hour));
+    assert_eq!(
+        session.inner.boot.bound.borrow().map(|bound| bound.limit),
+        Some(one_hour)
+    );
     arm_boot_bound(&session, Duration::from_millis(200));
     let error = session.exec_collect("hold").unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
@@ -689,6 +693,7 @@ fn connect_to(ka: Keepalive, target: SshTarget) -> Connect {
         handshake_bound: ka.handshake_bound().unwrap(),
         vm: VmExit::never(),
         boot: None,
+        console: Console(None),
         ctx: Context {
             addr: target.addr,
             user: target.user.clone(),
@@ -793,8 +798,8 @@ fn the_boot_gate_follows_changes_while_a_wait_is_in_flight() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let gate = BootGate::new(Some(BootBound::start(Duration::from_secs(10)).unwrap()));
-        let mut passed = std::pin::pin!(gate.passed());
+        let gate = BootGate::new(Some(BootBound::start(Duration::from_secs(10)).unwrap()), Console(None));
+        let mut passed = std::pin::pin!(gate.ended());
         let quiet = |seconds| tokio::time::sleep(Duration::from_secs(seconds));
 
         tokio::select! {
@@ -811,7 +816,7 @@ fn the_boot_gate_follows_changes_while_a_wait_is_in_flight() {
         // the paused one has left behind, so the bound is built on the virtual clock.
         let armed = tokio::time::Instant::now();
         let one_second = Duration::from_secs(1);
-        gate.0.send_replace(Some(BootBound {
+        gate.bound.send_replace(Some(BootBound {
             limit: one_second,
             deadline: (armed + one_second).into_std(),
         }));
@@ -819,13 +824,150 @@ fn the_boot_gate_follows_changes_while_a_wait_is_in_flight() {
             _ = &mut passed => panic!("the new bound passed before its deadline"),
             () = tokio::time::sleep(Duration::from_millis(500)) => {}
         }
-        let bound = passed.await;
+        let BootEnd::Bound(bound) = passed.await else {
+            panic!("there is no console to end the boot");
+        };
         assert_eq!(bound.limit, one_second);
         assert!(
             armed.elapsed() >= one_second,
             "the bound passed {:?} after it was armed",
             armed.elapsed()
         );
+    });
+}
+
+// The console of a booting guest ======================================================================================
+
+const PANIC: &[u8] =
+    b"[    1.5] ---[ end Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000100 ]---\r\n";
+
+fn one_hour() -> BootBound {
+    BootBound::start(Duration::from_secs(3600)).unwrap()
+}
+
+/// `error` is of a boot that ended in [`PANIC`], and names the serial log of `rig`.
+fn assert_names_the_panic(error: &Error, rig: &Rig) {
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    assert!(is_dead_end(error), "{error}");
+    assert!(
+        error
+            .message()
+            .contains("the guest kernel panicked: Attempted to kill init! exitcode=0x00000100"),
+        "{error}"
+    );
+    assert_eq!(error.serial_log(), Some(rig.serial_log.as_path()), "{error}");
+}
+
+#[skuld::test]
+fn a_dead_end_on_the_serial_log_ends_a_booting_connect_naming_it(#[fixture(unicode_home)] home: &Path) {
+    // The server never presents the pinned key, so only the console can end this before the hour does.
+    let rig = Rig::with(home, |options| options.wrong_host_key_connections = usize::MAX);
+    append(&rig.serial_log, PANIC);
+
+    let error = rig
+        .connect_with(VmExit::never(), Some(one_hour()))
+        .err()
+        .expect("the connect fails");
+
+    assert_names_the_panic(&error, &rig);
+    assert!(error.message().contains(&rig.sshd.addr().to_string()), "{error}");
+}
+
+#[skuld::test]
+fn a_dead_end_ends_a_hung_exec_of_a_booting_session(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    let session = rig.connect_with(VmExit::never(), Some(one_hour())).unwrap();
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| session.exec_collect("hold"));
+        rig.sshd.wait_for_commands(1);
+        append(&rig.serial_log, PANIC);
+
+        let error = running.join().unwrap().unwrap_err();
+
+        assert_names_the_panic(&error, &rig);
+        assert!(error.message().contains("hold"), "{error}");
+    });
+}
+
+#[skuld::test]
+fn a_finished_boot_ignores_dead_end_text_written_after_it(#[fixture(unicode_home)] home: &Path) {
+    let log = home.join("serial.log");
+    let gate = BootGate::new(Some(one_hour()), Console::new(&log, Some(Boot::of_launch(one_hour()))));
+    let mut ended = std::pin::pin!(gate.ended());
+    // Virtual time: the pause before the next read of the log passes at once.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = &mut ended => panic!("an empty log ended the boot"),
+            () = std::future::ready(()) => {}
+        }
+        // The wait is in flight and has read the empty log.
+        gate.finish();
+        append(&log, PANIC);
+        tokio::time::advance(2 * RETRY_PAUSE).await;
+        tokio::select! {
+            biased;
+            _ = &mut ended => panic!("a finished boot was ended by its console"),
+            _ = gate.ended() => panic!("a wait that began after the boot was ended by its console"),
+            () = std::future::ready(()) => {}
+        }
+    });
+}
+
+#[skuld::test]
+fn an_unreadable_serial_log_leaves_the_bound_in_charge_and_is_told_once(#[fixture(unicode_home)] home: &Path) {
+    let mut rig = Rig::with(home, |options| options.wrong_host_key_connections = usize::MAX);
+    // A directory where the log should be: opening or reading it fails on every host.
+    rig.serial_log = home.to_owned();
+    let mut connect = connect_to(Keepalive::STANDARD, rig.target());
+    connect.console = Console::new(&rig.serial_log, Some(Boot::of_launch(one_hour())));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (error, notes) = runtime.block_on(async {
+        let (messages, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let bound = BootBound::start(Duration::from_secs(1)).unwrap();
+        let error = connect.until_up(bound, messages).await.err().expect("the bound passes");
+        let mut notes = Vec::new();
+        while let Some(note) = told.recv().await {
+            notes.push(note);
+        }
+        (error, notes)
+    });
+
+    assert!(!is_dead_end(&error), "{error}");
+    let unreadable = notes
+        .iter()
+        .filter(|note| note.contains("cannot read the serial log"))
+        .count();
+    assert_eq!(unreadable, 1, "{notes:?}");
+}
+
+#[skuld::test]
+fn a_boot_counted_from_now_on_reads_nothing_the_log_already_holds(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    append(&rig.serial_log, PANIC);
+    let boot = Boot::from_now_on(one_hour(), &rig.serial_log, &NullProgress);
+    let session = SshSession::connect(
+        &rig.target(),
+        Keepalive::STANDARD,
+        VmExit::never(),
+        Some(boot),
+        &NullProgress,
+    )
+    .expect("the panic is an earlier boot's");
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| session.exec_collect("hold"));
+        rig.sshd.wait_for_commands(1);
+        append(&rig.serial_log, PANIC);
+        assert_names_the_panic(&running.join().unwrap().unwrap_err(), &rig);
     });
 }
 

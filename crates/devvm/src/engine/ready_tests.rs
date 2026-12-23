@@ -7,13 +7,14 @@ use secrecy::ExposeSecret;
 
 use crate::access::keys::InstanceKeys;
 use crate::access::session::RETRY_PAUSE;
-use crate::access::{BootBound, SshTarget};
+use crate::access::{BootBound, SshTarget, is_dead_end};
 use crate::backend::MachineRecord;
 use crate::engine::engine_tests::{EngineFixture, engine_fixture, gone_process, memory, running_machine};
 use crate::engine::ready::{boot_id_unchanged, connect_failed, connect_ready, reconnect_after_reset};
 use crate::guest::GuestOs;
 use crate::instance::name::InstanceName;
 use crate::progress::{Event, Outcome};
+use crate::serial_log::serial_log_tests::append;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::{Error, ErrorKind, GuestKind};
 
@@ -357,4 +358,85 @@ fn a_boot_id_that_stayed_the_old_one_names_no_failed_read(#[fixture(unicode_home
 
     assert!(!error.message().contains("the last read failed"), "{error}");
     assert!(error.message().contains("boot bound of 1m 30s"), "{error}");
+}
+
+const PANIC: &[u8] = b"---[ end Kernel panic - not syncing: Attempted to kill init! ]---\n";
+
+/// The guest writes [`PANIC`] to its console in each readiness wait, and then answers nothing. The count is the waits.
+fn panics_in_readiness(fx: &EngineFixture, target: &SshTarget) -> Arc<AtomicUsize> {
+    let waits = Arc::new(AtomicUsize::new(0));
+    let (counted, log) = (waits.clone(), target.serial_log.clone());
+    fx.guests.on_ready(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        append(&log, PANIC);
+    });
+    fx.guests.ready_when("hold");
+    waits
+}
+
+#[skuld::test]
+fn a_dead_end_is_returned_and_not_retried_by_the_readiness_wait(#[fixture(unicode_home)] home: &Path) {
+    let fx = engine_fixture(home, memory());
+    let target = target_at(&fx, home);
+    let waits = panics_in_readiness(&fx, &target);
+
+    let error = connect_ready(
+        &fx.engine,
+        &*linux(&fx),
+        &name(),
+        &target,
+        &running_machine(home, fx.server.addr()),
+    )
+    .err()
+    .expect("the guest panicked");
+
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    assert!(is_dead_end(&error), "{error}");
+    assert!(
+        error.message().contains("hold"),
+        "the error is the readiness wait's, not a reconnect's: {error}"
+    );
+    assert_eq!(error.serial_log(), Some(target.serial_log.as_path()), "{error}");
+    assert_eq!(waits.load(Ordering::SeqCst), 1);
+}
+
+#[skuld::test]
+fn a_dead_end_of_the_boot_before_a_reset_does_not_end_the_wait_for_the_new_one(#[fixture(unicode_home)] home: &Path) {
+    let fx = engine_fixture(home, memory());
+    let target = target_at(&fx, home);
+    append(&target.serial_log, PANIC);
+    fx.fake.reset_counter().fetch_add(1, Ordering::SeqCst);
+
+    let session = reconnect_after_reset(
+        &fx.engine,
+        &*linux(&fx),
+        &name(),
+        &target,
+        &running_machine(home, fx.server.addr()),
+        "boot-0",
+    )
+    .unwrap();
+
+    assert_eq!(session.exec_collect("echo up").unwrap().stdout, b"up\n");
+}
+
+#[skuld::test]
+fn a_dead_end_of_the_boot_after_a_reset_ends_the_wait_for_it(#[fixture(unicode_home)] home: &Path) {
+    let fx = engine_fixture(home, memory());
+    let target = target_at(&fx, home);
+    fx.fake.reset_counter().fetch_add(1, Ordering::SeqCst);
+    panics_in_readiness(&fx, &target);
+
+    let error = reconnect_after_reset(
+        &fx.engine,
+        &*linux(&fx),
+        &name(),
+        &target,
+        &running_machine(home, fx.server.addr()),
+        "boot-0",
+    )
+    .err()
+    .expect("the guest panicked");
+
+    assert!(is_dead_end(&error), "{error}");
 }

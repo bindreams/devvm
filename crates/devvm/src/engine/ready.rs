@@ -1,6 +1,6 @@
 use super::Engine;
 use crate::access::session::RETRY_PAUSE;
-use crate::access::{BootBound, Keepalive, SshSession, SshTarget, VmExit};
+use crate::access::{Boot, BootBound, Keepalive, SshSession, SshTarget, VmExit, is_dead_end};
 use crate::backend::MachineRecord;
 use crate::exit::ExitStatus;
 use crate::guest::{GuestOs, Readiness};
@@ -13,7 +13,8 @@ use crate::{Error, ErrorKind, Result};
 mod ready_tests;
 
 /// Connects to the guest at `target` and waits until its boot has finished. The wait ends when the guest is
-/// ready, when the VM process of `machine` exits, or when the engine's boot bound passes, whichever comes first; a
+/// ready, when the VM process of `machine` exits, when the serial log shows that the boot cannot finish
+/// ([`DeadEnd`](crate::access::boot_log::DeadEnd)), or when the engine's boot bound passes, whichever comes first; a
 /// failure names what was awaited and the serial log. The returned session is past its boot phase.
 ///
 /// A boot that finished with recoverable problems is reported on the progress channel and is still a success.
@@ -26,10 +27,10 @@ pub(crate) fn connect_ready(
 ) -> Result<SshSession> {
     naming_the_serial_log(target, || {
         let task = waiting_for_ssh(engine, "starting", name);
-        let bound = BootBound::start(engine.boot_bound())?;
+        let boot = Boot::of_launch(BootBound::start(engine.boot_bound())?);
         let vm = engine.vm_exit(machine).map_err(|e| awaiting_ssh(e, target))?;
-        let session = connect(engine, target, &vm, bound)?;
-        let session = ready_session(engine, guest, name, target, &vm, bound, session)?;
+        let session = connect(engine, target, &vm, boot)?;
+        let session = ready_session(engine, guest, name, target, &vm, boot, session)?;
         task.finish();
         Ok(session)
     })
@@ -48,28 +49,29 @@ fn waiting_for_ssh<'a>(engine: &'a Engine, verb: &str, name: &InstanceName) -> T
     task
 }
 
-/// A connection to the guest at `target` for the boot wait, which `vm` and `bound` end.
-fn connect(engine: &Engine, target: &SshTarget, vm: &VmExit, bound: BootBound) -> Result<SshSession> {
+/// A connection to the guest at `target` for the wait for `boot`, which `vm` ends too.
+fn connect(engine: &Engine, target: &SshTarget, vm: &VmExit, boot: Boot) -> Result<SshSession> {
     SshSession::connect(
         target,
         Keepalive::STANDARD,
         vm.clone(),
-        Some(bound),
+        Some(boot),
         engine.progress().as_ref(),
     )
 }
 
 /// Waits for the guest's readiness on `session`, past its boot phase. A guest that restarts during its boot ends the
-/// connection: that is not an end of the wait while the VM lives and the boot bound has not passed, so the wait goes
-/// on over a new connection, which reaches the new boot, after the connection retry's pause: a guest that answers and
-/// drops the connection at once would otherwise be asked in a tight loop. Any other failure ends it.
+/// connection: that is not an end of the wait while the VM lives, the serial log shows no dead end and the boot bound
+/// has not passed, so the wait goes on over a new connection, which reaches the new boot, after the connection retry's
+/// pause: a guest that answers and drops the connection at once would otherwise be asked in a tight loop. Any other
+/// failure ends it.
 fn ready_session(
     engine: &Engine,
     guest: &dyn GuestOs,
     name: &InstanceName,
     target: &SshTarget,
     vm: &VmExit,
-    bound: BootBound,
+    boot: Boot,
     mut session: SshSession,
 ) -> Result<SshSession> {
     loop {
@@ -78,9 +80,14 @@ fn ready_session(
                 session.finish_boot();
                 return Ok(session);
             }
-            Err(e) if e.kind() == ErrorKind::ConnectionLost && !bound.has_passed() && !vm.has_ended() => {
+            Err(e)
+                if e.kind() == ErrorKind::ConnectionLost
+                    && !is_dead_end(&e)
+                    && !boot.bound.has_passed()
+                    && !vm.has_ended() =>
+            {
                 std::thread::sleep(RETRY_PAUSE);
-                session = connect(engine, target, vm, bound)?;
+                session = connect(engine, target, vm, boot)?;
             }
             Err(e) => return Err(e),
         }
@@ -136,7 +143,8 @@ pub(crate) fn read_boot_id(guest: &dyn GuestOs, session: &SshSession) -> Result<
 /// failed read fails the reboot at once.
 ///
 /// The wait ends as [`connect_ready`]'s does, and a failure also names the last failed read. Each unsuccessful read is
-/// followed by the connection retry's pause.
+/// followed by the connection retry's pause. What the serial log holds when this is called is the old boot's and ends
+/// nothing.
 pub(crate) fn reconnect_after_reset(
     engine: &Engine,
     guest: &dyn GuestOs,
@@ -148,20 +156,21 @@ pub(crate) fn reconnect_after_reset(
     naming_the_serial_log(target, || {
         let task = waiting_for_ssh(engine, "restarting", name);
         let bound = BootBound::start(engine.boot_bound())?;
+        let boot = Boot::from_now_on(bound, &target.serial_log, engine.progress().as_ref());
         let vm = engine.vm_exit(machine).map_err(|e| awaiting_ssh(e, target))?;
         let mut last_failed_read: Option<Error> = None;
         loop {
             let session =
-                connect(engine, target, &vm, bound).map_err(|e| connect_failed(e, last_failed_read.as_ref()))?;
+                connect(engine, target, &vm, boot).map_err(|e| connect_failed(e, last_failed_read.as_ref()))?;
             last_failed_read = match read_boot_id(guest, &session) {
                 Ok(ReadBootIdOutcome::Id(id)) if id != old_id => {
-                    let session = ready_session(engine, guest, name, target, &vm, bound, session)?;
+                    let session = ready_session(engine, guest, name, target, &vm, boot, session)?;
                     task.finish();
                     return Ok(session);
                 }
                 Ok(ReadBootIdOutcome::Id(_)) => None,
                 Ok(ReadBootIdOutcome::CommandFailed(e)) => Some(e),
-                Err(e) if e.kind() == ErrorKind::ConnectionLost => Some(e),
+                Err(e) if e.kind() == ErrorKind::ConnectionLost && !is_dead_end(&e) => Some(e),
                 Err(e) => return Err(e),
             };
             if bound.has_passed() {

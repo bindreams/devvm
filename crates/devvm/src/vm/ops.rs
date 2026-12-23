@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::access::{BootBound, ExecEnd, Keepalive, SshSession, SshTarget, is_not_started, is_vm_exited};
+use crate::access::{Boot, BootBound, ExecEnd, Keepalive, SshSession, SshTarget, is_not_started, is_vm_exited};
 use crate::backend::{Machine, MachineRecord};
 use crate::contain::VmProcess;
 use crate::engine::Engine;
@@ -182,11 +182,12 @@ pub(super) fn reach(
 /// A new connection to `machine` at `target`, retried as a booting guest's is: it ends with a session, with the exit of
 /// the machine's process (`is_vm_exited`) or when the engine's boot bound passes. The session is still booting.
 fn connect_up(engine: &Engine, target: &SshTarget, machine: &MachineRecord) -> Result<SshSession> {
+    let bound = BootBound::start(engine.boot_bound())?;
     SshSession::connect(
         target,
         Keepalive::STANDARD,
         engine.vm_exit(machine)?,
-        Some(BootBound::start(engine.boot_bound())?),
+        Some(Boot::from_now_on(bound, &target.serial_log, engine.progress().as_ref())),
         engine.progress().as_ref(),
     )
 }

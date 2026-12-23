@@ -5,13 +5,14 @@
 //! channel.
 //!
 //! **What ends a wait.** Nothing here is synchronised by a bare delay. A wait ends when its real condition holds or on
-//! one of these: the VM process is gone ([`VmExit`]); the keepalive finds the peer dead; the **boot bound**, the
-//! failure bound of a guest that is still booting; the **handshake bound**, the failure bound of one connection attempt
-//! to a guest that is supposed to be up. Each failure names what was awaited and the serial log.
+//! one of these: the VM process is gone ([`VmExit`]); the keepalive finds the peer dead; the serial log of a guest that
+//! is still booting shows that the boot cannot finish ([`DeadEnd`]); the **boot bound**, the failure bound of such a
+//! guest; the **handshake bound**, the failure bound of one connection attempt to a guest that is supposed to be up.
+//! Each failure names what was awaited and the serial log.
 
 use std::future::Future;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use russh::client;
@@ -25,9 +26,11 @@ use self::watched::Watched;
 use crate::access::runtime;
 use crate::contain::VmProcess;
 use crate::exit::Output;
+use crate::host::is_absent;
 use crate::progress::Progress;
 use crate::{Error, ErrorKind, Result};
 
+use crate::access::boot_log::{BootLog, DeadEnd};
 pub(crate) use crate::access::exec::ExecEnd;
 use crate::access::exec::{Arrived, EVENT_BUFFER, relay, run_exec};
 use crate::access::sftp::Sftp;
@@ -235,28 +238,121 @@ impl BootBound {
     }
 }
 
-/// The boot bound of a session while the guest is booting. Waits in flight follow changes to it.
-struct BootGate(watch::Sender<Option<BootBound>>);
+/// The boot of a guest that a wait is for: the bound on it, and where its part of the serial log begins.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Boot {
+    pub bound: BootBound,
+    /// The byte of the serial log this boot's console begins at. `None` when that cannot be told: the log then ends no
+    /// wait.
+    log_from: Option<u64>,
+}
+
+impl Boot {
+    /// The boot of a machine just launched: the launch empties the serial log, so all of the log is this boot's.
+    pub(crate) fn of_launch(bound: BootBound) -> Boot {
+        Boot {
+            bound,
+            log_from: Some(0),
+        }
+    }
+
+    /// The boot of a machine that has run before: what `serial_log` already holds may be an earlier boot's, so only
+    /// what is written from now on counts. For a guest that was reset, call it after the reset: until then the old
+    /// boot can still write.
+    pub(crate) fn from_now_on(bound: BootBound, serial_log: &Path, progress: &dyn Progress) -> Boot {
+        let log_from = match std::fs::metadata(serial_log) {
+            Ok(meta) => Some(meta.len()),
+            Err(e) if is_absent(&e) => Some(0),
+            Err(e) => {
+                progress.debug(&unreadable(&e));
+                None
+            }
+        };
+        Boot { bound, log_from }
+    }
+}
+
+/// The note for a serial log that cannot be read while the guest boots.
+fn unreadable(error: &std::io::Error) -> String {
+    format!("cannot read the serial log of the booting guest: {error}")
+}
+
+/// The serial log of a booting guest, which a connect and the session it makes read together; `None` for a guest that
+/// is not booting.
+#[derive(Clone)]
+struct Console(Option<Arc<Mutex<BootLog>>>);
+
+impl Console {
+    fn new(serial_log: &Path, boot: Option<Boot>) -> Console {
+        let from = boot.and_then(|boot| boot.log_from);
+        Console(from.map(|from| Arc::new(Mutex::new(BootLog::new(serial_log, from)))))
+    }
+
+    /// Resolves once the log shows that the boot cannot finish. A read that fails is no verdict: the first one is given
+    /// to `tell`, and the log is read again after the pause.
+    async fn dead_end(&self, tell: impl FnOnce(String)) -> DeadEnd {
+        let Some(log) = &self.0 else {
+            return std::future::pending().await;
+        };
+        let mut tell = Some(tell);
+        loop {
+            let read = log.lock().unwrap_or_else(PoisonError::into_inner).poll();
+            match read {
+                Ok(Some(end)) => return end,
+                Ok(None) => {}
+                Err(e) => {
+                    if let Some(tell) = tell.take() {
+                        tell(unreadable(&e));
+                    }
+                }
+            }
+            sleep(RETRY_PAUSE).await;
+        }
+    }
+}
+
+/// What ended the wait for a booting guest.
+enum BootEnd {
+    /// The boot bound passed.
+    Bound(BootBound),
+    DeadEnd(DeadEnd),
+}
+
+/// What ends the waits of a session while the guest is booting: the bound and the console. Waits in flight follow
+/// changes to the bound; without one the guest is not booting, and neither ends a wait.
+struct BootGate {
+    bound: watch::Sender<Option<BootBound>>,
+    console: Console,
+}
 
 impl BootGate {
-    fn new(bound: Option<BootBound>) -> BootGate {
-        BootGate(watch::channel(bound).0)
+    fn new(bound: Option<BootBound>, console: Console) -> BootGate {
+        BootGate {
+            bound: watch::channel(bound).0,
+            console,
+        }
     }
 
-    /// From now on no wait is ended by the bound, the ones in flight included.
+    /// From now on no wait is ended by the bound or the console, the ones in flight included.
     fn finish(&self) {
-        self.0.send_replace(None);
+        self.bound.send_replace(None);
     }
 
-    /// Resolves with the bound once its deadline passes; never while there is none.
-    async fn passed(&self) -> BootBound {
-        let mut receiver = self.0.subscribe();
+    /// Resolves once the bound's deadline passes or the console shows a dead end; never while there is no bound.
+    async fn ended(&self) -> BootEnd {
+        let mut receiver = self.bound.subscribe();
         loop {
             let bound = *receiver.borrow_and_update();
             match bound {
                 Some(bound) => {
                     tokio::select! {
-                        () = sleep_until(bound.deadline.into()) => return bound,
+                        () = sleep_until(bound.deadline.into()) => return BootEnd::Bound(bound),
+                        end = self.console.dead_end(|_| {}) => {
+                            // Asked after the read: text the guest wrote once its boot had finished is no verdict.
+                            if !receiver.has_changed().unwrap_or(false) {
+                                return BootEnd::DeadEnd(end);
+                            }
+                        }
                         _ = receiver.changed() => {}
                     }
                 }
@@ -384,11 +480,14 @@ impl Context {
         }
     }
 
-    fn bound_passed(&self, awaiting: &str, limit: Duration) -> Error {
-        self.lost(
-            awaiting,
-            &format!("it did not happen within the boot bound of {}", humanly(limit)),
-        )
+    fn boot_ended(&self, awaiting: &str, end: BootEnd) -> Error {
+        match end {
+            BootEnd::Bound(bound) => self.lost(
+                awaiting,
+                &format!("it did not happen within the boot bound of {}", humanly(bound.limit)),
+            ),
+            BootEnd::DeadEnd(end) => self.lost(awaiting, &end.to_string()).with_source(end),
+        }
     }
 }
 
@@ -438,7 +537,12 @@ pub(crate) fn is_vm_exited(error: &Error) -> bool {
     std::error::Error::source(error).is_some_and(|source| source.is::<VmExited>())
 }
 
-/// What ends a [`Inner::guarded`] operation besides the VM exiting and the boot bound passing, neither of which marks
+/// Whether `error` is of a wait that ended because the guest's boot cannot finish ([`DeadEnd`]).
+pub(crate) fn is_dead_end(error: &Error) -> bool {
+    std::error::Error::source(error).is_some_and(|source| source.is::<DeadEnd>())
+}
+
+/// What ends a [`Inner::guarded`] operation besides the VM exiting and the boot ending, neither of which marks
 /// its error as one of an operation that had not started.
 #[derive(Clone, Copy)]
 pub(super) enum Watch {
@@ -510,8 +614,9 @@ pub(crate) struct SshSession {
 }
 
 impl Inner {
-    /// Runs `operation`, ending it early when the VM process exits, when a booting guest passes its boot bound and, as
-    /// `watch` says, when the connection ends. `awaiting` names the operation in those errors.
+    /// Runs `operation`, ending it early when the VM process exits, when a booting guest passes its boot bound or
+    /// cannot finish its boot and, as `watch` says, when the connection ends. `awaiting` names the operation in those
+    /// errors.
     pub(super) async fn guarded<T>(
         &self,
         awaiting: &str,
@@ -528,7 +633,7 @@ impl Inner {
             biased;
             result = operation => result,
             end = self.vm.gone() => Err(self.ctx.vm_ended(awaiting, &end)),
-            bound = self.boot.passed() => Err(self.ctx.bound_passed(awaiting, bound.limit)),
+            end = self.boot.ended() => Err(self.ctx.boot_ended(awaiting, end)),
             reason = transport_ended => {
                 let lost = self.ctx.lost(awaiting, &reason);
                 Err(match watch {
@@ -595,6 +700,7 @@ struct Connect {
     handshake_bound: Duration,
     vm: VmExit,
     boot: Option<BootBound>,
+    console: Console,
     ctx: Context,
 }
 
@@ -670,7 +776,7 @@ impl Connect {
                 ctx: self.ctx,
                 transport,
                 vm: self.vm,
-                boot: BootGate::new(self.boot),
+                boot: BootGate::new(self.boot, self.console),
             }),
         }
     }
@@ -694,11 +800,15 @@ impl Connect {
         }
     }
 
-    /// Attempts until one succeeds, the VM exits or the boot bound passes.
+    /// Attempts until one succeeds, the VM exits, the console shows a dead end or the boot bound passes.
     async fn until_up(self, bound: BootBound, messages: mpsc::UnboundedSender<String>) -> Result<SshSession> {
         let awaiting = format!("waiting for SSH on {} to answer", self.ctx.addr);
         let config = self.config();
         let mut last: Option<Failure> = None;
+        let console = self.console.clone();
+        let mut dead_end = std::pin::pin!(console.dead_end(|note| {
+            let _ = messages.send(note);
+        }));
         loop {
             tokio::select! {
                 biased;
@@ -712,11 +822,13 @@ impl Connect {
                         last = Some(failure);
                     }
                 },
+                end = &mut dead_end => return Err(self.ctx.boot_ended(&awaiting, BootEnd::DeadEnd(end))),
                 () = sleep_until(bound.deadline.into()) => return Err(self.out_of_time(last, &awaiting, bound)),
             }
             tokio::select! {
                 biased;
                 end = self.vm.gone() => return Err(self.ctx.vm_ended(&awaiting, &end)),
+                end = &mut dead_end => return Err(self.ctx.boot_ended(&awaiting, BootEnd::DeadEnd(end))),
                 () = sleep(RETRY_PAUSE) => {}
                 () = sleep_until(bound.deadline.into()) => return Err(self.out_of_time(last, &awaiting, bound)),
             }
@@ -726,7 +838,7 @@ impl Connect {
     fn out_of_time(&self, last: Option<Failure>, awaiting: &str, bound: BootBound) -> Error {
         match last {
             Some(failure) => failure.into_error(&self.ctx, Some(bound.limit)),
-            None => self.ctx.bound_passed(awaiting, bound.limit),
+            None => self.ctx.boot_ended(awaiting, BootEnd::Bound(bound)),
         }
     }
 }
@@ -738,8 +850,9 @@ fn key_error(what: &str, source: impl std::error::Error + Send + Sync + 'static)
 impl SshSession {
     /// Connects to the guest and authenticates. `boot` is `Some` for a guest that is still booting: the connect then
     /// retries refusals, resets, a host key that does not match yet and a client key that is not accepted yet
-    /// (cloud-init publishes the host key and the authorized key in separate steps) until it succeeds, the VM exits or
-    /// the boot bound passes, and the session stays "booting" until [`SshSession::finish_boot`].
+    /// (cloud-init publishes the host key and the authorized key in separate steps) until it succeeds, the VM exits,
+    /// the serial log shows that the boot cannot finish or the boot bound passes, and the session stays "booting" until
+    /// [`SshSession::finish_boot`].
     ///
     /// With `boot: None` it makes exactly one attempt and every failure is final: a running guest's keys are in place,
     /// so a mismatch there is a changed key. The attempt is bounded by [`Keepalive::handshake_bound`], so a peer that
@@ -750,7 +863,7 @@ impl SshSession {
         target: &SshTarget,
         ka: Keepalive,
         vm: VmExit,
-        boot: Option<BootBound>,
+        boot: Option<Boot>,
         progress: &dyn Progress,
     ) -> Result<SshSession> {
         let handshake_bound = ka.handshake_bound()?;
@@ -776,7 +889,7 @@ impl SshSession {
         target: &PasswordTarget,
         ka: Keepalive,
         vm: VmExit,
-        boot: Option<BootBound>,
+        boot: Option<Boot>,
         progress: &dyn Progress,
     ) -> Result<SshSession> {
         let handshake_bound = ka.handshake_bound()?;
@@ -795,16 +908,17 @@ impl SshSession {
         ka: Keepalive,
         handshake_bound: Duration,
         vm: VmExit,
-        boot: Option<BootBound>,
+        boot: Option<Boot>,
         progress: &dyn Progress,
     ) -> Result<SshSession> {
         let connect = Connect {
+            console: Console::new(&ctx.serial_log, boot),
             handshake_bound,
             ctx,
             proof,
             ka,
             vm,
-            boot,
+            boot: boot.map(|boot| boot.bound),
         };
         runtime::run_reporting("connecting over SSH", progress, move |messages| async move {
             match connect.boot {
@@ -819,7 +933,8 @@ impl SshSession {
         self.inner.transport_end().is_none() && self.inner.vm.verdict().is_none()
     }
 
-    /// Ends the boot phase: from now on the boot bound no longer ends a wait, one already in flight included.
+    /// Ends the boot phase: from now on neither the boot bound nor the serial log ends a wait, one already in
+    /// flight included.
     pub(crate) fn finish_boot(&self) {
         self.inner.boot.finish();
     }
@@ -828,8 +943,8 @@ impl SshSession {
     /// arrive, and flushing both when the command ends. A guest that outpaces the writers is slowed down, not buffered.
     /// See [`ExecEnd`] for the three ways it ends.
     ///
-    /// Failures: `connection-lost` (keepalive expiry, a dropped connection, the VM exiting, the boot bound),
-    /// `no-exit-status` (the channel closed without a status while the connection lives), `io`.
+    /// Failures: `connection-lost` (keepalive expiry, a dropped connection, the VM exiting, the boot bound, a boot
+    /// that cannot finish), `no-exit-status` (the channel closed without a status while the connection lives), `io`.
     pub(crate) fn exec(
         &self,
         command: &str,

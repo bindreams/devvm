@@ -11,7 +11,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use super::MacosGuest;
 use super::seed::{APPLY_SCRIPT, APPLY_SCRIPT_PATH, DAEMON, DAEMON_PATH, SSHD_CONFIG, SSHD_CONFIG_PATH};
-use crate::access::{BootBound, Keepalive, PasswordTarget, SshSession, VmExit};
+use crate::access::{Boot, BootBound, Keepalive, PasswordTarget, SshSession, VmExit};
 use crate::backend::vz::backend::{VzBackend, check_vz_spec};
 use crate::backend::vz::checks::macos_27;
 use crate::backend::vz::control::Provision;
@@ -336,7 +336,7 @@ impl<'a> Build<'a> {
             },
             Keepalive::STANDARD,
             VmExit::watch(process)?,
-            Some(BootBound::start(self.ctx.boot_bound)?),
+            Some(Boot::of_launch(BootBound::start(self.ctx.boot_bound)?)),
             &*self.ctx.progress,
         )
     }

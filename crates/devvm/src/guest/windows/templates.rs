@@ -12,6 +12,7 @@ use super::elevate::{
 use super::pins::{Pin, all, tools};
 use super::wrap::{BROKER_EXE, PWSH_EXE, literal};
 use super::{BOOT_ID_FILE, UTF8_OUTPUT, WindowsGuest, seed};
+use crate::access::boot_log::BOOT_TASK_FAILED;
 use crate::backend::{SerialPort, VIRTIO_SERIAL_PORT};
 use crate::guest::GuestOs;
 use crate::media::SeedFile;
@@ -347,6 +348,7 @@ pub(super) fn values(inputs: &AnswerInputs) -> Vec<(&'static str, String)> {
         ("PWSH_EXE", PWSH_EXE.to_owned()),
         ("BROKER_EXE", BROKER_EXE.to_owned()),
         ("BOOT_ID_FILE", BOOT_ID_FILE.to_owned()),
+        ("BOOT_TASK_FAILED", BOOT_TASK_FAILED.to_owned()),
         ("SEED_MARKER", MARKER.to_owned()),
         ("SEED_META", seed::META.to_owned()),
         ("SEED_SSHD_TABLE", seed::sshd_table()),

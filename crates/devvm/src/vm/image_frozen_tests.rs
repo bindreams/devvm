@@ -486,3 +486,47 @@ fn a_first_start_whose_guest_reports_a_failed_boot_leaves_its_serial_log(#[fixtu
 
     assert_first_starts_leave_their_serial_logs(&fx, &fx.engine);
 }
+
+#[skuld::test]
+fn a_first_start_whose_guest_cannot_finish_its_boot_names_the_cause_and_quotes_the_serial_log_once(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let script: GuestScript = Arc::new(|_, spec, _| {
+        std::fs::write(
+            &spec.serial_log,
+            "booting\n\nDEVVM-BOOT-FAILED=the seed has no meta.json\n",
+        )
+        .unwrap();
+    });
+    let fx = engine_fixture_from(
+        home,
+        Arc::new(MemoryProgress::default()),
+        Arc::new(NoHooks),
+        FakeBackend::new(&TestHost).with_guest(script),
+        |fake| fake,
+    );
+    // sshd never comes to answer, as in a guest whose boot task failed: only the console can end the start.
+    fx.guests.ready_when("hold");
+
+    let error = image_of(&fx.engine)
+        .start(&StartOptions::default())
+        .err()
+        .expect("the guest cannot finish its boot");
+
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    assert!(
+        error
+            .message()
+            .contains("the guest's boot task failed: the seed has no meta.json"),
+        "{error}"
+    );
+    let copy = error.serial_log().expect("the error names the serial log");
+    assert_eq!(copy.parent(), Some(fx.env.dirs.logs().as_path()), "{error}");
+    assert!(copy.exists(), "{error}");
+    assert_eq!(
+        error.message().matches("the end of the serial log:").count(),
+        1,
+        "{error}"
+    );
+    nothing_is_left(&fx);
+}

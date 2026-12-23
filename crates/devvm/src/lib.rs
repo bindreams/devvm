@@ -25,6 +25,7 @@ pub(crate) mod media;
 pub mod progress;
 pub(crate) mod random;
 pub mod recipe;
+pub(crate) mod serial_log;
 pub mod store;
 pub(crate) mod text;
 pub mod types;

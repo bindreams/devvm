@@ -1,5 +1,6 @@
 //! Reaching a running guest: instance keys, `ssh_config` entries and the embedded SSH client.
 
+pub(crate) mod boot_log;
 pub(crate) mod exec;
 #[cfg(test)]
 #[path = "access/heap_tests.rs"]
@@ -13,6 +14,6 @@ pub(crate) mod ssh_config;
 
 pub(crate) use exec::ExecEnd;
 pub(crate) use session::{
-    BootBound, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit, WatchEnd, is_not_started, is_vm_exited,
-    vm_exited,
+    Boot, BootBound, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit, WatchEnd, is_dead_end, is_not_started,
+    is_vm_exited, vm_exited,
 };

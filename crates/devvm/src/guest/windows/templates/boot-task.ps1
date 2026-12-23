@@ -212,6 +212,6 @@ try {
 
     Start-Service -Name sshd
 } catch {
-    Send-Line "DEVVM-BOOT-FAILED=$($_ | Out-String)"
+    Send-Line "@@!BOOT_TASK_FAILED@@$($_ | Out-String)"
     exit 1
 }
