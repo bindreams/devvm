@@ -145,8 +145,8 @@ pub(crate) struct Cache<'a> {
 
 impl Cache<'_> {
     /// The install of `zip`: its published directory, downloaded and extracted first when it is not there or lacks a
-    /// file. `check` is handed the finished extraction before anything of it is published. What it refuses does not
-    /// become a build; it only gives one of the same zip that is there the files it lacks.
+    /// file. `check` is handed the finished extraction before anything of it is published. What it refuses is
+    /// never published.
     ///
     /// An install that is there, whole and not being looked at by a cleanup is returned without waiting for anybody
     /// who extracts.
@@ -201,31 +201,42 @@ impl Cache<'_> {
                 )
             })?;
         let files = extract(self.host, &file, staging.path())?;
-        // A tool that lost a library is not to be run ([`Cache::install`]'s `check` does).
-        let checked = files::all_there(staging.path(), &files).and_then(|()| check(staging.path()));
-        files::write_list(staging.path(), &files)?;
-        if files::is_published(published)? {
-            // A refused extraction is of the same zip as the build, so the files it has are good.
-            files::repair(self.host, staging.path(), published, &files)?;
-            if let Err(refused) = checked {
-                self.progress.warn(&format!(
-                    "{} is whole again, but its new extraction was refused: {}",
-                    published.display(),
-                    refused.message()
-                ));
-            }
-            self.register(published);
-        } else {
-            checked?;
-            std::fs::rename(staging.path(), published)
-                .map_err(|e| Error::io(ErrorKind::Io, "cannot rename the finished extraction", e))?;
-            self.register(published);
-            if let Superseded::Removed { .. } = self.superseded {
-                superseded::remove(self.host, self.progress, self.root, published);
-            }
-        }
+        self.publish(staging.path(), published, &files, check)?;
         task.finish();
         Ok(install)
+    }
+
+    /// Makes the extraction `staging`, which had `files`, the install at `published`, or gives the install that is there
+    /// the files that it lacks. The caller holds the extraction lock.
+    ///
+    /// An extraction that `check` refuses changes nothing. One that has lost files to another program is not checked, as
+    /// a tool that lost a library is not to be run; what it still has is good. An install made of it is there, and the
+    /// error names what it lost.
+    fn publish(
+        &self,
+        staging: &Path,
+        published: &Path,
+        files: &[PathBuf],
+        check: &dyn Fn(&Path) -> Result<()>,
+    ) -> Result<()> {
+        let whole = files::all_there(staging, files);
+        if whole.is_ok() {
+            check(staging)?;
+        }
+        files::write_list(staging, files)?;
+        if files::is_published(published)? {
+            files::repair(self.host, staging, published, files)?;
+            self.register(published);
+            return Ok(());
+        }
+        std::fs::rename(staging, published)
+            .map_err(|e| Error::io(ErrorKind::Io, "cannot rename the finished extraction", e))?;
+        self.register(published);
+        whole?;
+        if let Superseded::Removed { .. } = self.superseded {
+            superseded::remove(self.host, self.progress, self.root, published);
+        }
+        Ok(())
     }
 
     /// The install at `published`, which could not be made whole for `reason`, if there is one that `usable` accepts;
