@@ -169,7 +169,13 @@ if [ "$(printf '%s' "$statements" | grep -c '')" -ne 1 ]; then
     echo "the installed system's $tccd does not hold exactly one set of statements that make its privacy database" >&2
     exit 1
 fi
-privacy="$root/Library/Application Support/com.apple.TCC/TCC.db"
+privacy_dir="$root/Library/Application Support/com.apple.TCC"
+if [ ! -d "$privacy_dir" ]; then
+    mkdir -p "$privacy_dir"
+    chown root:wheel "$privacy_dir"
+    chmod 755 "$privacy_dir"
+fi
+privacy=$privacy_dir/TCC.db
 # The values of macOS 27.2.1's own row. The csreq is the compiled requirement `identifier
 # "com.apple.sshd-keygen-wrapper" and anchor apple`.
 csreq=fade0c000000003c0000000100000006000000020000001d

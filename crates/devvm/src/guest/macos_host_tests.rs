@@ -288,7 +288,6 @@ impl InstalledDisk {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         }
-        std::fs::create_dir_all(disk.privacy_database().parent().unwrap()).unwrap();
         // A universal binary holds its strings once per architecture.
         disk.tccd_holds(&[OLDER_STATEMENTS, STATEMENTS, OLDER_STATEMENTS, STATEMENTS]);
         disk.volumes(&["disk9s1 (System)", "disk9s2 (Preboot)", "disk9s5 (Data)"]);
@@ -467,9 +466,10 @@ fn the_edit_fills_the_home_from_the_installed_systems_own_template(#[fixture(uni
     assert_eq!(
         std::fs::read_to_string(dir.join("chowned")).unwrap(),
         format!(
-            "root:wheel {}\n-R 501:20 {}\nroot:wheel {}\nroot:wheel {}\n",
+            "root:wheel {}\n-R 501:20 {}\nroot:wheel {}\nroot:wheel {}\nroot:wheel {}\n",
             private.join("dslocal/nodes/Default/users/user.plist").display(),
             home.display(),
+            disk.privacy_database().parent().unwrap().display(),
             disk.privacy_database().display(),
             private.join("com.apple.xpc.launchd/disabled.plist").display(),
         )
