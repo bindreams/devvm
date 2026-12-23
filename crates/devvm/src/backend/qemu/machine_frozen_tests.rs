@@ -2,7 +2,7 @@
 //! where QEMU exits, or the connection fails, at the wrong moment. Windows and macOS, like every test that freezes a process.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -438,6 +438,88 @@ fn the_end_of_a_vm_that_another_process_asked_to_shut_down_is_awaited(#[fixture(
     );
 }
 
+/// Runs `wait` on a machine that another process asked to shut down, whose control session cannot be opened: the
+/// connection to QEMU cannot be watched. QEMU ends once the machine has connected. Returns what `wait` returned, and
+/// whether QEMU's end had begun by then.
+fn awaited_without_a_session<T>(home: &Path, wait: impl FnOnce(&mut QemuMachine) -> T) -> (T, bool) {
+    let world = world(home);
+    let listener = world.sock.listen();
+    let watch = Refusing::new(world.watch());
+    watch.refuse_link();
+    let mut machine = world.attached_watched(watch.watch());
+    let qemu = world.qemu.clone();
+    let ending = Arc::new(AtomicBool::new(false));
+    let begun = ending.clone();
+    let server = std::thread::spawn(move || {
+        let connection = listener.accept().unwrap();
+        begun.store(true, Ordering::SeqCst);
+        qemu.lock().unwrap().kill().unwrap();
+        (listener, connection)
+    });
+
+    let outcome = wait(&mut machine);
+
+    let ended = ending.load(Ordering::SeqCst);
+    server.join().unwrap();
+    (outcome, ended)
+}
+
+#[skuld::test]
+fn a_vm_whose_control_session_cannot_be_opened_is_awaited_by_its_process(#[fixture(unicode_home)] home: &Path) {
+    let (outcome, ended) = awaited_without_a_session(home, |machine| machine.await_end());
+
+    outcome.unwrap();
+    assert!(ended, "the wait returned while QEMU was alive");
+}
+
+#[skuld::test]
+fn a_vm_whose_control_session_cannot_be_opened_is_awaited_by_its_process_up_to_a_deadline(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (outcome, ended) = awaited_without_a_session(home, |machine| {
+        machine.await_end_by(Instant::now() + Duration::from_secs(3600))
+    });
+
+    assert_eq!(outcome.unwrap(), AwaitEndOutcome::Ended);
+    assert!(ended, "the wait returned while QEMU was alive");
+}
+
+#[skuld::test]
+fn a_vm_whose_control_session_cannot_be_opened_is_still_running_at_the_deadline(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let _listener = world.sock.listen();
+    let watch = Refusing::new(world.watch());
+    watch.refuse_link();
+    let mut machine = world.attached_watched(watch.watch());
+
+    let outcome = machine.await_end_by(Instant::now());
+
+    assert_eq!(outcome.unwrap(), AwaitEndOutcome::StillRunning);
+    assert!(
+        host::symlink_metadata_if_present(&world.marker).unwrap().is_some(),
+        "leftovers of a live machine were removed"
+    );
+    world.end_qemu();
+}
+
+/// Only a session that cannot be opened is passed over: what goes wrong on an open one is reported.
+#[skuld::test]
+fn an_error_of_an_open_session_ends_the_wait_as_an_error(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    // QEMU ends behind the bad line, so a wait that passes over the error returns too.
+    let (server, _) = qemu_ends_after(&world, |session| {
+        answer_running(session);
+        session.send_raw(b"\xff\xfe\n");
+    });
+    let mut machine = world.attached();
+
+    let outcome = machine.await_end_by(Instant::now() + Duration::from_secs(3600));
+
+    server.join().unwrap();
+    let error = outcome.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+}
+
 #[skuld::test]
 fn a_failed_request_with_qemu_gone_is_a_shutdown(#[fixture(unicode_home)] home: &Path) {
     // The request arrives, QEMU exits without a reply: the lost session finds QEMU gone.
@@ -469,8 +551,6 @@ fn shutdown_of_a_machine_that_is_gone_removes_its_leftovers(#[fixture(unicode_ho
 /// client would wait for it for ever. The script makes the link fail, then sends an event so that a read that is
 /// blocked already returns.
 fn shutdown_waits_for_the_exit_after(home: &Path, script: impl Fn(&mut Session, &Refusing) + Send + 'static) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let world = world(home);
     let watch = Refusing::new(world.watch());
     let seen_by_script = watch.clone();
