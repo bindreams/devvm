@@ -9,7 +9,7 @@ use crate::backend::{Machine, MachineRecord};
 use crate::contain::VmProcess;
 use crate::engine::Engine;
 use crate::engine::keys::{Running, read_record, running_of, target_of};
-use crate::engine::ready::{read_boot_id, reconnect_after_reset};
+use crate::engine::ready::{naming_the_serial_log, read_boot_id, reconnect_after_reset};
 use crate::exit::{ExitStatus, Output};
 use crate::guest::{GuestOs, Shutdown};
 use crate::instance::dir::{InstanceDir, OpExclusive, OpHeld};
@@ -171,13 +171,15 @@ pub(super) fn reach(
 /// A new connection to `machine` at `target`, retried as a booting guest's is: it ends with a session, with the exit of
 /// the machine's process (`is_vm_exited`) or when the engine's boot bound passes. The session is still booting.
 fn connect_up(engine: &Engine, target: &SshTarget, machine: &MachineRecord) -> Result<SshSession> {
-    SshSession::connect(
-        target,
-        Keepalive::STANDARD,
-        engine.vm_exit(machine)?,
-        Some(BootBound::start(engine.boot_bound())?),
-        engine.progress().as_ref(),
-    )
+    naming_the_serial_log(target, || {
+        SshSession::connect(
+            target,
+            Keepalive::STANDARD,
+            engine.vm_exit(machine)?,
+            Some(BootBound::start(engine.boot_bound())?),
+            engine.progress().as_ref(),
+        )
+    })
 }
 
 /// A new connection to `machine` at `target`: a single attempt, so a failure is final. (A guest that is still booting

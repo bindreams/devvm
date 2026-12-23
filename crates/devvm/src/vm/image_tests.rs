@@ -812,22 +812,48 @@ fn the_failures_of_a_vm_share_one_copy_that_grows_with_its_serial_log(#[fixture(
 
 /// Each launch empties the serial log, and another command can stop and start the instance of a live `Vm`.
 #[skuld::test]
-fn a_serial_log_that_was_started_anew_gets_a_copy_of_its_own_whatever_its_length(#[fixture(unicode_home)] home: &Path) {
+fn each_launch_gets_a_copy_of_its_serial_log_whatever_the_logs_have_in_common(#[fixture(unicode_home)] home: &Path) {
     let (fx, _, vm) = probed_vm(home);
-    let serial = vm.instance().dir().serial_log();
+    let dir = vm.instance().dir();
+    let serial = dir.serial_log();
     let fail = || {
         vm.run(&Command::new(["close-no-status"]))
             .expect_err("the channel closes with no status")
     };
-    std::fs::write(&serial, "boot one\n").unwrap();
+    std::fs::write(&serial, "firmware\n").unwrap();
     let first = fail();
 
-    for anew in ["boot two\n", "boot\n", "boot three\nlogin:\n"] {
-        std::fs::write(&serial, anew).unwrap();
-        assert_eq!(text_of_copy(&fx, &fail()), anew);
+    for log in ["firmware\n", "firmware\nlogin:\n", "other\n"] {
+        let mut machine = dir.record().unwrap().machine.unwrap().machine;
+        machine.process = dead_machine(Vec::new()).process;
+        record_machine(dir, &machine);
+        std::fs::write(&serial, log).unwrap();
+        let error = fail();
+        assert_eq!(text_of_copy(&fx, &error), log);
+        assert_ne!(error.serial_log(), first.serial_log(), "{log:?}");
     }
 
-    assert_eq!(text_of_copy(&fx, &first), "boot one\n", "the first boot's copy stays");
+    assert_eq!(text_of_copy(&fx, &first), "firmware\n", "the first launch's copy stays");
+}
+
+#[skuld::test]
+fn a_copy_that_cannot_be_extended_is_replaced_by_a_new_one(#[fixture(unicode_home)] home: &Path) {
+    let (fx, _, vm) = probed_vm(home);
+    std::fs::write(vm.instance().dir().serial_log(), "boot\n").unwrap();
+    let fail = || {
+        vm.run(&Command::new(["close-no-status"]))
+            .expect_err("the channel closes with no status")
+    };
+    let first = fail();
+    let copy = first.serial_log().unwrap();
+    // No open for writing succeeds on a directory, for any user.
+    std::fs::remove_file(copy).unwrap();
+    std::fs::create_dir(copy).unwrap();
+
+    let second = fail();
+
+    assert_ne!(second.serial_log(), first.serial_log());
+    assert_eq!(text_of_copy(&fx, &second), "boot\n");
 }
 
 /// The system clock, which a copy is named by. Once the logs directory of `engine` exists, which a copy makes first, each

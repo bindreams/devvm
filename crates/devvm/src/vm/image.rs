@@ -4,6 +4,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use cosca::identity::ProcessIdRecord;
+
 use crate::access::sftp::Sftp;
 use crate::access::{SshSession, is_not_started};
 use crate::backend::Machine;
@@ -67,9 +69,9 @@ pub(crate) fn keep_serial_log(
 /// to the copy. A copy that fails is told in the error, which keeps its first failure. The error for a log that is not
 /// there is returned as it is, and no file is made.
 ///
-/// `last` is the copy an earlier call for `serial` made, or `None`, and is set to the one the error names. It is extended
-/// while the log still begins with it ([`extend_copy`]), so the failures of one launch share a copy. A launch empties the
-/// log, whose copy is then a new one.
+/// `last` is the copy an earlier call made of the log of the same launch, or `None`, and is set to the one the error
+/// names. It is brought up to date ([`extend_copy`]), so the failures of a launch share a copy; one that cannot be is
+/// left for a new one.
 ///
 /// Call it while no one can remove or replace `serial`: for an instance's log, under its op lock.
 fn copy_serial_log(
@@ -80,11 +82,9 @@ fn copy_serial_log(
     warn: &mut dyn FnMut(&str),
     error: Error,
 ) -> Error {
-    let copy = match last.take() {
-        Some(copy) => extend_copy(&copy, serial).and_then(|extended| match extended {
-            true => Ok(Some(copy)),
-            false => keep_copy(logs, clock, serial, warn),
-        }),
+    let extended = last.take().filter(|copy| matches!(extend_copy(copy, serial), Ok(true)));
+    let copy = match extended {
+        Some(copy) => Ok(Some(copy)),
         None => keep_copy(logs, clock, serial, warn),
     };
     match copy {
@@ -240,8 +240,9 @@ pub struct Vm {
     /// connection may still look alive while it is to the old boot. An operation connects again for a session that is
     /// `None` or no longer alive, and once more when the session it found cannot open a channel (`on_session`).
     session: Mutex<Option<SshSession>>,
-    /// The copy of the serial log made last ([`keep_serial_log`]); locked while one is made.
-    kept: Mutex<Option<PathBuf>>,
+    /// The copy of the serial log made last ([`keep_serial_log`]) and the process of the launch whose log it is; locked
+    /// while one is made.
+    kept: Mutex<Option<(ProcessIdRecord, PathBuf)>>,
 }
 
 impl Vm {
@@ -436,14 +437,22 @@ impl Vm {
         if error.serial_log() != Some(&serial) {
             return error;
         }
-        keep(
+        // Each launch empties the log, and another command can have launched the instance since the last copy. A launch
+        // that is not known shares no copy.
+        let launch = instance.dir().record().ok().and_then(|record| record.machine);
+        let launch = launch.map(|recorded| recorded.machine.process);
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut last = kept.take().and_then(|(of, copy)| (Some(of) == launch).then_some(copy));
+        let error = keep(
             &engine.dirs().logs(),
             &**engine.clock(),
             &serial,
-            &mut self.kept.lock().unwrap_or_else(PoisonError::into_inner),
+            &mut last,
             &mut |warning| engine.progress().warn(warning),
             error,
-        )
+        );
+        *kept = launch.zip(last);
+        error
     }
 
     /// The guest and the session for one operation, which holds `op`.

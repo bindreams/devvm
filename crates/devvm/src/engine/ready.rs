@@ -35,9 +35,12 @@ pub(crate) fn connect_ready(
     })
 }
 
-/// The result of `wait`, a boot wait for the guest at `target`. Any failure of it names the guest's serial log: a guest
-/// that did not take its seed answers with the wrong host key or refuses the client key, for one.
-fn naming_the_serial_log(target: &SshTarget, wait: impl FnOnce() -> Result<SshSession>) -> Result<SshSession> {
+/// The result of `wait`, a wait for the guest at `target` that the boot bound ends. Any failure of it names the guest's
+/// serial log: a guest that did not take its seed answers with the wrong host key or refuses the client key, for one.
+pub(crate) fn naming_the_serial_log(
+    target: &SshTarget,
+    wait: impl FnOnce() -> Result<SshSession>,
+) -> Result<SshSession> {
     wait().map_err(|error| match error.serial_log() {
         Some(_) => error,
         None => error.with_serial_log(&target.serial_log),

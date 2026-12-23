@@ -20,7 +20,7 @@ use crate::engine::keys::{ensure_keys, keys_dir};
 use crate::exit::ExitStatus;
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::host::TestHost;
-use crate::test_support::sshd::refused_addr;
+use crate::test_support::sshd::{TestSshd, refused_addr};
 use crate::test_support::stub_backend::{Attach, StubBackend};
 use crate::vm::Guest;
 use crate::{Command, ErrorKind, Instance};
@@ -396,11 +396,20 @@ fn stop_fails_naming_the_status_of_a_failed_shutdown_command_and_leaves_the_mach
     assert!(recorded(&instance).is_some(), "the machine is still recorded");
 }
 
-/// `shut_down_by` with the machine's SSH endpoint where nothing listens and its process `process`, under a boot bound of
-/// 300 ms: `fx.engine` is the engine the instance is opened through, over the same stub.
+/// [`answering_at`] an address where nothing listens.
 fn unreachable_by(home: &Path, process: ProcessIdRecord) -> (EngineFixture, Arc<StubBackend>, Instance) {
+    answering_at(home, refused_addr(), process)
+}
+
+/// `shut_down_by` with the machine's SSH endpoint at `addr` and its process `process`, under a boot bound of 300 ms:
+/// `fx.engine` is the engine the instance is opened through, over the same stub.
+fn answering_at(
+    home: &Path,
+    addr: std::net::SocketAddr,
+    process: ProcessIdRecord,
+) -> (EngineFixture, Arc<StubBackend>, Instance) {
     let (mut fx, stub, instance) = shut_down_by(home, "exit 0");
-    let mut machine = running_machine(home, refused_addr());
+    let mut machine = running_machine(home, addr);
     machine.process = process;
     record_machine(instance.dir(), &machine);
     fx.engine = engine_with_bound(
@@ -429,6 +438,19 @@ fn stop_of_a_running_guest_whose_ssh_cannot_be_reached_fails_at_the_boot_bound_a
     assert!(fx.server.commands().is_empty(), "{:?}", fx.server.commands());
     assert!(!stub.calls().contains(&"await_end".to_owned()), "{:?}", stub.calls());
     assert!(recorded(&instance).is_some(), "the machine is still recorded");
+}
+
+#[skuld::test]
+fn stop_of_a_guest_with_another_host_key_until_the_boot_bound_names_the_serial_log(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    // Not the server of the instance's keys: a guest that did not take its seed.
+    let other = TestSshd::awaiting_keys();
+    let (_fx, _stub, instance) = answering_at(home, other.addr(), ProcessId::current().to_record().unwrap());
+
+    let error = instance.stop().expect_err("the guest was never told to shut down");
+
+    assert_eq!(error.serial_log(), Some(home.join("serial.log").as_path()), "{error}");
 }
 
 #[skuld::test]
