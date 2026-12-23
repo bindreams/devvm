@@ -145,9 +145,14 @@ impl Instance {
         let dir = self.dir();
         let op = dir.op_exclusive()?;
         // Released under the op lock: a second `start` must not find running a machine that is still contained.
-        launch::launch(&self.engine, dir, &op, Lifetime::OutlivesOwner, &mut |machine| {
-            machine.release()
-        })
+        launch::launch(
+            &self.engine,
+            dir,
+            &op,
+            Lifetime::OutlivesOwner,
+            ops::quoting_the_serial_log,
+            &mut |machine| machine.release(),
+        )
         .map(drop)
     }
 
@@ -155,7 +160,9 @@ impl Instance {
     /// already runs. The machine is resumed and still contained: the caller keeps it, and the session that found the
     /// guest ready.
     pub(crate) fn start_with(&self, op: &OpExclusive, lifetime: Lifetime) -> Result<Option<Started>> {
-        launch::launch(&self.engine, self.dir(), op, lifetime, &mut |_| Ok(()))
+        launch::launch(&self.engine, self.dir(), op, lifetime, ops::left_to_the_vm, &mut |_| {
+            Ok(())
+        })
     }
 
     /// Asks the guest to shut down and waits for its VM to end, as long as `options` say. Does nothing to an instance
@@ -322,7 +329,7 @@ impl Guest for Instance {
     fn reboot(&self) -> Result<()> {
         let dir = self.dir();
         let op = dir.op_exclusive()?;
-        ops::reboot(&self.engine, dir, &op).map(drop)
+        ops::reboot(&self.engine, dir, &op, ops::quoting_the_serial_log).map(drop)
     }
 
     fn copy_in(&self, src: &Path, dest: &str) -> Result<()> {

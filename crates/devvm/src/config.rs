@@ -18,6 +18,9 @@ pub struct Config {
     ///
     /// A `qemu.path` that points into devvm's own cache does not keep that build: another devvm that installs a new QEMU
     /// may remove it, also while a VM runs from it. Point it at a copy outside the cache, or remove the setting.
+    ///
+    /// With firmware whose UEFI shell does not show edk2's startup countdown, a disk with nothing to boot is noticed
+    /// only when the boot wait's ten minutes have passed.
     pub qemu_path: Option<PathBuf>,
     /// Use this `devvm-vz-helper` executable instead of devvm's own build.
     pub vz_helper_path: Option<PathBuf>,

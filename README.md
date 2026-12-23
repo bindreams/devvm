@@ -148,6 +148,16 @@ devvm rm dev
   days are removed when a new one is made, unless their command is still running.
 - When a failed command also removes the guest (`run`, `build`, or an `up` that was creating the instance), the serial
   log its error names is a copy, `devvm-...serial.log` in the same `logs` directory, kept as long as a log is.
+- `up`, `start` and `reboot` wait for the guest until it is ready. They fail when QEMU exits or ten minutes have passed,
+  and the error names the serial log and ends with its last lines.
+- `up` and `start` also fail as soon as the guest's serial console shows that the boot cannot finish: the firmware is at
+  the UEFI shell (nothing to boot: devvm boots UEFI only), or a Linux kernel has panicked and stopped. The error then
+  names that cause.
+- Any other stall lasts the ten minutes, such as a boot menu that waits for a key. So does a Windows guest whose boot
+  task failed: the error then quotes the failure, in a line that starts with `DEVVM-BOOT-FAILED=`. A Windows arm64
+  guest's firmware output is not logged, so there a disk with nothing to boot takes the ten minutes too.
+- A disk whose `startup.nsh` boots nothing can take the ten minutes too. A `startup.nsh` that hides (`@`) a program
+  which only moves the cursor, before its first shown command, can be taken for the shell's prompt.
 - A Ctrl-C or a crash (a panic) can leave the last frame of the progress bars on screen above the error line.
 
 ### A project in a recipe

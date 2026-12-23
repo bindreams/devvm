@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
 
+use crate::access::boot_log::DeadEnd;
 use crate::access::{CommandLine, SshSession};
 use crate::backend::{DeviceProfile, Media};
 use crate::host::Host;
@@ -64,9 +65,14 @@ pub(crate) trait GuestOs: Send + Sync {
     fn device_profile(&self, arch: Arch) -> DeviceProfile;
     /// Blocks until the guest's boot has finished. An unfinished or failed boot is an error; a boot that finished
     /// with recoverable problems is [`Readiness::Degraded`], for the caller to report. A `connection-lost` error is the
-    /// caller's to retry on a new connection while the VM lives and the boot bound has not passed: a guest may restart
-    /// during its boot.
+    /// caller's to retry on a new connection while the VM lives, the boot bound has not passed and it is no dead end: a
+    /// guest may restart during its boot.
     fn wait_ready(&self, ssh: &SshSession) -> Result<Readiness>;
+    /// Tells from a finished line of the guest's console, without its escape sequences, that the boot cannot finish. By
+    /// default no line says so.
+    fn dead_end_of(&self) -> fn(&str) -> Option<DeadEnd> {
+        |_| None
+    }
     /// The command line that runs `script` in `shell` (`None`: the guest's default), for a recipe `run` step. A shell
     /// the guest does not have is a `recipe` error.
     fn shell_argv(&self, shell: Option<Shell>, script: &str) -> Result<Vec<String>>;

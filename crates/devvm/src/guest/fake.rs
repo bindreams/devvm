@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 use secrecy::ExposeSecret;
 
 use crate::access::SshSession;
+use crate::access::boot_log::DeadEnd;
 use crate::backend::fake::LAYER_DISK;
 use crate::backend::{DeviceProfile, DiskBus, Media, MediaFormat, MediaKind, NetModel, SerialPort, Video};
 use crate::exit::ExitStatus;
@@ -269,6 +270,13 @@ impl GuestOs for FakeGuestOs {
         match &self.served {
             Some(served) => served.wait_ready(ssh),
             None => Ok(Readiness::Ready),
+        }
+    }
+
+    fn dead_end_of(&self) -> fn(&str) -> Option<DeadEnd> {
+        match self.kind {
+            GuestKind::Linux => LinuxGuest.dead_end_of(),
+            GuestKind::Windows | GuestKind::Macos => |_| None,
         }
     }
 

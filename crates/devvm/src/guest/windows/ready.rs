@@ -46,7 +46,7 @@ enum ProbeOutcome {
 /// Blocks until a command runs in the user's session at Medium integrity. Every other answer is asked again, paced by
 /// the connection retry's pause; only a probe that cannot run is an error. A lost connection ends the call as
 /// `connection-lost`: the engine's wait reconnects, since a guest may restart during its boot. No bound here: the
-/// caller's boot bound ends the wait and names the last answer.
+/// caller's deadline ends the wait, and the error names the last answer.
 pub(super) fn wait(ssh: &SshSession) -> Result<Readiness> {
     let command = WindowsGuest.command_line(&probe())?;
     let mut last = "nothing yet".to_owned();

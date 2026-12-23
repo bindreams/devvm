@@ -4,9 +4,9 @@
 //! A marker is a line that starts with a fixed prefix. Only the prefix and the numbers after it are ever read as
 //! meaning; the text after `DEVVM-BASE-FAILED=` is localized and only echoed.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::host::{is_absent, read_from};
+use crate::serial_log::{LINE_ENDS, LogFollower};
 use crate::{Error, ErrorKind, Result};
 
 #[cfg(test)]
@@ -54,9 +54,6 @@ pub(super) fn read(log: &[u8]) -> Serial {
     serial
 }
 
-/// The characters that end a line of the serial log.
-const LINE_ENDS: [char; 2] = ['\n', '\r'];
-
 impl Serial {
     /// Adds what a later part of the same log says: its phases follow, and its license and failure replace earlier
     /// ones.
@@ -68,24 +65,16 @@ impl Serial {
     }
 }
 
-/// A launch's serial log, read as the guest writes it: each poll reads only the bytes past the ones it has, so a long
-/// build does not read its log again for every poll, and a line the guest is still writing is kept in memory until its
-/// line end comes.
+/// A launch's serial log, read as the guest writes it.
 pub(super) struct LogReader {
-    path: PathBuf,
-    /// How many bytes of the file are taken in, the unfinished last line included.
-    read: u64,
-    /// The bytes after the last line end seen: a line the guest is still writing.
-    unfinished: Vec<u8>,
+    log: LogFollower,
     whole: Serial,
 }
 
 impl LogReader {
     pub(super) fn new(path: &Path) -> LogReader {
         LogReader {
-            path: path.to_owned(),
-            read: 0,
-            unfinished: Vec::new(),
+            log: LogFollower::new(path),
             whole: Serial::default(),
         }
     }
@@ -95,20 +84,14 @@ impl LogReader {
     /// without one is read too. A log QEMU has not made yet is empty. An error does not name the log's path: the
     /// build's directory is gone when it is read.
     pub(super) fn poll(&mut self, complete: bool) -> Result<Serial> {
-        let new = self.read_new()?;
-        self.read += new.len() as u64;
-        // `unfinished` holds no line end, so the last one is in the new bytes if it is anywhere.
-        let before = self.unfinished.len();
-        self.unfinished.extend_from_slice(&new);
-        let used = if complete {
-            self.unfinished.len()
-        } else {
-            new.iter()
-                .rposition(|byte| matches!(byte, b'\n' | b'\r'))
-                .map_or(0, |end| before + end + 1)
-        };
-        let part = read(&self.unfinished[..used]);
-        self.unfinished.drain(..used);
+        let mut lines = self
+            .log
+            .finished_lines()
+            .map_err(|e| Error::io(ErrorKind::Io, "cannot read the serial log", e))?;
+        if complete {
+            lines.extend(self.log.take_unfinished());
+        }
+        let part = read(&lines);
         self.whole.append(&part);
         Ok(part)
     }
@@ -116,13 +99,6 @@ impl LogReader {
     /// Every marker taken in so far.
     pub(super) fn whole(&self) -> &Serial {
         &self.whole
-    }
-
-    fn read_new(&self) -> Result<Vec<u8>> {
-        match read_from(&self.path, self.read) {
-            Err(e) if is_absent(&e) => Ok(Vec::new()),
-            other => other.map_err(|e| Error::io(ErrorKind::Io, "cannot read the serial log", e)),
-        }
     }
 }
 

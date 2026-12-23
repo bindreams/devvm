@@ -11,6 +11,7 @@ use secrecy::ExposeSecret;
 
 use super::{StopBounds, StopOutcome};
 use crate::access::VmExit;
+use crate::access::session::is_dead_end;
 use crate::access::session::session_tests::deadline_on_demand;
 use crate::backend::table::table_tests::as_qemu;
 use crate::backend::{Backend, MachineRecord, NOT_ASKED};
@@ -20,6 +21,7 @@ use crate::engine::engine_tests::{
 };
 use crate::engine::keys::{ensure_keys, keys_dir};
 use crate::exit::ExitStatus;
+use crate::serial_log::serial_log_tests::append;
 use crate::test_support::fixtures::{MemoryProgress, TO_THE_END, unicode_home};
 use crate::test_support::host::TestHost;
 use crate::test_support::sshd::{TestSshd, refused_addr};
@@ -856,6 +858,21 @@ fn stop_without_a_timeout_stops_connecting_at_the_boot_bound(#[fixture(unicode_h
     assert!(recorded(&instance).is_some(), "the machine is still recorded");
 }
 
+/// The console ends the wait for a boot, not a stop.
+#[skuld::test]
+fn stop_of_a_guest_whose_console_shows_a_panic_goes_on_connecting_until_the_boot_bound(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (_fx, _stub, instance) = refusing_for_good(home);
+    let serial_log = recorded(&instance).unwrap().serial_log;
+    append(&serial_log, b"---[ end Kernel panic - not syncing: x ]---\n");
+
+    let error = instance.stop(&TO_THE_END).expect_err("the guest cannot be reached");
+
+    assert!(!is_dead_end(&error), "{error}");
+    assert!(error.message().contains("no answer within"), "{error}");
+}
+
 #[skuld::test]
 fn stop_with_kill_and_without_a_timeout_kills_a_guest_that_cannot_be_reached(#[fixture(unicode_home)] home: &Path) {
     let (_fx, stub, instance) = refusing_for_good(home);
@@ -1309,4 +1326,49 @@ fn a_failed_reboot_keeps_the_machine_record_and_releases_the_op_lock(#[fixture(u
         instance.dir().try_op_exclusive().unwrap().is_some(),
         "the op lock is released"
     );
+}
+
+/// The console of a Windows guest whose boot task failed.
+pub(crate) const FAILED_BOOT_TASK: &str = "booting\n\nDEVVM-BOOT-FAILED=the seed has no meta.json\n";
+
+/// `error` is of a boot wait that its bound of 300 ms ended, and ends with the end of the console,
+/// [`FAILED_BOOT_TASK`], said once.
+pub(crate) fn assert_quotes_the_failed_boot_task(error: &Error) {
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    let message = error.message();
+    assert!(message.contains("within 300ms"), "{error}");
+    assert!(
+        message.ends_with(&format!(
+            "\nthe end of the serial log:\n{}",
+            FAILED_BOOT_TASK.trim_end()
+        )),
+        "{error}"
+    );
+    assert_eq!(message.matches("the end of the serial log:").count(), 1, "{error}");
+}
+
+#[skuld::test]
+fn a_reboot_whose_boot_task_failed_quotes_its_error_once_at_the_boot_bound(#[fixture(unicode_home)] home: &Path) {
+    let fx = engine_fixture(home, memory());
+    fx.guests.ready_when("hold");
+    let instance = short_bound_instance(&fx, home);
+    append(&home.join("serial.log"), FAILED_BOOT_TASK.as_bytes());
+
+    let error = instance.reboot().expect_err("sshd never comes to answer");
+
+    assert_quotes_the_failed_boot_task(&error);
+}
+
+#[skuld::test]
+fn a_panic_already_in_the_serial_log_does_not_end_a_reboot_whose_guest_comes_up(#[fixture(unicode_home)] home: &Path) {
+    let fx = engine_fixture(home, memory());
+    let instance = running_instance(&fx, home);
+    append(
+        &home.join("serial.log"),
+        b"---[ end Kernel panic - not syncing: the old boot ]---\n",
+    );
+
+    instance.reboot().unwrap();
+
+    assert_eq!(fx.fake.resets(), 1);
 }

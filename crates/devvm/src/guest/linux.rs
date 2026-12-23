@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::access::SshSession;
+use crate::access::boot_log::DeadEnd;
 use crate::backend::{DeviceProfile, DiskBus, MediaKind, NetModel, SerialPort, Video};
 use crate::guest::macos::MacosGuest;
 use crate::guest::macos::builder::MacosBuilder;
@@ -17,6 +18,7 @@ use crate::recipe::{Setting, Shell};
 use crate::{Arch, Command, GuestKind, Result, RunAs};
 
 pub(crate) mod builder;
+mod panic;
 mod ready;
 mod seed;
 
@@ -166,6 +168,10 @@ impl GuestOs for LinuxGuest {
 
     fn wait_ready(&self, ssh: &SshSession) -> Result<Readiness> {
         ready::readiness(&ssh.exec_collect(ready::CLOUD_INIT_STATUS)?)
+    }
+
+    fn dead_end_of(&self) -> fn(&str) -> Option<DeadEnd> {
+        panic::dead_end_of
     }
 
     fn shell_argv(&self, shell: Option<Shell>, script: &str) -> Result<Vec<String>> {

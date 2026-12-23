@@ -336,7 +336,7 @@ impl<'a> Build<'a> {
             },
             Keepalive::STANDARD,
             VmExit::watch(process)?,
-            Some(Deadline::start(self.ctx.boot_bound)?),
+            Some(Deadline::start(self.ctx.boot_bound)?.into()),
             &*self.ctx.progress,
         )
     }

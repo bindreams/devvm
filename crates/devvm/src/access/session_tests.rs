@@ -1,27 +1,31 @@
 use std::io::Write;
 use std::path::Path;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use russh::keys::{HashAlg, PrivateKey, PublicKey};
 use secrecy::{ExposeSecret, SecretString};
 
+use crate::access::boot_log::{BootLog, DeadEnd};
 use crate::access::keys::InstanceKeys;
 use crate::access::session::{
-    ClientHandler, Connect, Context, DeadlineGate, Failure, Proof, Transport, Watch, WatchEnd, connect_tcp, humanly,
-    is_not_started, is_vm_exited, not_started, vm_exited,
+    BootWaitEnd, ClientHandler, Connect, Context, DeadlineGate, Failure, Proof, RETRY_PAUSE, Transport, Watch,
+    WatchEnd, connect_tcp, humanly, is_dead_end, is_not_started, is_vm_exited, not_started, vm_exited,
 };
 use crate::access::{
-    Attempts, Deadline, ExecEnd, Keepalive, PasswordTarget, RequestError, SshSession, SshTarget, VmExit, WaitError,
-    runtime,
+    Attempts, BootWait, Deadline, ExecEnd, Keepalive, PasswordTarget, RequestError, SshSession, SshTarget, VmExit,
+    WaitError, runtime,
 };
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::exit::{ExitStatus, ExitWidth};
+use crate::guest::GuestOs;
+use crate::guest::linux::LinuxGuest;
 use crate::progress::NullProgress;
+use crate::serial_log::serial_log_tests::append;
 use crate::test_support::callers::in_every_caller_context;
-use crate::test_support::fixtures::{ChannelProgress, unicode_home};
+use crate::test_support::fixtures::{ChannelProgress, MemoryProgress, unicode_home};
 use crate::test_support::sshd::{FAST_KEEPALIVE as FAST, Rig, TestSshd, refused_addr};
 use crate::{Error, ErrorKind, Result};
 
@@ -343,7 +347,7 @@ fn connect_retries_while_refused_and_stops_when_the_vm_exits(#[fixture(unicode_h
                 &target,
                 Keepalive::STANDARD,
                 vm,
-                Some(Deadline::start(Duration::from_secs(3600)).unwrap()),
+                Some(Deadline::start(Duration::from_secs(3600)).unwrap().into()),
                 &*progress,
             )
         });
@@ -514,18 +518,20 @@ fn a_boot_bound_that_has_passed_ends_a_connect_naming_the_address_and_the_serial
 fn the_boot_bound_ends_a_connect_with_the_failure_it_last_saw() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let connect = silent_peer_connect(Keepalive::STANDARD, &listener);
-    let bound = Deadline::start(Duration::from_secs(90)).unwrap();
+    let passes = || BootWaitEnd::Passed {
+        limit: Duration::from_secs(90),
+    };
     let awaiting = "waiting for SSH";
 
     let presented = "SHA256:presented".to_owned();
     let pinned = "SHA256:pinned".to_owned();
-    let error = connect.out_of_time(
+    let error = connect.not_up(
         Some(Failure::HostKey {
             presented: presented.clone(),
             pinned: pinned.clone(),
         }),
         awaiting,
-        &bound,
+        passes(),
     );
     let error = passed(error);
     assert_eq!(error.kind(), ErrorKind::HostKey, "{error}");
@@ -536,12 +542,12 @@ fn the_boot_bound_ends_a_connect_with_the_failure_it_last_saw() {
         credential: "the client key",
         remaining: "publickey".to_owned(),
     };
-    let error = passed(connect.out_of_time(Some(rejected), awaiting, &bound));
+    let error = passed(connect.not_up(Some(rejected), awaiting, passes()));
     assert_eq!(error.kind(), ErrorKind::Io, "{error}");
     assert!(error.message().contains("`user`"), "{error}");
 
     let refused = Failure::Tcp(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
-    let error = passed(connect.out_of_time(Some(refused), awaiting, &bound));
+    let error = passed(connect.not_up(Some(refused), awaiting, passes()));
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert!(error.message().contains(&connect.ctx.addr.to_string()), "{error}");
     assert_eq!(error.serial_log(), Some(Path::new("serial.log")), "{error}");
@@ -566,7 +572,7 @@ fn a_boot_bound_that_passes_during_a_retry_carries_the_failure_of_the_attempt_be
             let limit = Duration::from_secs(3600);
             let (bound, _still) = deadline_at(limit, (tokio::time::Instant::now() + limit).into_std());
             let (messages, mut told) = tokio::sync::mpsc::unbounded_channel();
-            let connecting = tokio::spawn(connect.until_up(bound, messages));
+            let connecting = tokio::spawn(connect.until_up(bound.into(), messages));
             // `until_up` tells this in the same poll that records the failure, and the runtime has one thread: nothing
             // else runs in between.
             told.recv().await.expect("the connect tells that it is waiting");
@@ -742,24 +748,42 @@ fn an_exec_channel_that_is_dropped_unused_is_closed(#[fixture(unicode_home)] hom
     assert!(rig.sshd.commands().is_empty(), "{:?}", rig.sshd.commands());
 }
 
+/// The deadline that `session` is under.
+fn deadline_of(session: &SshSession) -> Option<Deadline> {
+    session
+        .inner
+        .deadline
+        .0
+        .borrow()
+        .as_ref()
+        .map(|wait| wait.deadline.clone())
+}
+
 /// What a request is sent under until its sender says otherwise: a session without it could wait for ever on a server
 /// that opens no channel.
 #[skuld::test]
 fn a_session_is_under_the_deadline_of_the_attempts_that_made_it(#[fixture(unicode_home)] home: &Path) {
     let rig = Rig::new(home);
-    for attempts in [Attempts::Once, Attempts::UntilUp] {
+    let until_up = |deadline: Deadline| Attempts::UntilUp(deadline.into());
+    let kinds: [(&str, &dyn Fn(Deadline) -> Attempts); 2] = [("once", &Attempts::Once), ("until up", &until_up)];
+    for (kind, attempts) in kinds {
         let (deadline, _still) = deadline_on_demand();
-        let attempts = attempts(deadline.clone());
 
-        let session = SshSession::connect_by(&rig.target(), FAST, VmExit::never(), attempts.clone(), &NullProgress)
-            .unwrap_or_else(|e| panic!("{attempts:?}: {e:?}"));
+        let session = SshSession::connect_by(
+            &rig.target(),
+            FAST,
+            VmExit::never(),
+            attempts(deadline.clone()),
+            &NullProgress,
+        )
+        .unwrap_or_else(|e| panic!("{kind}: {e:?}"));
 
-        let kept = session.inner.deadline.0.borrow().as_ref().map(Deadline::at);
-        assert_eq!(kept, Some(deadline.at()), "{attempts:?}");
+        let kept = deadline_of(&session).as_ref().map(Deadline::at);
+        assert_eq!(kept, Some(deadline.at()), "{kind}");
     }
     let running = rig.connect();
     assert!(
-        running.inner.deadline.0.borrow().is_none(),
+        deadline_of(&running).is_none(),
         "one attempt at a guest that is up leaves no deadline"
     );
 }
@@ -793,7 +817,7 @@ fn the_bound_of_sending_does_not_end_the_wait_for_the_answer(#[fixture(unicode_h
 
     session.open_exec("exit 0").unwrap().collect_answered_by(None).unwrap();
 
-    let bound = session.inner.deadline.0.borrow().clone();
+    let bound = deadline_of(&session);
     assert!(bound.is_none(), "{bound:?}");
 }
 
@@ -805,10 +829,7 @@ fn a_booting_session_ends_a_hung_exec_at_the_boot_bound(#[fixture(unicode_home)]
         .connect_with(VmExit::never(), Some(Deadline::start(one_hour).unwrap()))
         .expect("connects within the bound");
     // The bound a connect was given is the session's.
-    assert_eq!(
-        session.inner.deadline.0.borrow().as_ref().map(|bound| bound.limit),
-        Some(one_hour)
-    );
+    assert_eq!(deadline_of(&session).map(|bound| bound.limit), Some(one_hour));
     arm_boot_bound(&session, Duration::from_millis(200));
     let error = session.exec_collect("hold").unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
@@ -991,8 +1012,8 @@ fn the_deadline_gate_follows_changes_while_a_wait_is_in_flight() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let gate = DeadlineGate::new(Some(Deadline::start(Duration::from_secs(10)).unwrap()));
-        let mut passed = std::pin::pin!(gate.passed());
+        let gate = DeadlineGate::new(Deadline::start(Duration::from_secs(10)).unwrap().into());
+        let mut passed = std::pin::pin!(gate.ended());
         let quiet = |seconds| tokio::time::sleep(Duration::from_secs(seconds));
 
         tokio::select! {
@@ -1015,13 +1036,208 @@ fn the_deadline_gate_follows_changes_while_a_wait_is_in_flight() {
             _ = &mut passed => panic!("the new bound passed before its deadline"),
             () = tokio::time::sleep(Duration::from_millis(500)) => {}
         }
-        let bound = passed.await;
-        assert_eq!(bound.limit, one_second);
+        let BootWaitEnd::Passed { limit } = passed.await else {
+            panic!("there is no console to end the wait");
+        };
+        assert_eq!(limit, one_second);
         assert!(
             armed.elapsed() >= one_second,
             "the bound passed {:?} after it was armed",
             armed.elapsed()
         );
+    });
+}
+
+// The console of a booting guest ======================================================================================
+
+const PANIC: &[u8] =
+    b"[    1.5] ---[ end Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000100 ]---\r\n";
+
+/// An hour for the boot of a Linux guest that writes `serial_log`.
+fn watching(serial_log: &Path) -> BootWait {
+    let hour = Deadline::start(Duration::from_secs(3600)).unwrap();
+    let log = BootLog::new(serial_log, LinuxGuest.dead_end_of());
+    BootWait::watching(hour, log, Arc::new(NullProgress))
+}
+
+fn connect_watching(rig: &Rig, wait: BootWait) -> Result<SshSession> {
+    SshSession::connect(
+        &rig.target(),
+        Keepalive::STANDARD,
+        VmExit::never(),
+        Some(wait),
+        &NullProgress,
+    )
+}
+
+/// `error` is of a boot that ended in [`PANIC`], and names the serial log of `rig`.
+fn assert_names_the_panic(error: &Error, rig: &Rig) {
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    assert!(is_dead_end(error), "{error}");
+    assert!(
+        error
+            .message()
+            .contains("the guest kernel panicked: Attempted to kill init! exitcode=0x00000100"),
+        "{error}"
+    );
+    assert_eq!(error.serial_log(), Some(rig.serial_log.as_path()), "{error}");
+}
+
+#[skuld::test]
+fn a_dead_end_on_the_serial_log_ends_a_booting_connect_naming_it(#[fixture(unicode_home)] home: &Path) {
+    // The server never presents the pinned key, so only the console can end this before the hour does.
+    let rig = Rig::with(home, |options| options.wrong_host_key_connections = usize::MAX);
+    append(&rig.serial_log, PANIC);
+
+    let error = connect_watching(&rig, watching(&rig.serial_log))
+        .err()
+        .expect("the connect fails");
+
+    assert_names_the_panic(&error, &rig);
+    assert!(error.message().contains(&rig.sshd.addr().to_string()), "{error}");
+}
+
+#[skuld::test]
+fn a_dead_end_ends_a_hung_exec_of_a_booting_session(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    let session = connect_watching(&rig, watching(&rig.serial_log)).unwrap();
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| session.exec_collect("hold"));
+        rig.sshd.wait_for_commands(1);
+        append(&rig.serial_log, PANIC);
+
+        let error = running.join().unwrap().unwrap_err();
+
+        assert_names_the_panic(&error, &rig);
+        assert!(error.message().contains("hold"), "{error}");
+    });
+}
+
+/// A caller that runs a command that did not start once more must not do so for a boot that cannot finish.
+#[skuld::test]
+fn a_dead_end_before_a_command_is_sent_is_told_as_one_and_not_as_a_command_to_run_again(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let rig = Rig::with(home, |options| options.hold_channel_opens = true);
+    let session = connect_watching(&rig, watching(&rig.serial_log)).unwrap();
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| session.exec_collect("true"));
+        rig.sshd.wait_for_held_request();
+        append(&rig.serial_log, PANIC);
+
+        let error = running.join().unwrap().unwrap_err();
+
+        assert_names_the_panic(&error, &rig);
+        assert!(!is_not_started(&error), "{error}");
+    });
+    assert!(rig.sshd.commands().is_empty(), "{:?}", rig.sshd.commands());
+}
+
+#[skuld::test]
+fn a_dead_end_is_recognised_in_an_error_that_describes_it_again() {
+    let ctx = Context {
+        addr: refused_addr(),
+        user: "user".to_owned(),
+        serial_log: std::path::PathBuf::from("serial.log"),
+    };
+    let end = BootWaitEnd::DeadEnd(DeadEnd::FirmwareShell);
+    let WaitError::Failed(error) = ctx.wait_ended("waiting", end) else {
+        panic!("a dead end is no matter of time");
+    };
+    let read = Error::new(ErrorKind::Io, "the read failed");
+
+    assert!(is_dead_end(&Error::naming(ErrorKind::Io, &error, |e| e.to_owned())));
+    assert!(is_dead_end(
+        &error
+            .with_context(ErrorKind::Unavailable, "starting")
+            .with_step("a step")
+            .with_step_naming(&read, |read| read.to_owned())
+    ));
+}
+
+#[skuld::test]
+fn a_finished_boot_ignores_dead_end_text_written_after_it(#[fixture(unicode_home)] home: &Path) {
+    let log = home.join("serial.log");
+    let gate = DeadlineGate::new(watching(&log));
+    let mut ended = std::pin::pin!(gate.ended());
+    // Virtual time: the pause before the next read of the log passes at once.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = &mut ended => panic!("an empty log ended the boot"),
+            () = std::future::ready(()) => {}
+        }
+        // The wait is in flight and has read the empty log.
+        gate.set(None);
+        append(&log, PANIC);
+        tokio::time::advance(2 * RETRY_PAUSE).await;
+        tokio::select! {
+            biased;
+            _ = &mut ended => panic!("a finished boot was ended by its console"),
+            _ = gate.ended() => panic!("a wait that began after the boot was ended by its console"),
+            () = std::future::ready(()) => {}
+        }
+    });
+}
+
+/// The boot finishes, and its session is freed, while a wait reads the console, which then shows a dead end.
+#[skuld::test]
+fn a_boot_that_finishes_during_a_read_of_its_console_is_not_ended_by_what_was_read(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    static GATE: OnceLock<DeadlineGate> = OnceLock::new();
+    let log = home.join("serial.log");
+    append(&log, b"written after the boot\n");
+    let wait = BootWait::watching(
+        Deadline::start(Duration::from_secs(3600)).unwrap(),
+        BootLog::new(&log, |line| {
+            GATE.get().unwrap().set(None);
+            Some(DeadEnd::KernelPanic(line.to_owned()))
+        }),
+        Arc::new(NullProgress),
+    );
+    let gate = GATE.get_or_init(|| DeadlineGate::new(wait));
+
+    assert!(gate.ended().now_or_never().is_none());
+
+    assert!(gate.0.borrow().is_none(), "the console was read");
+}
+
+#[skuld::test]
+fn an_unreadable_serial_log_leaves_the_bound_in_charge_and_is_told_once_to_all_waits_of_the_boot(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let progress = Arc::new(MemoryProgress::default());
+    let (deadline, lets_pass) = deadline_on_demand();
+    // A directory where the log should be: opening or reading it fails on every host.
+    let log = BootLog::new(home, LinuxGuest.dead_end_of());
+    let wait = BootWait::watching(deadline, log, progress.clone());
+    let gate = DeadlineGate::new(wait.clone());
+    let told = || {
+        progress
+            .messages()
+            .iter()
+            .filter(|note| note.contains("cannot read the serial log"))
+            .count()
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+
+    runtime.block_on(async {
+        assert!(gate.ended().now_or_never().is_none());
+        assert_eq!(told(), 1, "the wait of a session tells it: {:?}", progress.messages());
+        assert!(wait.ended().now_or_never().is_none());
+        assert_eq!(told(), 1, "{:?}", progress.messages());
+
+        lets_pass.now();
+        assert!(matches!(wait.ended().await, BootWaitEnd::Passed { .. }));
     });
 }
 
@@ -1039,15 +1255,18 @@ fn a_deadline_that_was_replaced_ends_nothing_though_it_has_passed_since() {
     runtime.block_on(async {
         // A `select!` with no order picks at random among what is ready: each round is a chance to pick wrong.
         for round in 0..64 {
-            let gate = DeadlineGate::new(Some(after(10)));
-            let mut passed = std::pin::pin!(gate.passed());
+            let gate = DeadlineGate::new(after(10).into());
+            let mut passed = std::pin::pin!(gate.ended());
             assert!(passed.as_mut().now_or_never().is_none(), "round {round}: early");
 
             gate.set(Some(after(3600)));
             tokio::time::advance(Duration::from_secs(20)).await;
 
-            let ended = passed.as_mut().now_or_never().map(|deadline| deadline.limit);
-            assert_eq!(ended, None, "round {round}: ended by the deadline that was replaced");
+            let ended = passed.as_mut().now_or_never();
+            assert!(
+                ended.is_none(),
+                "round {round}: ended by the deadline that was replaced"
+            );
         }
     });
 }
