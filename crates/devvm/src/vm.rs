@@ -205,7 +205,16 @@ impl Instance {
         let outcome = match dir.find_or_await_gone(&op, &**backend, machine, bounds.find())? {
             FindOrAwaitGoneOutcome::Running(mut running) => {
                 let guest = self.engine.guests().os(record.guest)?;
-                ops::stop(&self.engine, dir, &op, &*guest, &mut *running, &bounds, options.kill)?
+                ops::stop(
+                    &self.engine,
+                    dir,
+                    &op,
+                    &*guest,
+                    &mut *running,
+                    &bounds,
+                    recorded.shutdown_requested,
+                    options.kill,
+                )?
             }
             // The record is stale.
             FindOrAwaitGoneOutcome::Gone => StopOutcome::Ended,

@@ -443,6 +443,29 @@ pub(crate) fn is_not_started(error: &Error) -> bool {
         || passed_bound(error).is_some_and(|passed| !passed.reached_guest)
 }
 
+/// The source of an error for an operation that was answered with a failure.
+#[derive(Debug)]
+struct Refused;
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the answer was a refusal")
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// `error`, marked as the refusal that an operation was answered with (see [`is_refused`]).
+pub(crate) fn refused(error: Error) -> Error {
+    error.with_source(Refused)
+}
+
+/// Whether `error` is of an operation that was sent and answered with a failure, so it did not happen. An error that is
+/// neither this nor [`is_not_started`] leaves open whether it did.
+pub(crate) fn is_refused(error: &Error) -> bool {
+    std::error::Error::source(error).is_some_and(|source| source.is::<Refused>())
+}
+
 /// The source of an error for a wait that its bound ended.
 #[derive(Clone, Copy, Debug)]
 struct BoundPassed {

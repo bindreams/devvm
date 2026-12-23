@@ -285,7 +285,7 @@ pub(super) fn shut_down_by(home: &Path, command: &str) -> (EngineFixture, Arc<St
 }
 
 /// [`shut_down_by`] with the instance opened through an engine that reports to `progress`.
-fn shut_down_by_telling(
+pub(super) fn shut_down_by_telling(
     home: &Path,
     command: &str,
     progress: Arc<MemoryProgress>,

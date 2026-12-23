@@ -434,6 +434,10 @@ pub(crate) trait Machine: Send {
     /// `bounds.sent` ended as that too ([`is_bound_passed`](crate::access::is_bound_passed)). `NotSupported` for a
     /// machine that has no power button: its guest shuts down by a command of its own
     /// ([`GuestOs::shutdown`](crate::guest::GuestOs::shutdown)).
+    ///
+    /// An error is [`is_not_started`](crate::access::is_not_started) when nothing was sent and
+    /// [`is_refused`](crate::access::is_refused) when the answer was a failure. Any other leaves open whether the
+    /// request arrived.
     fn request_shutdown(&mut self, bounds: RequestBounds) -> Result<()>;
 
     /// Waits for the machine's end once the guest was asked to shut down, by [`Machine::request_shutdown`] or from
@@ -448,6 +452,12 @@ pub(crate) trait Machine: Send {
     /// still write the disk, which the next command could open. A process of the host's own that serves the VM is not
     /// devvm's to kill, so it is given up on after a bound of the backend's ([`process_remains`]).
     fn kill(&mut self) -> Result<()>;
+
+    /// [`Machine::kill`] whose wait for the host's own process that serves the VM ends at `deadline` instead of after
+    /// the backend's bound; one that has passed still looks once, and `None` is no limit.
+    fn kill_by(&mut self, _deadline: Option<Instant>) -> Result<()> {
+        self.kill()
+    }
 }
 
 /// Which guest port a forward reaches.
@@ -539,7 +549,7 @@ pub(crate) fn find_or_await_gone(
 /// Ends the machine `record` names, whose owner is gone: kills it if `backend` finds it running, then deletes its
 /// `leftovers` (a file that cannot be deleted goes to `warn`). Nothing is deleted while the machine may still run. The
 /// caller holds the machine's lock. `deadline` bounds the wait for the host's process for a VM that has ended
-/// ([`find_or_await_gone`]), also for one that the kill gave up on; it does not bound the kill.
+/// ([`find_or_await_gone`]), also of one that is killed here ([`Machine::kill_by`]).
 pub(crate) fn end_machine(
     backend: &dyn Backend,
     record: &MachineRecord,
@@ -548,11 +558,9 @@ pub(crate) fn end_machine(
     warn: &mut dyn FnMut(String),
 ) -> std::result::Result<(), EndError> {
     let gone = match find_or_await_gone(backend, record, deadline).map_err(EndError::Find)? {
-        FindOrAwaitGoneOutcome::Running(mut running) => match running.kill() {
+        FindOrAwaitGoneOutcome::Running(mut running) => match running.kill_by(deadline) {
             Ok(()) => true,
-            Err(e) if is_process_remains(&e) => {
-                backend.await_gone(record, deadline).map_err(EndError::Find)? == AwaitEndOutcome::Ended
-            }
+            Err(e) if is_process_remains(&e) => false,
             Err(e) => return Err(EndError::Kill(e)),
         },
         FindOrAwaitGoneOutcome::Gone => true,

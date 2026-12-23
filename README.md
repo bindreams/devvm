@@ -109,8 +109,9 @@ devvm rm dev
   waits for it again.
 - After a `stop` that did not see the guest power off (exit 124, `--timeout 0`, or a `stop` that was interrupted), the
   next `start` waits for the guest to power off, then boots it. If the guest is still up after 10 minutes, `start` exits
-  125 and leaves the VM running; `stop --kill` ends it. `start` does not notice a shutdown begun inside the guest: until
-  the guest has powered off, the instance counts as running and `start` does nothing.
+  125 and leaves the VM running; `stop --kill` ends it. It exits 125 at once when QEMU has stopped the VM, as it does
+  when the host's disk is full. `start` does not notice a shutdown begun inside the guest: until the guest has powered
+  off, the instance counts as running and `start` does nothing.
 - `stop --kill` kills the VM when the time runs out, and still exits 124. It also kills a VM whose guest cannot be asked
   to shut down; when that is for another reason than the time, `stop` exits 125.
 - `stop --timeout 0` sends the request and exits 0 without waiting for the guest; with `--kill` it sends the request,

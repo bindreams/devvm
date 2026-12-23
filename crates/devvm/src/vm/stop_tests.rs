@@ -209,12 +209,16 @@ fn stop_of_an_unfinished_launch_whose_kill_leaves_the_process_says_so(#[fixture(
     machine.serial_log = home.join("serial.log");
     record_unfinished(&dir, machine);
     stub.fail_with("kill", process_remains(&home.join("serial.log")));
-    stub.gone_as(AwaitEndOutcome::ProcessRemains);
 
+    let before = Instant::now();
     let error = Instance::open_in(&fx.engine, "foo")
         .unwrap()
-        .stop(&StopOptions::default())
+        .stop(&StopOptions {
+            timeout: TIMEOUT,
+            kill: false,
+        })
         .expect_err("the process remains");
+    let during = [before, Instant::now()];
 
     assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
     assert!(
@@ -223,7 +227,11 @@ fn stop_of_an_unfinished_launch_whose_kill_leaves_the_process_says_so(#[fixture(
             .contains(&process_remains_text(&home.join("serial.log"))),
         "{error}"
     );
-    assert_eq!(stub.calls(), ["attach", "kill", "await_gone"]);
+    assert_eq!(stub.calls(), ["attach", "kill"]);
+    let [(WaitKind::Kill, deadline)] = stub.deadlines()[..] else {
+        panic!("{:?}", stub.deadlines());
+    };
+    assert_bounded("the end of the killed machine", deadline, HOUR, during);
     assert!(dir.record().unwrap().machine.is_some(), "the machine is still recorded");
 }
 
@@ -352,7 +360,7 @@ fn opening_the_channel_of_the_shutdown_command_is_under_the_bound_of_sending(#[f
         kind: StopBoundsKind::NoTimeout,
     };
 
-    let asked = request_shutdown(&fx.engine, &dir, &op, &*guest, &mut *machine, &bounds);
+    let asked = request_shutdown(&fx.engine, &dir, &op, &*guest, &mut *machine, &bounds, false);
 
     if let Err(RequestError::NotAsked(e) | RequestError::Refused(e) | RequestError::Unanswered(e)) = asked {
         panic!("another bound than the one of sending ended the wait: {e}");

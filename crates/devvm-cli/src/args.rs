@@ -185,7 +185,7 @@ pub enum Cmd {
     /// Start a stopped instance.
     ///
     /// After a `stop` that did not see the guest power off, waits for that first, up to 10 minutes, then boots the guest.
-    /// Exits 125 when the guest is still up by then.
+    /// Exits 125 when the guest is still up by then, or at once when QEMU has stopped the VM.
     Start { name: String },
     /// Kill an instance and delete it.
     Rm { name: String },

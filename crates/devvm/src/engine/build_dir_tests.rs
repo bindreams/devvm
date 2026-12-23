@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::backend::AwaitEndOutcome;
 use crate::backend::table::table_tests::{no_backends, routed};
-use crate::backend::{AwaitEndOutcome, MACOS_PROCESS_END_BOUND};
 use crate::engine::build_dir::{BuildDir, is_directory, read_machine, record_machine, sweep};
 use crate::engine::engine_tests::{dead_machine, engine_with, is_there, memory};
 use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, NoHooks};
@@ -106,7 +106,7 @@ fn a_sweep_between_the_builders_open_and_lock_cannot_delete_its_directory(#[fixt
             opens += 1;
             // The sweeper finds the file the builder has opened free, and unlinks it, once.
             if opens == 1 {
-                sweep(&engine);
+                sweep(&engine, Instant::now());
             }
         },
         &mut || {},
@@ -123,7 +123,7 @@ fn a_sweep_between_the_builders_open_and_lock_cannot_delete_its_directory(#[fixt
         "the lock is held on the file at the name"
     );
     // A sweep with the build running leaves it alone.
-    sweep(&engine);
+    sweep(&engine, Instant::now());
     assert!(build.path().is_dir());
 }
 
@@ -252,7 +252,7 @@ fn a_directory_with_no_lock_file_is_left_while_another_process_is_deleting(#[fix
         .registry()
         .locks()
         .deleting(|| {
-            sweep(&engine);
+            sweep(&engine, Instant::now());
             is_there(&dir)
         })
         .unwrap();
@@ -262,7 +262,7 @@ fn a_directory_with_no_lock_file_is_left_while_another_process_is_deleting(#[fix
         "a sweep deleted a tree while another deleter held dead.lock"
     );
 
-    sweep(&engine);
+    sweep(&engine, Instant::now());
     assert!(!is_there(&dir), "the next sweep deletes it");
 }
 
@@ -307,7 +307,7 @@ fn the_sweep_kills_the_machine_a_dead_build_recorded_then_removes_its_files_and_
     let machine = dead_machine(leftovers(home));
     record_machine(&TestHost, &dir, GuestKind::Windows, &machine).unwrap();
 
-    sweep(&engine);
+    sweep(&engine, Instant::now());
 
     assert_eq!(stub.calls(), ["attach", "kill"]);
     for file in &machine.leftovers {
@@ -326,7 +326,7 @@ fn a_dead_build_whose_machine_cannot_be_stopped_is_kept_and_warned_about(#[fixtu
     let machine = dead_machine(leftovers(home));
     record_machine(&TestHost, &dir, GuestKind::Windows, &machine).unwrap();
 
-    sweep(&engine);
+    sweep(&engine, Instant::now());
 
     assert_eq!(stub.calls(), ["attach", "kill"]);
     let warnings = progress.warnings();
@@ -350,7 +350,7 @@ fn the_sweep_leaves_the_machine_of_a_live_build_alone(#[fixture(unicode_home)] h
     let build = BuildDir::create(&engine).unwrap();
     record_machine(&TestHost, build.path(), GuestKind::Windows, &dead_machine(Vec::new())).unwrap();
 
-    sweep(&engine);
+    sweep(&engine, Instant::now());
 
     assert!(stub.calls().is_empty(), "{:?}", stub.calls());
     assert!(build.path().is_dir());
@@ -366,9 +366,31 @@ fn a_build_directory_with_no_lock_file_has_its_recorded_machine_killed_before_it
     std::fs::create_dir_all(&dir).unwrap();
     record_machine(&TestHost, &dir, GuestKind::Windows, &dead_machine(Vec::new())).unwrap();
 
-    sweep(&engine);
+    sweep(&engine, Instant::now());
 
     assert_eq!(stub.calls(), ["attach", "kill"]);
+    assert!(!is_there(&dir));
+}
+
+/// Ending a machine may wait, and whoever waits for `dead.lock` relies on its holder to wait for nothing.
+#[skuld::test]
+fn the_machine_of_a_build_with_no_lock_file_is_ended_before_dead_lock_is_taken(#[fixture(unicode_home)] home: &Path) {
+    let stub = StubBackend::new(Attach::Running);
+    let engine = engine_with_stub(home, memory(), stub.clone());
+    let dir = Dirs::under(home).builds().join(hex());
+    std::fs::create_dir_all(&dir).unwrap();
+    record_machine(&TestHost, &dir, GuestKind::Windows, &dead_machine(Vec::new())).unwrap();
+    let free = Arc::new(Mutex::new(None));
+    let (seen, sweeping) = (free.clone(), Arc::downgrade(&engine));
+    stub.on_stop(move || {
+        let engine = sweeping.upgrade().unwrap();
+        let taken = engine.registry().locks().deleting(|| ()).unwrap();
+        *seen.lock().unwrap() = Some(taken.is_some());
+    });
+
+    sweep(&engine, Instant::now());
+
+    assert_eq!(*free.lock().unwrap(), Some(true), "dead.lock was held during the kill");
     assert!(!is_there(&dir));
 }
 
@@ -418,7 +440,7 @@ fn a_build_whose_machine_may_still_run_keeps_its_directory_and_record_until_a_sw
     );
     // The next devvm command ends the machine, then removes what the build left.
     stub.answer(Attach::Gone);
-    sweep(&engine);
+    sweep(&engine, Instant::now());
     assert!(!is_there(&dir));
     assert!(!lock_is_there(&engine, &hex));
 }
@@ -432,18 +454,11 @@ fn a_sweep_leaves_a_build_whose_vm_has_ended_but_not_its_process(#[fixture(unico
     let (hex, dir) = dead_build(&engine, &Dirs::under(home));
     record_machine(&TestHost, &dir, GuestKind::Windows, &dead_machine(Vec::new())).unwrap();
 
-    let before = Instant::now();
-    sweep(&engine);
-    let during = before..=Instant::now();
+    let deadline = Instant::now();
+    sweep(&engine, deadline);
 
     assert!(is_there(&dir), "its machine is not over");
-    let [(WaitKind::Gone, Some(deadline))] = stub.deadlines()[..] else {
-        panic!("{:?}", stub.deadlines());
-    };
-    assert!(
-        during.contains(&(deadline - MACOS_PROCESS_END_BOUND)),
-        "the sweep gives macOS another time than {MACOS_PROCESS_END_BOUND:?}"
-    );
+    assert_eq!(stub.deadlines(), [(WaitKind::Gone, Some(deadline))]);
     let warnings = progress.warnings();
     assert!(
         warnings.iter().any(
@@ -453,7 +468,7 @@ fn a_sweep_leaves_a_build_whose_vm_has_ended_but_not_its_process(#[fixture(unico
         "{warnings:?}"
     );
     stub.gone_as(AwaitEndOutcome::Ended);
-    sweep(&engine);
+    sweep(&engine, Instant::now());
     assert!(!is_there(&dir));
 }
 
@@ -507,7 +522,7 @@ fn a_dead_build_whose_machine_record_cannot_be_read_is_kept_with_the_step_by_han
     let (hex, dir) = dead_build(&engine, &Dirs::under(home));
     std::fs::write(dir.join("machine.json"), "{ torn").unwrap();
 
-    sweep(&engine);
+    sweep(&engine, Instant::now());
 
     assert_kept_with_the_step_by_hand(&engine, &progress, &hex, &dir);
 }
@@ -519,7 +534,7 @@ fn a_dead_build_whose_machine_no_backend_runs_is_kept_with_the_step_by_hand(#[fi
     let (hex, dir) = dead_build(&engine, &Dirs::under(home));
     record_machine(&TestHost, &dir, GuestKind::Windows, &dead_machine(Vec::new())).unwrap();
 
-    sweep(&engine);
+    sweep(&engine, Instant::now());
 
     assert_kept_with_the_step_by_hand(&engine, &progress, &hex, &dir);
 }
@@ -534,7 +549,7 @@ fn a_dead_build_whose_process_record_cannot_be_checked_is_kept_with_the_step_by_
     let (hex, dir) = dead_build(&engine, &Dirs::under(home));
     record_machine(&TestHost, &dir, GuestKind::Windows, &dead_machine(Vec::new())).unwrap();
 
-    sweep(&engine);
+    sweep(&engine, Instant::now());
 
     assert_kept_with_the_step_by_hand(&engine, &progress, &hex, &dir);
 }

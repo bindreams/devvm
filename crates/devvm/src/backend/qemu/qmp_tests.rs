@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{LaunchFileKind, Qmp, QmpEndpoint, VmEnd};
 use crate::ErrorKind;
-use crate::access::is_bound_passed;
+use crate::access::{is_bound_passed, is_not_started, is_refused};
 use crate::backend::qemu::ports::Forward;
 use crate::backend::qemu::uds::UnixListener;
 use crate::host::{self, HoldOutcome, Link, ProcessWatch};
@@ -1294,6 +1294,32 @@ fn system_reset_of_a_no_reboot_qemu_is_an_error_naming_no_reboot() {
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert!(error.message().contains("no-reboot"), "{error}");
     server.join().unwrap();
+}
+
+/// Only QEMU's own error is a refusal: a reply that cannot be read says nothing of whether the button was pressed.
+#[skuld::test]
+fn a_powerdown_is_refused_only_by_an_error_that_qemu_answers() {
+    type Reply = fn(&mut Session);
+    let cases: [(&str, Reply, bool); 2] = [
+        ("an error", |session| session.fail("no power button"), true),
+        ("no JSON", |session| session.send_raw(b"{ torn\n"), false),
+    ];
+    for (name, reply, is_refusal) in cases {
+        let sock = sock();
+        let (server, _) = serve(sock.listen(), 1, move |session, _| {
+            session.expect_command("system_powerdown");
+            reply(session);
+            while session.command().is_some() {}
+        });
+
+        let mut qmp = sock.connect().unwrap();
+        let error = qmp.system_powerdown(None).unwrap_err();
+        drop(qmp);
+
+        server.join().unwrap();
+        assert_eq!(is_refused(&error), is_refusal, "{name}: {error}");
+        assert!(!is_not_started(&error), "{name}: {error}");
+    }
 }
 
 // wait_for_end --------------------------------------------------------------------------------------------------------

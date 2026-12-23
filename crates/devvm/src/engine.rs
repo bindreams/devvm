@@ -200,8 +200,8 @@ impl Engine {
     /// what lives outside `instances/`, so `Registry::reap` does not see them: `<state>/builds` and `<state>/ssh`, where
     /// the entries of instances that no longer exist are.
     pub fn reap(&self) {
-        self.registry.reap();
-        build_dir::sweep(self);
+        let pass = self.registry.reap();
+        build_dir::sweep(self, pass.deadline);
         self.sweep_ssh_configs();
     }
 

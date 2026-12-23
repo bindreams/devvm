@@ -3,9 +3,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
+use crate::access::refused;
+use crate::backend::MachineRecord;
 use crate::backend::fake::FakeBackend;
 use crate::backend::table::table_tests::{as_qemu, no_backends, routed};
-use crate::backend::{MachineRecord, process_remains};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::engine_tests::{
@@ -27,7 +28,7 @@ use crate::test_support::host::{NO_ACCELERATOR, NoAccelHost, TestHost};
 use crate::test_support::sshd::TestSshd;
 use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
 use crate::{
-    Command, Dirs, ErrorKind, Guest, GuestKind, Instance, InstanceState, ListFilter, StartOptions, StopOptions,
+    Command, Dirs, Error, ErrorKind, Guest, GuestKind, Instance, InstanceState, ListFilter, StartOptions, StopOptions,
 };
 
 /// Reads progress messages until `count` of them say `waiting for`: that many commands are provably queued on a lock.
@@ -313,18 +314,17 @@ fn remove_that_cannot_kill_the_machine_keeps_the_instance_and_its_record(#[fixtu
     assert!(dir.try_op_exclusive().unwrap().is_some(), "the op lock is released");
 }
 
-/// The VM is killed, and macOS's process for it outlasts the kill's bound: a removal waits on, without one.
+/// macOS's process for the VM may outlast it.
 #[skuld::test]
 fn remove_waits_for_the_process_a_killed_vm_leaves_however_long_it_takes(#[fixture(unicode_home)] home: &Path) {
     let (fx, stub, _) = stub_fixture(home, Attach::Running);
-    stub.fail_with("kill", process_remains(&home.join("serial.log")));
     let dir = instance_in(&fx, "foo", home);
     record_machine(&dir, &dead_machine(Vec::new()));
 
     Instance::open_in(&fx.engine, "foo").unwrap().remove().unwrap();
 
-    assert_eq!(stub.calls(), ["attach", "kill", "await_gone"]);
-    assert_eq!(stub.deadlines(), [(WaitKind::Gone, None)]);
+    assert_eq!(stub.calls(), ["attach", "kill"]);
+    assert_eq!(stub.deadlines(), [(WaitKind::Kill, None)]);
     assert!(names(&fx.env.dirs.instances()).is_empty());
 }
 
@@ -444,7 +444,8 @@ fn an_instance_whose_launch_did_not_finish_has_no_guest_to_reach(#[fixture(unico
 #[skuld::test]
 fn stop_that_cannot_shut_the_machine_down_keeps_the_record(#[fixture(unicode_home)] home: &Path) {
     let (fx, stub, _) = stub_fixture(home, Attach::Running);
-    stub.fail_stops();
+    let refusal = refused(Error::new(ErrorKind::Internal, "no power button"));
+    stub.fail_with("request_shutdown", refusal);
     let dir = instance_in(&fx, "foo", home);
     let socket = home.join("machine.sock");
     std::fs::write(&socket, b"x").unwrap();
@@ -456,7 +457,7 @@ fn stop_that_cannot_shut_the_machine_down_keeps_the_record(#[fixture(unicode_hom
         .stop(&TO_THE_END)
         .expect_err("the shutdown fails");
 
-    assert!(error.message().contains("refuses to request_shutdown"), "{error}");
+    assert!(error.message().contains("no power button"), "{error}");
     assert_eq!(dir.record().unwrap().machine, Some(launched(machine)));
     assert!(socket.exists());
 }

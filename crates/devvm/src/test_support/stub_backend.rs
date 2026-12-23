@@ -38,6 +38,8 @@ pub enum WaitKind {
     Answered,
     /// `await_end`.
     End,
+    /// `kill_by`.
+    Kill,
 }
 
 /// The deadlines given, in order.
@@ -260,5 +262,11 @@ impl Machine for StubMachine {
 
     fn kill(&mut self) -> Result<()> {
         self.stop("kill")
+    }
+
+    /// Counted as a `kill`.
+    fn kill_by(&mut self, deadline: Option<Instant>) -> Result<()> {
+        self.deadlines.lock().unwrap().push((WaitKind::Kill, deadline));
+        self.kill()
     }
 }

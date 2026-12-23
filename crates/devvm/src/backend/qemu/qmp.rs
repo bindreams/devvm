@@ -17,7 +17,7 @@ use qapi::{Command, Execute};
 
 use super::ports::{Forward, parse_usernet};
 use super::uds::UnixStream;
-use crate::access::{bound_passed, not_started};
+use crate::access::{bound_passed, not_started, refused};
 use crate::backend::FileClaim;
 use crate::host::{Comparison, Hold, Host, Link, ProcessWatch, symlink_metadata_if_present};
 use crate::progress::Progress;
@@ -478,7 +478,8 @@ impl Qmp {
             .map_err(not_started)
     }
 
-    /// The reply to the `C` that was sent last.
+    /// The reply to the `C` that was sent last. An error that QEMU answers with is
+    /// [`is_refused`](crate::access::is_refused).
     fn receive<C: Command>(&mut self) -> Result<C::Ok> {
         let what = format!("the reply to {}", C::NAME);
         let value = loop {
@@ -503,9 +504,12 @@ impl Qmp {
                 format!("QEMU's reply to {} is an event: {value}", C::NAME),
             ));
         };
-        response
-            .result()
-            .map_err(|e| Error::new(ErrorKind::Internal, format!("QEMU refused {}: {}", C::NAME, e.desc)))
+        response.result().map_err(|e| {
+            refused(Error::new(
+                ErrorKind::Internal,
+                format!("QEMU refused {}: {}", C::NAME, e.desc),
+            ))
+        })
     }
 
     // Commands --------------------------------------------------------------------------------------------------------
@@ -627,16 +631,30 @@ impl Qmp {
         parse_usernet(&text)
     }
 
+    /// [`Qmp::wait_for_end`] of a VM whose state is not known: one that is in a state other than a normal one already
+    /// is `Paused` at once.
+    pub(crate) fn wait_for_end_from_now(&mut self) -> Result<VmEnd> {
+        match self.paused()? {
+            Some(paused) => Ok(paused),
+            None => self.wait_for_end(),
+        }
+    }
+
+    /// `Paused` when the VM is in a state other than a normal one.
+    fn paused(&mut self) -> Result<Option<VmEnd>> {
+        let status = self.query_status()?;
+        Ok((!status.is_settled_for_powerdown()).then_some(VmEnd::Paused(status.state)))
+    }
+
     /// Blocks until the VM is over, reading the connection and nothing else (no timer, no polling): `Exited` when QEMU
     /// closes the socket, `Paused` when a `STOP` event leaves the VM in a state other than a normal one.
     pub(crate) fn wait_for_end(&mut self) -> Result<VmEnd> {
         loop {
             while let Some(event) = self.events.pop_front() {
-                if event == QmpEvent::Stop {
-                    let status = self.query_status()?;
-                    if !status.is_settled_for_powerdown() {
-                        return Ok(VmEnd::Paused(status.state));
-                    }
+                if event == QmpEvent::Stop
+                    && let Some(paused) = self.paused()?
+                {
+                    return Ok(paused);
                 }
             }
             if self.read_message()?.is_none() {

@@ -42,9 +42,12 @@ mod reaper_tests;
 #[path = "reaper_windows_tests.rs"]
 mod reaper_windows_tests;
 
-/// What one pass did.
-#[derive(Debug, Default)]
+/// One pass: until when it waits, and what it did.
+#[derive(Debug)]
 pub(crate) struct ReapReport {
+    /// Until when the pass, and whatever else the devvm command cleans up with it, waits for macOS to end its processes
+    /// for VMs that have ended: [`MACOS_PROCESS_END_BOUND`] from the start. After it, each gets one look.
+    pub deadline: Instant,
     /// Names of the instances removed.
     pub reaped: Vec<String>,
     /// Where each unreadable instance directory was moved.
@@ -80,6 +83,15 @@ impl Entries {
 }
 
 impl ReapReport {
+    pub(super) fn start() -> ReapReport {
+        ReapReport {
+            deadline: Instant::now() + MACOS_PROCESS_END_BOUND,
+            reaped: Vec::new(),
+            quarantined: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
     pub(super) fn warn(&mut self, registry: &Registry, text: String) {
         registry.progress().warn(&text);
         self.warnings.push(text);
@@ -89,7 +101,7 @@ impl ReapReport {
 impl Registry {
     /// One reaper pass. Never fails.
     pub(crate) fn reap(&self) -> ReapReport {
-        let mut report = ReapReport::default();
+        let mut report = ReapReport::start();
         match self.entries() {
             Ok(entries) => self.reap_listed(entries, &mut report),
             Err(e) => report.warn(self, format!("cannot list instances: {}", e.message())),
@@ -322,7 +334,7 @@ impl Registry {
 
     /// Ends `machine`, the machine of the instance `name`, and clears the record that names it
     /// ([`InstanceDir::end_machine`]). Whether the machine is ended: one that may still run, or whose process macOS has not
-    /// ended within [`MACOS_PROCESS_END_BOUND`], is left for the next devvm command, with a warning.
+    /// ended by the pass's deadline, is left for the next devvm command, with a warning.
     fn end_machine_of(
         &self,
         name: &str,
@@ -345,7 +357,7 @@ impl Registry {
                 return false;
             }
         };
-        let deadline = Some(Instant::now() + MACOS_PROCESS_END_BOUND);
+        let deadline = Some(report.deadline);
         let ended = dir.end_machine(op, &**backend, machine, self.host(), deadline, &mut |text| {
             report.warn(self, format!("instance {name}: {text}"))
         });

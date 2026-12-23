@@ -14,7 +14,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use super::Engine;
-use crate::backend::{EndError, MACOS_PROCESS_END_BOUND, MachineRecord, end_machine};
+use crate::backend::{EndError, MachineRecord, end_machine};
 use crate::host::{Host, remove_tree, symlink_metadata_if_present};
 use crate::instance::locks::Probe;
 use crate::instance::record::{guest_parse, write_file};
@@ -97,8 +97,9 @@ impl Drop for BuildDir<'_> {
 /// can end names the step by hand instead), and nothing the sweep could not look at is deleted. A directory
 /// with no lock file is removed under `dead.lock`, which it only tries, so another deleter's tree is left to the next
 /// sweep. It makes nothing but that `dead.lock` (and the locks directory), whenever a build it found has no lock file:
-/// a directory with none, or a build that finished and unlinked its lock after the sweep listed it.
-pub(super) fn sweep(engine: &Engine) {
+/// a directory with none, or a build that finished and unlinked its lock after the sweep listed it. `deadline` ends its
+/// waits for macOS's processes for VMs that have ended; after it, each build gets one look.
+pub(super) fn sweep(engine: &Engine, deadline: Instant) {
     let locks = engine.registry().locks();
     let progress = engine.progress();
     let mut builds = BTreeSet::new();
@@ -111,20 +112,21 @@ pub(super) fn sweep(engine: &Engine) {
         match locks.try_build(&hex) {
             Ok(Probe::Held) => {}
             Ok(Probe::Free(_lock)) => {
-                if end_recorded_machine(engine, &hex, Some(Instant::now() + MACOS_PROCESS_END_BOUND))
+                if end_recorded_machine(engine, &hex, Some(deadline))
                     && remove_directory(engine, &hex)
                     && let Err(e) = locks.remove_build(&hex)
                 {
                     progress.warn(e.message());
                 }
             }
-            // No lock file to serialize on: two sweeps removing one tree make each other fail on Windows, so the one that
-            // does not hold `dead.lock` leaves it to the next sweep.
+            // No lock file to serialize on. Two sweeps may end one machine: the kill goes by its identity, and the
+            // second finds it gone. Two that remove one tree make each other fail on Windows, so the one that does not get
+            // `dead.lock` leaves it to the next sweep. Its holder must not wait, so the machine is ended before.
             Ok(Probe::Gone) => {
-                match locks.deleting(|| {
-                    end_recorded_machine(engine, &hex, Some(Instant::now() + MACOS_PROCESS_END_BOUND))
-                        && remove_directory(engine, &hex)
-                }) {
+                if !end_recorded_machine(engine, &hex, Some(deadline)) {
+                    continue;
+                }
+                match locks.deleting(|| remove_directory(engine, &hex)) {
                     Ok(_) => {}
                     Err(e) => progress.warn(&format!("cannot delete build {hex}: {}", e.message())),
                 }

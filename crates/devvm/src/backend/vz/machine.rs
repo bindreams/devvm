@@ -7,10 +7,11 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::backend::{PROGRAM, Started};
 use super::control::{Request, Session, installed, started};
+use crate::access::not_started;
 use crate::backend::qemu::machine::{printed_since, unreadable_log};
 use crate::backend::qemu::qmp::QmpEndpoint;
 use crate::backend::{
@@ -167,13 +168,18 @@ impl Helper {
     /// Kills the helper, which ends its VM, and returns once its VM's process has exited too. One that has not within
     /// [`MACOS_PROCESS_END_BOUND`] is the error ([`process_remains`]).
     fn kill(&mut self) -> Result<()> {
-        self.kill_within(MACOS_PROCESS_END_BOUND)
+        self.vm.kill()?;
+        self.finish_kill(Some(Instant::now() + MACOS_PROCESS_END_BOUND))
     }
 
-    /// [`Helper::kill`] that gives macOS `bound`.
-    fn kill_within(&mut self, bound: Duration) -> Result<()> {
+    /// [`Helper::kill`] that gives macOS until `deadline`.
+    fn kill_by(&mut self, deadline: Option<Instant>) -> Result<()> {
         self.vm.kill()?;
-        let deadline = Some(Instant::now() + bound);
+        self.finish_kill(deadline)
+    }
+
+    /// The rest of a kill, once the helper has exited.
+    fn finish_kill(&self, deadline: Option<Instant>) -> Result<()> {
         if !wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log, deadline)? {
             return Err(process_remains(&self.record.serial_log));
         }
@@ -353,10 +359,10 @@ impl Machine for VzMachine {
     /// `NotSupported`: Virtualization.framework's stop request opens loginwindow's Shut Down dialog, which nothing
     /// headless answers. A macOS guest is shut down from inside ([`crate::guest::Shutdown::Command`]).
     fn request_shutdown(&mut self, _bounds: RequestBounds) -> Result<()> {
-        Err(Error::new(
+        Err(not_started(Error::new(
             ErrorKind::NotSupported,
             "a macOS VM has no power button devvm can press; the guest shuts itself down",
-        ))
+        )))
     }
 
     fn await_end(&mut self, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
@@ -365,5 +371,9 @@ impl Machine for VzMachine {
 
     fn kill(&mut self) -> Result<()> {
         self.helper.kill()
+    }
+
+    fn kill_by(&mut self, deadline: Option<Instant>) -> Result<()> {
+        self.helper.kill_by(deadline)
     }
 }

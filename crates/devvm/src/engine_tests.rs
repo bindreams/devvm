@@ -1,22 +1,24 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::access::keys::InstanceKeys;
 use crate::access::ssh_config::SshConfigEntry;
 use crate::access::{VmExit, is_vm_exited};
 use crate::backend::fake::FakeBackend;
 use crate::backend::table::table_tests::{as_qemu, no_backends, routed};
-use crate::backend::{Backend, Backends, Endpoint, MachineRecord, SshEndpoint};
+use crate::backend::{
+    AwaitEndOutcome, Backend, Backends, Endpoint, MACOS_PROCESS_END_BOUND, MachineRecord, SshEndpoint, process_remains,
+};
 use crate::contain::contain_tests::Sleeper;
-use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, LaunchHooks, ListFilter, NoHooks};
+use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, LaunchHooks, ListFilter, NoHooks, build_dir};
 use crate::guest::Guests;
 use crate::guest::fake::{FakeGuests, ServedGuests};
 use crate::host::{self, Host};
 use crate::instance::dir::InstanceDir;
 use crate::instance::info::{InstanceInfo, InstanceState};
 use crate::instance::name::InstanceName;
-use crate::instance::record::record_tests::launched;
+use crate::instance::record::record_tests::{launched, unfinished};
 use crate::instance::record::{InstanceId, InstanceRecord, Marker, Owner, write_marker};
 use crate::instance::registry::registry_tests::new_instance_on;
 use crate::progress::Progress;
@@ -27,7 +29,7 @@ use crate::test_support::claimed::claimed;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::TestHost;
 use crate::test_support::sshd::TestSshd;
-use crate::test_support::stub_backend::{Attach, StubBackend};
+use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
 use crate::test_support::transport::RefusingTransport;
 use crate::{Arch, Dirs, Error, ErrorKind, GuestKind, Image, Instance};
 use cosca::identity::{ProcessId, ProcessIdRecord};
@@ -987,4 +989,54 @@ fn reap_keeps_the_conf_of_an_instance_whose_record_it_cannot_read(#[fixture(unic
 
     assert!(is_there(&conf));
     assert!(is_there(dir.path()), "the instance itself is left alone");
+}
+
+/// Leaves two launches that did not finish and two dead builds, one with a lock file and one without, whose machines
+/// `attach` finds or not, and runs a pass over them: the deadlines its waits were given, and the time before and after.
+fn deadlines_of_a_pass(home: &Path, attach: Attach) -> (Vec<(WaitKind, Option<Instant>)>, [Instant; 2]) {
+    let (fx, stub, _) = stub_fixture(home, attach);
+    stub.gone_as(AwaitEndOutcome::ProcessRemains);
+    stub.fail_with("kill", process_remains(Path::new("serial.log")));
+    for name in ["bar", "foo"] {
+        let dir = instance_in(&fx, name, home);
+        let op = dir.op_exclusive().unwrap();
+        dir.update(&op, &mut |record| {
+            record.machine = Some(unfinished(dead_machine(Vec::new())))
+        })
+        .unwrap();
+    }
+    for (hex, locked) in [("a".repeat(32), true), ("b".repeat(32), false)] {
+        let build = fx.env.dirs.builds().join(&hex);
+        std::fs::create_dir_all(&build).unwrap();
+        build_dir::record_machine(&TestHost, &build, GuestKind::Linux, &dead_machine(Vec::new())).unwrap();
+        if locked {
+            std::fs::write(fx.engine.registry().locks().build_path(&hex), "").unwrap();
+        }
+    }
+    let before = Instant::now();
+    fx.engine.reap();
+    (stub.deadlines(), [before, Instant::now()])
+}
+
+/// Every devvm command cleans up first, so its wait must not grow with what there is to clean up.
+#[skuld::test]
+fn a_pass_waits_for_all_its_leftovers_by_one_deadline(#[fixture(unicode_home)] home: &Path) {
+    for (name, attach, kind) in [
+        ("gone", Attach::Gone, WaitKind::Gone),
+        ("running", Attach::Running, WaitKind::Kill),
+    ] {
+        let home = &home.join(name);
+        std::fs::create_dir_all(home).unwrap();
+
+        let (found, during) = deadlines_of_a_pass(home, attach);
+
+        let [(_, Some(deadline)), ..] = found[..] else {
+            panic!("{name}: {found:?}");
+        };
+        assert_eq!(found, vec![(kind, Some(deadline)); 4], "{name}");
+        assert!(
+            (during[0] + MACOS_PROCESS_END_BOUND..=during[1] + MACOS_PROCESS_END_BOUND).contains(&deadline),
+            "{name}: not {MACOS_PROCESS_END_BOUND:?} from the start of the pass"
+        );
+    }
 }

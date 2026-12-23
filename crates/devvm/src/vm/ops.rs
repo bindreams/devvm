@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::access::session::RETRY_PAUSE;
 use crate::access::{
     Attempts, BootBound, ExecEnd, Keepalive, SshSession, SshTarget, humanly, is_bound_passed, is_not_started,
-    is_vm_exited,
+    is_refused, is_vm_exited, refused,
 };
 use crate::backend::{
     AwaitEndOutcome, Machine, MachineRecord, NOT_ASKED, RequestBounds, is_process_remains, process_remains_text,
@@ -22,6 +22,7 @@ use crate::guest::{GuestOs, Shutdown};
 use crate::instance::dir::{InstanceDir, OpExclusive, OpHeld};
 use crate::instance::record::InstanceRecord;
 use crate::progress::Total;
+use crate::vm::warn_for;
 use crate::{Command, Error, ErrorKind, Result, StopOptions};
 
 #[cfg(test)]
@@ -193,7 +194,9 @@ pub(super) enum StopOutcome {
 pub(super) const POWERING_OFF: &str = "waiting for the guest to power off";
 
 /// Stops `machine`, the machine of `dir`, within `bounds`, and with `kill` kills it when that fails. An error leaves the
-/// machine recorded: it still runs, or macOS's process for it does.
+/// machine recorded: it still runs, or macOS's process for it does. `found` is its
+/// [`shutdown_requested`](crate::instance::record::RecordedMachine::shutdown_requested), read under `op`.
+#[allow(clippy::too_many_arguments, reason = "one caller, which has each of them")]
 pub(super) fn stop(
     engine: &Engine,
     dir: &InstanceDir,
@@ -201,6 +204,7 @@ pub(super) fn stop(
     guest: &dyn GuestOs,
     machine: &mut dyn Machine,
     bounds: &StopBounds,
+    found: bool,
     kill: bool,
 ) -> Result<StopOutcome> {
     let task = engine
@@ -211,7 +215,7 @@ pub(super) fn stop(
     }
     let no_wait = bounds.kind == StopBoundsKind::NoWait;
     let serial_log = machine.record().serial_log;
-    let ended = match request_shutdown(engine, dir, op, guest, machine, bounds) {
+    let ended = match request_shutdown(engine, dir, op, guest, machine, bounds, found) {
         Ok(()) => {
             if !no_wait {
                 task.status(POWERING_OFF);
@@ -292,12 +296,29 @@ enum RequestError {
     Unanswered(Error),
 }
 
+impl RequestError {
+    /// What a failed attempt to send the request says of it. An error marked as neither may be of a request that
+    /// arrived.
+    fn of(error: Error) -> RequestError {
+        if is_not_started(&error) {
+            RequestError::NotAsked(error)
+        } else if is_refused(&error) {
+            RequestError::Refused(error)
+        } else {
+            RequestError::Unanswered(error)
+        }
+    }
+}
+
 /// Asks the guest of `machine`, the machine of `dir`, to shut down, as `guest` is ([`GuestOs::shutdown`]): by the power
 /// button, or by the guest's own command, run over a new connection. `Ok` once the request was sent and answered, or the
 /// time for the answer ran out. A machine whose process has exited needs no asking.
 ///
-/// A session that ends before the command is sent is tried again as a failed connect is, until the bound of sending
-/// passes: a guest that is going down may still accept connections.
+/// The machine is marked as asked ([`RecordedMachine::shutdown_requested`]) from before the first attempt to send. The
+/// mark goes back to `found`, its value in the record, when the guest was not asked or refused. A mark that cannot be
+/// written is a warning, and the request goes on.
+///
+/// [`RecordedMachine::shutdown_requested`]: crate::instance::record::RecordedMachine::shutdown_requested
 fn request_shutdown(
     engine: &Engine,
     dir: &InstanceDir,
@@ -305,14 +326,71 @@ fn request_shutdown(
     guest: &dyn GuestOs,
     machine: &mut dyn Machine,
     bounds: &StopBounds,
+    found: bool,
+) -> std::result::Result<(), RequestError> {
+    let mut warn = warn_for(engine, dir);
+    // The mark in the record, once an attempt was made.
+    let mut marked = None;
+    let asked = send_request(engine, dir, op, guest, machine, bounds, &mut || {
+        if marked.is_some() {
+            return;
+        }
+        let written = if found {
+            Ok(())
+        } else {
+            dir.set_shutdown_requested(op, true)
+        };
+        marked = Some(written.is_ok());
+        if let Err(e) = written {
+            warn(format!(
+                "cannot record that the guest is asked to shut down ({}); a `start` after an interrupted `stop` will \
+                 not know",
+                e.message()
+            ));
+        }
+    });
+    let settled = match &asked {
+        Err(RequestError::NotAsked(_) | RequestError::Refused(_)) => found,
+        Ok(()) | Err(RequestError::Unanswered(_)) => true,
+    };
+    if marked.is_some_and(|marked| marked != settled)
+        && let Err(e) = dir.set_shutdown_requested(op, settled)
+    {
+        let e = e.message();
+        warn(if settled {
+            format!("cannot record that the guest was asked to shut down ({e}); `start` will not know")
+        } else {
+            format!(
+                "cannot record that the guest is not shutting down ({e}); `start` will wait for a power-off that does \
+                 not come"
+            )
+        });
+    }
+    asked
+}
+
+/// [`request_shutdown`] without the mark. Calls `before_send` before each attempt to send.
+///
+/// A session that ends before the command is sent is tried again as a failed connect is, until the bound of sending
+/// passes: a guest that is going down may still accept connections.
+fn send_request(
+    engine: &Engine,
+    dir: &InstanceDir,
+    op: &OpExclusive,
+    guest: &dyn GuestOs,
+    machine: &mut dyn Machine,
+    bounds: &StopBounds,
+    before_send: &mut dyn FnMut(),
 ) -> std::result::Result<(), RequestError> {
     let command = match guest.shutdown() {
         Shutdown::PowerButton => {
-            let bounds = RequestBounds {
-                sent: bounds.send.deadline(),
-                answered: bounds.answer.deadline(),
-            };
-            return ask(dir, op, || machine.request_shutdown(bounds));
+            before_send();
+            return machine
+                .request_shutdown(RequestBounds {
+                    sent: bounds.send.deadline(),
+                    answered: bounds.answer.deadline(),
+                })
+                .map_err(RequestError::of);
         }
         Shutdown::Command(command) => command,
     };
@@ -339,45 +417,15 @@ fn request_shutdown(
             return Ok(());
         };
         session.bound_by(Some(bounds.send));
-        match ask(dir, op, || {
-            run_shutdown_command(guest, &session, &command, bounds.answer)
-        }) {
-            Err(RequestError::NotAsked(e)) if !no_wait && is_not_started(&e) && !is_bound_passed(&e) => lost = Some(e),
+        before_send();
+        let line = guest.wrap(&command).map_err(|e| not_asked(e, lost.as_ref()))?;
+        match run_shutdown_command(&session, &command, &line, bounds.answer).map_err(RequestError::of) {
+            Err(RequestError::NotAsked(e)) if !no_wait && !is_bound_passed(&e) => lost = Some(e),
             Err(RequestError::NotAsked(e)) => return Err(not_asked(e, lost.as_ref())),
             asked => return asked,
         }
         std::thread::sleep(RETRY_PAUSE);
     }
-}
-
-/// Runs `send`, which asks the guest of the machine of `dir` to shut down, with the machine marked as asked
-/// ([`RecordedMachine::shutdown_requested`]) from before it. The mark goes back to what it was when the guest was not
-/// asked or refused.
-///
-/// [`RecordedMachine::shutdown_requested`]: crate::instance::record::RecordedMachine::shutdown_requested
-fn ask(
-    dir: &InstanceDir,
-    op: &OpExclusive,
-    send: impl FnOnce() -> Result<()>,
-) -> std::result::Result<(), RequestError> {
-    let found = dir.set_shutdown_requested(op, true).map_err(RequestError::NotAsked)?;
-    let Err(e) = send() else {
-        return Ok(());
-    };
-    if e.kind() == ErrorKind::NoExitStatus {
-        return Err(RequestError::Unanswered(e));
-    }
-    let e = match dir.set_shutdown_requested(op, found) {
-        Ok(_) => e,
-        Err(kept) => e.with_step_naming(&kept, |kept| {
-            format!("the instance's record still says that the guest was asked ({kept})")
-        }),
-    };
-    Err(if is_not_started(&e) {
-        RequestError::NotAsked(e)
-    } else {
-        RequestError::Refused(e)
-    })
 }
 
 /// A new connection to `machine`, the machine of `dir`, by `attempts`; `None` when the machine's process has exited.
@@ -413,18 +461,19 @@ pub(crate) fn shut_down_by_command(
 ) -> Result<()> {
     // The boot bound ended the connect; it must not end the shutdown command.
     session.finish_boot();
-    run_shutdown_command(guest, session, command, BootBound::UNLIMITED)?;
+    run_shutdown_command(session, command, &guest.wrap(command)?, BootBound::UNLIMITED)?;
     machine.await_end(None).map(drop)
 }
 
-/// Runs `guest`'s shutdown `command` over `session`, whose bound covers sending it; `answer` covers its status. A command
-/// whose connection or time is lost after it was sent, or that TERM or HUP ended without a core dump (how a guest going
-/// down ends its processes), has started the shutdown. Another status than 0 is `unavailable`, naming the command and
-/// the status.
-fn run_shutdown_command(guest: &dyn GuestOs, session: &SshSession, command: &Command, answer: BootBound) -> Result<()> {
-    match session.exec_collect_answered_by(&guest.wrap(command)?, answer) {
+/// Runs a guest's shutdown `command`, wrapped as `line`, over `session`, whose bound covers sending it; `answer`
+/// covers its status. A command whose connection or time is lost after it was sent, or that TERM or HUP ended without
+/// a core dump (how a guest going down ends its processes), has started the shutdown. Another status than 0 is
+/// `unavailable`, naming the command and the status, and [`is_refused`]. An error that is neither that nor
+/// [`is_not_started`] is of a command that may run.
+fn run_shutdown_command(session: &SshSession, command: &Command, line: &str, answer: BootBound) -> Result<()> {
+    match session.exec_collect_answered_by(line, answer) {
         Ok(output) if output.status == ExitStatus::Code(0) || is_going_down(&output.status) => Ok(()),
-        Ok(output) => Err(Error::new(
+        Ok(output) => Err(refused(Error::new(
             ErrorKind::Unavailable,
             format!(
                 "the guest's shutdown command `{}` ended with {}: {}",
@@ -432,7 +481,7 @@ fn run_shutdown_command(guest: &dyn GuestOs, session: &SshSession, command: &Com
                 output.status.describe(),
                 output.stderr_lossy().trim()
             ),
-        )),
+        ))),
         Err(e) if e.kind() == ErrorKind::ConnectionLost && !is_not_started(&e) => Ok(()),
         Err(e) => Err(e),
     }

@@ -148,19 +148,24 @@ impl QemuMachine {
 
     /// A session with QEMU. `ConnectionLost` means QEMU is gone or going.
     fn open(&self) -> Result<Qmp> {
-        Qmp::connect(self.host, &self.endpoint, &self.claim, &self.process, &*self.progress)
+        self.open_until(None)
     }
 
-    /// A session with `deadline`, with a VM that acts on a powerdown request.
-    fn open_for_powerdown(&self, deadline: Option<Instant>) -> Result<Qmp> {
-        let mut qmp = Qmp::connect_until(
+    /// [`QemuMachine::open`] given up on at `deadline`, which the session has too.
+    fn open_until(&self, deadline: Option<Instant>) -> Result<Qmp> {
+        Qmp::connect_until(
             self.host,
             &self.endpoint,
             &self.claim,
             &self.process,
             &*self.progress,
             deadline,
-        )?;
+        )
+    }
+
+    /// A session with `deadline`, with a VM that acts on a powerdown request.
+    fn open_for_powerdown(&self, deadline: Option<Instant>) -> Result<Qmp> {
+        let mut qmp = self.open_until(deadline)?;
         qmp.require_state(POWERDOWN_STATES, "shut the VM down", &self.record.serial_log)?;
         Ok(qmp)
     }
@@ -342,7 +347,7 @@ impl Machine for QemuMachine {
     /// gone or going, which `await_end` confirms by the process. One lost before the request was sent asked nothing, so
     /// only QEMU's end makes it `Ok`.
     fn request_shutdown(&mut self, bounds: RequestBounds) -> Result<()> {
-        self.require_resumed("shut the VM down")?;
+        self.require_resumed("shut the VM down").map_err(not_started)?;
         match self.power_down(bounds) {
             Ok(session) => self.powering_down = Some(session),
             Err(e) if is_not_started(&e) => {
@@ -363,11 +368,23 @@ impl Machine for QemuMachine {
     }
 
     /// A VM that QEMU stops while the guest shuts down (an I/O error) is an error naming its state: it would never end.
+    /// A machine found with `attach` that was not asked here was asked by another process, and its VM may be stopped
+    /// already.
     fn await_end(&mut self, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
         // The session, and with it the lock, is gone before the files are deleted.
-        if let Some(mut session) = self.powering_down.take() {
+        let end = if let Some(mut session) = self.powering_down.take() {
             session.set_deadline(deadline);
-            match session.wait_for_end() {
+            Some(session.wait_for_end())
+        } else if self.attached {
+            Some(
+                self.open_until(deadline)
+                    .and_then(|mut session| session.wait_for_end_from_now()),
+            )
+        } else {
+            None
+        };
+        if let Some(end) = end {
+            match end {
                 Ok(VmEnd::Exited) => {}
                 Ok(VmEnd::Paused(state)) => {
                     return Err(Error::new(

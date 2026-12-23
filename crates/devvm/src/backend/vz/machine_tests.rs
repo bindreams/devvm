@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{VzMachine, wait_for_vm_end};
-use crate::backend::{AwaitEndOutcome, Backend, Machine, MachineRecord, is_process_remains};
+use crate::ErrorKind;
+use crate::access::is_not_started;
+use crate::backend::{AwaitEndOutcome, Backend, Machine, MachineRecord, RequestBounds, is_process_remains};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::host;
@@ -129,11 +131,11 @@ fn a_deadline_that_passes_during_the_wait_for_the_vm_ends_it(#[fixture(unicode_h
 }
 
 #[skuld::test]
-fn a_kill_gives_up_on_a_vm_that_outlives_its_helper_past_the_bound(#[fixture(unicode_home)] home: &Path) {
+fn a_kill_by_a_passed_deadline_leaves_a_vm_that_outlives_its_helper(#[fixture(unicode_home)] home: &Path) {
     let vm = running_vm(&home.join("serial.log"));
     let mut machine = machine_without_helper(home, Arc::new(EndsWhenWaitedFor(Mutex::new(vm))));
 
-    let error = machine.helper.kill_within(Duration::ZERO).unwrap_err();
+    let error = machine.kill_by(Some(Instant::now())).unwrap_err();
 
     assert!(is_process_remains(&error), "{error}");
     assert!(home.join("leftover").exists(), "the VM had not ended");
@@ -162,4 +164,15 @@ fn a_machine_that_no_longer_runs_is_waited_for_until_the_deadline(#[fixture(unic
 
     assert_eq!(looked, AwaitEndOutcome::ProcessRemains);
     assert_eq!(waited, AwaitEndOutcome::Ended);
+}
+
+#[skuld::test]
+fn the_power_button_that_a_macos_vm_lacks_was_not_pressed(#[fixture(unicode_home)] home: &Path) {
+    let (progress, _messages) = ChannelProgress::new();
+    let mut machine = machine_without_helper(home, progress);
+
+    let error = machine.request_shutdown(RequestBounds::NONE).unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::NotSupported, "{error}");
+    assert!(is_not_started(&error), "{error}");
 }

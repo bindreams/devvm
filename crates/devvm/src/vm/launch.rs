@@ -198,16 +198,20 @@ fn launch_machine(
     }))
 }
 
-/// Waits for the end of `machine`, the machine of `dir`, whose guest a `stop` asked to shut down, up to the engine's boot
-/// bound. A guest that stays up is left running, as the error says. The wait for macOS's process for a VM that has ended
-/// has no bound, as for a machine that is found gone.
+/// Waits for the end of `machine`, the machine of `dir`, whose guest a `stop` asked to shut down, up to the engine's
+/// boot bound. A guest that stays up, or whose VM QEMU has stopped, is left as it is, and the error says how to end
+/// it. The wait for macOS's process for a VM that has ended has no bound, as for a machine that is found gone.
 fn await_power_off(engine: &Engine, dir: &InstanceDir, backend: &dyn Backend, machine: &mut dyn Machine) -> Result<()> {
     let name = dir.name();
     let task = engine.progress().task(format!("starting {name}"), Total::Unknown);
     task.status(POWERING_OFF);
     let bound = BootBound::start(engine.boot_bound())?;
     let record = machine.record();
-    match machine.await_end(bound.deadline())? {
+    let kill = format!("`devvm stop --kill {name}` ends it");
+    match machine
+        .await_end(bound.deadline())
+        .map_err(|e| e.with_step(kill.as_str()))?
+    {
         AwaitEndOutcome::Ended => {}
         AwaitEndOutcome::ProcessRemains => {
             backend.await_gone(&record, None)?;
@@ -216,7 +220,7 @@ fn await_power_off(engine: &Engine, dir: &InstanceDir, backend: &dyn Backend, ma
             return Err(Error::new(
                 ErrorKind::Unavailable,
                 format!(
-                    "the guest was asked to shut down and still runs after {}; `devvm stop --kill {name}` ends it",
+                    "the guest was asked to shut down and still runs after {}; {kill}",
                     humanly(bound.limit())
                 ),
             )

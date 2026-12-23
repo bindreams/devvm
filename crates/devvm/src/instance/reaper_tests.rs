@@ -366,7 +366,7 @@ fn a_launch_that_finished_before_the_reap_took_the_op_lock_keeps_its_machine(#[f
         })
         .unwrap();
     drop(op);
-    let mut report = ReapReport::default();
+    let mut report = ReapReport::start();
 
     fx.registry.end_unfinished_launch("foo", &seen, &mut report);
 
@@ -444,7 +444,7 @@ fn a_new_dir_placed_after_the_listing_keeps_its_lock_files(#[fixture(unicode_hom
     let dir = create(&fx, Some("foo")).make_ownerless(&mut || Ok(())).unwrap();
     let id = *dir.id();
     // The reaper listed `.new-<id>`, then the creator renamed it to `foo` and let go of its owner lock.
-    let mut report = ReapReport::default();
+    let mut report = ReapReport::start();
     fx.registry.reap_new(
         &id.to_string(),
         &format!(".new-{id}"),
@@ -518,7 +518,7 @@ fn the_lock_sweep_lists_the_instance_directories_once_however_many_locks_there_a
 
     let mut listings = 0;
     fx.registry
-        .sweep_locks_with(&mut ReapReport::default(), &mut || listings += 1);
+        .sweep_locks_with(&mut ReapReport::start(), &mut || listings += 1);
 
     assert_eq!(listings, 1);
     assert_eq!(lock_files(&fx).len(), 2, "only the instance's lock files are left");
@@ -832,7 +832,7 @@ fn an_entry_whose_type_cannot_be_read_is_warned_about_and_blocks_the_lock_sweep(
         root(&fx).join("foo"),
         Err(std::io::Error::other("the type is unreadable")),
     );
-    let mut report = ReapReport::default();
+    let mut report = ReapReport::start();
 
     fx.registry.reap_listed(entries, &mut report);
 
@@ -865,7 +865,7 @@ fn a_placed_directory_nobody_can_attribute_keeps_every_lock_file(#[fixture(unico
     std::fs::write(stray.join("owner.json"), "{ torn").unwrap();
 
     // The directory may well be the instance that owns the lock files: neither of its files says which it is.
-    let mut report = ReapReport::default();
+    let mut report = ReapReport::start();
     fx.registry.sweep_locks(&mut report);
     assert_eq!(lock_files(&fx).len(), 2, "{:?}", report.warnings);
 
@@ -884,7 +884,7 @@ fn an_instance_whose_record_turns_unreadable_after_the_op_lock_is_left_for_the_n
     let RecordRead::Valid(record) = InstanceRecord::read(&path).unwrap() else {
         panic!("the record should be readable before the reap");
     };
-    let mut report = ReapReport::default();
+    let mut report = ReapReport::start();
     let mut tear = || std::fs::write(path.join("record.json"), "{ torn").unwrap();
 
     fx.registry

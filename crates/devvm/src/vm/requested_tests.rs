@@ -1,16 +1,15 @@
 //! The mark a `stop` leaves on a machine whose guest it asked to shut down, and what the next `start` and `reboot` do with
 //! it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use cosca::identity::ProcessId;
-
-use super::ops_tests::{running_instance, shut_down_by, unreachable_by, within};
+use super::ops_tests::{running_instance, shut_down_by, shut_down_by_telling, within};
 use super::stop_tests::{assert_bounded, record_unfinished};
-use crate::access::not_started;
-use crate::backend::{AwaitEndOutcome, process_remains};
+use super::{RequestError, StopBounds, StopBoundsKind, request_shutdown};
+use crate::access::{BootBound, not_started, refused};
+use crate::backend::{AwaitEndOutcome, Backend};
 use crate::engine::DEFAULT_BOOT_BOUND;
 use crate::engine::engine_tests::{
     EngineFixture, dead_machine, engine_fixture, instance_in, memory, record_machine, stub_fixture,
@@ -86,60 +85,227 @@ fn a_stop_marks_the_machine_before_the_shutdown_command_runs(#[fixture(unicode_h
     });
 }
 
-/// How the request of a stop goes.
-#[derive(Clone, Copy, Debug)]
-enum Request {
-    /// Taken, and the guest stays up.
-    Taken,
-    /// The power button cannot be pressed.
+/// How the request phase of a stop ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
     NotSent,
+    /// The guest's command, or QEMU, answers with a failure.
     Refused,
-    /// The shutdown command is this script.
-    Command(&'static str),
-    Unreachable,
+    Answered,
+    /// An error of the connection that is neither its loss nor an answer.
+    SentThenIo,
+    SentThenNoStatus,
+    /// The time for the answer runs out.
+    SentThenBound,
 }
 
-#[skuld::test]
-fn a_stop_leaves_the_mark_when_the_guest_was_asked_and_the_one_it_found_when_not(#[fixture(unicode_home)] home: &Path) {
-    use Request::{Command, NotSent, Refused, Taken, Unreachable};
-    // How the request goes, and whether it marks the machine.
-    let table = [
-        (Taken, true),
-        (NotSent, false),
-        (Refused, false),
-        (Command("exit 0"), true),
-        (Command("drop-connection"), true),
-        // Whether the guest goes down is unknown.
-        (Command("close-no-status"), true),
-        (Command("exit 3"), false),
-        (Unreachable, false),
-    ];
-    for (n, (request, marks)) in table.into_iter().enumerate() {
-        for found in [false, true] {
-            let home = &home.join(format!("{n}-{found}"));
-            std::fs::create_dir_all(home).unwrap();
-            let (_fx, stub, instance) = match request {
-                Taken | NotSent | Refused => {
-                    let (fx, stub, _, instance) = found_running(home, false);
-                    (fx, stub, instance)
-                }
-                Command(script) => shut_down_by(home, script),
-                Unreachable => unreachable_by(home, ProcessId::current().to_record().unwrap()),
-            };
-            stub.never_end();
-            let error = Error::new(ErrorKind::Unavailable, "the VM is paused");
-            match request {
-                NotSent => stub.fail_with("request_shutdown", not_started(error)),
-                Refused => stub.fail_with("request_shutdown", error),
-                Taken | Command(_) | Unreachable => {}
-            }
-            mark(instance.dir(), found);
+/// How the guest is asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    PowerButton,
+    /// The shutdown command, on the first session.
+    Command,
+    /// The shutdown command, after a session that ended before the command was sent.
+    CommandAfterRetry,
+}
 
-            let _ = instance.stop(&within(0, false));
+/// What a warning about the mark says will follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Warns {
+    /// A stop that is interrupted leaves no mark.
+    Interrupted,
+    /// `start` will not know that the guest was asked.
+    Unmarked,
+    /// `start` will wait for a guest that is not going down.
+    Marked,
+}
 
-            assert_eq!(is_marked(instance.dir()), found || marks, "{request:?}, found {found}");
+impl Warns {
+    fn of(warning: &str) -> Warns {
+        let says = [
+            (Warns::Interrupted, "after an interrupted `stop` will not know"),
+            (Warns::Unmarked, "; `start` will not know"),
+            (Warns::Marked, "; `start` will wait for a power-off that does not come"),
+        ];
+        let mut found = says.iter().filter(|(_, text)| warning.contains(text));
+        match (found.next(), found.next()) {
+            (Some((warns, _)), None) if warning.starts_with("instance foo: ") => *warns,
+            _ => panic!("{warning}"),
         }
     }
+}
+
+/// The record of an instance, which cannot be read or written while it is broken.
+struct Record {
+    path: PathBuf,
+    aside: PathBuf,
+}
+
+impl Record {
+    fn of(dir: &InstanceDir) -> Record {
+        Record {
+            path: dir.path().join("record.json"),
+            aside: dir.path().join("record.aside"),
+        }
+    }
+
+    fn set_broken(&self, broken: bool) {
+        match (broken, self.aside.exists()) {
+            (true, false) => std::fs::rename(&self.path, &self.aside).unwrap(),
+            (false, true) => std::fs::rename(&self.aside, &self.path).unwrap(),
+            _ => {}
+        }
+    }
+}
+
+/// What a request left behind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Left {
+    marked: bool,
+    asked: bool,
+    /// How the stop takes the error, and its kind.
+    error: Option<(&'static str, ErrorKind)>,
+    warnings: Vec<Warns>,
+}
+
+/// Asks a guest whose mark is `found`. The record can be written before the request is sent if `first_write`, and after
+/// that if `last_write`.
+fn left_by(home: &Path, way: Way, end: End, found: bool, first_write: bool, last_write: bool) -> Left {
+    let hour = BootBound::start(Duration::from_secs(3600)).unwrap();
+    let script = match end {
+        End::NotSent | End::Answered => "exit 0",
+        End::Refused => "exit 3",
+        End::SentThenIo => "extended-data-and-hold 5",
+        End::SentThenNoStatus => "close-no-status",
+        End::SentThenBound => "hold",
+    };
+    let progress = memory();
+    let (fx, stub, instance) = shut_down_by_telling(home, script, progress.clone());
+    let dir = instance.dir();
+    let record = Record::of(dir);
+    mark(dir, found);
+    let mut bounds = StopBounds {
+        find: hour,
+        send: hour,
+        answer: hour,
+        end: hour,
+        kind: StopBoundsKind::Timeout,
+    };
+    if end == End::SentThenBound {
+        bounds.answer = BootBound::start(Duration::ZERO).unwrap();
+    }
+    match (way, end) {
+        (Way::PowerButton, _) => fx.guests.shuts_down_by_power_button(),
+        (Way::Command, End::NotSent) => {
+            // One attempt.
+            bounds.kind = StopBoundsKind::NoWait;
+            fx.server.drop_on_channel_opens(1);
+        }
+        (Way::Command, _) => {}
+        (Way::CommandAfterRetry, End::NotSent) => {
+            // Only the bound ends the attempts. The row holds however many fit in it.
+            bounds.send = BootBound::start(Duration::from_secs(1)).unwrap();
+            fx.server.drop_on_channel_opens(usize::MAX);
+        }
+        (Way::CommandAfterRetry, _) => fx.server.drop_on_channel_opens(1),
+    }
+    let error = Error::new(ErrorKind::Io, "the control socket failed");
+    match (way, end) {
+        (Way::PowerButton, End::NotSent) => stub.fail_with("request_shutdown", not_started(error)),
+        (Way::PowerButton, End::Refused) => stub.fail_with("request_shutdown", refused(error)),
+        (Way::PowerButton, End::SentThenIo) => stub.fail_with("request_shutdown", error),
+        _ => {}
+    }
+    let op = dir.op_exclusive().unwrap();
+    let recorded = dir.record().unwrap();
+    let mut machine = stub.attach(&recorded.machine.unwrap().machine).unwrap();
+    let guest = fx.engine.guests().os(recorded.guest).unwrap();
+    let (at_command, at_button) = (Record::of(dir), Record::of(dir));
+    fx.guests.on_wrap(move || at_command.set_broken(!last_write));
+    stub.on_stop(move || at_button.set_broken(!last_write));
+    record.set_broken(!first_write);
+
+    let asked = request_shutdown(&fx.engine, dir, &op, &*guest, &mut *machine, &bounds, found);
+
+    record.set_broken(false);
+    Left {
+        marked: is_marked(dir),
+        asked: match way {
+            // What the stub's answer means.
+            Way::PowerButton => end != End::NotSent && stub.calls().contains(&"request_shutdown".to_owned()),
+            Way::Command | Way::CommandAfterRetry => !fx.server.commands().is_empty(),
+        },
+        error: asked.err().map(|e| match e {
+            RequestError::NotAsked(e) => ("not asked", e.kind()),
+            RequestError::Refused(e) => ("refused", e.kind()),
+            RequestError::Unanswered(e) => ("unanswered", e.kind()),
+        }),
+        warnings: progress.warnings().iter().map(|w| Warns::of(w)).collect(),
+    }
+}
+
+/// The rule: a guest that was not asked, or refused, has the mark it had; any other is marked. A write that fails
+/// changes neither the request nor its error, and says what follows.
+#[skuld::test]
+fn a_request_leaves_the_mark_that_its_end_asks_for(#[fixture(unicode_home)] home: &Path) {
+    use End::{Answered, NotSent, Refused, SentThenBound, SentThenIo, SentThenNoStatus};
+    let by_command = [
+        (NotSent, Some(("not asked", ErrorKind::ConnectionLost))),
+        (Refused, Some(("refused", ErrorKind::Unavailable))),
+        (Answered, None),
+        (SentThenIo, Some(("unanswered", ErrorKind::Io))),
+        (SentThenNoStatus, Some(("unanswered", ErrorKind::NoExitStatus))),
+        (SentThenBound, None),
+    ];
+    // A lost or late answer to the power button is `Ok` of the machine itself.
+    let by_button = [
+        (NotSent, Some(("not asked", ErrorKind::Io))),
+        (Refused, Some(("refused", ErrorKind::Io))),
+        (Answered, None),
+        (SentThenIo, Some(("unanswered", ErrorKind::Io))),
+    ];
+    let mut ends = Vec::new();
+    ends.extend(by_button.map(|(end, error)| (Way::PowerButton, end, error)));
+    ends.extend(by_command.map(|(end, error)| (Way::Command, end, error)));
+    ends.extend(by_command.map(|(end, error)| (Way::CommandAfterRetry, end, error)));
+    let mut wrong = Vec::new();
+    for (n, (way, end, error)) in ends.into_iter().enumerate() {
+        for bits in 0..8 {
+            let [found, first_write, last_write] = [bits & 4 != 0, bits & 2 == 0, bits & 1 == 0];
+            let home = &home.join(format!("{n}-{bits}"));
+            std::fs::create_dir_all(home).unwrap();
+
+            let left = left_by(home, way, end, found, first_write, last_write);
+
+            let rule = found || !matches!(end, NotSent | Refused);
+            let before = found || first_write;
+            let settled = before == rule || last_write;
+            let mut warnings = Vec::new();
+            if !before {
+                warnings.push(Warns::Interrupted);
+            }
+            if !settled {
+                warnings.push(if rule { Warns::Unmarked } else { Warns::Marked });
+            }
+            let expected = Left {
+                marked: if settled { rule } else { before },
+                asked: end != NotSent,
+                error,
+                warnings,
+            };
+            let ok = |write| if write { "ok" } else { "fails" };
+            let row = format!(
+                "{way:?} {end:?}, found {found}, first write {}, last write {}: {left:?}",
+                ok(first_write),
+                ok(last_write)
+            );
+            println!("{row}");
+            if left != expected {
+                wrong.push(format!("{row}\n  expected {expected:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} rows are wrong\n{}", wrong.len(), wrong.join("\n"));
 }
 
 // Start ===============================================================================================================
@@ -189,6 +355,31 @@ fn start_of_a_guest_that_was_asked_to_shut_down_and_stays_up_names_the_kill(#[fi
     assert!(is_marked(instance.dir()), "the next start waits again");
 }
 
+/// A VM that QEMU stopped never powers off.
+#[skuld::test]
+fn start_of_a_guest_whose_vm_stopped_on_its_way_down_fails_naming_the_state_and_the_kill(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (_fx, stub, _, instance) = found_running(home, true);
+    let stopped = "the VM stopped (io-error) while it was shutting down";
+    stub.fail_with("await_end", Error::new(ErrorKind::Unavailable, stopped));
+
+    let error = instance.start().expect_err("the VM is stopped");
+
+    assert_eq!(stub.calls(), ["attach", "await_end"], "nothing is killed or launched");
+    assert!(
+        error
+            .message()
+            .contains(&format!("{stopped}; `devvm stop --kill foo` ends it")),
+        "{error}"
+    );
+    assert_eq!(
+        conclude(None, &Err::<ExitStatus, _>(error), ExitWidth::LowByte).exit,
+        125
+    );
+    assert!(is_marked(instance.dir()));
+}
+
 /// As over a machine that is found gone, that wait has no bound.
 #[skuld::test]
 fn start_waits_on_for_the_process_of_a_vm_that_powered_off(#[fixture(unicode_home)] home: &Path) {
@@ -217,12 +408,12 @@ fn start_of_a_running_machine_that_nobody_asked_to_shut_down_does_nothing(#[fixt
 fn start_over_an_unfinished_launch_waits_for_the_process_its_kill_leaves(#[fixture(unicode_home)] home: &Path) {
     let (_fx, stub, _, instance) = found_running(home, false);
     record_unfinished(instance.dir(), dead_machine(Vec::new()));
-    stub.fail_with("kill", process_remains(&home.join("serial.log")));
 
     let error = instance.start().expect_err("the stub launches nothing");
 
     assert!(error.message().contains("the stub backend launches nothing"), "{error}");
-    assert_eq!(stub.calls(), ["attach", "kill", "await_gone"]);
+    assert_eq!(stub.calls(), ["attach", "kill"]);
+    assert_eq!(stub.deadlines(), [(WaitKind::Kill, None)]);
 }
 
 // Reboot ==============================================================================================================

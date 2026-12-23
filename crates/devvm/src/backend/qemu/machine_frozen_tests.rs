@@ -337,6 +337,68 @@ fn a_session_lost_under_the_reply_to_the_request_is_a_request(#[fixture(unicode_
     server.join().unwrap();
 }
 
+/// Awaits the end of a machine that this process did not ask to shut down, as `start` does after a stop, against a
+/// server that runs `script` while QEMU stays alive: QEMU has stopped the VM, which ends the wait. The wait has a deadline so
+/// that one that sees nothing fails here.
+fn assert_a_stopped_vm_ends_the_wait(home: &Path, script: impl Fn(&mut Session) + Send + 'static) {
+    let world = world(home);
+    let (server, _) = serve(world.sock.listen(), 1, move |session, _| {
+        script(session);
+        // QEMU is alive: the connection stays up until the client drops it.
+        while session.command().is_some() {}
+    });
+    let mut machine = world.attached();
+
+    let outcome = machine.await_end(Some(Instant::now() + Duration::from_secs(60)));
+
+    drop(machine);
+    world.end_qemu();
+    let error = outcome.expect_err("the VM never ends");
+    server.join().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+    assert!(
+        error
+            .message()
+            .starts_with("the VM stopped (io-error) while it was shutting down"),
+        "{error}"
+    );
+    assert_eq!(error.serial_log(), Some(home.join("serial.log").as_path()), "{error}");
+}
+
+#[skuld::test]
+fn a_vm_that_was_stopped_before_the_wait_for_its_end_is_unavailable(#[fixture(unicode_home)] home: &Path) {
+    assert_a_stopped_vm_ends_the_wait(home, |session| {
+        session.answer(json!({ "status": "io-error", "running": false }));
+    });
+}
+
+#[skuld::test]
+fn a_vm_that_stops_during_the_wait_for_its_end_is_unavailable(#[fixture(unicode_home)] home: &Path) {
+    assert_a_stopped_vm_ends_the_wait(home, |session| {
+        answer_running(session);
+        session.event("STOP", None);
+        session.answer(json!({ "status": "io-error", "running": false }));
+    });
+}
+
+#[skuld::test]
+fn the_end_of_a_vm_that_another_process_asked_to_shut_down_is_awaited(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let (server, _) = qemu_ends_after(&world, answer_running);
+    let mut machine = world.attached();
+
+    // QEMU ends once it was asked for its state; the time is for a wait that does not ask.
+    let ended = machine.await_end(Some(Instant::now() + Duration::from_secs(60)));
+
+    assert_eq!(ended.unwrap(), AwaitEndOutcome::Ended);
+
+    server.join().unwrap();
+    assert!(
+        host::symlink_metadata_if_present(&world.lock_file()).unwrap().is_none(),
+        "the lock file was not removed"
+    );
+}
+
 #[skuld::test]
 fn a_failed_request_with_qemu_gone_is_a_shutdown(#[fixture(unicode_home)] home: &Path) {
     // The request arrives, QEMU exits without a reply: the lost session finds QEMU gone.

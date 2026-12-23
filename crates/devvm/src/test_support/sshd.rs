@@ -120,8 +120,12 @@ pub struct SshdOptions {
 }
 
 /// Takes one of the `left`; whether there was one.
+#[allow(
+    deprecated,
+    reason = "the new name, `try_update`, needs a newer Rust than the workspace's minimum"
+)]
 fn take(left: &AtomicUsize) -> bool {
-    left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+    left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
         .is_ok()
 }
 

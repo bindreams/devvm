@@ -392,19 +392,18 @@ impl InstanceDir {
         self.clear_machine(op).map_err(EndMachineError::Clear)
     }
 
-    /// Sets [`RecordedMachine::shutdown_requested`] of this instance's machine; the value it had.
-    pub(crate) fn set_shutdown_requested(&self, op: &OpExclusive, requested: bool) -> Result<bool> {
-        let mut found = false;
+    /// Sets [`RecordedMachine::shutdown_requested`] of this instance's machine.
+    pub(crate) fn set_shutdown_requested(&self, op: &OpExclusive, requested: bool) -> Result<()> {
         self.update(op, &mut |record| {
             debug_assert!(
                 record.machine.is_some(),
                 "a guest is asked only through a recorded machine"
             );
             if let Some(machine) = &mut record.machine {
-                found = std::mem::replace(&mut machine.shutdown_requested, requested);
+                machine.shutdown_requested = requested;
             }
-        })?;
-        Ok(found)
+        })
+        .map(drop)
     }
 
     fn clear_machine(&self, op: &OpExclusive) -> Result<()> {
