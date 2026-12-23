@@ -480,26 +480,6 @@ fn a_first_start_whose_machine_cannot_be_resumed_leaves_its_serial_log(#[fixture
 }
 
 #[skuld::test]
-fn a_start_whose_machine_wrote_nothing_does_not_name_the_log_of_an_earlier_one(#[fixture(unicode_home)] home: &Path) {
-    let fx = engine_fixture_from(
-        home,
-        Arc::new(MemoryProgress::default()),
-        Arc::new(NoHooks),
-        FakeBackend::new(&TestHost).with_failing_resume(),
-        |fake| fake,
-    );
-    let instance = image_of(&fx.engine).create("foo", &StartOptions::default()).unwrap();
-    let log = instance.dir().serial_log();
-    std::fs::write(&log, "an earlier start\n").unwrap();
-
-    let error = instance.start().unwrap_err();
-
-    assert!(error.message().contains("resume fails"), "{error}");
-    assert_eq!(error.serial_log(), None, "{error}");
-    assert_eq!(std::fs::read_to_string(&log).unwrap(), "an earlier start\n");
-}
-
-#[skuld::test]
 fn a_first_start_whose_guest_reports_a_failed_boot_leaves_its_serial_log(#[fixture(unicode_home)] home: &Path) {
     let fx = booting_fixture(home);
     fx.guests.ready_when("exit 3");

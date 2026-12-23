@@ -113,7 +113,10 @@ impl Image {
         let started = {
             // Released before `vm` drops: the drop takes this lock to destroy the instance.
             let op = vm.instance().dir().op_exclusive()?;
-            vm.kept(&op, vm.instance().start_with(&op, lifetime))?
+            let started = vm.instance().start_with(&op, lifetime);
+            // The instance is new, so a log in it is this guest's, whether or not the error names it.
+            let log = vm.instance().dir().serial_log();
+            vm.kept(&op, started.map_err(|e| e.of_guest(&log)))?
         };
         let Started { machine, session } = started.ok_or_else(|| {
             Error::new(

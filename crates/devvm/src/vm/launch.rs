@@ -1,8 +1,6 @@
 //! Starting a machine for an instance: the spec, the frozen launch, the record, the resume.
 
-use std::path::Path;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use crate::access::keys::{InstanceKeys, client_key_path};
 use crate::access::ssh_config::SshConfigEntry;
@@ -61,22 +59,23 @@ pub(super) fn launch(
     else {
         return Ok(None);
     };
-    let mut finish = || {
-        let session = await_ready(engine, dir, &keys, &*guest, &running)?;
-        engine.hooks().reached(LaunchStep::Answered, &running);
-        hand_over(&mut *machine)?;
-        // A machine may learn its endpoints only by running, so its record is written once more.
-        let launched = RecordedMachine {
-            machine: running.clone(),
-            launch_unfinished: false,
-        };
-        dir.update(op, &mut |record| record.machine = Some(launched.clone()))?;
-        Ok(session)
+    let session = match await_ready(engine, dir, &keys, &*guest, &running) {
+        Ok(session) => session,
+        Err(e) => return Err(abandon(engine, dir, op, &mut *machine, e)),
     };
-    match finish() {
-        Ok(session) => Ok(Some(Started { machine, session })),
-        Err(e) => Err(abandon(engine, dir, op, &mut *machine, e).of_guest(&running.serial_log)),
+    engine.hooks().reached(LaunchStep::Answered, &running);
+    if let Err(e) = hand_over(&mut *machine) {
+        return Err(abandon(engine, dir, op, &mut *machine, e));
     }
+    // A machine may learn its endpoints only by running, so its record is written once more.
+    let launched = RecordedMachine {
+        machine: running,
+        launch_unfinished: false,
+    };
+    if let Err(e) = dir.update(op, &mut |record| record.machine = Some(launched.clone())) {
+        return Err(abandon(engine, dir, op, &mut *machine, e));
+    }
+    Ok(Some(Started { machine, session }))
 }
 
 /// A machine `launch_machine` resumed, with what the wait for its guest needs.
@@ -160,7 +159,6 @@ fn launch_machine(
     };
 
     let mut machine = backend.launch(&spec)?;
-    let previous_log = state_of(&spec.serial_log);
     let machine_record = machine.record();
     engine.hooks().reached(LaunchStep::Spawned, &machine_record);
     let unfinished = RecordedMachine {
@@ -176,8 +174,7 @@ fn launch_machine(
     }
     engine.hooks().reached(LaunchStep::Recorded, &machine_record);
     if let Err(e) = machine.resume() {
-        let error = abandon(engine, dir, op, &mut *machine, e);
-        return Err(naming_a_written_log(error, &spec.serial_log, previous_log));
+        return Err(abandon(engine, dir, op, &mut *machine, e));
     }
     let running = machine.record();
     engine.hooks().reached(LaunchStep::Resumed, &running);
@@ -222,24 +219,6 @@ fn await_ready(
         warn_for(engine, dir)(format!("cannot write the ssh configuration: {}", e.message()));
     }
     connect_ready(engine, guest, dir.name(), &target, running)
-}
-
-/// `error` of a failed resume, after which the machine may have run all the same: it names `serial_log` if that changed
-/// since it was `previous`, and else no log, even if it named one, as what is there is an earlier launch's.
-fn naming_a_written_log(error: Error, serial_log: &Path, previous: Option<(u64, SystemTime)>) -> Error {
-    let log = state_of(serial_log);
-    if log.is_some() && log != previous {
-        error.of_guest(serial_log)
-    } else {
-        error.without_serial_log()
-    }
-}
-
-/// The length and time of a serial log, by which a launch's output is told from an earlier one's. `None` when there is
-/// no log or it cannot be looked at.
-fn state_of(serial_log: &Path) -> Option<(u64, SystemTime)> {
-    let found = std::fs::metadata(serial_log).ok()?;
-    Some((found.len(), found.modified().ok()?))
 }
 
 /// A recorded machine that must not run after all: kills it and clears the record that names it. `cause` is why the
