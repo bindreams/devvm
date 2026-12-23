@@ -55,19 +55,21 @@ if [ -e "$account" ]; then
     exit 1
 fi
 
-# The password data: that of a temporary account of this guest, given the password and removed again.
+# The password data: that of a temporary account of this guest, given the password. The account has the installed one's
+# UUID, so that `chmod`, which takes only names, can write entries for the installed account under its name. It is
+# removed once the home is protected.
 password=$(head -n 1 "$d/password")
 if [ -z "$password" ]; then
     echo "the build password is empty" >&2
     exit 1
 fi
+uuid=$(uuidgen)
 temporary=devvm-edit-$$
 dscl . -create "/Users/$temporary"
+dscl . -create "/Users/$temporary" GeneratedUID "$uuid"
 dscl . -passwd "/Users/$temporary" "$password"
 plutil -extract ShadowHashData xml1 -o "$d/shadow.plist" "/var/db/dslocal/nodes/Default/users/$temporary.plist"
-dscl . -delete "/Users/$temporary"
 
-uuid=$(uuidgen)
 plutil -create xml1 "$account"
 for pair in name="$user" realname="$user" uid=501 gid=20 home="/Users/$user" shell=/bin/zsh generateduid="$uuid" \
     "authentication_authority=;ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>"; do
@@ -112,10 +114,16 @@ find "$home" -type f ! -name .localized -exec chmod 600 {} +
 chmod 755 "$home/Public"
 chmod 733 "$home/Public/Drop Box"
 chmod 400 "$home/.CFUserTextEncoding"
-for kept in "$home" "$home/Desktop" "$home/Documents" "$home/Downloads" "$home/Library" "$home/Music" \
-    "$home/Pictures" "$home/Public"; do
+for kept in "$home" "$home/Desktop" "$home/Documents" "$home/Downloads" "$home/Library" \
+    "$home/Library/Compositions" "$home/Library/Favorites" "$home/Library/FontCollections" \
+    "$home/Library/Input Methods" "$home/Library/Preferences" "$home/Music" "$home/Pictures" "$home/Public" \
+    "$home/Public/Drop Box"; do
     chmod +a "group:everyone deny delete" "$kept"
 done
+rights=list,add_file,search,delete,add_subdirectory,delete_child,readattr,writeattr,readextattr,writeextattr
+rights=$rights,readsecurity,writesecurity,chown,file_inherit,directory_inherit
+chmod +a "$temporary allow $rights" "$home/Public/Drop Box"
+dscl . -delete "/Users/$temporary"
 chflags hidden "$home/Library"
 
 touch "$root/private/var/db/.AppleSetupDone"

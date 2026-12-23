@@ -226,7 +226,9 @@ printf user > "$HOME/finder""#,
 
 /// An installed system's Data volume as the directory `volume` below `dir`, with the user template of a release, and the
 /// commands the edit runs on it. `diskutil`, `mount`, `dscl` and `chown` are stubs, and so is the read of this Mac's
-/// account database: they need a disk or root. The rest is this Mac's own.
+/// account database: they need a disk or root. `dscl` and the `chmod` that names the account it makes write their
+/// arguments to `calls`, in order; this Mac has no such account, so that entry is written for the user who runs the
+/// test. The rest is this Mac's own.
 struct InstalledDisk {
     dir: PathBuf,
     volume: PathBuf,
@@ -256,6 +258,10 @@ impl InstalledDisk {
             ("Non_localized/Desktop/.localized", ""),
             ("Non_localized/Documents/.localized", ""),
             ("Non_localized/Downloads/.localized", ""),
+            ("Non_localized/Library/Compositions/.localized", ""),
+            ("Non_localized/Library/Favorites/.localized", ""),
+            ("Non_localized/Library/FontCollections/Web.collection", ""),
+            ("Non_localized/Library/Input Methods/.localized", ""),
             ("Non_localized/Library/Preferences/settings.plist", "settings"),
             ("Non_localized/Movies/.localized", ""),
             ("Non_localized/Music/.localized", ""),
@@ -286,7 +292,18 @@ info) echo "   Mount Point:              $(dirname "$0")/volume" ;;
 esac"#,
         );
         stub(dir, "mount", r#"[ $# -gt 0 ] || cat "$(dirname "$0")/mounts""#);
-        stub(dir, "dscl", "");
+        stub(dir, "dscl", r#"printf 'dscl %s\n' "$*" >> "$(dirname "$0")/calls""#);
+        stub(
+            dir,
+            "chmod",
+            r#"case "$1 $2" in
+"+a devvm-edit-"*)
+    printf 'chmod %s\n' "$*" >> "$(dirname "$0")/calls"
+    exec /bin/chmod +a "$(id -un) ${2#* }" "$3"
+    ;;
+esac
+exec /bin/chmod "$@""#,
+        );
         stub(dir, "chown", r#"printf '%s\n' "$*" >> "$(dirname "$0")/chowned""#);
         stub(
             dir,
@@ -330,6 +347,10 @@ impl Drop for InstalledDisk {
     }
 }
 
+/// What the entry for the account on its Drop Box allows, as `ls` prints it.
+const DROP_BOX_RIGHTS: &str = "list,add_file,search,delete,add_subdirectory,delete_child,readattr,writeattr,\
+    readextattr,writeextattr,readsecurity,writesecurity,chown,file_inherit,directory_inherit";
+
 /// The access control list of `path` as `ls` prints it, one entry a line, and whether it is hidden from the Finder.
 fn protection(path: &Path) -> (String, bool) {
     let run = |program: &str, args: &[&str]| {
@@ -362,6 +383,11 @@ fn the_edit_fills_the_home_from_the_installed_systems_own_template(#[fixture(uni
     assert!(output.status.success(), "{output:?}");
     let home = disk.volume.join("Users/user");
     let kept = "0: group:everyone deny delete\n";
+    let me = std::process::Command::new("id").arg("-un").output().unwrap();
+    let shared = format!(
+        "{kept}1: user:{} allow {DROP_BOX_RIGHTS}\n",
+        String::from_utf8(me.stdout).unwrap().trim()
+    );
     for (path, expected, acl, hidden) in [
         ("", 0o750, kept, false),
         (".CFUserTextEncoding", 0o400, "", false),
@@ -370,14 +396,18 @@ fn the_edit_fills_the_home_from_the_installed_systems_own_template(#[fixture(uni
         ("Documents", 0o700, kept, false),
         ("Downloads", 0o700, kept, false),
         ("Library", 0o700, kept, true),
-        ("Library/Preferences", 0o700, "", false),
+        ("Library/Compositions", 0o700, kept, false),
+        ("Library/Favorites", 0o700, kept, false),
+        ("Library/FontCollections", 0o700, kept, false),
+        ("Library/Input Methods", 0o700, kept, false),
+        ("Library/Preferences", 0o700, kept, false),
         ("Library/Preferences/settings.plist", 0o600, "", false),
         ("Library/words", 0o600, "", false),
         ("Movies", 0o700, "", false),
         ("Music", 0o700, kept, false),
         ("Pictures", 0o700, kept, false),
         ("Public", 0o755, kept, false),
-        ("Public/Drop Box", 0o733, "", false),
+        ("Public/Drop Box", 0o733, shared.as_str(), false),
     ] {
         let path = home.join(path);
         assert_eq!(mode(&path), Some(expected), "{}", path.display());
@@ -394,6 +424,40 @@ fn the_edit_fills_the_home_from_the_installed_systems_own_template(#[fixture(uni
         )
     );
     assert_eq!(std::fs::read_to_string(home.join("Library/words")).unwrap(), "English");
+}
+
+/// An access control entry holds a UUID, and `chmod` takes only the name of an account of the guest it runs in: the
+/// account the entry names there has the installed account's UUID until the entry is written.
+#[skuld::test]
+fn the_edit_writes_the_drop_boxs_user_entry_for_the_installed_accounts_uuid(#[fixture(unicode_home)] dir: &Path) {
+    let disk = InstalledDisk::new(dir);
+
+    let output = disk.edit();
+
+    assert!(output.status.success(), "{output:?}");
+    let uuid = std::process::Command::new("plutil")
+        .args(["-extract", "generateduid.0", "raw"])
+        .arg(
+            disk.volume
+                .join("private/var/db/dslocal/nodes/Default/users/user.plist"),
+        )
+        .output()
+        .unwrap();
+    let uuid = String::from_utf8(uuid.stdout).unwrap();
+    let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+    let calls: Vec<&str> = calls.lines().collect();
+    let position = |what: &dyn Fn(&str) -> bool| {
+        let found = calls.iter().position(|call| what(call));
+        found.unwrap_or_else(|| panic!("{uuid}: {calls:#?}"))
+    };
+    let given = position(&|call| call.ends_with(&format!(" GeneratedUID {}", uuid.trim())));
+    let account = calls[given].split(' ').nth(3).unwrap();
+    let name = account.strip_prefix("/Users/").unwrap();
+    let drop_box = disk.volume.join("Users/user/Public/Drop Box");
+    let entry = format!("chmod +a {name} allow {DROP_BOX_RIGHTS} {}", drop_box.display());
+    let written = position(&|call| call == entry);
+    let removed = position(&|call| call == format!("dscl . -delete {account}"));
+    assert!(given < written && written < removed, "{calls:#?}");
 }
 
 /// A failed edit is discarded with its build directory, the guest's disk included.

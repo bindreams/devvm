@@ -139,7 +139,7 @@ impl MacosEngine {
 
 /// The account's home and what macOS's user template puts in it, with what [`PROTECTION`] prints for each, as macOS 27's
 /// provisioning sets it: the folders, and a file in the home and one deep in it. A login makes only some of the folders.
-const HOME: [(&str, &str); 13] = [
+const HOME: [(&str, &str); 17] = [
     ("", "drwxr-x--- user:staff\n 0: group:everyone deny delete\n"),
     (".CFUserTextEncoding", "-r-------- user:staff\n"),
     ("Desktop", "drwx------ user:staff\n 0: group:everyone deny delete\n"),
@@ -149,7 +149,26 @@ const HOME: [(&str, &str); 13] = [
         "Library",
         "drwx------ user:staff\nhidden\n 0: group:everyone deny delete\n",
     ),
-    ("Library/Preferences", "drwx------ user:staff\n"),
+    (
+        "Library/Compositions",
+        "drwx------ user:staff\n 0: group:everyone deny delete\n",
+    ),
+    (
+        "Library/Favorites",
+        "drwx------ user:staff\n 0: group:everyone deny delete\n",
+    ),
+    (
+        "Library/FontCollections",
+        "drwx------ user:staff\n 0: group:everyone deny delete\n",
+    ),
+    (
+        "Library/Input Methods",
+        "drwx------ user:staff\n 0: group:everyone deny delete\n",
+    ),
+    (
+        "Library/Preferences",
+        "drwx------ user:staff\n 0: group:everyone deny delete\n",
+    ),
     (
         "Library/Preferences/.GlobalPreferences.plist",
         "-rw------- user:staff\n",
@@ -158,7 +177,12 @@ const HOME: [(&str, &str); 13] = [
     ("Music", "drwx------ user:staff\n 0: group:everyone deny delete\n"),
     ("Pictures", "drwx------ user:staff\n 0: group:everyone deny delete\n"),
     ("Public", "drwxr-xr-x user:staff\n 0: group:everyone deny delete\n"),
-    ("Public/Drop Box", "drwx-wx-wx user:staff\n"),
+    (
+        "Public/Drop Box",
+        "drwx-wx-wx user:staff\n 0: group:everyone deny delete\n 1: user:user allow list,add_file,search,delete,\
+         add_subdirectory,delete_child,readattr,writeattr,readextattr,writeextattr,readsecurity,writesecurity,chown,\
+         file_inherit,directory_inherit\n",
+    ),
 ];
 
 /// Prints the mode and the owner of `$1`, `hidden` if it has that flag, and its access control list.
