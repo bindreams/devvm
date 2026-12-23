@@ -20,7 +20,9 @@ const SAID: &str = "devvm-vz-helper: cannot read hw.json";
 
 /// A launch refuses a host older than macOS 27 before it starts the helper.
 fn macos_27_host() -> Result<(), String> {
-    macos_27(&host::current().macos_version()).map(drop)
+    macos_27(&host::current().macos_version())
+        .map(drop)
+        .map_err(|e| e.message().to_owned())
 }
 
 /// A machine launched with a helper that runs the shell `script`, below `home`, its control sockets in `run`.

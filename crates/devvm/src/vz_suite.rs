@@ -21,9 +21,7 @@ use crate::backend::qemu::sidecar::sidecar_tests::{Counting, sha_of, zip_with};
 use crate::backend::vz::control::TWO_VM_LIMIT;
 use crate::backend::vz::install::{HELPER, HelperEntry, LazyHelper};
 use crate::backend::vz::storage::{AUX, DISK, HARDWARE};
-use crate::backend::{
-    AwaitGoneOutcome, Backend, Check, Detail, Machine, MachineRecord, MachineSpec, Storage, end_machine,
-};
+use crate::backend::{AwaitGoneOutcome, Backend, Check, Machine, MachineRecord, MachineSpec, Storage, end_machine};
 use crate::config::ConfigFile;
 use crate::contain::{Lifetime, VmProcess};
 use crate::host;
@@ -124,8 +122,12 @@ impl Backend for Recording {
         self.inner.sweep(warn);
     }
 
-    fn checks(&self, detail: Detail) -> Vec<Check> {
-        self.inner.checks(detail)
+    fn check_available(&self) -> crate::Result<()> {
+        self.inner.check_available()
+    }
+
+    fn checks(&self) -> Vec<Check> {
+        self.inner.checks()
     }
 
     fn can_save_memory(&self) -> bool {

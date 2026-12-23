@@ -14,9 +14,9 @@ use std::time::Instant;
 use crate::access::RequestError;
 use crate::backend::contract::{self, ContractTarget};
 use crate::backend::{
-    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, Detail, DeviceProfile, DiskBus, Endpoint, FileClaim,
-    KillOutcome, Machine, MachineExit, MachineRecord, MachineSpec, NetModel, Patch, RequestBounds, SerialPort,
-    SshEndpoint, Storage, Video, check_blank_disk_size, check_machine_spec, check_overlay, make_overlay,
+    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, DeviceProfile, DiskBus, Endpoint, FileClaim, KillOutcome,
+    Machine, MachineExit, MachineRecord, MachineSpec, NetModel, Patch, RequestBounds, SerialPort, SshEndpoint, Storage,
+    Video, check_blank_disk_size, check_machine_spec, check_overlay, make_overlay,
 };
 use crate::contain::{Lifetime, VmProcess};
 use crate::host::{self, Accel, Host};
@@ -68,8 +68,8 @@ pub(crate) struct FakeBackend {
     storage: FakeStorage,
     /// What `checks` answers.
     checks: Vec<Check>,
-    /// The detail of each `checks` call, in order.
-    details_asked: Mutex<Vec<Detail>>,
+    /// What `check_available` fails with.
+    unavailable: Option<Error>,
     /// What `sweep` warns.
     sweep_warning: Option<String>,
     /// Where the machines report their SSH endpoint instead of the fake VM's own port.
@@ -145,7 +145,7 @@ impl FakeBackend {
             named: AtomicUsize::new(0),
             storage: FakeStorage::default(),
             checks: Vec::new(),
-            details_asked: Mutex::new(Vec::new()),
+            unavailable: None,
             sweep_warning: None,
             ssh_endpoint: None,
             shutdown_fails: false,
@@ -236,9 +236,10 @@ impl FakeBackend {
         self
     }
 
-    /// The detail of each `checks` call so far, in order.
-    pub(crate) fn details_asked(&self) -> Vec<Detail> {
-        self.details_asked.lock().unwrap().clone()
+    /// A backend whose `check_available` fails with `error`.
+    pub(crate) fn with_unavailable(mut self, error: Error) -> FakeBackend {
+        self.unavailable = Some(error);
+        self
     }
 
     /// How many resets the machines of this backend have taken.
@@ -438,8 +439,11 @@ impl Backend for FakeBackend {
         }
     }
 
-    fn checks(&self, detail: Detail) -> Vec<Check> {
-        self.details_asked.lock().unwrap().push(detail);
+    fn check_available(&self) -> Result<()> {
+        self.unavailable.clone().map_or(Ok(()), Err)
+    }
+
+    fn checks(&self) -> Vec<Check> {
         self.checks.clone()
     }
 

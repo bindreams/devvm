@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use super::args::{ArchFiles, EVERY_GUESTS_ROMS};
 use crate::config::{Config, ConfigFile};
-use crate::host::{HeldFile, Host, SystemDirs, canonical_or_raw};
+use crate::host::{HeldFile, Host, SystemDirs, canonical_or_raw, require_macos};
 use crate::lazy::Lazy;
 use crate::progress::Progress;
 use crate::store::fetch::{Artifact, Fetcher};
@@ -42,6 +42,9 @@ pub(crate) struct ManifestEntry {
     pub qemu_version: String,
     pub url: String,
     pub sha256: Sha256,
+    /// The major version of the oldest macOS the build runs on: in every macOS target's table and in no other
+    /// ([`entry_in`]).
+    pub min_macos: Option<u32>,
 }
 
 impl ManifestEntry {
@@ -62,14 +65,30 @@ impl ManifestEntry {
     }
 }
 
-/// The pinned build for `triple`; `Unavailable` naming the triple when devvm publishes none.
+/// The pinned build for `triple`; `Unavailable` naming the triple when devvm publishes none, `Internal` when its table is
+/// invalid.
 pub(crate) fn manifest_entry(triple: &str) -> Result<ManifestEntry> {
-    pinned::manifest_table(MANIFEST, "qemu-manifest.toml", triple)?.ok_or_else(|| {
+    entry_in(MANIFEST, triple)
+}
+
+/// [`manifest_entry`] in the manifest `text`.
+fn entry_in(text: &str, triple: &str) -> Result<ManifestEntry> {
+    const FILE: &str = "qemu-manifest.toml";
+    let entry: ManifestEntry = pinned::manifest_table(text, FILE, triple)?.ok_or_else(|| {
         Error::new(
             ErrorKind::Unavailable,
             format!("devvm publishes no QEMU build for {triple}; set qemu.path in the configuration to use your own"),
         )
-    })
+    })?;
+    let wrong = match (triple.ends_with("-apple-darwin"), entry.min_macos) {
+        (true, None) => "lacks min_macos",
+        (false, Some(_)) => "has min_macos, which only a macOS target's table has",
+        (true, Some(_)) | (false, None) => return Ok(entry),
+    };
+    Err(Error::new(
+        ErrorKind::Internal,
+        format!("the embedded {FILE} is invalid: the table of {triple} {wrong}"),
+    ))
 }
 
 // Install =============================================================================================================
@@ -201,8 +220,15 @@ impl Source {
         self.config.get()
     }
 
+    /// The pinned build for this host, or why it has none: devvm publishes none for this target, or this Mac's macOS is
+    /// older than the build needs.
     fn entry(&self) -> Result<&ManifestEntry> {
-        self.download.entry.as_ref().map_err(Error::clone)
+        let entry = self.download.entry.as_ref().map_err(Error::clone)?;
+        if let Some(min) = entry.min_macos {
+            let need = format!("devvm's QEMU needs macOS {min} or later");
+            require_macos(min, &need, "this Mac", &self.host.macos_version())?;
+        }
+        Ok(entry)
     }
 
     fn install_at(&self, root: &Path, entry: &ManifestEntry, hold: Option<Arc<dyn HeldFile>>) -> QemuInstall {
@@ -422,7 +448,7 @@ impl LazyInstall {
         self.source.config()
     }
 
-    /// The pinned build for this target, or why devvm publishes none.
+    /// The pinned build for this host, or why it has none.
     pub(crate) fn entry(&self) -> Result<&ManifestEntry> {
         self.source.entry()
     }

@@ -21,8 +21,8 @@ use crate::backend::qemu::qmp::{Qmp, QmpEndpoint};
 use crate::backend::qemu::sidecar::QemuInstall;
 use crate::backend::qemu::storage::QemuStorage;
 use crate::backend::{
-    AwaitGoneOutcome, Backend, Check, Detail, DeviceProfile, DiskBus, Endpoint, FileClaim, Firmware, Machine,
-    MachineRecord, MachineSpec, Media, MediaKind, NetModel, RequestBounds, SerialPort, Storage, Video,
+    AwaitGoneOutcome, Backend, Check, DeviceProfile, DiskBus, Endpoint, FileClaim, Firmware, Machine, MachineRecord,
+    MachineSpec, Media, MediaKind, NetModel, RequestBounds, SerialPort, Storage, Video,
 };
 use crate::contain::{Lifetime, VmProcess};
 use crate::engine::Engine;
@@ -127,8 +127,12 @@ impl Backend for Observing {
         self.inner.sweep(warn);
     }
 
-    fn checks(&self, detail: Detail) -> Vec<Check> {
-        self.inner.checks(detail)
+    fn check_available(&self) -> Result<()> {
+        self.inner.check_available()
+    }
+
+    fn checks(&self) -> Vec<Check> {
+        self.inner.checks()
     }
 
     fn can_save_memory(&self) -> bool {
