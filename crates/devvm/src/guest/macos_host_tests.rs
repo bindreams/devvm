@@ -1,17 +1,18 @@
 //! The macOS guest's commands run on a macOS host, which has the same `sysctl`, `df` and `osascript`.
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use crate::backend::MediaKind;
 use crate::guest::GuestOs;
 use crate::guest::macos::MacosGuest;
-use crate::guest::macos::builder::{edited_disk_is_mounted_command, first_login_command};
+use crate::guest::macos::builder::{EDIT, edited_disk_is_mounted_command, first_login_command};
 use crate::media::write_cidata_image;
 use crate::test_groups::{Group, disk_image};
 use crate::test_harness::DISK_IMAGE;
 use crate::test_support::disk_image::{AttachedDisk, attach_raw};
+use crate::test_support::file_mode::mode;
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::host::RecordingHost;
 use crate::{Command, RunAs};
@@ -180,20 +181,209 @@ fn an_edited_disk_passes_only_while_mount_lists_its_volume_there_writable(#[fixt
     }
 }
 
-/// Finder makes the account's Trash after it has started. `stat` and `pgrep` answer that `user` is at the console with a
-/// running Finder; the first `sleep` of the wait makes the Trash, and a second one, after a wait that missed it, kills
-/// the waiting shell.
+/// The wait goes on while any one of its conditions does not hold: another user at the console, no Finder of the account
+/// (another account's runs), no Trash, which Finder makes after it has started. `stat` and `pgrep` answer from
+/// files. The first `sleep` of the wait makes every condition hold, and a second one, after a wait that missed that,
+/// kills the waiting shell.
 #[skuld::test]
-fn the_wait_for_the_first_login_lasts_until_the_account_has_its_trash(#[fixture(unicode_home)] home: &Path) {
-    stub(home, "stat", "echo user");
-    stub(home, "pgrep", "exit 0");
-    stub(home, "sleep", r#"mkdir "$HOME/.Trash" || kill "$PPID""#);
+fn the_wait_for_the_first_login_lasts_until_the_account_has_the_console_a_finder_and_its_trash(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    for (case, console, finder, trash) in [
+        ("another user at the console", "root", "user", true),
+        ("another account's Finder", "user", "other", true),
+        ("no Trash", "user", "user", false),
+    ] {
+        let home = home.join(case);
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("console"), console).unwrap();
+        std::fs::write(home.join("finder"), finder).unwrap();
+        if trash {
+            std::fs::create_dir(home.join(".Trash")).unwrap();
+        }
+        stub(&home, "stat", r#"cat "$HOME/console""#);
+        stub(&home, "pgrep", r#"[ "$*" = "-x -u $(cat "$HOME/finder") Finder" ]"#);
+        stub(
+            &home,
+            "sleep",
+            r#"mkdir "$HOME/slept" || kill "$PPID"
+mkdir -p "$HOME/.Trash"
+printf user > "$HOME/console"
+printf user > "$HOME/finder""#,
+        );
 
-    let output = host_command(&first_login_command("user").argv, Some(home))
-        .env("HOME", home)
-        .output()
+        let output = host_command(&first_login_command("user").argv, Some(&home))
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{case}: {output:?}");
+        assert!(home.join("slept").is_dir(), "{case}: the wait ended at once");
+    }
+}
+
+// The edit of an installed disk =======================================================================================
+
+/// An installed system's Data volume as the directory `volume` below `dir`, with the user template of a release, and the
+/// commands the edit runs on it. `diskutil`, `mount`, `dscl` and `chown` to root are stubs, and so is the read of this
+/// Mac's account database: they need a disk or root. The rest is this Mac's own.
+struct InstalledDisk {
+    dir: PathBuf,
+    volume: PathBuf,
+}
+
+impl InstalledDisk {
+    fn new(dir: &Path) -> InstalledDisk {
+        let volume = dir.join("volume");
+        std::fs::create_dir(&volume).unwrap();
+        // What is made in the volume takes its group, `everyone`, until the edit gives the home to `staff`.
+        std::os::unix::fs::chown(&volume, None, Some(12)).unwrap();
+        let node = volume.join("private/var/db/dslocal/nodes/Default");
+        for made in ["users", "groups"] {
+            std::fs::create_dir_all(node.join(made)).unwrap();
+        }
+        for group in ["admin", "com.apple.access_ssh"] {
+            let made = std::process::Command::new("plutil")
+                .args(["-create", "xml1"])
+                .arg(node.join("groups").join(format!("{group}.plist")))
+                .status()
+                .unwrap();
+            assert!(made.success(), "{group}: {made}");
+        }
+        let disk = InstalledDisk {
+            dir: dir.to_owned(),
+            volume,
+        };
+        for (file, text) in [
+            ("Non_localized/Desktop/.localized", ""),
+            ("Non_localized/Library/Preferences/settings.plist", "settings"),
+            ("Non_localized/Public/.localized", ""),
+            ("Non_localized/Public/Drop Box/.localized", ""),
+            ("English.lproj/.CFUserTextEncoding", "0:0"),
+            ("English.lproj/Library/words", "English"),
+            ("French.lproj/Library/words", "French"),
+        ] {
+            let path = disk.template(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        disk.mounted("apfs, local, nodev, nosuid, journaled, nobrowse");
+        std::fs::write(dir.join("password"), "the-build-password\n").unwrap();
+        std::fs::write(
+            dir.join("shadow"),
+            "<plist version=\"1.0\">\n<array>\n\t<data>\n\tAAAA\n\t</data>\n</array>\n</plist>\n",
+        )
         .unwrap();
+        stub(
+            dir,
+            "diskutil",
+            r#"case $1 in
+list) echo "   5:                APFS Volume Data                    20.0 GB    disk9s5" ;;
+info) echo "   Mount Point:              $(dirname "$0")/volume" ;;
+esac"#,
+        );
+        stub(dir, "mount", r#"[ $# -gt 0 ] || cat "$(dirname "$0")/mounts""#);
+        stub(dir, "dscl", "");
+        stub(dir, "chown", r#"[ "$1" = root:wheel ] || exec /usr/sbin/chown "$@""#);
+        stub(
+            dir,
+            "plutil",
+            r#"[ "$1" != -extract ] || exec cp "$(dirname "$0")/shadow" "$5"
+exec /usr/bin/plutil "$@""#,
+        );
+        disk
+    }
+
+    fn template(&self, file: &str) -> PathBuf {
+        self.volume.join("Library/User Template").join(file)
+    }
+
+    /// `mount` lists the volume with `options`.
+    fn mounted(&self, options: &str) {
+        self.mounts(&format!("/dev/disk9s5 on {} ({options})\n", self.volume.display()));
+    }
+
+    fn mounts(&self, listing: &str) {
+        std::fs::write(self.dir.join("mounts"), listing).unwrap();
+    }
+
+    /// The edit for the account `user`, with its files in the same directory.
+    fn edit(&self) -> Output {
+        let argv = ["/bin/sh", "-c", EDIT, "edit", self.dir.to_str().unwrap(), "user"].map(str::to_owned);
+        host_command(&argv, Some(&self.dir)).output().unwrap()
+    }
+}
+
+/// The template's folders and files, of the shared part and of English, with the modes of macOS 27's provisioning.
+#[skuld::test]
+fn the_edit_fills_the_home_from_the_installed_systems_own_template(#[fixture(unicode_home)] dir: &Path) {
+    let disk = InstalledDisk::new(dir);
+
+    let output = disk.edit();
 
     assert!(output.status.success(), "{output:?}");
-    assert!(home.join(".Trash").is_dir(), "the wait ended with no Trash");
+    let home = disk.volume.join("Users/user");
+    for (path, expected) in [
+        ("", 0o750),
+        (".CFUserTextEncoding", 0o600),
+        ("Desktop", 0o700),
+        ("Desktop/.localized", 0o644),
+        ("Library", 0o700),
+        ("Library/Preferences", 0o700),
+        ("Library/Preferences/settings.plist", 0o600),
+        ("Library/words", 0o600),
+        ("Public", 0o755),
+        ("Public/Drop Box", 0o733),
+    ] {
+        let path = home.join(path);
+        assert_eq!(mode(&path), Some(expected), "{}", path.display());
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!((metadata.uid(), metadata.gid()), (501, 20), "{}", path.display());
+    }
+    assert_eq!(std::fs::read_to_string(home.join("Library/words")).unwrap(), "English");
+}
+
+#[skuld::test]
+fn an_edit_of_a_system_without_its_user_template_fails_naming_the_template(#[fixture(unicode_home)] dir: &Path) {
+    for template in ["Non_localized", "English.lproj"] {
+        let dir = dir.join(template);
+        std::fs::create_dir(&dir).unwrap();
+        let disk = InstalledDisk::new(&dir);
+        let missing = disk.template(template);
+        std::fs::remove_dir_all(&missing).unwrap();
+
+        let output = disk.edit();
+
+        assert_eq!(output.status.code(), Some(1), "{template}: {output:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("the installed system has no user template at {}\n", missing.display())
+        );
+    }
+}
+
+/// The account's files must keep their owner: a volume `mount` does not list is not known to keep it.
+#[skuld::test]
+fn an_edit_of_a_volume_not_known_to_keep_ownership_fails_before_it_writes_the_account(
+    #[fixture(unicode_home)] dir: &Path,
+) {
+    let disk = InstalledDisk::new(dir);
+    let unlisted = "/dev/disk3s1 on / (apfs, sealed, local, read-only, journaled)\n";
+    let ignoring = format!("/dev/disk9s5 on {} (apfs, local, noowners)\n", disk.volume.display());
+    for (listing, says) in [
+        (unlisted, "mount does not list the installed disk's Data volume"),
+        (ignoring.as_str(), "still ignores ownership"),
+    ] {
+        disk.mounts(listing);
+
+        let output = disk.edit();
+
+        assert_eq!(output.status.code(), Some(1), "{listing}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(says), "{listing}: {stderr}");
+        let account = disk
+            .volume
+            .join("private/var/db/dslocal/nodes/Default/users/user.plist");
+        assert!(!account.exists(), "{listing}: the account was written");
+    }
 }

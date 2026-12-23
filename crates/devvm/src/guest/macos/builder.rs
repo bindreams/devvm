@@ -1,10 +1,10 @@
 //! Building the root layer of a macOS guest from Apple's restore image, on a macOS 27 host: the helper installs macOS
 //! into a bundle, and the guest gets a build-only account with Remote Login on. macOS 27 and later get it from the first
-//! start's provisioning; older releases from an edit of the installed disk, plugged into a guest of the `macos-27` base.
-//! Over SSH as that account the build installs the seed daemon, passwordless `sudo` and an sshd that takes only the
-//! instance's keys, and fills the home of an account that provisioning did not make. The guest then shuts itself down,
-//! and the bundle is the layer. The account keeps its random build password, which macOS 27 needs to log it in at the
-//! console: any program in the guest can read it, since the account's `sudo` asks for none, and sshd takes no password.
+//! start's provisioning; older releases from an edit of the installed disk, plugged into a guest of the `macos-27` base,
+//! which fills the account's home too. Over SSH as that account the build installs the seed daemon, passwordless `sudo`
+//! and an sshd that takes only the instance's keys. The guest then shuts itself down, and the bundle is the layer. The
+//! account keeps its random build password, which macOS 27 needs to log it in at the console: any program in the guest
+//! can read it, since the account's `sudo` asks for none, and sshd takes no password.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +26,7 @@ use crate::backend::{Backend, Endpoint, Machine, MachineRecord, MachineSpec};
 use crate::contain::{Lifetime, VmProcess};
 use crate::engine::build_dir::record_machine;
 use crate::engine::keys::SSH_USER;
-use crate::exit::ExitStatus;
+use crate::exit::{ExitStatus, Output};
 use crate::guest::{BaseBuilder, BuildCtx, GuestOs, SeedKeys, SeedSpec};
 use crate::host::Host;
 use crate::instance::record::InstanceId;
@@ -53,13 +53,10 @@ const EDITOR_BASE: &str = "macos-27";
 
 /// Run as root in the [`EDITOR_BASE`] guest with the installed disk plugged in, given the guest directory that holds
 /// the build password and the account to make.
-const EDIT: &str = include_str!("edit.sh");
-
-/// Run as root in a guest whose disk [`EDIT`] edited, given the account: fills its home.
-const HOME: &str = include_str!("home.sh");
+pub(super) const EDIT: &str = include_str!("edit.sh");
 
 /// The shell condition that the account `$1` is logged in at the console: it owns the console and its Finder runs.
-pub(crate) const LOGGED_IN: &str = r#"[ "$(stat -f %Su /dev/console)" = "$1" ] && pgrep -x -u "$1" Finder > /dev/null"#;
+const LOGGED_IN: &str = r#"[ "$(stat -f %Su /dev/console)" = "$1" ] && pgrep -x -u "$1" Finder > /dev/null"#;
 
 /// Run by the account `$1` itself: returns once it is [`LOGGED_IN`] and has its Trash, which Finder makes after it has
 /// started. The boot bound of the session ends it.
@@ -221,12 +218,7 @@ impl BaseBuilder for MacosBuilder {
             .str("devvm macos base definition 1")
             .u32(MacosGuest.semantics_version())
             .u64(BASE_DISK);
-        framer
-            .str(INSTALL)
-            .str(PROVISION)
-            .str(EDIT)
-            .str(HOME)
-            .str(&first_login());
+        framer.str(INSTALL).str(PROVISION).str(EDIT).str(&first_login());
         for (path, mode, text) in files() {
             framer.str(path).str(mode).str(&text);
         }
@@ -257,7 +249,7 @@ impl<'a> Build<'a> {
 
     /// Installs macOS from `pin`'s image, gives it the build-only account, sets it up and commits the bundle into
     /// `staging`. Everything that can refuse the build without the image refuses before it downloads. A release older
-    /// than macOS 27 first has the [`EDITOR_BASE`] base built, or found, before it is installed.
+    /// than macOS 27 has the [`EDITOR_BASE`] base built, or found, before it is installed.
     fn run(self, pin: &Pin, staging: &LayerDir) -> Result<()> {
         let disk = self.work.join(DISK);
         let size = base_disk_size(self.ctx.resources.disk)?;
@@ -417,8 +409,7 @@ impl<'a> Build<'a> {
 
     /// Boots `machine`, the installed disk, whose build-only account has `password`; installs the seed daemon,
     /// passwordless `sudo` and devvm's sshd configuration over SSH as that account, and returns once the guest has shut
-    /// itself down. An account that `first_boot` made is first waited for until it is [`LOGGED_IN`] and has its Trash;
-    /// another gets its home filled.
+    /// itself down. A [`FirstBoot::Provisioned`] account is waited for until it is [`LOGGED_IN`] and has its Trash.
     fn set_up(&self, mut machine: Box<dyn Machine>, password: SecretString, first_boot: FirstBoot) -> Result<()> {
         let record = machine.record();
         let provisioned = self
@@ -441,10 +432,6 @@ impl<'a> Build<'a> {
                     &self.work.join("provision"),
                     &password,
                 )?;
-                match first_boot {
-                    FirstBoot::Provisioned => {}
-                    FirstBoot::EditedOffline => fill_home(&session)?,
-                }
                 self.task.status("shutting down");
                 shut_down_by_command(&MacosGuest, &session, &MacosGuest::shutdown_command(), &mut *machine)
             });
@@ -592,19 +579,6 @@ fn run_edit(
     flush_edited_disk(session, &guest_dir)
 }
 
-/// Runs [`HOME`] as root in the guest of `session`, whose `sudo` asks for no password any more.
-fn fill_home(session: &SshSession) -> Result<()> {
-    run_checked(session, &home_command(SSH_USER), "the account's home cannot be filled")
-}
-
-/// [`HOME`] for `account`.
-pub(crate) fn home_command(account: &str) -> Command {
-    Command {
-        run_as: RunAs::Elevated,
-        ..Command::new(["sh", "-c", HOME, "devvm-home", account])
-    }
-}
-
 /// Returns once the account that provisioning made is [`LOGGED_IN`] and has its Trash ([`first_login`]), both of which
 /// happen after sshd first answers. `session` is still booting: its boot bound ends the wait.
 fn await_first_login(session: &SshSession) -> Result<()> {
@@ -681,20 +655,28 @@ fn copy_to_guest(
     }
 }
 
-/// Runs `command` over `session`; another status than 0 is `unavailable`: `what`, the status and the command's stderr.
+/// Runs `command` over `session`; it fails as [`checked`] says.
 fn run_checked(session: &SshSession, command: &Command, what: &str) -> Result<()> {
-    let output = session.exec_collect(&MacosGuest.wrap(command)?)?;
+    checked(&session.exec_collect(&MacosGuest.wrap(command)?)?, what)
+}
+
+/// Another status than 0 is `unavailable`: `what`, the status, the command's stderr, and any loss of output as a step.
+fn checked(output: &Output, what: &str) -> Result<()> {
     if output.status == ExitStatus::Code(0) {
         return Ok(());
     }
-    Err(Error::new(
+    let error = Error::new(
         ErrorKind::Unavailable,
         format!(
             "{what}: the command ended with {}: {}",
             output.status.describe(),
             output.stderr_lossy().trim()
         ),
-    ))
+    );
+    Err(match &output.loss {
+        Some(loss) => error.with_step_naming(loss, |loss| format!("the output was lost ({loss})")),
+        None => error,
+    })
 }
 
 /// `error`, naming a kill that failed after it: the VM may still run.

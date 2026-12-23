@@ -15,8 +15,6 @@ use crate::backend::{Backends, Endpoint};
 use crate::config::{Config, ConfigFile};
 use crate::contain::VmProcess;
 use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, NoHooks, host_parts};
-use crate::exit::ExitStatus;
-use crate::guest::macos::builder::{LOGGED_IN, home_command};
 use crate::progress::NullProgress;
 use crate::recipe::{Recipe, Source};
 use crate::store::fetch::{Artifact, Fetcher, HttpTransport};
@@ -155,44 +153,36 @@ const HOME: [(&str, &str); 11] = [
     ("Public/Drop Box", "drwx-wx-wx"),
 ];
 
-/// Returns once the account `$1` is [`LOGGED_IN`], or fails 300 s after it began: the login is an event in the guest, and
-/// SSH answers before it.
-fn await_console_session() -> String {
-    format!(
-        r#"
+/// Returns once `user` owns the console and has a Finder, or fails 300 s after it began: the login is an event in the
+/// guest, and SSH answers before it. The condition is written out here, not taken from the build that waits for it too.
+const AWAIT_CONSOLE_SESSION: &str = r#"
 deadline=$(($(date +%s) + 300))
-until {LOGGED_IN}; do
+until ls -l /dev/console | grep -q ' user ' && ps -U user -o comm= | grep -q '/Finder$'; do
     if [ "$(date +%s)" -ge "$deadline" ]; then
-        echo "no console session of the account within 300 s: /dev/console is $(stat -f %Su /dev/console)'s" >&2
+        echo "no console session of user within 300 s: $(ls -l /dev/console)" >&2
         exit 1
     fi
     sleep 1
 done
-"#
-    )
-}
+"#;
 
 /// Guest programs get a logged-in session: the account owns the console and has a GUI domain.
 fn assert_logged_in_at_the_console(up: &Up) {
-    run_ok_as(
-        &**up,
-        RunAs::Elevated,
-        &["sh", "-c", &await_console_session(), "sh", "user"],
-    );
+    run_ok_as(&**up, RunAs::Elevated, &["sh", "-c", AWAIT_CONSOLE_SESSION]);
     let domain = run_ok_as(&**up, RunAs::Elevated, &["launchctl", "print", "gui/501"]);
     assert!(domain.starts_with("gui/501"), "{domain}");
 }
 
-/// The home of `account` holds [`HOME`], all of it the account's.
-fn assert_home_is_whole(up: &Up, account: &str, what: &str) {
+/// The home of `user` holds [`HOME`], all of it the account's.
+fn assert_home_is_whole(up: &Up, what: &str) {
     for (path, mode) in HOME {
         assert_eq!(
             run_ok_as(
                 &**up,
                 RunAs::Elevated,
-                &["stat", "-f", "%Sp %Su:%Sg", &format!("/Users/{account}/{path}")]
+                &["stat", "-f", "%Sp %Su:%Sg", &format!("/Users/user/{path}")]
             ),
-            format!("{mode} {account}:staff\n"),
+            format!("{mode} user:staff\n"),
             "{what}: {path}"
         );
     }
@@ -357,7 +347,7 @@ fn vm_stop_of_a_macos_instance_ends_its_helper_and_vm_and_start_boots_it_again(
     up.start().unwrap();
     assert_eq!(run_ok(&*up, &["whoami"]), "user\n");
     assert_logged_in_at_the_console(&up);
-    assert_home_is_whole(&up, "user", "macos-27");
+    assert_home_is_whole(&up, "macos-27");
 }
 
 #[skuld::test]
@@ -388,9 +378,9 @@ fn vm_a_third_macos_instance_is_refused_with_the_two_vm_message_and_leaves_no_in
     assert_eq!(names, ["mac-one", "mac-two"]);
 }
 
-/// A base of a release before macOS 27 is made by editing its installed disk from a guest of the `macos-27` base. An
-/// instance of it runs that release, answers SSH as the user and as root, and does again once stopped and started, with
-/// the home macOS gives a new account. Whether the account is logged in at the console is not promised.
+/// An instance of `macos-26` or `macos-15` runs that release, answers SSH as the user and as root, and does again once
+/// stopped and started,
+/// with the home macOS gives a new account. Whether the account is logged in at the console is not promised.
 #[skuld::test]
 fn vm_macos_26_and_15_bases_build_and_answer_ssh_after_a_reboot(
     #[fixture(vz_slot)] _slot: &Slot,
@@ -408,57 +398,6 @@ fn vm_macos_26_and_15_bases_build_and_answer_ssh_after_a_reboot(
         up.start().unwrap();
         assert_eq!(run_ok(&*up, &["whoami"]), "user\n", "{recipe}");
         assert_eq!(run_ok_as(&*up, RunAs::Elevated, &["whoami"]), "root\n", "{recipe}");
-        assert_home_is_whole(&up, "user", recipe);
-    }
-}
-
-/// Folders of a home that something made before the build fills it, with an owner and a mode of its own, end as the
-/// template's; what else is in them stays as it was. The home is another account's: macOS protects the Desktop of `user`
-/// from root by the time an instance answers.
-#[skuld::test]
-fn vm_filling_a_home_corrects_the_folders_that_are_there_and_leaves_their_files_alone(
-    #[fixture(vz_slot)] _slot: &Slot,
-    #[fixture(macos_engine)] vm: &MacosEngine,
-    #[fixture(older_ipsws)] _ipsws: &OlderIpsws,
-) {
-    for recipe in ["macos-26", "macos-15"] {
-        let image = vm.image(recipe);
-        let up = Up::new(&image, &format!("mac-home-{recipe}"), &options()).unwrap();
-        let root = |script: &str| run_ok_as(&*up, RunAs::Elevated, &["sh", "-c", script]);
-        root(
-            r#"set -e
-dscl . -create /Users/other
-dscl . -create /Users/other UniqueID 601
-dscl . -create /Users/other PrimaryGroupID 20
-mkdir -p /Users/other/Library /Users/other/Desktop
-echo mine > /Users/other/Library/mine
-chown -R 601:20 /Users/other
-chmod 750 /Users/other
-chmod 644 /Users/other/Library/mine
-chown root:wheel /Users/other/Library /Users/other/Desktop
-chmod 755 /Users/other/Library /Users/other/Desktop"#,
-        );
-
-        let filled = up.run(&home_command("other")).unwrap();
-
-        assert_eq!(
-            filled.status,
-            ExitStatus::Code(0),
-            "{recipe}: {}",
-            filled.stderr_lossy()
-        );
-        assert_home_is_whole(&up, "other", recipe);
-        assert_eq!(
-            root("stat -f '%Sp %Su:%Sg' /Users/other /Users/other/Library/mine"),
-            "drwxr-x--- other:staff\n-rw-r--r-- other:staff\n",
-            "{recipe}"
-        );
-        assert_eq!(
-            root(
-                r#"for stage in "$(dirname "$(mktemp -d -u)")"/tmp.*/home; do if [ -e "$stage" ]; then echo "$stage"; fi; done"#
-            ),
-            "",
-            "{recipe}: the stage was left behind"
-        );
+        assert_home_is_whole(&up, recipe);
     }
 }

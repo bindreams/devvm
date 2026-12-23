@@ -1,15 +1,15 @@
 #!/bin/sh
 # Edits a freshly installed macOS 26 or older, plugged in over USB, so that it boots past Setup Assistant with Remote
-# Login on and the account $2 (uid 501, an administrator allowed to log in over SSH) whose password is the first line of
-# $1/password. Run as root in a macOS 27 guest, which makes the password data: macOS 26 and older take no provisioning.
+# Login on and the account $2 (uid 501, an administrator allowed to log in over SSH), whose password is the first line
+# of $1/password and whose home is filled. Run as root in a macOS 27 guest, which also makes the account's password data.
 # The edited volume and its mount point go to $1/edited as `mount` lists them, for the build's check after its flush.
 set -eu
 
 d=$1
 user=$2
 
-# The installed system's Data volume appears once Disk Arbitration has probed the plugged-in disk. The check is made
-# again each second; 300 s bound the wait for that event in the guest.
+# The installed system's Data volume appears once Disk Arbitration has probed the plugged-in disk; 300 s bound the wait
+# for that event in the guest.
 deadline=$(($(date +%s) + 300))
 while true; do
     dev=$(diskutil list external | awk '/APFS Volume Data/ {print $NF}' | head -n 1)
@@ -33,10 +33,17 @@ if [ -z "$root" ]; then
     exit 1
 fi
 mount -u -o owners,nodev,nosuid,nobrowse "/dev/$dev" "$root"
-if mount | grep -F " on $root " | grep -q noowners; then
+mounted=$(mount | grep -F "/dev/$dev on $root (" || true)
+case $mounted in
+"")
+    echo "mount does not list the installed disk's Data volume /dev/$dev at $root" >&2
+    exit 1
+    ;;
+*noowners*)
     echo "the installed disk's Data volume at $root still ignores ownership" >&2
     exit 1
-fi
+    ;;
+esac
 
 node=$root/private/var/db/dslocal/nodes/Default
 account=$node/users/$user.plist
@@ -82,9 +89,26 @@ for group in admin com.apple.access_ssh; do
     plutil -lint "$members" > /dev/null
 done
 
-mkdir -p "$root/Users/$user"
-chown 501:20 "$root/Users/$user"
-chmod 750 "$root/Users/$user"
+# The home as macOS makes it for a new account, from the installed system's own user template and with the modes that
+# macOS 27's provisioning sets. That system has not booted yet, so none of its programs writes to the home or protects
+# folders of it from root.
+home=$root/Users/$user
+templates="$root/Library/User Template"
+mkdir -p "$home"
+for template in Non_localized English.lproj; do
+    if [ ! -d "$templates/$template" ]; then
+        echo "the installed system has no user template at $templates/$template" >&2
+        exit 1
+    fi
+    ditto "$templates/$template" "$home"
+done
+chown -R 501:20 "$home"
+chmod 750 "$home"
+find "$home" -mindepth 1 -type d -exec chmod 700 {} +
+find "$home" -type f ! -name .localized -exec chmod 600 {} +
+chmod 755 "$home/Public"
+chmod 733 "$home/Public/Drop Box"
+
 touch "$root/private/var/db/.AppleSetupDone"
 
 mkdir -p "$root/private/var/db/com.apple.xpc.launchd"

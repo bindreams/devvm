@@ -151,9 +151,8 @@ test_groups! {
     // temporary directory where off. Picked in `test_support/roots.rs::base_dir`, which the lib and `devvm-cli`'s
     // `vm_cli` both include.
     UNICODE_BASE => unicode_base, env = "DEVVM_TEST_UNICODE_BASE";
-    // Boots macOS VMs under Virtualization.framework, which only an Apple-silicon Mac on macOS 27 or later has; the
-    // tests install macOS from the restore image `DEVVM_MACOS_IPSW` names. CI turns it off: hosted Mac runners cannot
-    // nest VMs.
+    // Boots macOS VMs under Virtualization.framework, which only an Apple-silicon Mac on macOS 27 or later has. CI
+    // turns it off: hosted Mac runners cannot nest VMs.
     VZ => vz_group,
         env = "DEVVM_TEST_VZ",
         consent = "boots macOS VMs under Virtualization.framework, each adding a lease to the host's DHCP lease file";

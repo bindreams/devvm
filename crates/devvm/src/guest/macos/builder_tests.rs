@@ -1,26 +1,33 @@
 //! `MacosBuilder::build_base` for what it refuses before anything downloads or launches.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use secrecy::SecretString;
 
-use super::{MacosBuilder, SSHD_CONFIG, await_first_login, base_disk_size, flush_edited_disk, install_files};
+use super::{
+    EDIT, MacosBuilder, SSHD_CONFIG, WORK_DIR, await_first_login, base_disk_size, checked, flush_edited_disk,
+    install_files, run_edit,
+};
 use crate::access::session::session_tests::arm_boot_bound;
-use crate::access::{BootBound, VmExit};
+use crate::access::{BootBound, SshSession, VmExit};
+use crate::backend::vz::storage::DISK;
+use crate::copy::heap_tests::sha256_of;
+use crate::exit::{ExitStatus, Output};
 use crate::guest::BaseBuilder;
+use crate::guest::macos::restore_image::restore_image_tests::{image, system_version};
 use crate::progress::NullProgress;
-use crate::recipe::embedded;
-use crate::store::fetch::Fetcher;
+use crate::recipe::{Pin, Source, embedded};
+use crate::store::fetch::{Artifact, Fetcher};
 use crate::store::layers::Built;
 use crate::store::layers::layers_tests::{env, key, request};
 use crate::test_support::fixtures::{build_ctx, unicode_home};
 use crate::test_support::host::RecordingHost;
-use crate::test_support::sshd::Rig;
+use crate::test_support::sshd::{ProbeReply, Rig};
 use crate::test_support::transport::RefusingTransport;
 use crate::test_support::vz::backend_over;
-use crate::{Arch, Dirs, ErrorKind, host};
+use crate::{Arch, ContentHash, Dirs, Error, ErrorKind, host};
 
 /// A builder on a host of macOS `major`, whose downloads are refused, and the transport that refuses them.
 fn builder(home: &Path, major: u32) -> (MacosBuilder, Arc<RefusingTransport>) {
@@ -109,6 +116,66 @@ fn a_build_the_recipe_or_the_helper_refuses_fails_before_the_image_downloads(#[f
     }
 }
 
+/// A release older than macOS 27 takes the `macos-27` base to edit its disk, and is refused without it before its own disk
+/// is made. That disk is there already, so a build that goes on to make it fails there.
+#[skuld::test]
+fn only_a_release_before_macos_27_needs_the_macos_27_base_and_before_its_disk_is_made(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    for (version, needs, fails) in [
+        ("26.6.2", Some("macos-27"), "no base in this test"),
+        ("15.6.1", Some("macos-27"), "no base in this test"),
+        ("27.0", None, "cannot make the"),
+    ] {
+        let home = home.join(version);
+        let env = env(&home);
+        let (builder, transport) = builder(&home, 27);
+        let ipsw = image(
+            &home,
+            "restore.ipsw",
+            &[("SystemVersion.plist", &system_version(version))],
+        );
+        let pin = Pin {
+            url: format!("https://example.com/{version}.ipsw"),
+            hash: ContentHash::Sha256(sha256_of(&ipsw)),
+        };
+        Fetcher::new(Dirs::under(&home).downloads(), transport.clone(), env.progress.clone())
+            .seed(
+                &Artifact {
+                    url: pin.url.clone(),
+                    hash: pin.hash,
+                },
+                &ipsw,
+            )
+            .unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let mut ctx = build_ctx(&home, Arch::Arm64);
+        ctx.bases = {
+            let asked = asked.clone();
+            Arc::new(move |name, _| {
+                asked.lock().unwrap().push(name.to_owned());
+                Err(Error::new(ErrorKind::Internal, "no base in this test"))
+            })
+        };
+        let work = ctx.work.join(WORK_DIR);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join(DISK), "").unwrap();
+
+        let error = env
+            .store
+            .build(&request(key(1)), None, |staging| {
+                builder
+                    .build_base(&Source::Ipsw(pin.clone()), &ctx, staging.dir)
+                    .map(|meta| Built::from_meta(&meta))
+            })
+            .expect_err(version);
+
+        assert!(error.message().contains(fails), "{version}: {error}");
+        assert_eq!(*asked.lock().unwrap(), Vec::from_iter(needs), "{version}");
+        assert_eq!(transport.asked(), Vec::<String>::new(), "{version}");
+    }
+}
+
 /// The base is installed at the size its instances get ([`super::BASE_DISK`]).
 #[skuld::test]
 fn the_base_disk_is_the_recipes_size_rounded_up_to_a_sector_or_64_gib() {
@@ -139,43 +206,67 @@ fn a_disk_size_past_the_last_sector_a_file_can_hold_is_a_recipe_error() {
 }
 
 /// The source of the embedded `macos-27` recipe.
-fn macos_27_source() -> crate::recipe::Source {
+fn macos_27_source() -> Source {
     embedded::get("macos-27").expect("macos-27 is embedded").source
 }
 
-/// The command is quoted by the errors of a session and seen in the guest's `ps`: the build's password and the files
-/// travel over SFTP, and the command names only where they are. The test server runs no shell, so the command fails
-/// with an error that quotes it.
-#[skuld::test]
-fn installing_the_build_files_sends_neither_the_password_nor_a_file_in_the_command(
-    #[fixture(unicode_home)] home: &Path,
-) {
-    const PASSWORD: &str = "the-build-password";
-    let rig = Rig::new(home);
-    let session = rig.connect();
+const PASSWORD: &str = "the-build-password";
 
-    let error = install_files(
-        &session,
-        host::current(),
-        &NullProgress,
-        &home.join("provision"),
-        &SecretString::from(PASSWORD),
-    )
-    .expect_err("the test server runs no shell");
+/// `send`, given a session and the host directory it stages in, copies [`PASSWORD`] to `guest_dir` as a private file and
+/// names it neither in its one command, which is returned, nor in its error. The command is quoted by the errors of a
+/// session and seen in the guest's `ps`. The test server runs no shell, so the command fails with an error that quotes
+/// it.
+fn assert_the_password_is_sent_only_in_a_file(
+    home: &Path,
+    guest_dir: &str,
+    send: impl FnOnce(&SshSession, &RecordingHost, &Path) -> crate::Result<()>,
+) -> (Rig, String) {
+    let rig = Rig::new(home);
+    let host = RecordingHost::new();
+    let staging = home.join("staging");
+
+    let error = send(&rig.connect(), &host, &staging).expect_err("the test server runs no shell");
 
     assert!(!format!("{error:?}").contains(PASSWORD), "{error:?}");
     let commands = rig.sshd.commands();
     assert_eq!(commands.len(), 1, "{commands:?}");
     assert!(!commands[0].contains(PASSWORD), "{}", commands[0]);
-    assert!(!commands[0].contains(SSHD_CONFIG.trim_end()), "{}", commands[0]);
-    let copied = rig.sshd.root().join(".devvm-provision");
     assert_eq!(
-        std::fs::read_to_string(copied.join("password")).unwrap(),
+        std::fs::read_to_string(rig.sshd.root().join(guest_dir).join("password")).unwrap(),
         format!("{PASSWORD}\n")
     );
+    assert_eq!(host.private_writes(), [staging.join("password")]);
+    assert!(!staging.exists(), "the host keeps no copy of the password");
+    let command = commands[0].clone();
+    (rig, command)
+}
+
+#[skuld::test]
+fn installing_the_build_files_sends_neither_the_password_nor_a_file_in_the_command(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (_, command) =
+        assert_the_password_is_sent_only_in_a_file(home, ".devvm-provision", |session, host, staging| {
+            install_files(session, host, &NullProgress, staging, &SecretString::from(PASSWORD))
+        });
+
+    assert!(!command.contains(SSHD_CONFIG.trim_end()), "{command}");
+}
+
+#[skuld::test]
+fn editing_the_disk_sends_the_password_only_in_a_file_and_runs_the_script_on_it(#[fixture(unicode_home)] home: &Path) {
+    let (rig, command) = assert_the_password_is_sent_only_in_a_file(home, ".devvm-edit", |session, host, staging| {
+        run_edit(session, host, &NullProgress, staging, &SecretString::from(PASSWORD))
+    });
+
+    let words = command.replace(['\'', '\\'], "");
     assert!(
-        !home.join("provision").exists(),
-        "the host keeps no copy of the password"
+        words.ends_with("exec -- sh /.devvm-edit/edit /.devvm-edit user"),
+        "{command}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(rig.sshd.root().join(".devvm-edit/edit")).unwrap(),
+        EDIT
     );
 }
 
@@ -197,7 +288,7 @@ fn installing_the_build_files_is_not_ended_by_a_boot_bound_that_has_passed(#[fix
         host::current(),
         &NullProgress,
         &home.join("provision"),
-        &SecretString::from("the-build-password"),
+        &SecretString::from(PASSWORD),
     )
     .expect_err("the test server runs no shell");
 
@@ -244,4 +335,52 @@ fn an_edited_disk_whose_flush_fails_fails_the_edit(#[fixture(unicode_home)] home
         error.message().starts_with("the edited disk cannot be flushed"),
         "{error}"
     );
+}
+
+/// The flush skips a volume that is gone or read-only, so a flush that succeeded is not enough.
+#[skuld::test]
+fn an_edited_disk_that_is_not_mounted_writable_after_its_flush_fails_the_edit(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::with(home, |options| {
+        options.exec_replies = vec![
+            ProbeReply::new(0, "", ""),
+            ProbeReply::new(1, "", "mounted read-only: /dev/disk9s5 on /Volumes/Data\n"),
+        ];
+    });
+    let session = rig.connect();
+
+    let error = flush_edited_disk(&session, "/edit").expect_err("the disk is read-only");
+
+    assert!(
+        error.message().starts_with("the edited disk may not be flushed"),
+        "{error}"
+    );
+    assert!(error.message().contains("mounted read-only: /dev/disk9s5"), "{error}");
+    let commands = rig.sshd.commands();
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert!(commands[0].contains("sync_volume_np"), "{commands:?}");
+}
+
+#[skuld::test]
+fn a_failed_command_whose_output_was_lost_says_so() {
+    let output = |loss| Output {
+        status: ExitStatus::Code(1),
+        stdout: Vec::new(),
+        stderr: b"cannot edit\n".to_vec(),
+        loss,
+    };
+
+    let whole = checked(&output(None), "the edit failed").unwrap_err();
+    let cut = checked(
+        &output(Some(Error::new(ErrorKind::ConnectionLost, "the channel closed early"))),
+        "the edit failed",
+    )
+    .unwrap_err();
+
+    assert_eq!(whole.kind(), ErrorKind::Unavailable, "{whole}");
+    assert!(whole.message().contains("cannot edit"), "{whole}");
+    assert!(!whole.message().contains("lost"), "{whole}");
+    assert_eq!(cut.kind(), ErrorKind::Unavailable, "{cut}");
+    assert!(cut.message().contains("cannot edit"), "{cut}");
+    assert!(cut.message().contains("the output was lost"), "{cut}");
+    assert!(cut.message().contains("the channel closed early"), "{cut}");
 }

@@ -1014,8 +1014,8 @@ fn step_output_has_no_colour_escapes_for_the_progress_or_the_tail() {
 
 // A base built from another ===========================================================================================
 
-/// Guests whose base builder records the restore image of each root it builds, and builds one that is not `needs`'s own
-/// from the layers of the embedded recipe `needs`, recording which layer it was leased.
+/// Guests whose base builder records the restore image of each root it builds, and for each root other than `needs`'s own
+/// leases the base of `needs`, recording the leased tip.
 struct NeedingGuests {
     needs: &'static str,
     built: Mutex<Vec<String>>,
@@ -1062,8 +1062,9 @@ fn ipsw_url(name: &str) -> String {
     }
 }
 
+/// The fake, not `MacosBuilder`, decides here which base is asked for.
 #[skuld::test]
-fn a_26_base_build_builds_the_27_base_first_and_reuses_it(#[fixture(unicode_home)] home: &Path) {
+fn a_base_that_a_builder_asks_for_is_built_once_and_leased_each_time(#[fixture(unicode_home)] home: &Path) {
     let guests = Arc::new(NeedingGuests {
         needs: "macos-27",
         built: Mutex::default(),
