@@ -12,6 +12,7 @@ use super::{
 };
 use crate::access::session::session_tests::arm_boot_bound;
 use crate::access::{Deadline, SshSession, VmExit};
+use crate::backend::KillOutcome;
 use crate::backend::vz::storage::DISK;
 use crate::copy::heap_tests::sha256_of;
 use crate::engine::engine_tests::running_machine;
@@ -270,6 +271,38 @@ fn a_wait_for_the_first_login_that_fails_in_a_guest_that_stays_up_fails_the_buil
         assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
         assert!(error.message().contains(says), "{error}");
         assert_eq!(rig.sshd.commands().len(), 1, "{says}: it was asked again");
+    }
+}
+
+/// The serial log of a guest that did not boot is named once: the copy that outlives the build.
+#[skuld::test]
+fn a_boot_that_fails_in_a_base_build_names_one_serial_log(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::with(home, |options| options.password = Some(PASSWORD.to_owned()));
+    let machine = running_machine(home, rig.sshd.addr());
+    std::fs::write(&machine.serial_log, "booting\n").unwrap();
+    let (builder, _) = builder(home, 27);
+    let mut ctx = build_ctx(home, Arch::Arm64);
+    ctx.boot_bound = Duration::ZERO;
+    let build = Build::new(&builder, &ctx).unwrap();
+    let password = SecretString::from(PASSWORD);
+
+    for (guest, session) in [
+        ("editor", build.editor_session(&machine, &rig.keys)),
+        (
+            "base",
+            build.account_session(&machine, &password, FirstBoot::Provisioned),
+        ),
+    ] {
+        let failed = session.err().expect(guest);
+        assert_eq!(failed.kind(), ErrorKind::ConnectionLost, "{guest}: {failed}");
+
+        let error = build.failed(failed, Ok(KillOutcome::Ended), &machine.serial_log);
+
+        for once in ["(serial log: ", "the end of the serial log:"] {
+            assert_eq!(error.message().matches(once).count(), 1, "{guest}: {error}");
+        }
+        let kept = error.serial_log().expect(guest);
+        assert!(kept.starts_with(ctx.dirs.logs()), "{guest}: {error}");
     }
 }
 
