@@ -148,7 +148,7 @@ impl Warns {
         let says = [
             (Warns::Interrupted, "after an interrupted `stop` will not know"),
             (Warns::Unmarked, "; `start` will not know"),
-            (Warns::Marked, "; `start` will wait for a power-off that does not come"),
+            (Warns::Marked, "; `start` may wait for a power-off that does not come"),
         ];
         let mut found = says.iter().filter(|(_, text)| warning.contains(text));
         match (found.next(), found.next()) {

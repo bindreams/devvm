@@ -373,8 +373,8 @@ impl Mark<'_> {
                         format!("cannot record that the guest was asked to shut down ({e}); `start` will not know")
                     }
                     Unwritten::NotAsked => format!(
-                        "cannot record that the guest is not shutting down ({e}); `start` will wait for a power-off \
-                         that does not come"
+                        "cannot record that the guest was not asked to shut down ({e}); `start` may wait for a \
+                         power-off that does not come"
                     ),
                 });
             }
