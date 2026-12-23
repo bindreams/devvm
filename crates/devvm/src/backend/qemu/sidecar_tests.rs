@@ -300,7 +300,7 @@ fn the_manifest_states_the_oldest_macos_for_a_macos_target_and_for_no_other() {
     }
 }
 
-/// A launch of an image that is already built resolves QEMU without a build before it.
+/// A launch of an already built image runs no build, so `get` itself has to refuse.
 #[skuld::test]
 fn a_mac_older_than_the_build_needs_downloads_nothing_and_uses_no_cached_build(#[fixture(unicode_home)] home: &Path) {
     let world = world(home, zip_of(&files()));

@@ -227,8 +227,7 @@ fn a_missing_recipe_file_exits_125_with_one_error_line_and_a_status_file() {
 }
 
 /// Configures a QEMU of empty files for a command that [`isolate`] points at `home`: a build is refused where devvm has
-/// no QEMU to run, and devvm publishes none for some of the hosts the tests run on. It has the files of both
-/// architectures.
+/// no QEMU to run, and devvm publishes none for some of the hosts the tests run on.
 fn configure_qemu(home: &Path) {
     let qemu = home.join("qemu");
     let exe = std::env::consts::EXE_SUFFIX;
