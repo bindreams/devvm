@@ -124,6 +124,11 @@ pub(super) fn shut_down(
 /// | answer: the answer to the request | D | D | none |
 /// | end: the power-off | D | one look | none |
 ///
+/// A request that was sent and whose answer was lost ([`RequestError::Unanswered`]) goes on to the end phase as an
+/// answered one does: the guest may be shutting down. A guest still up at the end of that phase is the error of a passed
+/// bound, which names the lost answer; under `NoWait` it is the lost answer's own error. A build does not go on: it
+/// ends with the lost answer's error.
+///
 /// The wait for the op lock comes before these and has none. A kill comes after them, with a bound of its own
 /// ([`Machine::kill`]).
 pub(super) enum StopBounds {
@@ -251,27 +256,39 @@ pub(super) fn stop(
     }
     let no_wait = matches!(bounds, StopBounds::NoWait(_));
     let serial_log = machine.record().serial_log;
-    let ended = match request_shutdown(engine, dir, op, guest, machine, bounds, found) {
-        Ok(()) => {
-            if !no_wait {
-                task.status(POWERING_OFF);
-            }
-            bounds.await_power_off(machine).map_err(WaitError::Failed)
-        }
+    // Whether the guest may be shutting down, and the error that its answer was lost to.
+    let asked = match request_shutdown(engine, dir, op, guest, machine, bounds, found) {
+        Ok(()) => Ok(None),
+        Err(RequestError::Unanswered(e)) => Ok(Some(Error::from(e))),
         Err(RequestError::NotSent(e)) => Err(e.map(|e| e.with_step(NOT_ASKED))),
-        Err(e @ (RequestError::Refused(_) | RequestError::Unanswered(_))) => Err(e.into()),
+        Err(RequestError::Refused(e)) => Err(WaitError::Failed(e)),
     };
+    let ended = asked.and_then(|unanswered| {
+        if !no_wait {
+            task.status(POWERING_OFF);
+        }
+        Ok((bounds.await_power_off(machine)?, unanswered))
+    });
     let error = match ended {
-        Ok(PowerOff::Ended) => {
+        Ok((PowerOff::Ended, _)) => {
             task.finish();
             return Ok(StopOutcome::Ended);
         }
-        Ok(PowerOff::StillRunning(_) | PowerOff::ProcessRemains) if no_wait && !kill => {
+        Ok((PowerOff::StillRunning(_), Some(unanswered))) if no_wait => unanswered,
+        Ok((PowerOff::StillRunning(_) | PowerOff::ProcessRemains, _)) if no_wait && !kill => {
             task.finish();
             return Ok(StopOutcome::Requested);
         }
-        Ok(PowerOff::ProcessRemains) => return Err(process_remains_in_time(&serial_log)),
-        Ok(PowerOff::StillRunning(text)) => Error::new(ErrorKind::TimedOut, text).with_serial_log(&serial_log),
+        Ok((PowerOff::ProcessRemains, _)) => return Err(process_remains_in_time(&serial_log)),
+        Ok((PowerOff::StillRunning(text), unanswered)) => {
+            let error = Error::new(ErrorKind::TimedOut, text).with_serial_log(&serial_log);
+            match unanswered {
+                Some(e) => {
+                    error.with_step_naming(&e, |e| format!("the answer to the request to shut down was lost ({e})"))
+                }
+                None => error,
+            }
+        }
         Err(e) => match (e, bounds) {
             (WaitError::OutOfTime(e), StopBounds::Within(deadline)) => e.with_context(
                 ErrorKind::TimedOut,
@@ -431,12 +448,14 @@ fn send_request(
 ) -> std::result::Result<(), RequestError> {
     let command = match guest.shutdown() {
         Shutdown::PowerButton => {
-            if let Some(mark) = &mut mark {
-                mark.before_send();
-            }
-            return machine.request_shutdown(RequestBounds {
+            let bounds = RequestBounds {
                 sent: bounds.send().map(|deadline| deadline.at()),
                 answered: bounds.answer().map(|deadline| deadline.at()),
+            };
+            return machine.request_shutdown(bounds, &mut || {
+                if let Some(mark) = &mut mark {
+                    mark.before_send();
+                }
             });
         }
         Shutdown::Command(command) => command,

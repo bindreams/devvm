@@ -2,6 +2,7 @@
 //! where QEMU exits, or the connection fails, at the wrong moment. Windows and macOS, like every test that freezes a process.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -184,7 +185,7 @@ fn a_guest_that_stays_up_after_the_ack_is_still_running_at_the_deadline(#[fixtur
     let world = world(home);
     let server = acknowledges_and_stays_up(&world);
     let mut machine = world.attached();
-    machine.request_shutdown(RequestBounds::NONE).unwrap();
+    machine.request_shutdown(RequestBounds::NONE, &mut || {}).unwrap();
 
     let outcome = machine.await_end_by(Instant::now()).unwrap();
 
@@ -199,7 +200,7 @@ fn a_kill_between_the_request_and_the_wait_removes_the_lock_file(#[fixture(unico
     let world = world(home);
     let server = acknowledges_and_stays_up(&world);
     let mut machine = world.attached();
-    machine.request_shutdown(RequestBounds::NONE).unwrap();
+    machine.request_shutdown(RequestBounds::NONE, &mut || {}).unwrap();
 
     machine.kill(None).unwrap();
 
@@ -235,11 +236,43 @@ fn the_reply_to_the_request_is_under_the_bound_of_the_answer(#[fixture(unicode_h
     let mut machine = world.attached_watched(watch.watch());
     let sent = Instant::now() + Duration::from_secs(3600);
 
-    machine.request_shutdown(sent_by(sent)).unwrap();
+    machine.request_shutdown(sent_by(sent), &mut || {}).unwrap();
 
     assert_eq!(watch.deadlines(), [Some(sent), None]);
     machine.kill(None).unwrap();
     server.join().unwrap();
+}
+
+/// The caller hears of the request once the session is up and the VM's state is known, and before QEMU has the request.
+#[skuld::test]
+fn the_caller_is_told_between_connecting_and_the_request(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let told = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (at_server, commands) = (told.clone(), seen.clone());
+    let (server, _) = serve(world.sock.listen(), 1, move |session, _| {
+        for reply in [json!({ "status": "running", "running": true }), json!({})] {
+            let (name, _) = session.command().expect("a command was expected");
+            commands.lock().unwrap().push((name, at_server.load(Ordering::SeqCst)));
+            session.reply(reply);
+        }
+        assert!(session.command().is_none());
+    });
+    let mut machine = world.attached();
+
+    machine
+        .request_shutdown(RequestBounds::NONE, &mut || {
+            told.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+
+    machine.kill(None).unwrap();
+    server.join().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("query-status".to_owned(), 0), ("system_powerdown".to_owned(), 1)],
+        "how often the caller had been told at each command"
+    );
 }
 
 /// The request was sent, so a reply that does not come in time is no failure to ask.
@@ -254,10 +287,13 @@ fn a_request_whose_reply_does_not_come_in_time_is_a_request(#[fixture(unicode_ho
     let mut machine = world.attached();
 
     machine
-        .request_shutdown(RequestBounds {
-            sent: None,
-            answered: Some(Instant::now()),
-        })
+        .request_shutdown(
+            RequestBounds {
+                sent: None,
+                answered: Some(Instant::now()),
+            },
+            &mut || {},
+        )
         .unwrap();
 
     assert_eq!(
@@ -275,7 +311,9 @@ fn a_request_that_qemu_does_not_answer_ends_at_the_deadline(#[fixture(unicode_ho
     let _listener = world.sock.listen();
     let mut machine = world.attached();
 
-    let error = machine.request_shutdown(sent_by(Instant::now())).unwrap_err();
+    let error = machine
+        .request_shutdown(sent_by(Instant::now()), &mut || {})
+        .unwrap_err();
 
     assert_out_of_time_unasked(&error);
 }
@@ -293,7 +331,7 @@ fn assert_request_fails_while_qemu_lives(home: &Path, script: impl Fn(&mut Sessi
     let mut machine = world.attached_watched(watch.watch());
 
     let error = machine
-        .request_shutdown(sent_by(Instant::now() + Duration::from_secs(5)))
+        .request_shutdown(sent_by(Instant::now() + Duration::from_secs(5)), &mut || {})
         .expect_err("nothing was sent");
 
     assert_out_of_time_unasked(&error);
@@ -328,7 +366,7 @@ fn a_session_lost_under_the_reply_to_the_request_is_a_request(#[fixture(unicode_
     });
     let mut machine = world.attached_watched(watch.watch());
 
-    machine.request_shutdown(RequestBounds::NONE).unwrap();
+    machine.request_shutdown(RequestBounds::NONE, &mut || {}).unwrap();
 
     assert_eq!(
         machine.await_end_by(Instant::now()).unwrap(),

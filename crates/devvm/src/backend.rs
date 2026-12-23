@@ -430,10 +430,17 @@ pub(crate) trait Machine: Send {
     /// acknowledged, its acknowledgement was lost with the machine's connection or did not come by `bounds.answered`, or
     /// the machine is gone. A connection lost before the press was sent is waited out: `Ok` once the machine has ended.
     ///
+    /// `before_send` runs once the machine is connected to, right before the press is sent; not at all when it does not
+    /// come to that.
+    ///
     /// The error says whether the press was sent, and [`WaitError::OutOfTime`](crate::access::WaitError::OutOfTime) in it
     /// that `bounds.sent` passed. `NotSupported` for a machine that has no power button: its guest shuts down by a
     /// command of its own ([`GuestOs::shutdown`](crate::guest::GuestOs::shutdown)).
-    fn request_shutdown(&mut self, bounds: RequestBounds) -> std::result::Result<(), RequestError>;
+    fn request_shutdown(
+        &mut self,
+        bounds: RequestBounds,
+        before_send: &mut dyn FnMut(),
+    ) -> std::result::Result<(), RequestError>;
 
     /// Waits for the machine's end once the guest was asked to shut down, by [`Machine::request_shutdown`] or from
     /// inside, however long that takes; returns after its `leftovers` are deleted.

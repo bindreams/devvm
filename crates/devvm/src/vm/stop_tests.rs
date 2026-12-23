@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use secrecy::ExposeSecret;
 
-use super::ops_tests::shut_down_by;
-use super::{StopBounds, request_shutdown, send_request, shut_down};
+use super::ops_tests::{shut_down_by, stop_within};
+use super::{StopBounds, StopOutcome, request_shutdown, send_request, shut_down};
 use crate::access::session::session_tests::{deadline_on_demand, wait_until_passed};
 use crate::access::{Keepalive, RequestError, VmExit, WaitError};
 use crate::backend::table::table_tests::as_qemu;
@@ -207,6 +207,112 @@ fn a_stop_that_stalls_reports_and_kills_by_the_phase_and_the_flags(#[fixture(uni
         "(exit, says, not asked, killed, still recorded)\n{}",
         wrong.join("\n")
     );
+}
+
+/// How the answer to a request that was sent is lost.
+#[derive(Clone, Copy, Debug)]
+enum Lost {
+    /// The SSH server closes the shutdown command's channel without a status.
+    NoStatus,
+    /// The control socket fails after `system_powerdown` was written.
+    ControlSocket,
+}
+
+/// How a stop ended, by the kind of its error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stopped {
+    Ended,
+    Fails(ErrorKind),
+    Killed(ErrorKind),
+}
+
+/// A guest whose answer was lost may be shutting down: it gets the time of any guest that was asked, and stays marked.
+#[skuld::test]
+fn a_guest_whose_answer_was_lost_is_given_its_time_to_power_off(#[fixture(unicode_home)] home: &Path) {
+    let mut wrong = Vec::new();
+    for bits in 0..8 {
+        let [powers_off, kill] = [bits & 2 != 0, bits & 1 != 0];
+        let (lost, cause, why) = if bits & 4 == 0 {
+            (Lost::NoStatus, ErrorKind::NoExitStatus, "closed without an exit status")
+        } else {
+            (Lost::ControlSocket, ErrorKind::Io, "the control socket failed")
+        };
+        for wait in [TIMEOUT, NO_TIMEOUT, ZERO] {
+            let row = format!("{lost:?} {wait:?}, powers off {powers_off}, kill {kill}");
+            let home = &home.join(format!(
+                "{bits}-{}",
+                ["t", "none", "zero"][match wait {
+                    StopWait::Within(_) => 0,
+                    StopWait::Unbounded => 1,
+                    StopWait::NoWait => 2,
+                }]
+            ));
+            std::fs::create_dir_all(home).unwrap();
+            let (fx, stub, instance) = shut_down_by(home, "close-no-status");
+            if let Lost::ControlSocket = lost {
+                fx.guests.shuts_down_by_power_button();
+                stub.fail_request(RequestError::unanswered(Error::new(cause, why)));
+            }
+            if !powers_off {
+                stub.never_end();
+            }
+            let (deadline, _still) = deadline_on_demand();
+            let at = deadline.at();
+            let bounds = match wait {
+                StopWait::Within(_) => StopBounds::Within(deadline),
+                StopWait::NoWait => StopBounds::NoWait(deadline),
+                StopWait::Unbounded => StopBounds::Unbounded {
+                    connect: deadline,
+                    send: None,
+                },
+            };
+
+            let before = Instant::now();
+            let result = stop_within(&fx, &stub, &instance, &bounds, kill);
+            let after = Instant::now();
+
+            let (stopped, text) = match result {
+                Ok(StopOutcome::Ended) => (Stopped::Ended, String::new()),
+                Ok(StopOutcome::Killed(e)) => (Stopped::Killed(e.kind()), e.to_string()),
+                Ok(StopOutcome::Requested) => panic!("{row}: the lost answer is not reported"),
+                Err(e) => (Stopped::Fails(e.kind()), e.to_string()),
+            };
+            let expected = match (powers_off, wait, kill) {
+                // A wait without a bound ends when the guest powers off, and the stub's guest then does.
+                (true, _, _) | (_, StopWait::Unbounded, _) => Stopped::Ended,
+                (false, _, true) => Stopped::Killed(ErrorKind::TimedOut),
+                (false, StopWait::Within(_), false) => Stopped::Fails(ErrorKind::TimedOut),
+                (false, StopWait::NoWait, false) => Stopped::Fails(cause),
+            };
+            let mut ends = stub.deadlines();
+            ends.retain(|(wait, _)| *wait == WaitKind::End);
+            let given_its_time = match (wait, &ends[..]) {
+                (StopWait::Within(_), [(_, Some(end))]) => *end == at,
+                (StopWait::Unbounded, [(_, None)]) => true,
+                (StopWait::NoWait, [(_, Some(look))]) => (before..=after).contains(look),
+                _ => false,
+            };
+            let explained = expected == Stopped::Ended
+                || (text.contains(why)
+                    && !text.contains(NOT_ASKED)
+                    && text.contains("did not power off within 1h") == (wait == TIMEOUT));
+            let killed = stub.calls().contains(&"kill".to_owned());
+            let marked = instance.dir().record().unwrap().machine.unwrap().shutdown_requested;
+            println!("{row}: {stopped:?} {text}");
+            if stopped != expected
+                || !given_its_time
+                || !explained
+                || !marked
+                || killed != matches!(expected, Stopped::Killed(_))
+            {
+                wrong.push(format!(
+                    "{row}: expected {expected:?}, seen {stopped:?}, given its time {given_its_time}, marked {marked}, \
+                     killed {killed}\n  {text}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} rows are wrong\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// The machine of a launch that did not finish is killed, and macOS's process for it outlasts the time.

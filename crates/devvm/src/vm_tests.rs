@@ -467,7 +467,7 @@ fn stop_that_cannot_shut_the_machine_down_keeps_the_record(#[fixture(unicode_hom
 #[skuld::test]
 fn stop_with_kill_kills_a_machine_that_cannot_be_asked_to_shut_down(#[fixture(unicode_home)] home: &Path) {
     let (fx, stub, _) = stub_fixture(home, Attach::Running);
-    stub.fail(&["request_shutdown"]);
+    stub.fail_request(RequestError::Refused(Error::new(ErrorKind::Io, "no power button")));
     let dir = instance_in(&fx, "foo", home);
     record_machine(&dir, &dead_machine(Vec::new()));
 
@@ -480,7 +480,7 @@ fn stop_with_kill_kills_a_machine_that_cannot_be_asked_to_shut_down(#[fixture(un
         .expect_err("the shutdown fails");
 
     assert_eq!(error.kind(), ErrorKind::Io, "{error}");
-    assert!(error.message().contains("refuses to request_shutdown"), "{error}");
+    assert!(error.message().contains("no power button"), "{error}");
     assert!(error.message().contains("the VM was killed"), "{error}");
     assert_eq!(stub.calls(), ["attach", "request_shutdown", "kill"]);
     assert!(dir.record().unwrap().machine.is_none());

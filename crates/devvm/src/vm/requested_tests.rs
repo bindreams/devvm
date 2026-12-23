@@ -51,25 +51,35 @@ fn found_running(home: &Path, marked: bool) -> (EngineFixture, Arc<StubBackend>,
 
 // Stop ================================================================================================================
 
-/// A stop that is killed at any moment from here on leaves the mark.
+/// A stop that is killed while it connects to the machine has asked nothing and leaves the mark it found; one killed at
+/// any moment from the press on leaves the mark set.
 #[skuld::test]
-fn a_stop_marks_the_machine_before_the_power_button_is_pressed(#[fixture(unicode_home)] home: &Path) {
+fn a_stop_marks_the_machine_once_it_is_connected_and_before_the_power_button_is_pressed(
+    #[fixture(unicode_home)] home: &Path,
+) {
     let (_fx, stub, _, instance) = found_running(home, false);
     stub.never_end();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let (calls, record) = (seen.clone(), instance.dir().path().join("record.json"));
-    stub.on_stop(move || {
-        let text = std::fs::read_to_string(&record).unwrap();
-        calls
-            .lock()
-            .unwrap()
-            .push(text.contains("\"shutdown_requested\": true"));
-    });
+    let look = |at: &'static str| {
+        let (seen, record) = (seen.clone(), instance.dir().path().join("record.json"));
+        move || {
+            let marked = std::fs::read_to_string(&record)
+                .unwrap()
+                .contains("\"shutdown_requested\": true");
+            seen.lock().unwrap().push((at, marked));
+        }
+    };
+    stub.on_connect(look("connecting"));
+    stub.on_stop(look("sent"));
 
     instance.stop(&without_waiting(false)).unwrap();
 
     assert_eq!(stub.calls(), ["attach", "request_shutdown", "await_end"]);
-    assert_eq!(*seen.lock().unwrap(), [true, true]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("connecting", false), ("sent", true), ("sent", true)],
+        "whether the record is marked"
+    );
 }
 
 /// A stop that is interrupted while it reconnects has sent nothing, and leaves the mark it found.

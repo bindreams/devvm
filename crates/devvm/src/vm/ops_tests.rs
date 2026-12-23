@@ -542,19 +542,20 @@ fn stop_with_kill_of_a_guest_that_takes_the_command_and_stays_up_kills_the_machi
     );
 }
 
-/// Stops the machine of `instance`, found as `stub` finds it, within `bounds` and without a kill.
-fn stop_within(
+/// Stops the machine of `instance`, found as `stub` finds it, within `bounds`.
+pub(super) fn stop_within(
     fx: &EngineFixture,
     stub: &StubBackend,
     instance: &Instance,
     bounds: &StopBounds,
+    kill: bool,
 ) -> crate::Result<StopOutcome> {
     let dir = instance.dir();
     let op = dir.op_exclusive().unwrap();
     let record = dir.record().unwrap();
     let guest = fx.engine.guests().os(record.guest).unwrap();
     let mut machine = stub.attach(&record.machine.unwrap().machine).unwrap();
-    super::stop(&fx.engine, dir, &op, &*guest, &mut *machine, bounds, false, false)
+    super::stop(&fx.engine, dir, &op, &*guest, &mut *machine, bounds, false, kill)
 }
 
 /// The command reached the guest, so a timeout that passes under it is a guest that stayed up.
@@ -571,7 +572,7 @@ fn stop_whose_command_hangs_ends_at_the_timeout_and_does_not_say_the_guest_was_n
             fx.server.wait_for_commands(1);
             lets_pass.now();
         });
-        stop_within(&fx, &stub, &instance, &StopBounds::Within(deadline))
+        stop_within(&fx, &stub, &instance, &StopBounds::Within(deadline), false)
     });
 
     let error = stopped.err().expect("the command hangs");
@@ -622,7 +623,7 @@ fn stop_whose_sessions_all_end_before_the_command_is_sent_fails_at_the_timeout(#
         }
     });
 
-    let error = stop_within(&fx, &stub, &instance, &StopBounds::Within(deadline))
+    let error = stop_within(&fx, &stub, &instance, &StopBounds::Within(deadline), false)
         .err()
         .expect("the command cannot be sent");
 
@@ -916,19 +917,6 @@ fn stop_of_a_guest_whose_ssh_cannot_be_reached_while_its_process_exits_ends_it(#
         stub.calls()
     );
     assert!(recorded(&instance).is_none(), "the ended machine is no longer recorded");
-}
-
-#[skuld::test]
-fn stop_fails_with_the_error_of_a_shutdown_command_that_ended_without_a_status_and_leaves_the_machine(
-    #[fixture(unicode_home)] home: &Path,
-) {
-    let (_fx, stub, instance) = shut_down_by(home, "close-no-status");
-
-    let error = instance.stop(&TO_THE_END).expect_err("the command did not say it ran");
-
-    assert_eq!(error.kind(), ErrorKind::NoExitStatus, "{error}");
-    assert!(!stub.calls().contains(&"await_end".to_owned()), "{:?}", stub.calls());
-    assert!(recorded(&instance).is_some(), "the machine is still recorded");
 }
 
 #[skuld::test]

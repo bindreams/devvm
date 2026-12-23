@@ -58,6 +58,7 @@ pub struct StubBackend {
     killed: Mutex<KillOutcome>,
     deadlines: Deadlines,
     calls: Arc<Mutex<Vec<String>>>,
+    on_connect: OnStop,
     on_stop: OnStop,
     storage: FakeStorage,
 }
@@ -85,6 +86,7 @@ impl StubBackend {
             killed: Mutex::new(KillOutcome::Ended),
             deadlines: Arc::default(),
             calls: Arc::new(Mutex::new(Vec::new())),
+            on_connect: OnStop::default(),
             on_stop: OnStop::default(),
             storage,
         })
@@ -93,6 +95,11 @@ impl StubBackend {
     /// Runs `hook` each time a machine found by `attach` is shut down or killed, once the machine is counted dead.
     pub fn on_stop(&self, hook: impl FnMut() + Send + 'static) {
         *self.on_stop.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Runs `hook` each time a machine found by `attach` is asked to shut down, before the request is sent.
+    pub fn on_connect(&self, hook: impl FnMut() + Send + 'static) {
+        *self.on_connect.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Changes what `attach` answers from now on.
@@ -184,6 +191,7 @@ impl Backend for StubBackend {
                 killed: *self.killed.lock().unwrap(),
                 deadlines: self.deadlines.clone(),
                 calls: self.calls.clone(),
+                on_connect: self.on_connect.clone(),
                 on_stop: self.on_stop.clone(),
             })),
             Attach::Gone => Err(Error::new(ErrorKind::NotFound, "the stub machine is gone")),
@@ -228,6 +236,7 @@ struct StubMachine {
     killed: KillOutcome,
     deadlines: Deadlines,
     calls: Arc<Mutex<Vec<String>>>,
+    on_connect: OnStop,
     on_stop: OnStop,
 }
 
@@ -275,11 +284,19 @@ impl Machine for StubMachine {
         ))
     }
 
-    fn request_shutdown(&mut self, bounds: RequestBounds) -> std::result::Result<(), RequestError> {
+    fn request_shutdown(
+        &mut self,
+        bounds: RequestBounds,
+        before_send: &mut dyn FnMut(),
+    ) -> std::result::Result<(), RequestError> {
         self.deadlines
             .lock()
             .unwrap()
             .extend([(WaitKind::Sent, bounds.sent), (WaitKind::Answered, bounds.answered)]);
+        if let Some(hook) = self.on_connect.lock().unwrap().as_mut() {
+            hook();
+        }
+        before_send();
         self.stop("request_shutdown").map_err(RequestError::unanswered)?;
         self.request.clone()
     }

@@ -226,9 +226,14 @@ impl QemuMachine {
         }
     }
 
-    /// Sends the powerdown request; the session it was acknowledged on.
-    fn power_down(&self, bounds: RequestBounds) -> std::result::Result<Qmp, RequestError> {
+    /// Sends the powerdown request, after `before_send`; the session it was acknowledged on.
+    fn power_down(
+        &self,
+        bounds: RequestBounds,
+        before_send: &mut dyn FnMut(),
+    ) -> std::result::Result<Qmp, RequestError> {
         let mut qmp = self.open_for_powerdown(bounds.sent).map_err(RequestError::NotSent)?;
+        before_send();
         qmp.system_powerdown(bounds.answered)?;
         Ok(qmp)
     }
@@ -377,10 +382,14 @@ impl Machine for QemuMachine {
     /// error naming its state, because a paused VM ignores the request. A session lost under the request's reply is QEMU
     /// gone or going, which `await_end` confirms by the process. One lost before the request was sent asked nothing, so
     /// only QEMU's end makes it `Ok`.
-    fn request_shutdown(&mut self, bounds: RequestBounds) -> std::result::Result<(), RequestError> {
+    fn request_shutdown(
+        &mut self,
+        bounds: RequestBounds,
+        before_send: &mut dyn FnMut(),
+    ) -> std::result::Result<(), RequestError> {
         self.require_resumed("shut the VM down")
             .map_err(RequestError::not_sent)?;
-        match self.power_down(bounds) {
+        match self.power_down(bounds, before_send) {
             Ok(session) => self.powering_down = Some(session),
             // A QEMU on its way out closes the socket before it exits.
             Err(RequestError::NotSent(WaitError::Failed(e))) if e.kind() == ErrorKind::ConnectionLost => {

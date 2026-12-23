@@ -521,8 +521,12 @@ impl Machine for LateMachine {
         self.inner.try_wait()
     }
 
-    fn request_shutdown(&mut self, bounds: RequestBounds) -> std::result::Result<(), RequestError> {
-        self.inner.request_shutdown(bounds)
+    fn request_shutdown(
+        &mut self,
+        bounds: RequestBounds,
+        before_send: &mut dyn FnMut(),
+    ) -> std::result::Result<(), RequestError> {
+        self.inner.request_shutdown(bounds, before_send)
     }
 
     fn await_end(&mut self) -> crate::Result<()> {
@@ -894,8 +898,12 @@ impl Machine for SpiedMachine {
         self.inner.try_wait()
     }
 
-    fn request_shutdown(&mut self, bounds: RequestBounds) -> std::result::Result<(), RequestError> {
-        self.inner.request_shutdown(bounds)
+    fn request_shutdown(
+        &mut self,
+        bounds: RequestBounds,
+        before_send: &mut dyn FnMut(),
+    ) -> std::result::Result<(), RequestError> {
+        self.inner.request_shutdown(bounds, before_send)
     }
 
     fn await_end(&mut self) -> crate::Result<()> {
@@ -1016,8 +1024,12 @@ impl Machine for NotesOpLockMachine {
         self.inner.try_wait()
     }
 
-    fn request_shutdown(&mut self, bounds: RequestBounds) -> std::result::Result<(), RequestError> {
-        self.inner.request_shutdown(bounds)
+    fn request_shutdown(
+        &mut self,
+        bounds: RequestBounds,
+        before_send: &mut dyn FnMut(),
+    ) -> std::result::Result<(), RequestError> {
+        self.inner.request_shutdown(bounds, before_send)
     }
 
     fn await_end(&mut self) -> crate::Result<()> {

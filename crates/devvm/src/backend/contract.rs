@@ -25,7 +25,7 @@ use crate::{Arch, ErrorKind};
 
 /// Presses the power button of `machine` and waits for its end, however long that takes.
 pub(crate) fn shut_down(machine: &mut dyn Machine) -> crate::Result<()> {
-    machine.request_shutdown(RequestBounds::NONE)?;
+    machine.request_shutdown(RequestBounds::NONE, &mut || {})?;
     machine.await_end()
 }
 

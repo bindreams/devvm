@@ -119,9 +119,9 @@ pub(crate) struct RecordedMachine {
     /// finds this set knows the launcher died: the machine was never handed over, and the command ends it.
     pub launch_unfinished: bool,
     /// A `stop` asked the guest to shut down, or was about to when it ended. Contract: `stop` sets it under the
-    /// instance's op lock before the request is sent, and puts back the value it found when the request was not sent or
-    /// was refused. Otherwise it stays for as long as the machine is recorded: the guest may power off at any moment. A
-    /// `stop` that could not write it has said so.
+    /// instance's op lock once it is connected and before the request is sent, and puts back the value it found when the
+    /// request was not sent or was refused. Otherwise it stays for as long as the machine is recorded: the guest may
+    /// power off at any moment. A `stop` that could not write it has said so.
     pub shutdown_requested: bool,
 }
 

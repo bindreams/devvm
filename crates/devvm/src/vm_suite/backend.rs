@@ -889,7 +889,7 @@ fn vm_qemu_a_frozen_machine_cannot_be_reset_or_shut_down_and_does_not_hang(
 
     assert_eq!(machine.reset().unwrap_err().kind(), ErrorKind::Internal);
     assert_eq!(
-        Error::from(machine.request_shutdown(RequestBounds::NONE).unwrap_err()).kind(),
+        Error::from(machine.request_shutdown(RequestBounds::NONE, &mut || {}).unwrap_err()).kind(),
         ErrorKind::Internal
     );
     machine.kill(None).unwrap();
@@ -1052,7 +1052,7 @@ fn vm_qemu_shutdown_of_a_paused_machine_fails_naming_the_state_and_returns(
     let record = machine.record();
     session_of(&record).stop().unwrap();
 
-    let error = Error::from(machine.request_shutdown(RequestBounds::NONE).unwrap_err());
+    let error = Error::from(machine.request_shutdown(RequestBounds::NONE, &mut || {}).unwrap_err());
 
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert!(error.message().contains("paused"), "{error}");

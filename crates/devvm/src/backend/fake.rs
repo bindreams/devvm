@@ -563,7 +563,12 @@ impl Machine for FakeMachine {
     }
 
     /// Asks the VM over its endpoint to exit, like a guest asked to power off.
-    fn request_shutdown(&mut self, _bounds: RequestBounds) -> std::result::Result<(), RequestError> {
+    fn request_shutdown(
+        &mut self,
+        _bounds: RequestBounds,
+        before_send: &mut dyn FnMut(),
+    ) -> std::result::Result<(), RequestError> {
+        before_send();
         if self.shutdown_fails {
             return Err(RequestError::unanswered(Error::new(
                 ErrorKind::Io,

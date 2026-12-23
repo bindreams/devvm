@@ -173,7 +173,7 @@ fn the_power_button_that_a_macos_vm_lacks_was_not_pressed(#[fixture(unicode_home
     let (progress, _messages) = ChannelProgress::new();
     let mut machine = machine_without_helper(home, progress);
 
-    let error = machine.request_shutdown(RequestBounds::NONE).unwrap_err();
+    let error = machine.request_shutdown(RequestBounds::NONE, &mut || {}).unwrap_err();
 
     let RequestError::NotSent(WaitError::Failed(error)) = error else {
         panic!("{error:?}");

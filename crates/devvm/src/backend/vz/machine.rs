@@ -369,7 +369,11 @@ impl Machine for VzMachine {
 
     /// `NotSupported`: Virtualization.framework's stop request opens loginwindow's Shut Down dialog, which nothing
     /// headless answers. A macOS guest is shut down from inside ([`crate::guest::Shutdown::Command`]).
-    fn request_shutdown(&mut self, _bounds: RequestBounds) -> std::result::Result<(), RequestError> {
+    fn request_shutdown(
+        &mut self,
+        _bounds: RequestBounds,
+        _before_send: &mut dyn FnMut(),
+    ) -> std::result::Result<(), RequestError> {
         Err(RequestError::not_sent(Error::new(
             ErrorKind::NotSupported,
             "a macOS VM has no power button devvm can press; the guest shuts itself down",

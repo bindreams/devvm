@@ -108,12 +108,16 @@ impl Machine for Strict {
         self.inner.reset()
     }
 
-    fn request_shutdown(&mut self, bounds: RequestBounds) -> std::result::Result<(), RequestError> {
+    fn request_shutdown(
+        &mut self,
+        bounds: RequestBounds,
+        before_send: &mut dyn FnMut(),
+    ) -> std::result::Result<(), RequestError> {
         assert!(
             self.awaited.lock().unwrap().contains(&self.record().process.pid),
             "shutdown before the boot was awaited"
         );
-        self.inner.request_shutdown(bounds)
+        self.inner.request_shutdown(bounds, before_send)
     }
 
     fn await_end(&mut self) -> crate::Result<()> {
@@ -281,8 +285,12 @@ impl Machine for Deleting {
         self.0.reset()
     }
 
-    fn request_shutdown(&mut self, bounds: RequestBounds) -> std::result::Result<(), RequestError> {
-        self.0.request_shutdown(bounds)
+    fn request_shutdown(
+        &mut self,
+        bounds: RequestBounds,
+        before_send: &mut dyn FnMut(),
+    ) -> std::result::Result<(), RequestError> {
+        self.0.request_shutdown(bounds, before_send)
     }
 
     fn await_end(&mut self) -> crate::Result<()> {
