@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use zip::write::SimpleFileOptions;
 
@@ -107,8 +108,8 @@ impl Backend for Recording {
         self.inner.attach(rec)
     }
 
-    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
-        self.inner.await_gone(rec)
+    fn await_gone(&self, rec: &MachineRecord, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
+        self.inner.await_gone(rec, deadline)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -527,7 +528,7 @@ fn the_end_of_a_machine_waits_for_its_vm_process(inputs: &Inputs, home: &Path, e
         EndPath::EndMachine => {
             kill_helper(&record);
             let mut warnings = Vec::new();
-            end_machine(&*backend, &record, host::current(), &mut |warning| {
+            end_machine(&*backend, &record, host::current(), None, &mut |warning| {
                 warnings.push(warning)
             })
             .unwrap();

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::access::keys::{InstanceKeys, client_key_path};
 use crate::access::ssh_config::SshConfigEntry;
 use crate::access::{SshSession, SshTarget};
-use crate::backend::{Endpoint, Machine, MachineRecord, MachineSpec};
+use crate::backend::{Endpoint, FindOrAwaitGoneOutcome, Machine, MachineRecord, MachineSpec, process_remains};
 use crate::contain::Lifetime;
 use crate::engine::keys::{ensure_keys, keys_dir, read_record, target_for};
 use crate::engine::ready::connect_ready;
@@ -100,8 +100,10 @@ fn launch_machine(
     if let Some(recorded) = &record.machine {
         match recorded.launched() {
             Some(machine) => {
-                if dir.find_or_await_gone(op, &**backend, machine)?.is_some() {
-                    return Ok(None);
+                match dir.find_or_await_gone(op, &**backend, machine, None)? {
+                    FindOrAwaitGoneOutcome::Running(_) => return Ok(None),
+                    FindOrAwaitGoneOutcome::Gone => {}
+                    FindOrAwaitGoneOutcome::ProcessRemains => return Err(process_remains(&machine.serial_log)),
                 }
                 // A stale record: the machine is dead, so its leftovers go.
                 dir.retire_machine(op, machine, engine.host(), &mut warn_for(engine, dir))?;
@@ -113,6 +115,7 @@ fn launch_machine(
                     &**backend,
                     &recorded.machine,
                     engine.host(),
+                    None,
                     &mut warn_for(engine, dir),
                 )
                 .map_err(EndMachineError::into_error)?,

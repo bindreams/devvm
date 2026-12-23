@@ -4,6 +4,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::checks::{macos_27, vz_checks};
 use super::control::{Provision, Request};
@@ -13,8 +14,8 @@ use super::storage::{DISK, VzStorage};
 use crate::backend::qemu::backend::{abandon_launch, log_length};
 use crate::backend::qemu::qmp::{QmpEndpoint, Reservation};
 use crate::backend::{
-    Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, MediaFormat, MediaKind, SerialPort, Storage,
-    check_machine_spec, directory_of,
+    AwaitEndOutcome, Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, MediaFormat, MediaKind,
+    SerialPort, Storage, check_machine_spec, directory_of,
 };
 use crate::contain::{VmCommand, VmProcess};
 use crate::host::{Hold, Host, ProcessWatch};
@@ -316,8 +317,13 @@ impl Backend for VzBackend {
     }
 
     /// Waits for the VM's process, which outlives the helper ([`wait_for_vm_end`]).
-    fn await_gone(&self, record: &MachineRecord) -> Result<()> {
-        wait_for_vm_end(self.host, &*self.progress, &record.serial_log, None).map(drop)
+    fn await_gone(&self, record: &MachineRecord, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
+        let gone = wait_for_vm_end(self.host, &*self.progress, &record.serial_log, deadline)?;
+        Ok(if gone {
+            AwaitEndOutcome::Ended
+        } else {
+            AwaitEndOutcome::ProcessRemains
+        })
     }
 
     fn storage(&self) -> &dyn Storage {

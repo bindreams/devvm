@@ -10,7 +10,9 @@ use crate::access::{Keepalive, SshSession, VmExit};
 use crate::backend::contract::KillsOnDrop;
 use crate::backend::fake::FakeBackend;
 use crate::backend::table::table_tests::as_qemu;
-use crate::backend::{AwaitEndOutcome, Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, Storage};
+use crate::backend::{
+    AwaitEndOutcome, Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, RequestBounds, Storage,
+};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::engine_tests::{
@@ -457,8 +459,8 @@ impl Backend for LateRecords {
         self.0.attach(rec)
     }
 
-    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
-        self.0.await_gone(rec)
+    fn await_gone(&self, rec: &MachineRecord, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
+        self.0.await_gone(rec, deadline)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -512,8 +514,8 @@ impl Machine for LateMachine {
         self.inner.try_wait()
     }
 
-    fn request_shutdown(&mut self, deadline: Option<Instant>) -> crate::Result<()> {
-        self.inner.request_shutdown(deadline)
+    fn request_shutdown(&mut self, bounds: RequestBounds) -> crate::Result<()> {
+        self.inner.request_shutdown(bounds)
     }
 
     fn await_end(&mut self, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
@@ -753,8 +755,8 @@ impl Backend for Spied {
         self.inner.attach(rec)
     }
 
-    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
-        self.inner.await_gone(rec)
+    fn await_gone(&self, rec: &MachineRecord, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
+        self.inner.await_gone(rec, deadline)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -820,8 +822,8 @@ impl Machine for SpiedMachine {
         self.inner.try_wait()
     }
 
-    fn request_shutdown(&mut self, deadline: Option<Instant>) -> crate::Result<()> {
-        self.inner.request_shutdown(deadline)
+    fn request_shutdown(&mut self, bounds: RequestBounds) -> crate::Result<()> {
+        self.inner.request_shutdown(bounds)
     }
 
     fn await_end(&mut self, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
@@ -867,8 +869,8 @@ impl Backend for NotesOpLock {
         self.inner.attach(rec)
     }
 
-    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
-        self.inner.await_gone(rec)
+    fn await_gone(&self, rec: &MachineRecord, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
+        self.inner.await_gone(rec, deadline)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -934,8 +936,8 @@ impl Machine for NotesOpLockMachine {
         self.inner.try_wait()
     }
 
-    fn request_shutdown(&mut self, deadline: Option<Instant>) -> crate::Result<()> {
-        self.inner.request_shutdown(deadline)
+    fn request_shutdown(&mut self, bounds: RequestBounds) -> crate::Result<()> {
+        self.inner.request_shutdown(bounds)
     }
 
     fn await_end(&mut self, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {

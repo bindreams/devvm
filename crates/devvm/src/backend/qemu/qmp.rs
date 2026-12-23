@@ -17,7 +17,7 @@ use qapi::{Command, Execute};
 
 use super::ports::{Forward, parse_usernet};
 use super::uds::UnixStream;
-use crate::access::not_started;
+use crate::access::{bound_passed, not_started};
 use crate::backend::FileClaim;
 use crate::host::{Comparison, Hold, Host, Link, ProcessWatch, symlink_metadata_if_present};
 use crate::progress::Progress;
@@ -327,8 +327,8 @@ impl Qmp {
         Qmp::connect_until(host, ep, claim, process, progress, None)
     }
 
-    /// [`Qmp::connect`] given up on at `deadline`, as `TimedOut`: `None` is no limit. The session has the same deadline
-    /// until [`Qmp::set_deadline`].
+    /// [`Qmp::connect`] given up on at `deadline` ([`is_bound_passed`](crate::access::is_bound_passed)): `None` is no
+    /// limit. The session has the same deadline until [`Qmp::set_deadline`].
     pub(crate) fn connect_until(
         host: &dyn Host,
         ep: &QmpEndpoint,
@@ -349,8 +349,9 @@ impl Qmp {
         Ok(qmp)
     }
 
-    /// From now on a command or a wait that has no answer by `deadline` fails as `TimedOut`, after which the session is
-    /// good for nothing: a part of an answer may be lost with it.
+    /// From now on a command or a wait that has no answer by `deadline` fails
+    /// ([`is_bound_passed`](crate::access::is_bound_passed)), after which the session is good for nothing: a part of an
+    /// answer may be lost with it.
     pub(crate) fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.reader.get_mut().set_deadline(deadline);
     }
@@ -365,15 +366,14 @@ impl Qmp {
         )
     }
 
-    fn unanswered(&self, source: std::io::Error) -> Error {
-        Error::new(
-            ErrorKind::TimedOut,
+    fn unanswered(&self) -> Error {
+        bound_passed(Error::new(
+            ErrorKind::Unavailable,
             format!(
                 "QEMU did not answer in time on its control socket {}",
                 self.endpoint.path().display()
             ),
-        )
-        .with_source(source)
+        ))
     }
 
     /// Whether the QEMU process is known to have exited.
@@ -401,7 +401,7 @@ impl Qmp {
             // A QEMU that exits resets the connection on Windows instead of closing it: nothing more comes. Any other
             // error, a corrupt line included, is reported as itself even when QEMU has exited since.
             Err(e) if is_closed(&e) || (self.exited() && e.kind() != std::io::ErrorKind::InvalidData) => 0,
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(self.unanswered(e)),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(self.unanswered()),
             Err(e) => {
                 return Err(Error::io(
                     ErrorKind::Io,
@@ -439,6 +439,13 @@ impl Qmp {
     }
 
     fn execute<C: Command>(&mut self, command: &C) -> Result<C::Ok> {
+        self.send(command)?;
+        self.receive::<C>()
+    }
+
+    /// Sends `command`. An error is of a command that QEMU has not seen
+    /// ([`is_not_started`](crate::access::is_not_started)).
+    fn send<C: Command>(&mut self, command: &C) -> Result<()> {
         let mut line = serde_json::to_string(&Execute::<&C>::from(command)).map_err(|e| {
             Error::new(
                 ErrorKind::Internal,
@@ -452,7 +459,7 @@ impl Qmp {
             .and_then(|()| link.flush())
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::TimedOut && !self.exited() {
-                    return self.unanswered(e);
+                    return self.unanswered();
                 }
                 Error::io(
                     if is_closed(&e) || self.exited() {
@@ -468,7 +475,11 @@ impl Qmp {
                     e,
                 )
             })
-            .map_err(not_started)?;
+            .map_err(not_started)
+    }
+
+    /// The reply to the `C` that was sent last.
+    fn receive<C: Command>(&mut self) -> Result<C::Ok> {
         let what = format!("the reply to {}", C::NAME);
         let value = loop {
             match self.read_message()? {
@@ -499,11 +510,14 @@ impl Qmp {
 
     // Commands --------------------------------------------------------------------------------------------------------
 
-    /// Asks the guest to power down (ACPI). `Ok` means QEMU acknowledged the request; the guest may or may not act on
-    /// it. An error says nothing of whether QEMU saw or acknowledged it: an acknowledgement may have been sent and
-    /// not read.
-    pub(crate) fn system_powerdown(&mut self) -> Result<()> {
-        self.execute(&qmp::system_powerdown {}).map(drop)
+    /// Asks the guest to power down (ACPI). The session's deadline covers sending the request, and `answered_by` takes its
+    /// place from then on. `Ok` means QEMU acknowledged the request; the guest may or may not act on it. An error that
+    /// is not [`is_not_started`](crate::access::is_not_started) is of a request that was sent, and says nothing of
+    /// whether QEMU acknowledged it.
+    pub(crate) fn system_powerdown(&mut self, answered_by: Option<Instant>) -> Result<()> {
+        self.send(&qmp::system_powerdown {})?;
+        self.set_deadline(answered_by);
+        self.receive::<qmp::system_powerdown>().map(drop)
     }
 
     /// Makes QEMU exit now. The socket closes after the reply.
@@ -646,10 +660,10 @@ pub(crate) fn connect_control(
 ) -> Result<(Box<dyn Link>, FileLock)> {
     let too_late = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
     let timed_out = |what: &str| {
-        Error::new(
-            ErrorKind::TimedOut,
+        bound_passed(Error::new(
+            ErrorKind::Unavailable,
             format!("cannot reach {program} at {} in time: {what}", ep.path().display()),
-        )
+        ))
     };
     let exited = |when: &str| {
         Error::new(

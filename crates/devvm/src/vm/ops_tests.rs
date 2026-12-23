@@ -21,7 +21,7 @@ use crate::exit::ExitStatus;
 use crate::test_support::fixtures::{MemoryProgress, TO_THE_END, unicode_home};
 use crate::test_support::host::TestHost;
 use crate::test_support::sshd::refused_addr;
-use crate::test_support::stub_backend::{Attach, StubBackend};
+use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
 use crate::vm::Guest;
 use crate::{Command, ErrorKind, Instance, StopOptions};
 
@@ -640,7 +640,7 @@ fn stop_without_a_timeout_awaits_the_end_without_a_deadline(#[fixture(unicode_ho
 
     instance.stop(&TO_THE_END).unwrap();
 
-    assert_eq!(stub.deadlines(), [None]);
+    assert_eq!(stub.deadlines(), [(WaitKind::End, None)]);
 }
 
 /// `unreachable_by`, with an SSH server that ends every connection, as one that is switched off or refuses the key for
@@ -694,18 +694,6 @@ fn stop_with_kill_and_without_a_timeout_kills_a_guest_that_cannot_be_reached(#[f
     );
 }
 
-/// Asking ends where connecting would; the power-off is waited for without end.
-#[skuld::test]
-fn stop_without_a_timeout_bounds_the_power_button_press_and_not_the_power_off(#[fixture(unicode_home)] home: &Path) {
-    let (fx, stub, _) = stub_fixture(home, Attach::Running);
-    let instance = running_instance(&fx, home);
-
-    instance.stop(&TO_THE_END).unwrap();
-
-    let deadlines = stub.deadlines();
-    assert!(matches!(deadlines[..], [Some(_), None]), "{deadlines:?}");
-}
-
 /// The first `stop` asked the guest, so the second may only speak of itself.
 #[skuld::test]
 fn a_second_stop_that_cannot_reach_the_guest_speaks_only_of_itself(#[fixture(unicode_home)] home: &Path) {
@@ -740,7 +728,7 @@ fn stop_takes_a_timeout_too_long_for_the_clock_as_none(#[fixture(unicode_home)] 
         .unwrap();
 
     assert_eq!(fx.server.commands(), ["exit 0"]);
-    assert_eq!(stub.deadlines(), [None]);
+    assert_eq!(stub.deadlines(), [(WaitKind::End, None)]);
 }
 
 #[skuld::test]

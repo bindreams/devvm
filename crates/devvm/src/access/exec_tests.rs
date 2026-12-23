@@ -51,6 +51,7 @@ fn a_vm_exit_ends_an_exec_whose_close_has_no_room_in_the_session_queue(#[fixture
     let running = runtime::spawn(run_exec(
         session.inner.clone(),
         "hold".to_owned(),
+        None,
         events,
         Arc::default(),
     ))

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::access::SshSession;
-use crate::backend::MachineRecord;
+use crate::backend::{EndError, FindOrAwaitGoneOutcome, MachineRecord};
 use crate::contain::Lifetime;
 use crate::engine::Engine;
 use crate::engine::keys::{read_record, read_target};
@@ -16,7 +16,7 @@ use crate::instance::dir::{EndMachineError, InstanceDir, OpShared};
 use crate::instance::name::InstanceName;
 use crate::instance::registry::Owned;
 use crate::store::fetch::LazyHttp;
-use crate::vm::ops::StopOutcome;
+use crate::vm::ops::{StopBounds, StopOutcome};
 use crate::{Command, Result, StopOptions};
 
 mod image;
@@ -158,7 +158,8 @@ impl Instance {
     ///
     /// A guest that is not down in time is `timed-out`, and a guest that cannot be asked is the error of that. The VM
     /// is then left running, and a guest that is only slow still powers off. With [`StopOptions::kill`] it has been
-    /// killed instead, and the error says so.
+    /// killed instead, and the error says so. A VM that has ended in time while macOS's process for it has not is
+    /// `timed-out` too: nothing is killed, and the next [`Instance::start`] waits for that process.
     pub fn stop(&self, options: &StopOptions) -> Result<()> {
         if let StopOutcome::Requested = self.stop_machine(options)? {
             self.engine
@@ -182,20 +183,28 @@ impl Instance {
         };
         let backend = self.engine.backends().for_guest(record.guest)?;
         let warn = &mut warn_for(&self.engine, dir);
+        let bounds = StopBounds::start(&self.engine, options)?;
         let Some(machine) = recorded.launched() else {
             // The mark is cleared only under this lock, so its launcher died: the machine was never handed over.
-            return dir
-                .end_machine(&op, &**backend, &recorded.machine, self.engine.host(), warn)
-                .map(|()| StopOutcome::Ended)
-                .map_err(EndMachineError::into_error);
+            let host = self.engine.host();
+            return match dir.end_machine(&op, &**backend, &recorded.machine, host, bounds.find(), warn) {
+                Ok(()) => Ok(StopOutcome::Ended),
+                Err(EndMachineError::End(EndError::Remains(_))) => {
+                    Err(ops::process_remains_in_time(&recorded.machine.serial_log))
+                }
+                Err(e) => Err(e.into_error()),
+            };
         };
-        // A machine the backend does not find is not running: the record is stale.
-        let outcome = match dir.find_or_await_gone(&op, &**backend, machine)? {
-            Some(mut running) => {
+        let outcome = match dir.find_or_await_gone(&op, &**backend, machine, bounds.find())? {
+            FindOrAwaitGoneOutcome::Running(mut running) => {
                 let guest = self.engine.guests().os(record.guest)?;
-                ops::stop(&self.engine, dir, &op, &*guest, &mut *running, options)?
+                ops::stop(&self.engine, dir, &op, &*guest, &mut *running, &bounds, options.kill)?
             }
-            None => StopOutcome::Ended,
+            // The record is stale.
+            FindOrAwaitGoneOutcome::Gone => StopOutcome::Ended,
+            FindOrAwaitGoneOutcome::ProcessRemains => {
+                return Err(ops::process_remains_in_time(&machine.serial_log));
+            }
         };
         if let StopOutcome::Requested = outcome {
             return Ok(outcome);
@@ -224,6 +233,7 @@ impl Instance {
                 &**backend,
                 &recorded.machine,
                 self.engine.host(),
+                None,
                 &mut warn_for(&self.engine, dir),
             )
             .map_err(EndMachineError::into_error)?;

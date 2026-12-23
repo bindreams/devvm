@@ -490,24 +490,6 @@ fn stop_whose_kill_fails_names_both_failures_and_keeps_the_record(#[fixture(unic
     assert!(dir.record().unwrap().machine.is_some());
 }
 
-/// The request and the wait for the end share one timeout.
-#[skuld::test]
-fn stop_gives_the_request_and_the_wait_the_same_deadline(#[fixture(unicode_home)] home: &Path) {
-    let (fx, stub, _) = stub_fixture(home, Attach::Running);
-    let dir = instance_in(&fx, "foo", home);
-    record_machine(&dir, &dead_machine(Vec::new()));
-
-    Instance::open_in(&fx.engine, "foo")
-        .unwrap()
-        .stop(&StopOptions::default())
-        .unwrap();
-
-    let deadlines = stub.deadlines();
-    assert_eq!(deadlines.len(), 2);
-    assert!(deadlines[0].is_some());
-    assert_eq!(deadlines[0], deadlines[1]);
-}
-
 #[skuld::test]
 fn stop_when_the_backend_cannot_look_keeps_the_record(#[fixture(unicode_home)] home: &Path) {
     let (fx, stub, _) = stub_fixture(home, Attach::Fails(ErrorKind::Io));

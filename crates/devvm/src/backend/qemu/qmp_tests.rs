@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::{LaunchFileKind, Qmp, QmpEndpoint, VmEnd};
 use crate::ErrorKind;
+use crate::access::is_bound_passed;
 use crate::backend::qemu::ports::Forward;
 use crate::backend::qemu::uds::UnixListener;
 use crate::host::{self, HoldOutcome, Link, ProcessWatch};
@@ -570,7 +571,8 @@ fn connect_with_a_deadline_stops_waiting_for_the_listener_there() {
 
     let error = connect_too_late(&sock);
 
-    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(is_bound_passed(&error), "{error}");
+    assert_ne!(error.kind(), ErrorKind::TimedOut, "{error}");
     let path = sock.endpoint.path().display().to_string();
     assert!(error.message().contains(&path), "{error}");
 }
@@ -583,7 +585,8 @@ fn connect_with_a_deadline_stops_waiting_for_another_session_there() {
 
     let error = connect_too_late(&sock);
 
-    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(is_bound_passed(&error), "{error}");
+    assert_ne!(error.kind(), ErrorKind::TimedOut, "{error}");
     assert!(error.message().contains("another devvm process"), "{error}");
 }
 
@@ -596,11 +599,10 @@ fn a_session_with_a_deadline_ends_a_command_that_has_no_answer_there() {
         assert!(session.command().is_none());
     });
     let mut qmp = sock.connect().unwrap();
-    qmp.set_deadline(Some(Instant::now()));
+    let error = qmp.system_powerdown(Some(Instant::now())).unwrap_err();
 
-    let error = qmp.system_powerdown().unwrap_err();
-
-    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(is_bound_passed(&error), "{error}");
+    assert_ne!(error.kind(), ErrorKind::TimedOut, "{error}");
     drop(qmp);
     server.join().unwrap();
 }
@@ -1317,7 +1319,7 @@ fn wait_for_end_returns_exited_when_the_server_closes_after_shutdown() {
         &MemoryProgress::default(),
     )
     .unwrap();
-    qmp.system_powerdown().unwrap();
+    qmp.system_powerdown(None).unwrap();
     acked.send(()).unwrap();
     let end = end_process_after(server, &process, || qmp.wait_for_end());
 
@@ -1422,7 +1424,7 @@ fn a_server_that_closes_after_query_status_loses_the_next_command() {
     assert_eq!(qmp.query_status().unwrap().state, "running");
     server.join().unwrap();
     process.exit();
-    let error = qmp.system_powerdown().unwrap_err();
+    let error = qmp.system_powerdown(None).unwrap_err();
 
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
 }

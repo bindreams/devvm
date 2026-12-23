@@ -102,14 +102,20 @@ devvm rm dev
 - `ls` lists the instances created from the current directory; `ls --all` lists every one.
 - `stop` keeps the disk; `start` boots it again. The guest's `/tmp` is empty after a restart: keep files under `~`.
 - `stop` asks the guest to shut down and waits up to 30 seconds for it to power off. `--timeout 2m30s` (or a number of
-  seconds, `--timeout 1.5`) sets another limit and `--no-timeout` none; asking the guest to shut down is then still given
+  seconds, `--timeout 1.5`) sets another limit and `--no-timeout` none; a request that cannot be sent is then still given
   up on after 10 minutes. A macOS guest is asked over SSH, so its limit covers connecting too. The time starts once other
-  devvm commands on the instance (a `run`, a `cp`) are done. A guest that is not off in time makes `stop` exit 124 and
-  leaves the VM running: a guest that is only slow still powers off, and a second `stop` waits for it again.
+  devvm commands on the instance (a `run`, a `cp`) are done; waiting for them has no limit. A guest that is not off in
+  time makes `stop` exit 124 and leaves the VM running: a guest that is only slow still powers off, and a second `stop`
+  waits for it again.
 - `stop --kill` kills the VM when the time runs out, and still exits 124. It also kills a VM whose guest cannot be asked
   to shut down; when that is for another reason than the time, `stop` exits 125.
-- `stop --timeout 0` sends the request and exits 0 without waiting; with `--kill` it sends the request, kills the VM at
-  once and exits 124.
+- `stop --timeout 0` sends the request and exits 0 without waiting for the guest; with `--kill` it sends the request,
+  kills the VM at once and exits 124. Sending the request and getting its answer may take up to 20 seconds; a request
+  that cannot be sent by then exits 125, or 124 with `--kill`.
+- macOS runs a macOS guest in a process of its own, which can outlive the VM and still holds the instance's serial log.
+  When only that process is left as the time runs out, `stop` exits 124, says so and kills nothing. After a kill, macOS
+  gets up to 30 seconds to end it; `stop` then names it in its error, with the exit code it had. In both cases the next
+  `start` waits for that process.
 - A command that waits for another process on the same instance says
   `waiting for <program> (PID <pid>) on instance <name>`, where `<program>` is the name of the holder's executable.
   Only a holder of the exclusive lock is named (`start`, `stop`, `reboot`, `rm`, and devvm's own cleanup of abandoned

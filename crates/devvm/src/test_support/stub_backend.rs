@@ -8,7 +8,8 @@ use std::time::Instant;
 
 use crate::backend::fake::FakeStorage;
 use crate::backend::{
-    AwaitEndOutcome, Backend, Check, Detail, Endpoint, Machine, MachineExit, MachineRecord, MachineSpec, Storage,
+    AwaitEndOutcome, Backend, Check, Detail, Endpoint, Machine, MachineExit, MachineRecord, MachineSpec, RequestBounds,
+    Storage,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -27,14 +28,30 @@ pub enum Attach {
     FailsWith(Error),
 }
 
+/// A wait of a stop that the stub was given a deadline for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitKind {
+    /// `await_gone`.
+    Gone,
+    /// `RequestBounds::sent` and `RequestBounds::answered` of `request_shutdown`.
+    Sent,
+    Answered,
+    /// `await_end`.
+    End,
+}
+
+/// The deadlines given, in order.
+type Deadlines = Arc<Mutex<Vec<(WaitKind, Option<Instant>)>>>;
+
 /// Something a test does while a machine is being stopped.
 type OnStop = Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>;
 
 pub struct StubBackend {
     attach: Mutex<Attach>,
-    stop_fails: Mutex<Vec<&'static str>>,
+    stop_fails: Mutex<Vec<(&'static str, Error)>>,
+    gone: Mutex<AwaitEndOutcome>,
     end: Mutex<AwaitEndOutcome>,
-    deadlines: Arc<Mutex<Vec<Option<Instant>>>>,
+    deadlines: Deadlines,
     calls: Arc<Mutex<Vec<String>>>,
     on_stop: OnStop,
     storage: FakeStorage,
@@ -57,6 +74,7 @@ impl StubBackend {
         Arc::new(StubBackend {
             attach: Mutex::new(attach),
             stop_fails: Mutex::default(),
+            gone: Mutex::new(AwaitEndOutcome::Ended),
             end: Mutex::new(AwaitEndOutcome::Ended),
             deadlines: Arc::default(),
             calls: Arc::new(Mutex::new(Vec::new())),
@@ -86,16 +104,37 @@ impl StubBackend {
 
     /// From now on `calls` of the machines found fail (and are still counted).
     pub fn fail(&self, calls: &[&'static str]) {
-        *self.stop_fails.lock().unwrap() = calls.to_vec();
+        *self.stop_fails.lock().unwrap() = calls
+            .iter()
+            .map(|call| {
+                let error = Error::new(ErrorKind::Io, format!("the stub machine refuses to {call}"));
+                (*call, error)
+            })
+            .collect();
+    }
+
+    /// From now on `call` of the machines found fails with `error` too.
+    pub fn fail_with(&self, call: &'static str, error: Error) {
+        self.stop_fails.lock().unwrap().push((call, error));
     }
 
     /// From now on `await_end` of the machines found answers `StillRunning`.
     pub fn never_end(&self) {
-        *self.end.lock().unwrap() = AwaitEndOutcome::StillRunning;
+        self.end_as(AwaitEndOutcome::StillRunning);
     }
 
-    /// The deadlines `request_shutdown` and `await_end` were given so far, in order.
-    pub fn deadlines(&self) -> Vec<Option<Instant>> {
+    /// From now on `await_end` of the machines found answers `outcome`.
+    pub fn end_as(&self, outcome: AwaitEndOutcome) {
+        *self.end.lock().unwrap() = outcome;
+    }
+
+    /// From now on `await_gone` answers `outcome`.
+    pub fn gone_as(&self, outcome: AwaitEndOutcome) {
+        *self.gone.lock().unwrap() = outcome;
+    }
+
+    /// The deadlines the waits were given so far, in order.
+    pub fn deadlines(&self) -> Vec<(WaitKind, Option<Instant>)> {
         self.deadlines.lock().unwrap().clone()
     }
 
@@ -133,10 +172,11 @@ impl Backend for StubBackend {
         }
     }
 
-    /// Counted; the stub's machines are gone once `attach` says so.
-    fn await_gone(&self, _rec: &MachineRecord) -> Result<()> {
+    /// Counted; answers as [`StubBackend::gone_as`] says, `Ended` by default.
+    fn await_gone(&self, _rec: &MachineRecord, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
         self.calls.lock().unwrap().push("await_gone".to_owned());
-        Ok(())
+        self.deadlines.lock().unwrap().push((WaitKind::Gone, deadline));
+        Ok(*self.gone.lock().unwrap())
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -157,9 +197,9 @@ impl Backend for StubBackend {
 
 struct StubMachine {
     record: MachineRecord,
-    fails: Vec<&'static str>,
+    fails: Vec<(&'static str, Error)>,
     end: AwaitEndOutcome,
-    deadlines: Arc<Mutex<Vec<Option<Instant>>>>,
+    deadlines: Deadlines,
     calls: Arc<Mutex<Vec<String>>>,
     on_stop: OnStop,
 }
@@ -170,10 +210,9 @@ impl StubMachine {
         if let Some(hook) = self.on_stop.lock().unwrap().as_mut() {
             hook();
         }
-        if self.fails.contains(&call) {
-            Err(Error::new(ErrorKind::Io, format!("the stub machine refuses to {call}")))
-        } else {
-            Ok(())
+        match self.fails.iter().find(|(failing, _)| *failing == call) {
+            Some((_, error)) => Err(error.clone()),
+            None => Ok(()),
         }
     }
 }
@@ -209,13 +248,16 @@ impl Machine for StubMachine {
         ))
     }
 
-    fn request_shutdown(&mut self, deadline: Option<Instant>) -> Result<()> {
-        self.deadlines.lock().unwrap().push(deadline);
+    fn request_shutdown(&mut self, bounds: RequestBounds) -> Result<()> {
+        self.deadlines
+            .lock()
+            .unwrap()
+            .extend([(WaitKind::Sent, bounds.sent), (WaitKind::Answered, bounds.answered)]);
         self.stop("request_shutdown")
     }
 
     fn await_end(&mut self, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
-        self.deadlines.lock().unwrap().push(deadline);
+        self.deadlines.lock().unwrap().push((WaitKind::End, deadline));
         self.stop("await_end")?;
         Ok(self.end)
     }

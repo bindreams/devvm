@@ -48,7 +48,7 @@ fn qapi_crate_handles_every_command_and_event_on_qemu_11_1(
     assert_eq!(session.wait_for_end().unwrap(), VmEnd::Paused("paused".to_owned()));
     session.cont().unwrap();
 
-    session.system_powerdown().unwrap();
+    session.system_powerdown(None).unwrap();
     // `RESET` is awaited by the call itself.
     session.system_reset().unwrap();
 

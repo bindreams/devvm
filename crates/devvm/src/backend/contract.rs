@@ -16,7 +16,9 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 
-use crate::backend::{AwaitEndOutcome, Backend, Machine, MachineRecord, MachineSpec, Patch, Storage, Video};
+use crate::backend::{
+    AwaitEndOutcome, Backend, Machine, MachineRecord, MachineSpec, Patch, RequestBounds, Storage, Video,
+};
 use crate::contain::VmProcess;
 use crate::host::Accel;
 use crate::store::layers::layers_tests::{Env, env, key, request};
@@ -25,7 +27,7 @@ use crate::{Arch, ErrorKind};
 
 /// Presses the power button of `machine` and waits for its end, however long that takes.
 pub(crate) fn shut_down(machine: &mut dyn Machine) -> crate::Result<()> {
-    machine.request_shutdown(None)?;
+    machine.request_shutdown(RequestBounds::NONE)?;
     assert_eq!(machine.await_end(None)?, AwaitEndOutcome::Ended);
     Ok(())
 }

@@ -10,10 +10,10 @@ use std::time::Instant;
 
 use super::args::guest_port;
 use super::qmp::{Qmp, QmpEndpoint, VmEnd};
-use crate::access::{is_not_started, not_started};
+use crate::access::{bound_passed, is_bound_passed, is_not_started, not_started};
 use crate::backend::{
-    AwaitEndOutcome, Endpoint, FileClaim, Machine, MachineExit, MachineRecord, NOT_ASKED, PRINTED_NOTHING, SshEndpoint,
-    directory_of,
+    AwaitEndOutcome, Endpoint, FileClaim, Machine, MachineExit, MachineRecord, PRINTED_NOTHING, RequestBounds,
+    SshEndpoint, directory_of,
 };
 use crate::contain::VmProcess;
 use crate::host::{Host, ProcessWatch, read_from};
@@ -227,9 +227,9 @@ impl QemuMachine {
 
     /// Sends the powerdown request; the session it was acknowledged on. A failure before the request was sent
     /// [`is_not_started`].
-    fn power_down(&self, deadline: Option<Instant>) -> Result<Qmp> {
-        let mut qmp = self.open_for_powerdown(deadline).map_err(not_started)?;
-        qmp.system_powerdown()?;
+    fn power_down(&self, bounds: RequestBounds) -> Result<Qmp> {
+        let mut qmp = self.open_for_powerdown(bounds.sent).map_err(not_started)?;
+        qmp.system_powerdown(bounds.answered)?;
         Ok(qmp)
     }
 
@@ -341,23 +341,22 @@ impl Machine for QemuMachine {
     /// error naming its state, because a paused VM ignores the request. A session lost under the request's reply is QEMU
     /// gone or going, which `await_end` confirms by the process. One lost before the request was sent asked nothing, so
     /// only QEMU's end makes it `Ok`.
-    fn request_shutdown(&mut self, deadline: Option<Instant>) -> Result<()> {
+    fn request_shutdown(&mut self, bounds: RequestBounds) -> Result<()> {
         self.require_resumed("shut the VM down")?;
-        match self.power_down(deadline) {
+        match self.power_down(bounds) {
             Ok(session) => self.powering_down = Some(session),
-            Err(e) if is_not_started(&e) => match e.kind() {
+            Err(e) if is_not_started(&e) => {
                 // A QEMU on its way out closes the socket before it exits.
-                ErrorKind::ConnectionLost => {
-                    if !self.vm.wait_until(deadline)? {
-                        return Err(e
-                            .with_context(ErrorKind::TimedOut, "QEMU still runs")
-                            .with_step(NOT_ASKED));
-                    }
+                if e.kind() != ErrorKind::ConnectionLost {
+                    return Err(e);
                 }
-                ErrorKind::TimedOut => return Err(e.with_step(NOT_ASKED)),
-                _ => return Err(e),
-            },
-            Err(e) if e.kind() == ErrorKind::ConnectionLost => {}
+                if !self.vm.wait_until(bounds.sent).map_err(not_started)? {
+                    return Err(not_started(bound_passed(
+                        e.with_context(ErrorKind::ConnectionLost, "QEMU still runs"),
+                    )));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::ConnectionLost || is_bound_passed(&e) => {}
             Err(e) => return Err(e),
         }
         Ok(())
@@ -378,7 +377,7 @@ impl Machine for QemuMachine {
                     .with_serial_log(&self.record.serial_log));
                 }
                 // The process says which it is: QEMU gone, or still running.
-                Err(e) if matches!(e.kind(), ErrorKind::ConnectionLost | ErrorKind::TimedOut) => {}
+                Err(e) if e.kind() == ErrorKind::ConnectionLost || is_bound_passed(&e) => {}
                 Err(e) => return Err(e),
             }
         }

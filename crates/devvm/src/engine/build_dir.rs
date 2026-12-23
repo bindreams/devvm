@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -76,7 +77,7 @@ impl<'a> BuildDir<'a> {
 impl Drop for BuildDir<'_> {
     fn drop(&mut self) {
         let progress = self.engine.progress();
-        if !end_recorded_machine(self.engine, &self.hex) {
+        if !end_recorded_machine(self.engine, &self.hex, None) {
             return;
         }
         if let Err(e) = remove_tree(&self.path) {
@@ -110,7 +111,7 @@ pub(super) fn sweep(engine: &Engine) {
         match locks.try_build(&hex) {
             Ok(Probe::Held) => {}
             Ok(Probe::Free(_lock)) => {
-                if end_recorded_machine(engine, &hex)
+                if end_recorded_machine(engine, &hex, Some(Instant::now()))
                     && remove_directory(engine, &hex)
                     && let Err(e) = locks.remove_build(&hex)
                 {
@@ -120,7 +121,9 @@ pub(super) fn sweep(engine: &Engine) {
             // No lock file to serialize on: two sweeps removing one tree make each other fail on Windows, so the one that
             // does not hold `dead.lock` leaves it to the next sweep.
             Ok(Probe::Gone) => {
-                match locks.deleting(|| end_recorded_machine(engine, &hex) && remove_directory(engine, &hex)) {
+                match locks.deleting(|| {
+                    end_recorded_machine(engine, &hex, Some(Instant::now())) && remove_directory(engine, &hex)
+                }) {
                     Ok(_) => {}
                     Err(e) => progress.warn(&format!("cannot delete build {hex}: {}", e.message())),
                 }
@@ -238,8 +241,9 @@ pub(crate) fn read_machine(build: &Path) -> std::result::Result<Option<BuildMach
 
 /// Ends the machine the build `hex` recorded, if any ([`end_machine`]); whether its directory may go. A machine that
 /// may still run keeps it, with a warning: one that a later devvm command may end is left to it, and one that no devvm
-/// command can end (its record cannot be read or checked, or no backend runs its guest) names the step by hand.
-fn end_recorded_machine(engine: &Engine, hex: &str) -> bool {
+/// command can end (its record cannot be read or checked, or no backend runs its guest) names the step by hand. The end
+/// of a machine that no longer runs is waited for until `deadline`; `None` is no limit.
+fn end_recorded_machine(engine: &Engine, hex: &str, deadline: Option<Instant>) -> bool {
     let dir = engine.dirs.builds().join(hex);
     let progress = engine.progress();
     let left = |what: &str, why: &str| {
@@ -264,7 +268,7 @@ fn end_recorded_machine(engine: &Engine, hex: &str) -> bool {
         Ok(backend) => backend,
         Err(e) => return by_hand("stop", e.message()),
     };
-    let ended = end_machine(&**backend, &recorded.machine, engine.host(), &mut |text| {
+    let ended = end_machine(&**backend, &recorded.machine, engine.host(), deadline, &mut |text| {
         progress.warn(&format!("build {hex}: {text}"))
     });
     match ended {
@@ -272,5 +276,6 @@ fn end_recorded_machine(engine: &Engine, hex: &str) -> bool {
         Err(EndError::Find(e)) if e.kind() == ErrorKind::ProcessRecord => by_hand("check", e.message()),
         Err(EndError::Find(e)) => left("check", e.message()),
         Err(EndError::Kill(e)) => left("stop", e.message()),
+        Err(EndError::Remains(e)) => left("clean up after", e.message()),
     }
 }

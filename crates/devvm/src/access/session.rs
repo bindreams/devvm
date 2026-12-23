@@ -19,7 +19,7 @@ use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicK
 use secrecy::{ExposeSecret, SecretString};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
-use tokio::time::{sleep, sleep_until, timeout};
+use tokio::time::{sleep, sleep_until};
 
 use self::watched::Watched;
 use crate::access::runtime;
@@ -278,8 +278,10 @@ impl BootGate {
             match bound {
                 Some(bound) => {
                     tokio::select! {
-                        () = bound.passes() => return bound,
+                        // A bound that was replaced ends nothing, though its deadline has passed since.
+                        biased;
                         _ = receiver.changed() => {}
+                        () = bound.passes() => return bound,
                     }
                 }
                 None => {
@@ -407,13 +409,12 @@ impl Context {
     }
 
     fn bound_passed(&self, awaiting: &str, limit: Duration) -> Error {
-        self.lost(awaiting, &format!("it did not happen within {}", humanly(limit)))
-            .with_source(BoundPassed { reached_guest: true })
+        bound_passed(self.lost(awaiting, &format!("it did not happen within {}", humanly(limit))))
     }
 }
 
-/// The source of an error for an operation that failed before anything of it reached the guest: its channel could not
-/// be opened. Running it again, on another connection, repeats nothing.
+/// The source of an error for an operation that failed before anything of it reached the guest. Running it again, on
+/// another connection, repeats nothing.
 #[derive(Debug)]
 struct NotStarted;
 
@@ -425,19 +426,24 @@ impl std::fmt::Display for NotStarted {
 
 impl std::error::Error for NotStarted {}
 
-/// `error`, marked as one of an operation that had not started (see [`is_not_started`]).
+/// `error`, marked as one of an operation that had not started (see [`is_not_started`]). It stays marked as one that a
+/// bound ended ([`is_bound_passed`]).
 pub(crate) fn not_started(error: Error) -> Error {
-    error.with_source(NotStarted)
+    if is_bound_passed(&error) {
+        error.with_source(BoundPassed { reached_guest: false })
+    } else {
+        error.with_source(NotStarted)
+    }
 }
 
 /// Whether `error` is of an operation that failed before anything of it reached the guest. Only such an operation may
 /// be run again on a new connection: a command that was sent may have run.
 pub(crate) fn is_not_started(error: &Error) -> bool {
     std::error::Error::source(error).is_some_and(|source| source.is::<NotStarted>())
-        || bound_passed(error).is_some_and(|passed| !passed.reached_guest)
+        || passed_bound(error).is_some_and(|passed| !passed.reached_guest)
 }
 
-/// The source of an error for a wait that a [`BootBound`] ended.
+/// The source of an error for a wait that its bound ended.
 #[derive(Clone, Copy, Debug)]
 struct BoundPassed {
     /// Whether anything of the operation may have reached the guest.
@@ -452,23 +458,18 @@ impl std::fmt::Display for BoundPassed {
 
 impl std::error::Error for BoundPassed {}
 
-fn bound_passed(error: &Error) -> Option<&BoundPassed> {
+/// `error`, marked as one of a wait that its bound ended (see [`is_bound_passed`]).
+pub(crate) fn bound_passed(error: Error) -> Error {
+    error.with_source(BoundPassed { reached_guest: true })
+}
+
+fn passed_bound(error: &Error) -> Option<&BoundPassed> {
     std::error::Error::source(error).and_then(|source| source.downcast_ref())
 }
 
-/// Whether `error` is of a wait that a [`BootBound`] ended.
+/// Whether `error` is of a wait that its bound ended.
 pub(crate) fn is_bound_passed(error: &Error) -> bool {
-    bound_passed(error).is_some()
-}
-
-/// `error` of an operation of which nothing has reached the guest: a passed bound is marked so (see
-/// [`is_not_started`]), and any other error stays as it is.
-pub(super) fn before_the_guest(error: Error) -> Error {
-    if is_bound_passed(&error) {
-        error.with_source(BoundPassed { reached_guest: false })
-    } else {
-        error
-    }
+    passed_bound(error).is_some()
 }
 
 /// The source of an error for a wait that ended because the VM process exited.
@@ -565,6 +566,11 @@ pub(crate) struct SshSession {
 }
 
 impl Inner {
+    /// [`SshSession::bound_by`].
+    pub(super) fn bound_by(&self, bound: Option<BootBound>) {
+        self.boot.set(bound);
+    }
+
     /// Runs `operation`, ending it early when the VM process exits, when a booting guest passes its boot bound and, as
     /// `watch` says, when the connection ends. `awaiting` names the operation in those errors.
     pub(super) async fn guarded<T>(
@@ -642,14 +648,34 @@ enum Proof {
     Password(SecretString),
 }
 
+/// How often a connect is attempted, and until when.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Attempts {
+    /// Once: the guest should be up, so a failure is final.
+    Once(BootBound),
+    /// Until one succeeds, as for a booting guest.
+    UntilUp(BootBound),
+}
+
+impl Attempts {
+    /// One attempt within [`Keepalive::handshake_bound`] of `ka`, from now.
+    pub(crate) fn once(ka: Keepalive) -> Result<Attempts> {
+        Ok(Attempts::Once(BootBound::start(ka.handshake_bound()?)?))
+    }
+
+    /// `boot` for a guest that is still booting, `None` for one that should be up.
+    fn of(boot: Option<BootBound>, ka: Keepalive) -> Result<Attempts> {
+        boot.map_or_else(|| Attempts::once(ka), |bound| Ok(Attempts::UntilUp(bound)))
+    }
+}
+
 /// Everything one connect needs, owned so it can move into the runtime.
 struct Connect {
     proof: Proof,
+    /// Checked by [`Keepalive::handshake_bound`].
     ka: Keepalive,
-    /// [`Keepalive::handshake_bound`] of `ka`, which `SshSession::connect` has checked.
-    handshake_bound: Duration,
     vm: VmExit,
-    boot: Option<BootBound>,
+    attempts: Attempts,
     ctx: Context,
 }
 
@@ -725,26 +751,28 @@ impl Connect {
                 ctx: self.ctx,
                 transport,
                 vm: self.vm,
-                boot: BootGate::new(self.boot),
+                boot: BootGate::new(match self.attempts {
+                    Attempts::Once(_) => None,
+                    Attempts::UntilUp(bound) => Some(bound),
+                }),
             }),
         }
     }
 
-    /// A single attempt that is final, bounded by the handshake bound and the VM's end.
-    async fn once(self) -> Result<SshSession> {
+    /// A single attempt that is final, ended by the handshake bound `bound` and the VM's end.
+    async fn once(self, bound: BootBound) -> Result<SshSession> {
         let awaiting = format!("waiting for SSH on {} to answer", self.ctx.addr);
         let config = self.config();
-        let bound = self.handshake_bound;
-        let outcome = tokio::select! {
-            outcome = timeout(bound, self.attempt(&config)) => outcome,
-            end = self.vm.gone() => return Err(self.ctx.vm_ended(&awaiting, &end)),
-        };
-        match outcome {
-            Ok(Ok(parts)) => Ok(self.session(parts)),
-            Ok(Err(failure)) => Err(failure.into_error(&self.ctx, None)),
-            Err(_) => Err(self.ctx.lost(
+        tokio::select! {
+            biased;
+            outcome = self.attempt(&config) => match outcome {
+                Ok(parts) => Ok(self.session(parts)),
+                Err(failure) => Err(failure.into_error(&self.ctx, None)),
+            },
+            end = self.vm.gone() => Err(self.ctx.vm_ended(&awaiting, &end)),
+            () = bound.passes() => Err(self.ctx.lost(
                 &awaiting,
-                &format!("no answer within the handshake bound of {}", humanly(bound)),
+                &format!("no answer within the handshake bound of {}", humanly(bound.limit)),
             )),
         }
     }
@@ -809,7 +837,18 @@ impl SshSession {
         boot: Option<BootBound>,
         progress: &dyn Progress,
     ) -> Result<SshSession> {
-        let handshake_bound = ka.handshake_bound()?;
+        SshSession::connect_by(target, ka, vm, Attempts::of(boot, ka)?, progress)
+    }
+
+    /// [`SshSession::connect`] with the attempts said: a session from [`Attempts::UntilUp`] stays "booting", under the
+    /// same bound.
+    pub(crate) fn connect_by(
+        target: &SshTarget,
+        ka: Keepalive,
+        vm: VmExit,
+        attempts: Attempts,
+        progress: &dyn Progress,
+    ) -> Result<SshSession> {
         let proof = Proof::Key {
             pinned: PublicKey::from_openssh(&target.host_public)
                 .map_err(|e| key_error("the pinned host key is not an OpenSSH public key", e))?,
@@ -823,7 +862,7 @@ impl SshSession {
             user: target.user.clone(),
             serial_log: target.serial_log.clone(),
         };
-        SshSession::start(proof, ctx, ka, handshake_bound, vm, boot, progress)
+        SshSession::start(proof, ctx, ka, vm, attempts, progress)
     }
 
     /// [`SshSession::connect`] with a password, accepting any host key. A refused password is `io`, naming neither it
@@ -835,37 +874,37 @@ impl SshSession {
         boot: Option<BootBound>,
         progress: &dyn Progress,
     ) -> Result<SshSession> {
-        let handshake_bound = ka.handshake_bound()?;
+        let attempts = Attempts::of(boot, ka)?;
         let ctx = Context {
             addr: target.addr,
             user: target.user.clone(),
             serial_log: target.serial_log.clone(),
         };
         let proof = Proof::Password(target.password.clone());
-        SshSession::start(proof, ctx, ka, handshake_bound, vm, boot, progress)
+        SshSession::start(proof, ctx, ka, vm, attempts, progress)
     }
 
     fn start(
         proof: Proof,
         ctx: Context,
         ka: Keepalive,
-        handshake_bound: Duration,
         vm: VmExit,
-        boot: Option<BootBound>,
+        attempts: Attempts,
         progress: &dyn Progress,
     ) -> Result<SshSession> {
+        // An SSH client that never gives up on a silent peer is refused, whatever bounds the connect.
+        ka.handshake_bound()?;
         let connect = Connect {
-            handshake_bound,
             ctx,
             proof,
             ka,
             vm,
-            boot,
+            attempts,
         };
         runtime::run_reporting("connecting over SSH", progress, move |messages| async move {
-            match connect.boot {
-                Some(bound) => connect.until_up(bound, messages).await,
-                None => connect.once().await,
+            match connect.attempts {
+                Attempts::UntilUp(bound) => connect.until_up(bound, messages).await,
+                Attempts::Once(bound) => connect.once(bound).await,
             }
         })?
     }
@@ -882,7 +921,7 @@ impl SshSession {
 
     /// From now on `bound` ends a wait in the boot bound's place, one already in flight included.
     pub(crate) fn bound_by(&self, bound: Option<BootBound>) {
-        self.inner.boot.set(bound);
+        self.inner.bound_by(bound);
     }
 
     /// Runs `command` through the guest's SSH `exec`, copying guest stdout and stderr to `out` and `err` as they
@@ -897,11 +936,24 @@ impl SshSession {
         out: &mut dyn std::io::Write,
         err: &mut dyn std::io::Write,
     ) -> Result<ExecEnd> {
+        self.exec_bounded(command, None, out, err)
+    }
+
+    /// [`SshSession::exec`]; once the command is sent, `once_sent` takes the place of the session's bound. An error from
+    /// before then [`is_not_started`], unless the VM ended.
+    fn exec_bounded(
+        &self,
+        command: &str,
+        once_sent: Option<BootBound>,
+        out: &mut dyn std::io::Write,
+        err: &mut dyn std::io::Write,
+    ) -> Result<ExecEnd> {
         let (sender, receiver) = mpsc::channel(EVENT_BUFFER);
         let arrived = Arc::new(Arrived::default());
         runtime::spawn(run_exec(
             self.inner.clone(),
             command.to_owned(),
+            once_sent,
             sender,
             arrived.clone(),
         ))?;
@@ -911,8 +963,18 @@ impl SshSession {
     /// [`SshSession::exec`] into memory: the sinks are `Vec`s, so the host output never closes. What is lost after the
     /// status is in [`Output::loss`].
     pub(crate) fn exec_collect(&self, command: &str) -> Result<Output> {
+        self.collect(command, None)
+    }
+
+    /// [`SshSession::exec_collect`]; the session's bound covers opening the channel and sending the command, and `answer`
+    /// takes its place from then on.
+    pub(crate) fn exec_collect_answered_by(&self, command: &str, answer: BootBound) -> Result<Output> {
+        self.collect(command, Some(answer))
+    }
+
+    fn collect(&self, command: &str, once_sent: Option<BootBound>) -> Result<Output> {
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        match self.exec(command, &mut stdout, &mut stderr)? {
+        match self.exec_bounded(command, once_sent, &mut stdout, &mut stderr)? {
             ExecEnd::Finished(status) => Ok(Output {
                 status,
                 stdout,

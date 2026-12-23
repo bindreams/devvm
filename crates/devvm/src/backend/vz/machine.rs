@@ -7,15 +7,15 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::backend::{PROGRAM, Started};
 use super::control::{Request, Session, installed, started};
 use crate::backend::qemu::machine::{printed_since, unreadable_log};
 use crate::backend::qemu::qmp::QmpEndpoint;
 use crate::backend::{
-    AwaitEndOutcome, Endpoint, FileClaim, Machine, MachineExit, MachineRecord, PRINTED_NOTHING, SshEndpoint,
-    directory_of,
+    AwaitEndOutcome, Endpoint, FileClaim, Machine, MachineExit, MachineRecord, PRINTED_NOTHING, RequestBounds,
+    SshEndpoint, directory_of, process_remains,
 };
 use crate::contain::VmProcess;
 use crate::host::watch::RETRY;
@@ -30,6 +30,10 @@ mod machine_macos_tests;
 #[cfg(test)]
 #[path = "machine_tests.rs"]
 mod machine_tests;
+
+/// How long macOS gets, from the exit of a killed helper, to end its process for the VM. macOS normally takes a few
+/// milliseconds.
+const KILL_BOUND: Duration = Duration::from_secs(30);
 
 /// What the helper wrote to its standard output and error: `vz-helper.log` in the instance directory.
 pub(super) fn helper_log(dir: &Path) -> PathBuf {
@@ -154,19 +158,29 @@ impl Helper {
     /// The helper exits once its VM has stopped; this returns once its VM's process has exited too
     /// ([`wait_for_vm_end`]).
     fn await_end(&mut self, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
-        if !self.vm.wait_until(deadline)?
-            || !wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log, deadline)?
-        {
+        if !self.vm.wait_until(deadline)? {
             return Ok(AwaitEndOutcome::StillRunning);
+        }
+        if !wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log, deadline)? {
+            return Ok(AwaitEndOutcome::ProcessRemains);
         }
         self.remove_leftovers();
         Ok(AwaitEndOutcome::Ended)
     }
 
-    /// Kills the helper, which ends its VM, and returns once its VM's process has exited too ([`wait_for_vm_end`]).
+    /// Kills the helper, which ends its VM, and returns once its VM's process has exited too. One that has not within
+    /// [`KILL_BOUND`] is the error ([`process_remains`]).
     fn kill(&mut self) -> Result<()> {
+        self.kill_within(KILL_BOUND)
+    }
+
+    /// [`Helper::kill`] that gives macOS `bound`.
+    fn kill_within(&mut self, bound: Duration) -> Result<()> {
         self.vm.kill()?;
-        wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log, None)?;
+        let deadline = Some(Instant::now() + bound);
+        if !wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log, deadline)? {
+            return Err(process_remains(&self.record.serial_log));
+        }
         self.remove_leftovers();
         Ok(())
     }
@@ -266,7 +280,7 @@ impl VzInstall {
         self.helper.await_end(None).map(drop)
     }
 
-    /// Kills the helper, which ends its VM, and returns once its VM's process has exited too.
+    /// [`Helper::kill`].
     pub(crate) fn kill(&mut self) -> Result<()> {
         self.helper.kill()
     }
@@ -342,7 +356,7 @@ impl Machine for VzMachine {
 
     /// `NotSupported`: Virtualization.framework's stop request opens loginwindow's Shut Down dialog, which nothing
     /// headless answers. A macOS guest is shut down from inside ([`crate::guest::Shutdown::Command`]).
-    fn request_shutdown(&mut self, _deadline: Option<Instant>) -> Result<()> {
+    fn request_shutdown(&mut self, _bounds: RequestBounds) -> Result<()> {
         Err(Error::new(
             ErrorKind::NotSupported,
             "a macOS VM has no power button devvm can press; the guest shuts itself down",

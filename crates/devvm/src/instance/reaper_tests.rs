@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::backend::fake::FakeBackend;
 use crate::backend::table::table_tests::{as_qemu, no_backends, routed, split};
-use crate::backend::{Backend, MachineRecord};
+use crate::backend::{AwaitEndOutcome, Backend, MachineRecord};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::engine_tests::dead_machine;
@@ -19,7 +19,7 @@ use crate::store::layers::layers_tests::names;
 use crate::test_support::claimed::claimed;
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::host::TestHost;
-use crate::test_support::stub_backend::{Attach, StubBackend};
+use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
 use crate::{ErrorKind, GuestKind};
 
 fn machine(sleeper: &Sleeper) -> MachineRecord {
@@ -132,6 +132,38 @@ fn the_vm_of_a_dead_owner_is_killed_through_the_backend_of_its_guest_kind(#[fixt
         assert_eq!(report.reaped, ["foo"], "{}: {:?}", kind.as_str(), report.warnings);
         assert_eq!(stub.calls(), ["attach", "kill"], "{}", kind.as_str());
     }
+}
+
+/// Every devvm command reaps first, so a pass only looks.
+#[skuld::test]
+fn an_instance_whose_vm_has_ended_but_not_its_process_is_left_for_the_next_pass(#[fixture(unicode_home)] home: &Path) {
+    let stub = StubBackend::new(Attach::Gone);
+    stub.gone_as(AwaitEndOutcome::ProcessRemains);
+    let fx = fixture_with(home, as_qemu(stub.clone()));
+    let owned = create(&fx, Some("foo"));
+    set_machine(owned.dir(), dead_machine(Vec::new()));
+    drop(owned);
+
+    let report = fx.registry.reap();
+
+    assert!(report.reaped.is_empty());
+    let [warning] = &report.warnings[..] else {
+        panic!("{:?}", report.warnings);
+    };
+    assert!(
+        warning.starts_with("cannot clean up after the VM of instance foo: the VM has ended, but macOS's process"),
+        "{warning}"
+    );
+    assert!(
+        warning.ends_with("; it is left for the next devvm command"),
+        "{warning}"
+    );
+    let [(WaitKind::Gone, Some(deadline))] = stub.deadlines()[..] else {
+        panic!("{:?}", stub.deadlines());
+    };
+    assert!(deadline <= std::time::Instant::now(), "the pass waits");
+    stub.gone_as(AwaitEndOutcome::Ended);
+    assert_eq!(fx.registry.reap().reaped, ["foo"]);
 }
 
 #[skuld::test]

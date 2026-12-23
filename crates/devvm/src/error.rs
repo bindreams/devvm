@@ -29,7 +29,7 @@ pub enum ErrorKind {
     StatusFile,
     NoExitStatus,
     ConnectionLost,
-    /// The guest did not shut down within the time `stop` was given; with `kill`, the VM has been killed since.
+    /// A wait of `stop` ran out of the time it was given, or `stop` killed the VM without waiting.
     TimedOut,
     /// The guest presented a host key other than the pinned one.
     HostKey,

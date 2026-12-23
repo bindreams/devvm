@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{VzMachine, wait_for_vm_end};
-use crate::backend::{AwaitEndOutcome, Machine, MachineRecord};
+use crate::backend::{AwaitEndOutcome, Backend, Machine, MachineRecord, is_process_remains};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::host;
@@ -13,6 +13,7 @@ use crate::progress::{Event, Progress};
 use crate::store::lock::{FileLock, Mode};
 use crate::test_support::claimed::claimed;
 use crate::test_support::fixtures::{ChannelProgress, unicode_home};
+use crate::test_support::vz::backend_over;
 
 #[skuld::test]
 fn the_end_of_a_vm_whose_serial_log_is_not_there_is_not_waited_for(#[fixture(unicode_home)] home: &Path) {
@@ -96,7 +97,7 @@ fn a_passed_deadline_leaves_a_vm_that_outlives_its_helper(#[fixture(unicode_home
 
     let outcome = machine.await_end(Some(Instant::now())).unwrap();
 
-    assert_eq!(outcome, AwaitEndOutcome::StillRunning);
+    assert_eq!(outcome, AwaitEndOutcome::ProcessRemains);
     assert!(home.join("leftover").exists(), "the VM had not ended");
 }
 
@@ -123,6 +124,42 @@ fn a_deadline_that_passes_during_the_wait_for_the_vm_ends_it(#[fixture(unicode_h
         .await_end(Some(Instant::now() + Duration::from_millis(100)))
         .unwrap();
 
-    assert_eq!(outcome, AwaitEndOutcome::StillRunning);
+    assert_eq!(outcome, AwaitEndOutcome::ProcessRemains);
     assert!(home.join("leftover").exists(), "the VM had not ended");
+}
+
+#[skuld::test]
+fn a_kill_gives_up_on_a_vm_that_outlives_its_helper_past_the_bound(#[fixture(unicode_home)] home: &Path) {
+    let vm = running_vm(&home.join("serial.log"));
+    let mut machine = machine_without_helper(home, Arc::new(EndsWhenWaitedFor(Mutex::new(vm))));
+
+    let error = machine.helper.kill_within(Duration::ZERO).unwrap_err();
+
+    assert!(is_process_remains(&error), "{error}");
+    assert!(home.join("leftover").exists(), "the VM had not ended");
+}
+
+#[skuld::test]
+fn a_kill_waits_for_a_vm_that_outlives_its_helper(#[fixture(unicode_home)] home: &Path) {
+    let vm = running_vm(&home.join("serial.log"));
+    let mut machine = machine_without_helper(home, Arc::new(EndsWhenWaitedFor(Mutex::new(vm))));
+
+    machine.kill().unwrap();
+
+    assert!(!home.join("leftover").exists(), "the leftover was not removed");
+}
+
+/// As a stop finds it when the one before gave up on the VM's process.
+#[skuld::test]
+fn a_machine_that_no_longer_runs_is_waited_for_until_the_deadline(#[fixture(unicode_home)] home: &Path) {
+    let vm = running_vm(&home.join("serial.log"));
+    let progress = Arc::new(EndsWhenWaitedFor(Mutex::new(vm)));
+    let record = machine_without_helper(home, progress.clone()).record();
+    let backend = backend_over(&home.join("helper"), home, progress);
+
+    let looked = backend.await_gone(&record, Some(Instant::now())).unwrap();
+    let waited = backend.await_gone(&record, None).unwrap();
+
+    assert_eq!(looked, AwaitEndOutcome::ProcessRemains);
+    assert_eq!(waited, AwaitEndOutcome::Ended);
 }

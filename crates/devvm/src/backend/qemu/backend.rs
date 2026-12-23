@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::args::{ArchFiles, LaunchPaths, build_args};
 use super::checks::qemu_check;
@@ -10,7 +11,9 @@ use super::qmp::{QmpEndpoint, Reservation};
 use super::sidecar::{LazyInstall, QemuInstall};
 use super::storage::QemuStorage;
 use super::sweep::sweep_run_dir;
-use crate::backend::{Backend, Check, Detail, FileClaim, Machine, MachineRecord, MachineSpec, Storage, remove_files};
+use crate::backend::{
+    AwaitEndOutcome, Backend, Check, Detail, FileClaim, Machine, MachineRecord, MachineSpec, Storage, remove_files,
+};
 use crate::contain::{VmCommand, VmProcess};
 use crate::host::{Hold, Host, is_absent, remove_tree};
 use crate::progress::Progress;
@@ -224,8 +227,8 @@ impl Backend for QemuBackend {
     }
 
     /// Nothing to wait for: QEMU's process is the whole machine.
-    fn await_gone(&self, _record: &MachineRecord) -> Result<()> {
-        Ok(())
+    fn await_gone(&self, _record: &MachineRecord, _deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
+        Ok(AwaitEndOutcome::Ended)
     }
 
     fn storage(&self) -> &dyn Storage {

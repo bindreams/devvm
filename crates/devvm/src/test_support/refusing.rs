@@ -24,6 +24,8 @@ pub struct Refusing {
     read_error: Arc<Mutex<Option<std::io::ErrorKind>>>,
     /// Writes on every link fail with this kind of error.
     write_error: Arc<Mutex<Option<std::io::ErrorKind>>>,
+    /// The deadlines its links were given.
+    deadlines: Arc<Mutex<Vec<Option<Instant>>>>,
 }
 
 impl Refusing {
@@ -35,6 +37,7 @@ impl Refusing {
             link: AtomicBool::new(false),
             read_error: Arc::default(),
             write_error: Arc::default(),
+            deadlines: Arc::default(),
         })
     }
 
@@ -58,6 +61,12 @@ impl Refusing {
     /// Makes every read, on links made already too, fail with an error of `kind`.
     pub fn fail_reads_with(&self, kind: std::io::ErrorKind) {
         *self.read_error.lock().unwrap() = Some(kind);
+    }
+
+    /// The deadlines its links were given so far, in order. Only the frozen-spawn machine tests use it.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn deadlines(&self) -> Vec<Option<Instant>> {
+        self.deadlines.lock().unwrap().clone()
     }
 
     /// Makes every write, on links made already too, fail with an error of `kind`. Only the frozen-spawn machine tests
@@ -95,6 +104,7 @@ impl ProcessWatch for Refusing {
             link: self.inner.link(stream)?,
             read_error: self.read_error.clone(),
             write_error: self.write_error.clone(),
+            deadlines: self.deadlines.clone(),
         }))
     }
 }
@@ -104,10 +114,12 @@ struct FailingLink {
     link: Box<dyn Link>,
     read_error: Arc<Mutex<Option<std::io::ErrorKind>>>,
     write_error: Arc<Mutex<Option<std::io::ErrorKind>>>,
+    deadlines: Arc<Mutex<Vec<Option<Instant>>>>,
 }
 
 impl Link for FailingLink {
     fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadlines.lock().unwrap().push(deadline);
         self.link.set_deadline(deadline);
     }
 }

@@ -31,17 +31,21 @@ pub(crate) struct Cli {
 pub struct StopFlags {
     /// How long the guest may take to power off (`10s`, `2m30s`, or seconds as `1.5`) [default: 30s].
     ///
-    /// The time starts once other devvm commands on the instance are done. For a macOS guest, which is shut down over
-    /// SSH, it covers connecting to it. 0 sends the request and does not wait.
+    /// The time starts once other devvm commands on the instance are done; waiting for them has no limit. For a macOS
+    /// guest, which is shut down over SSH, it covers connecting to it. 0 sends the request, which may take up to 20
+    /// seconds, and does not wait for the guest.
     #[arg(long, value_name = "DURATION", value_parser = parse_timeout, allow_hyphen_values = true)]
     pub(crate) timeout: Option<Duration>,
     /// Wait until the guest powers off, however long it takes.
     ///
-    /// Asking it to shut down (over SSH, for a macOS guest) is still given up on after 10 minutes.
+    /// A request to shut down that cannot be sent (over SSH, for a macOS guest) is still given up on after 10 minutes.
     #[arg(long, conflicts_with = "timeout")]
     pub(crate) no_timeout: bool,
     /// Kill the VM when the time runs out or the guest cannot be asked to shut down. The exit code stays 124 when the
     /// time ran out.
+    ///
+    /// After a kill, macOS gets up to 30 seconds to end its own process for the VM of a macOS guest. The exit code is
+    /// the same if it does not.
     #[arg(long, overrides_with = "no_kill")]
     pub(crate) kill: bool,
     /// Leave the VM running when the time runs out (the default).
@@ -171,7 +175,8 @@ pub enum Cmd {
     /// Shut an instance down; its disk is kept.
     ///
     /// Exits 0 once the guest has powered off. Exits 124 when it has not in time: without --kill the VM is left running,
-    /// and a guest that is only slow still powers off.
+    /// and a guest that is only slow still powers off. Exits 124 too when the VM has ended in time and macOS's process
+    /// for it has not; the next `start` waits for that process.
     Stop {
         name: String,
         #[command(flatten)]

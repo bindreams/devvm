@@ -17,7 +17,7 @@ mod exit_tests;
 /// The exit code of devvm's own failures.
 pub const DEVVM_ERROR_EXIT: i32 = 125;
 
-/// The exit code when `stop` ran out of time, as `timeout(1)` has it.
+/// The exit code when a wait of `stop` ran out of time, as `timeout(1)` has it, or `stop` killed the VM without waiting.
 pub const TIMED_OUT_EXIT: i32 = 124;
 
 // Guest results =======================================================================================================

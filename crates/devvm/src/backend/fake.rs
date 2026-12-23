@@ -14,8 +14,8 @@ use std::time::Instant;
 use crate::backend::contract::{self, ContractTarget};
 use crate::backend::{
     AwaitEndOutcome, Backend, Check, Detail, DeviceProfile, DiskBus, Endpoint, FileClaim, Machine, MachineExit,
-    MachineRecord, MachineSpec, NetModel, Patch, SerialPort, SshEndpoint, Storage, Video, check_blank_disk_size,
-    check_machine_spec, check_overlay, make_overlay,
+    MachineRecord, MachineSpec, NetModel, Patch, RequestBounds, SerialPort, SshEndpoint, Storage, Video,
+    check_blank_disk_size, check_machine_spec, check_overlay, make_overlay,
 };
 use crate::contain::{Lifetime, VmProcess};
 use crate::host::{self, Accel, Host};
@@ -418,8 +418,8 @@ impl Backend for FakeBackend {
     }
 
     /// Nothing to wait for: the fake machine's process is the whole machine.
-    fn await_gone(&self, _record: &MachineRecord) -> Result<()> {
-        Ok(())
+    fn await_gone(&self, _record: &MachineRecord, _deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
+        Ok(AwaitEndOutcome::Ended)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -558,7 +558,7 @@ impl Machine for FakeMachine {
     }
 
     /// Asks the VM over its endpoint to exit, like a guest asked to power off.
-    fn request_shutdown(&mut self, _deadline: Option<Instant>) -> Result<()> {
+    fn request_shutdown(&mut self, _bounds: RequestBounds) -> Result<()> {
         if self.shutdown_fails {
             return Err(Error::new(
                 ErrorKind::Io,

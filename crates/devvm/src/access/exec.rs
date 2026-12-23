@@ -7,7 +7,7 @@ use russh::{Channel, ChannelMsg, Sig};
 use tokio::sync::mpsc;
 
 use crate::access::runtime;
-use crate::access::session::{Inner, Watch, before_the_guest};
+use crate::access::session::{BootBound, Inner, Watch, is_bound_passed, not_started};
 use crate::exit::ExitStatus;
 use crate::{Error, ErrorKind, Result};
 
@@ -160,24 +160,37 @@ fn signal_name(signal: &Sig) -> String {
 }
 
 /// Runs `command`; sends output and then the end to `events`, and publishes the status and the losses in `arrived`. A
-/// receiver that has gone away means the host output closed: the channel is closed and nothing more is sent.
-pub(super) async fn run_exec(inner: Arc<Inner>, command: String, events: mpsc::Sender<Event>, arrived: Arc<Arrived>) {
+/// receiver that has gone away means the host output closed: the channel is closed and nothing more is sent. `once_sent`
+/// takes the place of the session's bound once the command is sent.
+pub(super) async fn run_exec(
+    inner: Arc<Inner>,
+    command: String,
+    once_sent: Option<BootBound>,
+    events: mpsc::Sender<Event>,
+    arrived: Arc<Arrived>,
+) {
     let awaiting = format!("the command `{command}`");
     // Kept here for the same reason, and for one more: `run` empties it when the channel has ended, so what is left
     // when the guard drops `run` is a channel with a command still running on it.
     let mut channel = None;
+    let mut sent = false;
+    let on_sent = || {
+        sent = true;
+        if once_sent.is_some() {
+            inner.bound_by(once_sent);
+        }
+    };
     // The channel's end is the authority on whether the connection died, so the guard does not watch the transport.
     let outcome = inner
         .guarded(
             &awaiting,
             Watch::VmAndBoot,
-            run(&inner, &command, &awaiting, &events, &arrived, &mut channel),
+            run(&inner, &command, &awaiting, &events, &arrived, &mut channel, on_sent),
         )
         .await;
-    // A bound that passed and no channel: `run` was dropped before it had opened one.
-    let outcome = match channel {
-        None => outcome.map_err(before_the_guest),
-        Some(_) => outcome,
+    let outcome = match outcome {
+        Err(e) if !sent && is_bound_passed(&e) => Err(not_started(e)),
+        outcome => outcome,
     };
     if let Some(channel) = channel {
         // russh's `Channel` sends no close when dropped: the guest command would keep an output pipe that nobody reads.
@@ -207,7 +220,7 @@ pub(super) async fn run_exec(inner: Arc<Inner>, command: String, events: mpsc::S
 
 /// `Ok(None)` when the host output closed. `arrived` has the command's status as soon as it arrives. `slot` holds the
 /// channel from the moment it is open until `run` returns, so the caller can close it when this future is dropped
-/// instead; every other way out has ended the channel already.
+/// instead; every other way out has ended the channel already. `on_sent` is called once the command is sent.
 async fn run(
     inner: &Inner,
     command: &str,
@@ -215,6 +228,7 @@ async fn run(
     events: &mpsc::Sender<Event>,
     arrived: &Arrived,
     slot: &mut Option<Channel<Msg>>,
+    on_sent: impl FnOnce(),
 ) -> Result<Option<ExitStatus>> {
     let opened = inner
         .handle
@@ -222,7 +236,7 @@ async fn run(
         .await
         .map_err(|e| inner.channel_not_opened(awaiting, &e))?;
     let channel = slot.insert(opened);
-    let result = pump(inner, channel, command, awaiting, events, arrived).await;
+    let result = pump(inner, channel, command, awaiting, events, arrived, on_sent).await;
     *slot = None;
     result
 }
@@ -236,11 +250,14 @@ async fn pump(
     awaiting: &str,
     events: &mpsc::Sender<Event>,
     arrived: &Arrived,
+    on_sent: impl FnOnce(),
 ) -> Result<Option<ExitStatus>> {
+    // It fails only when the connection's task is gone and did not take the command.
     channel
         .exec(true, command.as_bytes())
         .await
-        .map_err(|_| inner.connection_ended(awaiting))?;
+        .map_err(|_| not_started(inner.connection_ended(awaiting)))?;
+    on_sent();
     // The command has no stdin, as with `ssh host cmd </dev/null`: one that reads it would wait forever. A send that
     // fails means the connection is gone, which the wait below reports.
     let _ = channel.eof().await;

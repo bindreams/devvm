@@ -22,6 +22,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::GuestKind;
 use crate::backend::{EndError, MachineRecord};
@@ -320,8 +321,8 @@ impl Registry {
     }
 
     /// Ends `machine`, the machine of the instance `name`, and clears the record that names it
-    /// ([`InstanceDir::end_machine`]). Whether the machine is ended: one that may still run is left for the next devvm
-    /// command, with a warning.
+    /// ([`InstanceDir::end_machine`]). Whether the machine is ended: one that may still run, or whose end would have to be
+    /// waited for, is left for the next devvm command, with a warning.
     fn end_machine_of(
         &self,
         name: &str,
@@ -344,7 +345,8 @@ impl Registry {
                 return false;
             }
         };
-        let ended = dir.end_machine(op, &**backend, machine, self.host(), &mut |text| {
+        let now = Some(Instant::now());
+        let ended = dir.end_machine(op, &**backend, machine, self.host(), now, &mut |text| {
             report.warn(self, format!("instance {name}: {text}"))
         });
         match ended {
@@ -355,6 +357,10 @@ impl Registry {
             }
             Err(EndMachineError::End(EndError::Kill(e))) => {
                 report.warn(self, left("stop", e));
+                false
+            }
+            Err(EndMachineError::End(EndError::Remains(e))) => {
+                report.warn(self, left("clean up after", e));
                 false
             }
             Err(EndMachineError::Clear(e)) => {

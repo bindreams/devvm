@@ -9,10 +9,11 @@ use serde_json::json;
 
 use super::QemuMachine;
 use crate::Arch;
+use crate::access::{is_bound_passed, is_not_started};
 use crate::backend::contract::shut_down;
 use crate::backend::fake::{ask_to_crash, ask_to_exit};
 use crate::backend::qemu::qmp::qmp_tests::{Log, Server, Session, serve};
-use crate::backend::{AwaitEndOutcome, Machine, MachineRecord, NOT_ASKED};
+use crate::backend::{AwaitEndOutcome, Machine, MachineRecord, RequestBounds};
 use crate::contain::{Lifetime, VmProcess};
 use crate::host::{self, ProcessWatch};
 use crate::test_support::fake_vm;
@@ -183,7 +184,7 @@ fn a_guest_that_stays_up_after_the_ack_is_still_running_at_the_deadline(#[fixtur
     let world = world(home);
     let server = acknowledges_and_stays_up(&world);
     let mut machine = world.attached();
-    machine.request_shutdown(None).unwrap();
+    machine.request_shutdown(RequestBounds::NONE).unwrap();
 
     let outcome = machine.await_end(Some(Instant::now())).unwrap();
 
@@ -198,7 +199,7 @@ fn a_kill_between_the_request_and_the_wait_removes_the_lock_file(#[fixture(unico
     let world = world(home);
     let server = acknowledges_and_stays_up(&world);
     let mut machine = world.attached();
-    machine.request_shutdown(None).unwrap();
+    machine.request_shutdown(RequestBounds::NONE).unwrap();
 
     machine.kill().unwrap();
 
@@ -209,17 +210,73 @@ fn a_kill_between_the_request_and_the_wait_removes_the_lock_file(#[fixture(unico
     );
 }
 
-/// QEMU accepts the session and answers nothing: the request ends at its deadline and says that the guest was not asked.
+/// The bounds of a request that is sent by `deadline`, and whose answer may take for ever.
+fn sent_by(deadline: Instant) -> RequestBounds {
+    RequestBounds {
+        sent: Some(deadline),
+        answered: None,
+    }
+}
+
+/// `error` is of a request that ran out of time before it was sent. `TimedOut` is a stop's alone to report.
+fn assert_out_of_time_unasked(error: &Error) {
+    assert_ne!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(is_bound_passed(error), "{error}");
+    assert!(is_not_started(error), "{error}");
+}
+
+/// The bound of sending covers the session until the request is written, and no further.
+#[skuld::test]
+fn the_reply_to_the_request_is_under_the_bound_of_the_answer(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let watch = Refusing::new(world.watch());
+    let server = acknowledges_and_stays_up(&world);
+    let mut machine = world.attached_watched(watch.watch());
+    let sent = Instant::now() + Duration::from_secs(3600);
+
+    machine.request_shutdown(sent_by(sent)).unwrap();
+
+    assert_eq!(watch.deadlines(), [Some(sent), None]);
+    machine.kill().unwrap();
+    server.join().unwrap();
+}
+
+/// The request was sent, so a reply that does not come in time is no failure to ask.
+#[skuld::test]
+fn a_request_whose_reply_does_not_come_in_time_is_a_request(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let (server, _) = serve(world.sock.listen(), 1, |session, _| {
+        answer_running(session);
+        session.expect_command("system_powerdown");
+        assert!(session.command().is_none());
+    });
+    let mut machine = world.attached();
+
+    machine
+        .request_shutdown(RequestBounds {
+            sent: None,
+            answered: Some(Instant::now()),
+        })
+        .unwrap();
+
+    assert_eq!(
+        machine.await_end(Some(Instant::now())).unwrap(),
+        AwaitEndOutcome::StillRunning
+    );
+    machine.kill().unwrap();
+    server.join().unwrap();
+}
+
+/// QEMU accepts the session and answers nothing: the request ends at its deadline, and the guest was not asked.
 #[skuld::test]
 fn a_request_that_qemu_does_not_answer_ends_at_the_deadline(#[fixture(unicode_home)] home: &Path) {
     let world = world(home);
     let _listener = world.sock.listen();
     let mut machine = world.attached();
 
-    let error = machine.request_shutdown(Some(Instant::now())).unwrap_err();
+    let error = machine.request_shutdown(sent_by(Instant::now())).unwrap_err();
 
-    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
-    assert!(error.message().contains(NOT_ASKED), "{error}");
+    assert_out_of_time_unasked(&error);
 }
 
 /// Asks a machine whose QEMU stays alive to shut down, against a server that runs `script` with the link's `Refusing`
@@ -235,11 +292,10 @@ fn assert_request_fails_while_qemu_lives(home: &Path, script: impl Fn(&mut Sessi
     let mut machine = world.attached_watched(watch.watch());
 
     let error = machine
-        .request_shutdown(Some(Instant::now() + Duration::from_secs(5)))
+        .request_shutdown(sent_by(Instant::now() + Duration::from_secs(5)))
         .expect_err("nothing was sent");
 
-    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
-    assert!(error.message().contains(NOT_ASKED), "{error}");
+    assert_out_of_time_unasked(&error);
     drop(machine);
     server.join().unwrap();
     world.end_qemu();
@@ -271,9 +327,7 @@ fn a_session_lost_under_the_reply_to_the_request_is_a_request(#[fixture(unicode_
     });
     let mut machine = world.attached_watched(watch.watch());
 
-    machine
-        .request_shutdown(Some(Instant::now() + Duration::from_secs(60)))
-        .unwrap();
+    machine.request_shutdown(RequestBounds::NONE).unwrap();
 
     assert_eq!(
         machine.await_end(Some(Instant::now())).unwrap(),

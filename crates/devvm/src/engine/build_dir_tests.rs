@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::backend::AwaitEndOutcome;
 use crate::backend::table::table_tests::{no_backends, routed};
 use crate::engine::build_dir::{BuildDir, is_directory, read_machine, record_machine, sweep};
 use crate::engine::engine_tests::{dead_machine, engine_with, is_there, memory};
@@ -11,7 +12,7 @@ use crate::instance::locks::Probe;
 use crate::store::layers::SystemClock;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::{RecordingHost, TestHost};
-use crate::test_support::stub_backend::{Attach, StubBackend};
+use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
 use crate::{Dirs, ErrorKind, GuestKind};
 
 /// An engine over `Dirs::under(home)` that has no backend: nothing a sweep does needs one.
@@ -421,6 +422,36 @@ fn a_build_whose_machine_may_still_run_keeps_its_directory_and_record_until_a_sw
     assert!(!lock_is_there(&engine, &hex));
 }
 
+/// The sweep of a later command only looks.
+#[skuld::test]
+fn a_sweep_leaves_a_build_whose_vm_has_ended_but_not_its_process(#[fixture(unicode_home)] home: &Path) {
+    let stub = StubBackend::new(Attach::Gone);
+    stub.gone_as(AwaitEndOutcome::ProcessRemains);
+    let progress = memory();
+    let engine = engine_with_stub(home, progress.clone(), stub.clone());
+    let (hex, dir) = dead_build(&engine, &Dirs::under(home));
+    record_machine(&TestHost, &dir, GuestKind::Windows, &dead_machine(Vec::new())).unwrap();
+
+    sweep(&engine);
+
+    assert!(is_there(&dir), "its machine is not over");
+    let [(WaitKind::Gone, Some(deadline))] = stub.deadlines()[..] else {
+        panic!("{:?}", stub.deadlines());
+    };
+    assert!(deadline <= std::time::Instant::now(), "the sweep waits");
+    let warnings = progress.warnings();
+    assert!(
+        warnings.iter().any(
+            |w| w.starts_with(&format!("cannot clean up after the VM of build {hex}: "))
+                && w.ends_with("; it is left for the next devvm command")
+        ),
+        "{warnings:?}"
+    );
+    stub.gone_as(AwaitEndOutcome::Ended);
+    sweep(&engine);
+    assert!(!is_there(&dir));
+}
+
 #[skuld::test]
 fn a_build_that_ends_removes_the_files_its_dead_machine_left_with_the_directory(#[fixture(unicode_home)] home: &Path) {
     let stub = StubBackend::new(Attach::Gone);
@@ -434,6 +465,11 @@ fn a_build_that_ends_removes_the_files_its_dead_machine_left_with_the_directory(
     drop(build);
 
     assert_eq!(stub.calls(), ["attach", "await_gone"]);
+    assert_eq!(
+        stub.deadlines(),
+        [(WaitKind::Gone, None)],
+        "a build waits for its own machine"
+    );
     for file in &machine.leftovers {
         assert!(!is_there(file), "{} goes with the dead machine", file.display());
     }

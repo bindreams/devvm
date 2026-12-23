@@ -8,7 +8,9 @@ use std::time::Instant;
 use super::FakeTarget;
 use crate::ErrorKind;
 use crate::backend::contract::{self, ContractTarget};
-use crate::backend::{AwaitEndOutcome, Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, Storage};
+use crate::backend::{
+    AwaitEndOutcome, Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, RequestBounds, Storage,
+};
 use crate::contain::VmProcess;
 use crate::store::layers::{ChainLease, LayerStore};
 use crate::test_support::fake_vm::{STARTED, answer, connect_when_up};
@@ -38,8 +40,8 @@ impl Backend for EndpointsAfterResume {
         }))
     }
 
-    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
-        self.0.await_gone(rec)
+    fn await_gone(&self, rec: &MachineRecord, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
+        self.0.await_gone(rec, deadline)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -100,12 +102,12 @@ impl Machine for Strict {
         self.inner.reset()
     }
 
-    fn request_shutdown(&mut self, deadline: Option<Instant>) -> crate::Result<()> {
+    fn request_shutdown(&mut self, bounds: RequestBounds) -> crate::Result<()> {
         assert!(
             self.awaited.lock().unwrap().contains(&self.record().process.pid),
             "shutdown before the boot was awaited"
         );
-        self.inner.request_shutdown(deadline)
+        self.inner.request_shutdown(bounds)
     }
 
     fn await_end(&mut self, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
@@ -211,8 +213,8 @@ impl Backend for DeletesLeftoversOnResume {
         self.0.attach(rec)
     }
 
-    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
-        self.0.await_gone(rec)
+    fn await_gone(&self, rec: &MachineRecord, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
+        self.0.await_gone(rec, deadline)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -265,8 +267,8 @@ impl Machine for Deleting {
         self.0.reset()
     }
 
-    fn request_shutdown(&mut self, deadline: Option<Instant>) -> crate::Result<()> {
-        self.0.request_shutdown(deadline)
+    fn request_shutdown(&mut self, bounds: RequestBounds) -> crate::Result<()> {
+        self.0.request_shutdown(bounds)
     }
 
     fn await_end(&mut self, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {

@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use super::fixture::{VmEngine, vm_engine};
 use super::os::Watch;
@@ -20,8 +21,8 @@ use crate::backend::qemu::qmp::{Qmp, QmpEndpoint};
 use crate::backend::qemu::sidecar::QemuInstall;
 use crate::backend::qemu::storage::QemuStorage;
 use crate::backend::{
-    Backend, Check, Detail, DeviceProfile, DiskBus, Endpoint, FileClaim, Firmware, Machine, MachineRecord, MachineSpec,
-    Media, MediaKind, NetModel, SerialPort, Storage, Video,
+    AwaitEndOutcome, Backend, Check, Detail, DeviceProfile, DiskBus, Endpoint, FileClaim, Firmware, Machine,
+    MachineRecord, MachineSpec, Media, MediaKind, NetModel, RequestBounds, SerialPort, Storage, Video,
 };
 use crate::contain::{Lifetime, VmProcess};
 use crate::engine::Engine;
@@ -110,8 +111,8 @@ impl Backend for Observing {
         self.inner.attach(rec)
     }
 
-    fn await_gone(&self, rec: &MachineRecord) -> Result<()> {
-        self.inner.await_gone(rec)
+    fn await_gone(&self, rec: &MachineRecord, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
+        self.inner.await_gone(rec, deadline)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -883,7 +884,10 @@ fn vm_qemu_a_frozen_machine_cannot_be_reset_or_shut_down_and_does_not_hang(
     let mut machine = target.backend().launch(&spec).unwrap();
 
     assert_eq!(machine.reset().unwrap_err().kind(), ErrorKind::Internal);
-    assert_eq!(machine.request_shutdown(None).unwrap_err().kind(), ErrorKind::Internal);
+    assert_eq!(
+        machine.request_shutdown(RequestBounds::NONE).unwrap_err().kind(),
+        ErrorKind::Internal
+    );
     machine.kill().unwrap();
 }
 
@@ -1044,7 +1048,7 @@ fn vm_qemu_shutdown_of_a_paused_machine_fails_naming_the_state_and_returns(
     let record = machine.record();
     session_of(&record).stop().unwrap();
 
-    let error = machine.request_shutdown(None).unwrap_err();
+    let error = machine.request_shutdown(RequestBounds::NONE).unwrap_err();
 
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert!(error.message().contains("paused"), "{error}");

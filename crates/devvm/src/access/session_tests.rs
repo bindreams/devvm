@@ -11,7 +11,7 @@ use crate::access::session::{
     BootGate, ClientHandler, Connect, Context, Failure, Proof, Transport, Watch, WatchEnd, connect_tcp, humanly,
     is_bound_passed, is_not_started, is_vm_exited, not_started, vm_exited,
 };
-use crate::access::{BootBound, ExecEnd, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit, runtime};
+use crate::access::{Attempts, BootBound, ExecEnd, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit, runtime};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::exit::{ExitStatus, ExitWidth};
@@ -621,6 +621,37 @@ fn a_command_whose_bound_passes_before_its_channel_is_open_has_not_started(#[fix
     assert!(rig.sshd.commands().is_empty(), "{:?}", rig.sshd.commands());
 }
 
+/// The session's bound covers sending the command, and the answer's covers its status: the command below never ends, and
+/// only the second has passed.
+#[skuld::test]
+fn the_bound_of_the_answer_takes_over_once_the_command_is_sent(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    let session = rig.connect();
+    arm_boot_bound(&session, Duration::from_secs(3600));
+
+    let error = session
+        .exec_collect_answered_by("hold", BootBound::start(Duration::ZERO).unwrap())
+        .unwrap_err();
+
+    assert!(is_bound_passed(&error), "{error}");
+    assert!(!is_not_started(&error), "the command was sent: {error}");
+}
+
+/// A bound that has passed ends nothing once it is replaced.
+#[skuld::test]
+fn the_bound_of_sending_does_not_end_the_wait_for_the_answer(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    let session = rig.connect();
+    arm_boot_bound(&session, Duration::from_secs(3600));
+
+    session
+        .exec_collect_answered_by("exit 0", BootBound::UNLIMITED)
+        .unwrap();
+
+    let bound = session.inner.boot.0.borrow().expect("the answer's bound");
+    assert!(bound.deadline().is_none(), "{bound:?}");
+}
+
 #[skuld::test]
 fn a_booting_session_ends_a_hung_exec_at_the_boot_bound(#[fixture(unicode_home)] home: &Path) {
     let rig = Rig::new(home);
@@ -705,9 +736,8 @@ fn connect_to(ka: Keepalive, target: SshTarget) -> Connect {
             key: Arc::new(PrivateKey::from_openssh(target.client_private.expose_secret()).unwrap()),
         },
         ka,
-        handshake_bound: ka.handshake_bound().unwrap(),
         vm: VmExit::never(),
-        boot: None,
+        attempts: Attempts::once(ka).unwrap(),
         ctx: Context {
             addr: target.addr,
             user: target.user.clone(),
@@ -745,7 +775,7 @@ fn the_handshake_bound_is_told_in_units_a_person_reads() {
         .build()
         .unwrap();
     let error = runtime
-        .block_on(silent_peer_connect(ka, &listener).once())
+        .block_on(silent_peer_connect(ka, &listener).once(BootBound::start(ka.handshake_bound().unwrap()).unwrap()))
         .err()
         .expect("the connect fails");
     assert!(error.message().contains("handshake bound of 1m 30s"), "{error}");
