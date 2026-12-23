@@ -37,7 +37,10 @@ impl HoldsRecordFrom {
 }
 
 impl LaunchHooks for HoldsRecordFrom {
-    fn reached(&self, step: LaunchStep, _machine: &MachineRecord) {
+    fn reached(&self, step: LaunchStep, machine: &MachineRecord) {
+        if step == LaunchStep::Resumed {
+            std::fs::write(&machine.serial_log, "booting\n").unwrap();
+        }
         if step == self.step {
             use std::os::windows::fs::OpenOptionsExt;
             let file = std::fs::OpenOptions::new()
@@ -62,6 +65,7 @@ fn a_record_write_that_fails_after_the_spawn_kills_the_unrecorded_machine(#[fixt
     let fx = engine_fixture_with(home, Arc::new(MemoryProgress::default()), hooks.clone(), wrap);
     let dir = instance_in(&fx, "foo", home);
     hooks.instance_dir.set(dir.path().to_path_buf()).unwrap();
+    std::fs::write(dir.serial_log(), "the previous start\n").unwrap();
     let instance = Instance::open_in(&fx.engine, "foo").unwrap();
 
     let error = instance.start().expect_err("the record cannot be written");
@@ -69,6 +73,7 @@ fn a_record_write_that_fails_after_the_spawn_kills_the_unrecorded_machine(#[fixt
     hooks.release();
     assert_eq!(error.kind(), ErrorKind::Io, "{error}");
     assert_eq!(error.serial_log(), None, "the machine never ran: {error}");
+    assert!(!dir.serial_log().exists(), "the log of the previous start is gone");
     assert_eq!(fx.fake.launches(), 1);
     assert_eq!(kills.load(Ordering::SeqCst), 1, "the unrecorded machine is killed");
     let machine = &fx.fake.launched()[0];

@@ -1,5 +1,6 @@
 //! Starting a machine for an instance: the spec, the frozen launch, the record, the resume.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::access::keys::{InstanceKeys, client_key_path};
@@ -11,6 +12,7 @@ use crate::engine::keys::{ensure_keys, keys_dir, read_record, target_for};
 use crate::engine::ready::connect_ready;
 use crate::engine::{Engine, LaunchStep};
 use crate::guest::{GuestOs, SeedKeys, SeedSpec};
+use crate::host::remove_if_present;
 use crate::instance::dir::{EndMachineError, InstanceDir, OpExclusive};
 use crate::instance::record::RecordedMachine;
 use crate::vm::{remove_leftovers, warn_for};
@@ -42,8 +44,7 @@ pub(crate) struct Started {
 ///   launch, whose caller releases the machine later), the machine runs until the next devvm command reaps the
 ///   instance.
 ///
-/// A failure at any step after the resume kills the machine, clears its record and names its serial log. A machine
-/// that never ran wrote none.
+/// A failure at any step after the resume kills the machine and clears its record.
 pub(super) fn launch(
     engine: &Engine,
     dir: &InstanceDir,
@@ -74,7 +75,10 @@ pub(super) fn launch(
     };
     match finish() {
         Ok(session) => Ok(Some(Started { machine, session })),
-        Err(e) => Err(abandon(engine, dir, op, &mut *machine, e).of_guest(&running.serial_log)),
+        Err(e) => Err(naming_its_log(
+            abandon(engine, dir, op, &mut *machine, e),
+            &running.serial_log,
+        )),
     }
 }
 
@@ -158,6 +162,13 @@ fn launch_machine(
         lifetime,
     };
 
+    // So that a log at that path is this launch's from here on ([`naming_its_log`]).
+    if let Err(e) = remove_if_present(&spec.serial_log) {
+        warn_for(engine, dir)(format!(
+            "cannot remove the serial log of the previous start, {}: {e}",
+            spec.serial_log.display()
+        ));
+    }
     let mut machine = backend.launch(&spec)?;
     let machine_record = machine.record();
     engine.hooks().reached(LaunchStep::Spawned, &machine_record);
@@ -167,14 +178,18 @@ fn launch_machine(
     };
     if let Err(e) = dir.update(op, &mut |record| record.machine = Some(unfinished.clone())) {
         // Not recorded, so nothing could find it again: it must not run.
-        return Err(match kill_unrecorded(engine, dir, &mut *machine) {
+        let error = match kill_unrecorded(engine, dir, &mut *machine) {
             Ok(()) => e,
             Err(kill) => survivor(e, kill, "it was never recorded, so nothing can find it"),
-        });
+        };
+        return Err(naming_its_log(error, &spec.serial_log));
     }
     engine.hooks().reached(LaunchStep::Recorded, &machine_record);
     if let Err(e) = machine.resume() {
-        return Err(abandon(engine, dir, op, &mut *machine, e));
+        return Err(naming_its_log(
+            abandon(engine, dir, op, &mut *machine, e),
+            &spec.serial_log,
+        ));
     }
     let running = machine.record();
     engine.hooks().reached(LaunchStep::Resumed, &running);
@@ -219,6 +234,16 @@ fn await_ready(
         warn_for(engine, dir)(format!("cannot write the ssh configuration: {}", e.message()));
     }
     connect_ready(engine, guest, dir.name(), &target, running)
+}
+
+/// `error` of a failed launch, naming its serial log when the machine wrote one. Asked of the file: a machine whose
+/// resume failed may have run all the same.
+fn naming_its_log(error: Error, serial_log: &Path) -> Error {
+    if serial_log.is_file() {
+        error.of_guest(serial_log)
+    } else {
+        error
+    }
 }
 
 /// A recorded machine that must not run after all: kills it and clears the record that names it. `cause` is why the

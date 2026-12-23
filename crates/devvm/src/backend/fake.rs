@@ -480,7 +480,7 @@ impl Machine for FakeMachine {
     fn resume(&mut self) -> Result<()> {
         self.vm.resume()?;
         if self.resume_fails {
-            return Err(Error::new(ErrorKind::Io, "the fake machine's resume fails").with_serial_log(&self.serial_log));
+            return Err(Error::new(ErrorKind::Io, "the fake machine's resume fails"));
         }
         let own = SocketAddr::from((Ipv4Addr::LOCALHOST, fake_vm::await_port(&self.vm, &self.state_dir)));
         let addr = self.ssh_endpoint.unwrap_or(own);

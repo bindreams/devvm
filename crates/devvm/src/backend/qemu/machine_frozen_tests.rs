@@ -10,7 +10,7 @@ use super::QemuMachine;
 use crate::Arch;
 use crate::backend::fake::{ask_to_crash, ask_to_exit};
 use crate::backend::qemu::qmp::qmp_tests::{Log, Server, Session, serve};
-use crate::backend::{Endpoint, Machine, MachineRecord};
+use crate::backend::{Machine, MachineRecord};
 use crate::contain::{Lifetime, VmProcess};
 use crate::host::{self, ProcessWatch};
 use crate::test_support::fake_vm;
@@ -33,10 +33,6 @@ struct World {
 fn world(dir: &Path) -> World {
     let mut vm = fake_vm::spawn_frozen(host::current(), dir, Lifetime::DiesWithOwner).unwrap();
     vm.resume().unwrap();
-    world_over(dir, vm)
-}
-
-fn world_over(dir: &Path, vm: VmProcess) -> World {
     let sock = Sock::new();
     let marker = dir.join("leftover");
     std::fs::write(&marker, b"x").unwrap();
@@ -421,64 +417,6 @@ fn an_exited_machine_names_its_serial_log_before_the_output_it_quotes(#[fixture(
     );
     assert_eq!(error.message().matches("serial log").count(), 1, "{error}");
     world.end_qemu();
-}
-
-/// A machine launched over a frozen VM, not resumed yet, which forwards the guest's SSH port.
-fn frozen_machine(world: World) -> (QemuMachine, Sock) {
-    let World { qemu, record, sock, .. } = world;
-    let vm = Arc::try_unwrap(qemu)
-        .ok()
-        .expect("nothing else holds the VM")
-        .into_inner()
-        .unwrap();
-    let host = host::current();
-    let watch = host.watch_process(vm.id()).unwrap();
-    let log = record.serial_log.with_file_name("qemu.log");
-    let machine = QemuMachine::launched(
-        vm,
-        watch,
-        record,
-        sock.claim.clone(),
-        vec![Endpoint::Normal],
-        log,
-        0,
-        Arch::Amd64,
-        host,
-        Arc::new(MemoryProgress::default()),
-    );
-    (machine, sock)
-}
-
-#[skuld::test]
-fn a_resume_that_fails_once_qemu_runs_names_the_serial_log(#[fixture(unicode_home)] home: &Path) {
-    let vm = fake_vm::spawn_frozen(host::current(), home, Lifetime::DiesWithOwner).unwrap();
-    let world = world_over(home, vm);
-    // QEMU lists no forward.
-    let (server, _) = serve(world.sock.listen(), 1, |session: &mut Session, _| {
-        session.answer(json!(""));
-    });
-    let (mut machine, _sock) = frozen_machine(world);
-
-    let error = machine.resume().unwrap_err();
-
-    assert!(error.message().contains("lists no forward"), "{error}");
-    assert_eq!(error.serial_log(), Some(machine.serial_log()), "{error}");
-    machine.kill().unwrap();
-    server.join().unwrap();
-}
-
-/// The file at that path is then an earlier launch's.
-#[skuld::test]
-fn a_resume_that_fails_before_qemu_runs_names_no_serial_log(#[fixture(unicode_home)] home: &Path) {
-    let vm = fake_vm::spawn_frozen(host::current(), home, Lifetime::DiesWithOwner).unwrap();
-    let world = world_over(home, vm);
-    world.handle().kill().unwrap();
-    let (mut machine, _sock) = frozen_machine(world);
-
-    let error = machine.resume().unwrap_err();
-
-    assert!(error.message().contains("cannot resume"), "{error}");
-    assert_eq!(error.serial_log(), None, "{error}");
 }
 
 /// Appends `text` to the file at `path`, as a launch of QEMU appends to its log.
