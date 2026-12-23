@@ -262,7 +262,7 @@ fn await_ready(
     guest: &dyn GuestOs,
     running: &MachineRecord,
 ) -> Result<SshSession> {
-    let target = target_for(dir.name(), running, keys)?;
+    let target = target_for(format_args!("instance {}", dir.name()), running, keys)?;
     if let Err(e) = write_ssh_entry(engine, dir, &target) {
         warn_for(engine, dir)(format!("cannot write the ssh configuration: {}", e.message()));
     }

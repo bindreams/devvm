@@ -4,7 +4,7 @@ pub(crate) mod backend;
 pub(crate) mod checks;
 pub(crate) mod control;
 pub(crate) mod install;
-mod machine;
+pub(crate) mod machine;
 pub(crate) mod storage;
 
 use std::path::Path;

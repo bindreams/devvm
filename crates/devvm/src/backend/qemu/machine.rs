@@ -56,7 +56,6 @@ pub(super) struct QemuMachine {
     record: MachineRecord,
     /// The record's claim: the file whose identity says the control socket is this machine's (`Qmp::connect`).
     claim: FileClaim,
-    ssh: Vec<(Endpoint, SocketAddr)>,
     /// The forwards this machine was launched with; their host ports are read back once it runs.
     forwards: Vec<Endpoint>,
     endpoint: QmpEndpoint,
@@ -107,7 +106,6 @@ impl QemuMachine {
             vm,
             record,
             claim,
-            ssh: Vec::new(),
             forwards,
             host,
             progress,
@@ -133,7 +131,6 @@ impl QemuMachine {
             log,
             log_from: 0,
             arch: None,
-            ssh: record.ssh.iter().map(|e| (e.endpoint, e.addr)).collect(),
             forwards: record.ssh.iter().map(|e| e.endpoint).collect(),
             vm,
             record,
@@ -313,10 +310,6 @@ impl Machine for QemuMachine {
         self.record.clone()
     }
 
-    fn ssh_endpoints(&self) -> &[(Endpoint, SocketAddr)] {
-        &self.ssh
-    }
-
     fn serial_log(&self) -> &Path {
         &self.record.serial_log
     }
@@ -337,16 +330,12 @@ impl Machine for QemuMachine {
         let listed = qmp.forwarded_ports().map_err(|e| self.explain(e))?;
         let mut ssh = Vec::new();
         for endpoint in &self.forwards {
-            ssh.push((*endpoint, QemuMachine::address_of(*endpoint, &listed)?));
-        }
-        self.record.ssh = ssh
-            .iter()
-            .map(|(endpoint, addr)| SshEndpoint {
+            ssh.push(SshEndpoint {
                 endpoint: *endpoint,
-                addr: *addr,
-            })
-            .collect();
-        self.ssh = ssh;
+                addr: QemuMachine::address_of(*endpoint, &listed)?,
+            });
+        }
+        self.record.ssh = ssh;
         Ok(())
     }
 

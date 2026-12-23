@@ -6,7 +6,7 @@ use crate::backend::MachineRecord;
 use crate::exit::ExitStatus;
 use crate::guest::{GuestOs, Readiness};
 use crate::instance::name::InstanceName;
-use crate::progress::{Task, Total};
+use crate::progress::{Progress, Task, Total};
 use crate::{Error, ErrorKind, Result};
 
 #[cfg(test)]
@@ -30,11 +30,30 @@ pub(crate) fn connect_ready(
         let task = waiting_for_ssh(engine, "starting", name);
         let wait = boot_wait(engine, guest, target)?;
         let vm = engine.vm_exit(machine).map_err(|e| awaiting_ssh(e, target))?;
-        let session = connect(engine, target, &vm, &wait)?;
-        let session = ready_session(engine, guest, name, target, &vm, &wait, session)?;
+        let session = await_boot(&**engine.progress(), guest, &described(name), target, &vm, &wait)?;
         task.finish();
         Ok(session)
     })
+}
+
+/// Connects to the guest at `target`, which `who` names, and waits until its boot has finished, or `vm` or `wait` has
+/// ended. The returned session is past its boot phase. A boot that finished with recoverable problems is a
+/// warning and a success.
+pub(crate) fn await_boot(
+    progress: &dyn Progress,
+    guest: &dyn GuestOs,
+    who: &str,
+    target: &SshTarget,
+    vm: &VmExit,
+    wait: &BootWait,
+) -> Result<SshSession> {
+    let session = connect(progress, target, vm, wait)?;
+    ready_session(progress, guest, who, target, vm, wait, session)
+}
+
+/// How a message names the instance `name`.
+fn described(name: &InstanceName) -> String {
+    format!("instance {name}")
 }
 
 /// The result of `wait`, a wait for the guest at `target` that the boot bound ends. Any failure of it names the guest's
@@ -62,31 +81,42 @@ fn boot_wait(engine: &Engine, guest: &dyn GuestOs, target: &SshTarget) -> Result
 }
 
 /// A connection to the guest at `target` for its boot wait, which `vm` and `wait` end.
-fn connect(engine: &Engine, target: &SshTarget, vm: &VmExit, wait: &BootWait) -> Result<SshSession> {
-    SshSession::connect(
-        target,
-        Keepalive::STANDARD,
-        vm.clone(),
-        Some(wait.clone()),
-        engine.progress().as_ref(),
-    )
+fn connect(progress: &dyn Progress, target: &SshTarget, vm: &VmExit, wait: &BootWait) -> Result<SshSession> {
+    SshSession::connect(target, Keepalive::STANDARD, vm.clone(), Some(wait.clone()), progress)
 }
 
-/// Waits for the guest's readiness on `session`, past its boot phase. A guest that restarts during its boot ends the
-/// connection: the wait then goes on over a new connection, which reaches the new boot, after the connection retry's
-/// pause: a guest that answers and drops the connection at once would otherwise be asked in a tight loop. Any other
-/// failure ends it.
+/// [`await_boot`] on `session`, already connected.
 fn ready_session(
-    engine: &Engine,
+    progress: &dyn Progress,
     guest: &dyn GuestOs,
-    name: &InstanceName,
+    who: &str,
     target: &SshTarget,
     vm: &VmExit,
     wait: &BootWait,
+    session: SshSession,
+) -> Result<SshSession> {
+    past_boot(
+        session,
+        vm,
+        wait,
+        || connect(progress, target, vm, wait),
+        |session| wait_ready(progress, guest, who, session),
+    )
+}
+
+/// Asks `ready`, which returns once a guest's boot has finished, over `session`, whose wait is `wait`, and returns the
+/// session past its boot phase. When the guest drops the connection, `ready` is asked again over a new connection of
+/// `reconnect`, after the connection retry's pause: a guest that answers and drops the connection at once would
+/// otherwise be asked in a tight loop. Any other failure ends it.
+pub(crate) fn past_boot(
     mut session: SshSession,
+    vm: &VmExit,
+    wait: &BootWait,
+    reconnect: impl Fn() -> Result<SshSession>,
+    ready: impl Fn(&SshSession) -> Result<()>,
 ) -> Result<SshSession> {
     loop {
-        match wait_ready(engine, guest, name, &session) {
+        match ready(&session) {
             Ok(()) => {
                 session.lift_deadline();
                 return Ok(session);
@@ -98,7 +128,7 @@ fn ready_session(
                     && !vm.has_ended() =>
             {
                 std::thread::sleep(RETRY_PAUSE);
-                session = connect(engine, target, vm, wait)?;
+                session = reconnect()?;
             }
             Err(e) => return Err(e),
         }
@@ -163,6 +193,7 @@ pub(crate) fn reconnect_after_reset(
     machine: &MachineRecord,
     old_id: &str,
 ) -> Result<SshSession> {
+    let progress = &**engine.progress();
     naming_the_serial_log(target, || {
         let task = waiting_for_ssh(engine, "restarting", name);
         let wait = BootWait::from(Deadline::start(engine.boot_bound())?);
@@ -170,10 +201,10 @@ pub(crate) fn reconnect_after_reset(
         let mut last_failed_read: Option<Error> = None;
         loop {
             let session =
-                connect(engine, target, &vm, &wait).map_err(|e| connect_failed(e, last_failed_read.as_ref()))?;
+                connect(progress, target, &vm, &wait).map_err(|e| connect_failed(e, last_failed_read.as_ref()))?;
             last_failed_read = match read_boot_id(guest, &session) {
                 Ok(ReadBootIdOutcome::Id(id)) if id != old_id => {
-                    let session = ready_session(engine, guest, name, target, &vm, &wait, session)?;
+                    let session = ready_session(progress, guest, &described(name), target, &vm, &wait, session)?;
                     task.finish();
                     return Ok(session);
                 }
@@ -229,11 +260,9 @@ pub(super) fn boot_id_unchanged(
 }
 
 /// The guest's readiness wait on `session`, reporting a boot that finished with problems.
-fn wait_ready(engine: &Engine, guest: &dyn GuestOs, name: &InstanceName, session: &SshSession) -> Result<()> {
+fn wait_ready(progress: &dyn Progress, guest: &dyn GuestOs, who: &str, session: &SshSession) -> Result<()> {
     if let Readiness::Degraded(what) = guest.wait_ready(session)? {
-        engine
-            .progress()
-            .warn(&format!("instance {name}: the boot finished with problems: {what}"));
+        progress.warn(&format!("{who}: the boot finished with problems: {what}"));
     }
     Ok(())
 }

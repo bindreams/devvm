@@ -46,7 +46,8 @@ impl Engine {
     /// (`GuestOs::flush_command`) and shuts down gracefully, and the disk is committed as the step's layer; nothing is
     /// committed or published for a step that fails, whose flush fails, or whose guest does not shut down. The flush
     /// runs elevated in a Linux guest, so each step's commit there needs the guest's passwordless `sudo`. The disk of
-    /// every guest is the recipe's `resources.disk`.
+    /// every guest is the recipe's `resources.disk`. A base builder may have the image of an embedded recipe built first
+    /// and leased for its build ([`BuildCtx::base`]).
     ///
     /// Two builds of one recipe at once run each step once: the second waits for the layer store's build lock, then
     /// finds the layer. A build that is killed leaves its directory in `<state>/builds` for the next
@@ -109,6 +110,13 @@ impl Engine {
                 BuildRoot::Iso(root) => Some(root),
                 BuildRoot::Pinned(_) => None,
             }),
+            bases: {
+                let engine = self.clone();
+                Arc::new(move |name: &str, arch| {
+                    let image = engine.build(&Recipe::embedded(name)?, &BuildOptions { arch: Some(arch) })?;
+                    Ok(image.chain)
+                })
+            },
         };
         let request = |key: LayerKey| BuildRequest {
             key,

@@ -11,8 +11,8 @@ use crate::backend::contract::KillsOnDrop;
 use crate::backend::fake::{FakeBackend, ask_to_exit};
 use crate::backend::table::table_tests::as_qemu;
 use crate::backend::{
-    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, Endpoint, KillOutcome, Machine, MachineRecord, MachineSpec,
-    RequestBounds, Storage,
+    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, KillOutcome, Machine, MachineRecord, MachineSpec, RequestBounds,
+    Storage,
 };
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
@@ -503,10 +503,6 @@ impl Machine for LateMachine {
         record
     }
 
-    fn ssh_endpoints(&self) -> &[(Endpoint, std::net::SocketAddr)] {
-        self.inner.ssh_endpoints()
-    }
-
     fn serial_log(&self) -> &Path {
         self.inner.serial_log()
     }
@@ -879,10 +875,6 @@ impl Machine for SpiedMachine {
         self.inner.record()
     }
 
-    fn ssh_endpoints(&self) -> &[(Endpoint, std::net::SocketAddr)] {
-        self.inner.ssh_endpoints()
-    }
-
     fn serial_log(&self) -> &Path {
         self.inner.serial_log()
     }
@@ -1000,10 +992,6 @@ struct NotesOpLockMachine {
 impl Machine for NotesOpLockMachine {
     fn record(&self) -> MachineRecord {
         self.inner.record()
-    }
-
-    fn ssh_endpoints(&self) -> &[(Endpoint, std::net::SocketAddr)] {
-        self.inner.ssh_endpoints()
     }
 
     fn serial_log(&self) -> &Path {

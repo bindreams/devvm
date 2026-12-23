@@ -184,7 +184,8 @@ Each step's result is cached as a layer: a rerun rebuilds from the first step th
 What a recipe file takes (an unknown key is an error):
 
 - `from:` (required) is one of:
-  - `ubuntu-24.04` or `macos-27`, the embedded recipes;
+  - `ubuntu-24.04`, `macos-27`, `macos-26` or `macos-15`, the embedded recipes ([macOS guests](#macos-guests) has the
+    limits of the macOS ones);
   - another recipe file, `../base.devvm.yaml`, relative to this file;
   - `{ iso, edition, product-key }`, a Windows ISO (see [Windows ISOs](#windows-isos));
   - `{ url, sha256 }` or `{ url, sha512 }` (exactly one of the two), a Linux cloud image with cloud-init (qcow2 or
@@ -338,6 +339,22 @@ Limits:
 - devvm does not end a guest command whose client went away (a killed `devvm`, a closed reader). The command finds out
   when it next writes, as a command run by ssh without a terminal does. A command that writes nothing keeps running
   until it ends or the instance stops (`devvm stop`).
+
+## macOS guests
+
+- A macOS 26 or 15 base is set up by a macOS 27 guest, so building `macos-26` or `macos-15` also downloads and builds
+  `macos-27`, unless it is built already.
+- In a macOS 27 guest, the account `user` is logged in at the console. In macOS 26 and 15 guests nobody is, so a program
+  that needs a graphical session does not work there.
+- In macOS 26 and 15 guests, macOS's privacy protection stops programs run over SSH, root's included, from listing
+  `~/Desktop`, `~/Documents`, `~/Downloads` and `~/Library/Autosave Information`: `ls` there fails with
+  `Operation not permitted`, `find ~` reports the same error, and `devvm cp` cannot copy one of these folders out whole.
+  Do not keep files in these folders: after `devvm stop` and `devvm start`, macOS can refuse to open, change or delete
+  files made there earlier. `sudo` does not help: root cannot read, copy, move or delete them either. Keep projects
+  elsewhere, such as `~/proj`. macOS 27 guests do not have this limit.
+- All instances built from one `macos-27` base share the password of the account `user`, and any program in such a guest
+  can read it. devvm's SSH accepts no passwords. Do not turn on a service that does, such as Screen Sharing or File
+  Sharing, where something you do not trust can reach the guest: whoever has the password can log in.
 
 ## Developing devvm
 

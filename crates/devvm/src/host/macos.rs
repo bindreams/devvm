@@ -5,7 +5,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use super::{Accel, Unavailable, failed};
+use super::{Accel, Unavailable, failed, major_minor};
 use crate::Arch;
 
 #[cfg(test)]
@@ -142,17 +142,6 @@ fn product_version() -> io::Result<String> {
     bytes.truncate(size);
     let text = CStr::from_bytes_until_nul(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(text.to_string_lossy().into_owned())
-}
-
-/// The major and minor numbers of a product version: `27.2.1` is `(27, 2)`, `27` is `(27, 0)`.
-fn major_minor(version: &str) -> Option<(u32, u32)> {
-    let mut parts = version.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = match parts.next() {
-        Some(minor) => minor.parse().ok()?,
-        None => 0,
-    };
-    Some((major, minor))
 }
 
 fn c_path(path: &Path) -> io::Result<CString> {

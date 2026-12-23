@@ -827,7 +827,7 @@ fn vm_qemu_launch_with_paths_under_space_and_non_ascii(
     machine.resume().unwrap();
 
     assert!(is_running(&machine.record()));
-    assert!(machine.ssh_endpoints()[0].1.ip().is_loopback());
+    assert!(machine.record().ssh[0].addr.ip().is_loopback());
     machine.kill(None).unwrap();
 }
 
@@ -965,14 +965,14 @@ fn vm_qemu_a_system_reset_without_no_reboot_keeps_the_process_and_its_forwards(
     let mut machine = target.backend().launch(&spec).unwrap();
     machine.resume().unwrap();
     let before = machine.record();
-    let port = machine.ssh_endpoints()[0].1;
+    let port = before.ssh[0].addr;
 
     machine.reset().unwrap();
 
     let after = machine.record();
     assert_eq!(after.process, before.process, "the same process");
     assert!(is_running(&after));
-    assert_eq!(machine.ssh_endpoints()[0].1, port);
+    assert_eq!(after.ssh[0].addr, port);
     assert_eq!(
         SocketAddr::from(([127, 0, 0, 1], forwarded_host_port(&after))),
         port,

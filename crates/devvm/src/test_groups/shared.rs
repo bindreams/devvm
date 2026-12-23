@@ -151,9 +151,8 @@ test_groups! {
     // temporary directory where off. Picked in `test_support/roots.rs::base_dir`, which the lib and `devvm-cli`'s
     // `vm_cli` both include.
     UNICODE_BASE => unicode_base, env = "DEVVM_TEST_UNICODE_BASE";
-    // Boots macOS VMs under Virtualization.framework, which only an Apple-silicon Mac on macOS 27 or later has; the
-    // tests install macOS from the restore image `DEVVM_MACOS_IPSW` names. CI turns it off: hosted Mac runners cannot
-    // nest VMs.
+    // Boots macOS VMs under Virtualization.framework, which only an Apple-silicon Mac on macOS 27 or later has. CI
+    // turns it off: hosted Mac runners cannot nest VMs.
     VZ => vz_group,
         env = "DEVVM_TEST_VZ",
         consent = "boots macOS VMs under Virtualization.framework, each adding a lease to the host's DHCP lease file";
@@ -162,6 +161,12 @@ test_groups! {
 /// Names the macOS 27 restore image (IPSW) the `vz_group` group's tests install from.
 #[allow(dead_code, reason = "only the binaries with macOS VM tests read it")]
 pub(crate) const MACOS_IPSW_VAR: &str = "DEVVM_MACOS_IPSW";
+
+/// Name the macOS 26 and 15 restore images the `vz_group` group's test of those releases installs from.
+#[allow(dead_code, reason = "only the binaries with macOS VM tests read them")]
+pub(crate) const MACOS_26_IPSW_VAR: &str = "DEVVM_MACOS_26_IPSW";
+#[allow(dead_code, reason = "only the binaries with macOS VM tests read them")]
+pub(crate) const MACOS_15_IPSW_VAR: &str = "DEVVM_MACOS_15_IPSW";
 
 /// Names a bundle with macOS 27 installed (`disk.img`, `aux.img`, `hw.json`), as the helper's install leaves it, which
 /// the `vz_group` group's tests of devvm clone as their layer.

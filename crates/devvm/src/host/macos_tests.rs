@@ -1,9 +1,9 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use super::{clone_error, hvf, major_minor, version_of};
+use super::{clone_error, hvf, version_of};
 use crate::Arch;
-use crate::host::{Accel, current};
+use crate::host::{Accel, current, major_minor};
 use crate::test_groups::Group;
 use crate::test_support::disk_image::{HfsVolume, hfs_volume};
 use crate::test_support::fixtures::unicode_home;
@@ -231,13 +231,4 @@ fn a_macos_version_that_cannot_be_read_is_an_error_naming_it() {
         unread.to_string().starts_with("cannot read kern.osproductversion: "),
         "{unread}"
     );
-}
-
-#[skuld::test]
-fn a_product_version_is_read_to_its_major_and_minor_numbers() {
-    assert_eq!(major_minor("27.2.1"), Some((27, 2)));
-    assert_eq!(major_minor("15.6"), Some((15, 6)));
-    assert_eq!(major_minor("27"), Some((27, 0)));
-    assert_eq!(major_minor(""), None);
-    assert_eq!(major_minor("27.x"), None);
 }

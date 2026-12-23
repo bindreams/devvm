@@ -1,7 +1,8 @@
 //! macOS guests through the engine: the `macos-27` base built from the restore image `DEVVM_MACOS_IPSW` names, once per
 //! test process, and instances of it reached over devvm's own SSH path, the helper's relay named in the machine record.
+//! The `macos-26` and `macos-15` bases are built from the images `DEVVM_MACOS_26_IPSW` and `DEVVM_MACOS_15_IPSW` name.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{Alone, Inputs, Recording, Slot, alone, inputs, vm_pids, vz_slot};
@@ -18,7 +19,7 @@ use crate::progress::NullProgress;
 use crate::recipe::{Recipe, Source};
 use crate::store::fetch::{Artifact, Fetcher, HttpTransport};
 use crate::store::layers::SystemClock;
-use crate::test_groups::{Group, MACOS_IPSW_VAR, vz_group};
+use crate::test_groups::{Group, MACOS_15_IPSW_VAR, MACOS_26_IPSW_VAR, MACOS_IPSW_VAR, vz_group};
 use crate::test_support::fixtures::{TO_THE_END, stderr_progress};
 use crate::test_support::qemu::{socket_dir, write_config};
 use crate::vm_suite::fixture::{Roots, Up, run_ok, run_ok_as};
@@ -61,7 +62,9 @@ fn macos_engine(
     let fetcher = Arc::new(Fetcher::new(dirs.downloads(), Arc::new(transport), progress.clone()));
     // The download the recipe pins is the restore image the group names, checked against the pin once: the cache is
     // shared between runs.
-    fetcher.seed(&macos_27_artifact(), &ipsw.0).map_err(|e| e.to_string())?;
+    fetcher
+        .seed(&artifact_of("macos-27"), &ipsw.0)
+        .map_err(|e| e.to_string())?;
 
     let QemuParts { by_guest, guests } = host_parts(
         dirs,
@@ -87,10 +90,10 @@ fn macos_engine(
     Ok(MacosEngine { engine, roots })
 }
 
-/// The pin of the embedded `macos-27` recipe, as the fetcher keys it.
-fn macos_27_artifact() -> Artifact {
-    let Source::Ipsw(pin) = Recipe::embedded("macos-27").unwrap().flatten().unwrap().root else {
-        panic!("macos-27 starts from a restore image");
+/// The pin of the embedded recipe `name`, as the fetcher keys it.
+fn artifact_of(name: &str) -> Artifact {
+    let Source::Ipsw(pin) = Recipe::embedded(name).unwrap().flatten().unwrap().root else {
+        panic!("{name} starts from a restore image");
     };
     Artifact {
         url: pin.url,
@@ -98,17 +101,128 @@ fn macos_27_artifact() -> Artifact {
     }
 }
 
+/// The `macos-26` and `macos-15` restore images in the cache of [`macos_engine`].
+struct OlderIpsws;
+
+#[skuld::fixture(scope = process)]
+fn older_ipsws(#[fixture(macos_engine)] vm: &MacosEngine) -> Result<OlderIpsws, String> {
+    let transport = HttpTransport::new().map_err(|e| format!("an HTTP client: {e}"))?;
+    let fetcher = Fetcher::new(vm.roots.dirs.downloads(), Arc::new(transport), stderr_progress());
+    for (var, recipe) in [(MACOS_26_IPSW_VAR, "macos-26"), (MACOS_15_IPSW_VAR, "macos-15")] {
+        let path =
+            std::env::var_os(var).ok_or_else(|| format!("the test needs {var} to name the {recipe} restore image"))?;
+        fetcher
+            .seed(&artifact_of(recipe), Path::new(&path))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(OlderIpsws)
+}
+
 impl MacosEngine {
     /// The `macos-27` base, built the first time in a test process and found in the store afterwards.
     fn base(&self) -> Image {
+        self.image("macos-27")
+    }
+
+    /// The image of the embedded recipe `name`, built the first time in a test process.
+    fn image(&self, name: &str) -> Image {
         let recipe = Recipe::parse(
-            "from: macos-27\nsteps: []\n",
+            &format!("from: {name}\nsteps: []\n"),
             &self.roots.dirs.state.join("macos.devvm.yaml"),
         )
         .unwrap();
         self.engine
             .build(&recipe, &BuildOptions::default())
-            .unwrap_or_else(|e| panic!("cannot build the macos-27 base: {e}"))
+            .unwrap_or_else(|e| panic!("cannot build the {name} base: {e}"))
+    }
+}
+
+/// The account's home and what macOS's user template puts in it, with what [`PROTECTION`] prints for each, as macOS 27's
+/// provisioning sets it: the folders, and a file in the home and one deep in it. A login makes only some of the folders.
+const HOME: [(&str, &str); 17] = [
+    ("", "drwxr-x--- user:staff\n 0: group:everyone deny delete\n"),
+    (".CFUserTextEncoding", "-r-------- user:staff\n"),
+    ("Desktop", "drwx------ user:staff\n 0: group:everyone deny delete\n"),
+    ("Documents", "drwx------ user:staff\n 0: group:everyone deny delete\n"),
+    ("Downloads", "drwx------ user:staff\n 0: group:everyone deny delete\n"),
+    (
+        "Library",
+        "drwx------ user:staff\nhidden\n 0: group:everyone deny delete\n",
+    ),
+    (
+        "Library/Compositions",
+        "drwx------ user:staff\n 0: group:everyone deny delete\n",
+    ),
+    (
+        "Library/Favorites",
+        "drwx------ user:staff\n 0: group:everyone deny delete\n",
+    ),
+    (
+        "Library/FontCollections",
+        "drwx------ user:staff\n 0: group:everyone deny delete\n",
+    ),
+    (
+        "Library/Input Methods",
+        "drwx------ user:staff\n 0: group:everyone deny delete\n",
+    ),
+    (
+        "Library/Preferences",
+        "drwx------ user:staff\n 0: group:everyone deny delete\n",
+    ),
+    (
+        "Library/Preferences/.GlobalPreferences.plist",
+        "-rw------- user:staff\n",
+    ),
+    ("Movies", "drwx------ user:staff\n"),
+    ("Music", "drwx------ user:staff\n 0: group:everyone deny delete\n"),
+    ("Pictures", "drwx------ user:staff\n 0: group:everyone deny delete\n"),
+    ("Public", "drwxr-xr-x user:staff\n 0: group:everyone deny delete\n"),
+    (
+        "Public/Drop Box",
+        "drwx-wx-wx user:staff\n 0: group:everyone deny delete\n 1: user:user allow list,add_file,search,delete,\
+         add_subdirectory,delete_child,readattr,writeattr,readextattr,writeextattr,readsecurity,writesecurity,chown,\
+         file_inherit,directory_inherit\n",
+    ),
+];
+
+/// Prints the mode and the owner of `$1`, `hidden` if it has that flag, and its access control list.
+const PROTECTION: &str = r#"
+stat -f '%Sp %Su:%Sg' "$1"
+case ,$(stat -f %Sf "$1"), in
+*,hidden,*) echo hidden ;;
+esac
+ls -lde "$1" | tail -n +2
+"#;
+
+/// Returns once `user` owns the console and has a Finder, or fails 300 s after it began: the login is an event in the
+/// guest, and SSH answers before it. The condition is written out here, not taken from the build that waits for it too.
+const AWAIT_CONSOLE_SESSION: &str = r#"
+deadline=$(($(date +%s) + 300))
+until ls -l /dev/console | grep -q ' user ' && ps -U user -o comm= | grep -q '/Finder$'; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+        echo "no console session of user within 300 s: $(ls -l /dev/console)" >&2
+        exit 1
+    fi
+    sleep 1
+done
+"#;
+
+/// Guest programs get a logged-in session: the account owns the console and has a GUI domain.
+fn assert_logged_in_at_the_console(up: &Up) {
+    run_ok_as(&**up, RunAs::Elevated, &["sh", "-c", AWAIT_CONSOLE_SESSION]);
+    let domain = run_ok_as(&**up, RunAs::Elevated, &["launchctl", "print", "gui/501"]);
+    assert!(domain.starts_with("gui/501"), "{domain}");
+}
+
+/// The home of `user` is and holds [`HOME`].
+fn assert_home_is_whole(up: &Up, what: &str) {
+    for (path, expected) in HOME {
+        let path = format!("/Users/user/{path}");
+        assert_eq!(
+            run_ok_as(&**up, RunAs::Elevated, &["sh", "-c", PROTECTION, "sh", &path]),
+            expected,
+            "{what}: {path}"
+        );
     }
 }
 
@@ -139,6 +253,36 @@ fn vm_macos_27_base_builds_and_an_instance_answers_ssh_as_user_and_root(
         machine.ssh.iter().all(|endpoint| endpoint.addr.ip().is_loopback()),
         "{:?}",
         machine.ssh
+    );
+}
+
+/// An instance's first boot logs the account in at the console, and not for the account's first time: the base was shut
+/// down only after that login had made the account's Trash.
+#[skuld::test]
+fn vm_the_first_boot_of_a_macos_27_instance_logs_in_an_account_that_logged_in_before(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(macos_engine)] vm: &MacosEngine,
+) {
+    let image = vm.base();
+    let up = Up::new(&image, "mac-first-boot", &options()).unwrap();
+
+    assert_logged_in_at_the_console(&up);
+    let seconds = |argv: &[&str]| -> u64 {
+        let output = run_ok_as(&*up, RunAs::Elevated, argv);
+        output
+            .trim()
+            .parse()
+            .unwrap_or_else(|e| panic!("{argv:?}: {output:?}: {e}"))
+    };
+    let trash_made = seconds(&["stat", "-f", "%B", "/Users/user/.Trash"]);
+    let booted = seconds(&[
+        "sh",
+        "-c",
+        "sysctl -n kern.boottime | sed 's/^{ sec = \\([0-9]*\\),.*/\\1/'",
+    ]);
+    assert!(
+        trash_made < booted,
+        "the first login was the instance's: the Trash was made at {trash_made}, the instance booted at {booted}"
     );
 }
 
@@ -220,7 +364,7 @@ fn vm_the_seed_is_never_mounted_and_only_root_reads_its_disk(
 }
 
 /// `stop` shuts the guest down from inside and returns once the helper and the VM's process have exited; `start` boots
-/// it again and the seed applies again.
+/// it again: the seed applies again and the account is logged in at the console again.
 #[skuld::test]
 fn vm_stop_of_a_macos_instance_ends_its_helper_and_vm_and_start_boots_it_again(
     #[fixture(vz_slot)] _slot: &Slot,
@@ -240,6 +384,8 @@ fn vm_stop_of_a_macos_instance_ends_its_helper_and_vm_and_start_boots_it_again(
     assert_eq!(vm_pids(), Vec::<u32>::new(), "the VM's process still runs");
     up.start().unwrap();
     assert_eq!(run_ok(&*up, &["whoami"]), "user\n");
+    assert_logged_in_at_the_console(&up);
+    assert_home_is_whole(&up, "macos-27");
 }
 
 #[skuld::test]
@@ -268,4 +414,28 @@ fn vm_a_third_macos_instance_is_refused_with_the_two_vm_message_and_leaves_no_in
         .collect();
     names.sort();
     assert_eq!(names, ["mac-one", "mac-two"]);
+}
+
+/// An instance of `macos-26` or `macos-15` runs that release, answers SSH as the user and as root, and does again once
+/// stopped and started,
+/// with the home macOS gives a new account. Whether the account is logged in at the console is not promised.
+#[skuld::test]
+fn vm_macos_26_and_15_bases_build_and_answer_ssh_after_a_reboot(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(macos_engine)] vm: &MacosEngine,
+    #[fixture(older_ipsws)] _ipsws: &OlderIpsws,
+) {
+    for (recipe, release) in [("macos-26", "26.6.2\n"), ("macos-15", "15.6.1\n")] {
+        let image = vm.image(recipe);
+        let up = Up::new(&image, &format!("mac-{recipe}"), &options()).unwrap();
+
+        assert_eq!(run_ok(&*up, &["sw_vers", "-productVersion"]), release, "{recipe}");
+        assert_eq!(run_ok(&*up, &["whoami"]), "user\n", "{recipe}");
+        assert_eq!(run_ok_as(&*up, RunAs::Elevated, &["whoami"]), "root\n", "{recipe}");
+        up.stop(&TO_THE_END).unwrap();
+        up.start().unwrap();
+        assert_eq!(run_ok(&*up, &["whoami"]), "user\n", "{recipe}");
+        assert_eq!(run_ok_as(&*up, RunAs::Elevated, &["whoami"]), "root\n", "{recipe}");
+        assert_home_is_whole(&up, recipe);
+    }
 }

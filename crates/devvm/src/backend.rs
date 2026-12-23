@@ -391,12 +391,10 @@ pub(crate) const NOT_ASKED: &str = "this command did not ask the guest to shut d
 
 pub(crate) trait Machine: Send {
     fn record(&self) -> MachineRecord;
-    fn ssh_endpoints(&self) -> &[(Endpoint, SocketAddr)];
     fn serial_log(&self) -> &Path;
 
-    /// Lets a frozen machine run and returns once its endpoints are known: `ssh_endpoints()` and the `ssh` of
-    /// `record()` are valid only from then on. `record()` is valid before, apart from the endpoints. `Internal` on a
-    /// machine from `Backend::attach`.
+    /// Lets a frozen machine run and returns once its endpoints are known: the `ssh` of `record()` is empty until then,
+    /// and the rest of `record()` is valid before. `Internal` on a machine from `Backend::attach`.
     ///
     /// Returning completes a command that the VM's main loop serves, with or without forwards, so every drive of the
     /// spec is open by then: a caller may release what only the opening needed (an ISO held against writes).

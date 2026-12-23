@@ -26,6 +26,8 @@
 //! | a command holding [`READY_PROBE`] | answers from [`SshdOptions::ready_probes`], one reply per probe, the last one for every probe after it |
 //! | `read-stdin` | waits for the client to send EOF, then prints `stdin ended` and exits 0 |
 //! | `stall-on-data` | the connection stops reading and writing once the client sends data on this channel (see [`TestSshd::wait_for_held_request`]) |
+//! | any command, with [`SshdOptions::hold_exec`] | as `hold` |
+//! | the nth command, with an nth reply in [`SshdOptions::exec_replies`] | answers with that reply |
 //!
 //! Options make connections misbehave: a host key other than the advertised one, a refused client key, a peer that
 //! accepts the connection and never speaks. The SFTP part serves a directory, with virtual symlinks, modes,
@@ -118,6 +120,11 @@ pub struct SshdOptions {
     /// What the probe of a Windows guest's `wait_ready` (a command that holds [`READY_PROBE`]) answers, one reply for
     /// each probe in turn and the last one for every probe after it. Empty leaves the command unknown.
     pub ready_probes: Vec<ProbeReply>,
+    /// Hold every `exec` command as `hold`.
+    pub hold_exec: bool,
+    /// What the first `exec` commands answer, whatever they are: one reply for each command in turn. A command past the
+    /// last reply answers as the table says.
+    pub exec_replies: Vec<ProbeReply>,
 }
 
 /// Takes one of the `left`; whether there was one.
@@ -130,7 +137,7 @@ fn take(left: &AtomicUsize) -> bool {
         .is_ok()
 }
 
-/// What the server answers a probe of a Windows guest.
+/// What the server answers a command.
 #[derive(Clone)]
 pub struct ProbeReply {
     pub status: u32,
@@ -839,18 +846,23 @@ impl Handler for Connection {
         } else {
             session.channel_success(channel)?;
         }
-        self.state
-            .commands
-            .lock()
-            .unwrap()
-            .push((command.clone(), (self.index, channel)));
+        let nth = {
+            let mut commands = self.state.commands.lock().unwrap();
+            commands.push((command.clone(), (self.index, channel)));
+            commands.len() - 1
+        };
         self.state.started.fetch_add(1, Ordering::SeqCst);
         self.state.started_notify.notify_waiters();
         self.state.closed_notify.notify_waiters();
         let handle = session.handle();
         let connection = self.index;
+        if let Some(reply) = self.state.options.exec_replies.get(nth).cloned() {
+            runtime::spawn(async move { answer(&handle, channel, &reply).await }).expect("the SSH runtime is running");
+            return Ok(());
+        }
         let words: Vec<&str> = command.split_whitespace().collect();
         match words.as_slice() {
+            _ if self.state.options.hold_exec => {}
             // Stops this connection's loop: nothing is read or written from now on.
             ["freeze"] => std::future::pending::<()>().await,
             ["refuse-exec"] => {}
@@ -972,6 +984,14 @@ async fn finish(handle: &russh::server::Handle, channel: ChannelId, status: u32)
     let _ = handle.close(channel).await;
 }
 
+async fn answer(handle: &russh::server::Handle, channel: ChannelId, reply: &ProbeReply) {
+    let _ = handle.data(channel, reply.stdout.clone().into_bytes()).await;
+    let _ = handle
+        .extended_data(channel, 1, reply.stderr.clone().into_bytes())
+        .await;
+    finish(handle, channel, reply.status).await;
+}
+
 async fn script(state: Arc<State>, handle: russh::server::Handle, key: ChannelKey, command: String) {
     let (_, channel) = key;
     // A shell runs its script: one of the commands above if it is one, else it succeeds, as a shell whose script this
@@ -986,11 +1006,7 @@ async fn script(state: Arc<State>, handle: russh::server::Handle, key: ChannelKe
     if command.contains(READY_PROBE) && !state.options.ready_probes.is_empty() {
         let replies = &state.options.ready_probes;
         let reply = &replies[state.probes.fetch_add(1, Ordering::SeqCst).min(replies.len() - 1)];
-        let _ = handle.data(channel, reply.stdout.clone().into_bytes()).await;
-        let _ = handle
-            .extended_data(channel, 1, reply.stderr.clone().into_bytes())
-            .await;
-        finish(&handle, channel, reply.status).await;
+        answer(&handle, channel, reply).await;
         return;
     }
     let words: Vec<&str> = command.split_whitespace().collect();

@@ -1,0 +1,7 @@
+# macOS 15.6.1 (24G90), Apple's restore image for virtual Macs. Apple publishes no SHA-256: this one was computed from a
+# download whose SHA-1 is a19ba56bb931769580060647a466c5b2d09da761 and whose size is 16814137790 bytes. A guest of the
+# macos-27 base sets it up (macOS 15 takes no provisioning), so building it builds macos-27 too.
+from:
+  ipsw:
+    url: https://updates.cdn-apple.com/2025SummerFCS/fullrestores/093-10809/CFD6DD38-DAF0-40DA-854F-31AAD1294C6F/UniversalMac_15.6.1_24G90_Restore.ipsw
+    sha256: 3d87686b691ac765eb6a6b3082b2334e2af9710096a00432dd519af89ff2ea78

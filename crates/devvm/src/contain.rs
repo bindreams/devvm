@@ -345,6 +345,18 @@ impl VmProcess {
         wait_for_exit(self.id(), Some(deadline))
     }
 
+    /// Waits for the exit and returns its status, `None` when this process holds no running child of it: the OS tells a
+    /// status only to the process that started it.
+    pub(crate) fn wait_for_status(&self) -> Result<Option<std::process::ExitStatus>> {
+        match &self.state {
+            State::Running(child, _) => child
+                .wait()
+                .map(Some)
+                .map_err(|e| cosca_error(&format!("cannot wait for the VM process {}", self.id().pid()), e)),
+            State::Frozen(..) | State::Released | State::Foreign => self.wait().map(|()| None),
+        }
+    }
+
     /// The exit status of the process if it has exited, `None` while it runs: std's `Child::try_wait`. It reads the
     /// status from the child this process started, so an exit that this process did not see through its own handle
     /// cannot be told from here: `Internal` for a frozen process, for a released one and for one found with `attach`.

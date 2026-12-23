@@ -1,7 +1,6 @@
 //! A backend whose answers a test scripts: whether `attach` finds a machine, and whether stopping it works. It
 //! launches nothing; it is for the code that finds and ends machines through the backend.
 
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -9,8 +8,8 @@ use std::time::Instant;
 use crate::access::RequestError;
 use crate::backend::fake::FakeStorage;
 use crate::backend::{
-    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, Endpoint, KillOutcome, Machine, MachineExit, MachineRecord,
-    MachineSpec, RequestBounds, Storage,
+    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, KillOutcome, Machine, MachineExit, MachineRecord, MachineSpec,
+    RequestBounds, Storage,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -260,10 +259,6 @@ impl StubMachine {
 impl Machine for StubMachine {
     fn record(&self) -> MachineRecord {
         self.record.clone()
-    }
-
-    fn ssh_endpoints(&self) -> &[(Endpoint, SocketAddr)] {
-        &[]
     }
 
     fn serial_log(&self) -> &Path {
