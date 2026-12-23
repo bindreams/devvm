@@ -11,7 +11,7 @@ use crate::backend::{
     AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, KillOutcome, Machine, MachineExit, MachineRecord, MachineSpec,
     RequestBounds, Storage,
 };
-use crate::{Error, ErrorKind, Result};
+use crate::{Error, ErrorKind, Network, Result};
 
 /// What `attach` answers.
 #[derive(Clone, Debug)]
@@ -219,6 +219,10 @@ impl Backend for StubBackend {
     fn sweep(&self, _warn: &mut dyn FnMut(String)) {}
 
     fn check_available(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_network(&self, _network: Network) -> Result<()> {
         Ok(())
     }
 

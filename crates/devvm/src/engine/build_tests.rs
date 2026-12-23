@@ -27,7 +27,7 @@ use crate::store::layers::{LayerDir, LayerMeta, LayerRef};
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::TestHost;
 use crate::test_support::sshd::{SshdOptions, TestSshd};
-use crate::{Arch, BuildOptions, Dirs, ErrorKind, GuestKind, Result};
+use crate::{Arch, BuildOptions, Dirs, Error, ErrorKind, GuestKind, Network, Result, StartOptions};
 
 // Fixtures ============================================================================================================
 
@@ -390,6 +390,39 @@ fn a_macos_guest_on_a_host_without_vz_gets_the_for_guest_refusal(#[fixture(unico
             std::env::consts::OS
         )
     );
+}
+
+#[skuld::test]
+fn a_build_to_start_with_a_network_the_guest_cannot_have_is_refused_before_anything_is_built(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let refusal = Error::new(ErrorKind::NotSupported, "no such network");
+    let backend = FakeBackend::new(&TestHost).with_refused_network(Network::None, refusal);
+    let fx = fixture_with_table(home, backend, |fake| routed(GuestKind::Macos, fake));
+    let built = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = built.clone();
+    fx.guests
+        .on_base(move || _ = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+    let recipe = Recipe::parse("from: macos-27\nsteps: []\n", &home.join("r.devvm.yaml")).unwrap();
+    let none = StartOptions {
+        network: Network::None,
+        ..StartOptions::default()
+    };
+
+    let error = fx
+        .engine
+        .build_to_start(&recipe, &BuildOptions::default(), &none)
+        .err()
+        .unwrap();
+
+    assert_eq!(error.kind(), ErrorKind::NotSupported, "{error}");
+    assert_eq!(error.message(), "no such network");
+    assert_eq!(built.load(std::sync::atomic::Ordering::SeqCst), 0, "a base was built");
+    assert!(!is_there(&fx.dirs.builds()), "a build directory was made");
+    fx.engine
+        .build_to_start(&recipe, &BuildOptions::default(), &StartOptions::default())
+        .expect("the backend takes this network");
+    assert_eq!(built.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 fn linux() -> Arc<dyn GuestOs> {

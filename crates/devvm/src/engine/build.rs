@@ -16,7 +16,7 @@ use crate::recipe::hash::{CopyManifest, KeyContext, LayerKey, RootContent, chain
 use crate::recipe::{CopyFrom, FlatStep, Flattened, ProductKey, Recipe, Source, Step};
 use crate::store::layers::{BuildRequest, Built, ChainLease, LayerStore, Staging};
 use crate::vm::{Image, Vm};
-use crate::{Arch, BuildOptions, Command, Error, ErrorKind, Result, StartOptions, random};
+use crate::{Arch, BuildOptions, Command, Error, ErrorKind, Network, Result, StartOptions, random};
 
 #[cfg(test)]
 #[path = "build_tests.rs"]
@@ -53,6 +53,23 @@ impl Engine {
     /// finds the layer. A build that is killed leaves its directory in `<state>/builds` for the next
     /// [`Engine::reap`].
     pub fn build(self: &Arc<Engine>, recipe: &Recipe, opts: &BuildOptions) -> Result<Image> {
+        self.build_for(recipe, opts, None)
+    }
+
+    /// [`Engine::build`] for a caller that then starts the image with `start`, from one reading of the recipe's `from:`
+    /// chain. `NotSupported` for a network the guest cannot be started with (a macOS guest has no `network: none`),
+    /// before anything is built or downloaded; otherwise as `build`.
+    pub fn build_to_start(
+        self: &Arc<Engine>,
+        recipe: &Recipe,
+        opts: &BuildOptions,
+        start: &StartOptions,
+    ) -> Result<Image> {
+        self.build_for(recipe, opts, Some(start.network))
+    }
+
+    /// The body of [`Engine::build`] and [`Engine::build_to_start`]; `network` is that of the start which follows.
+    fn build_for(self: &Arc<Engine>, recipe: &Recipe, opts: &BuildOptions, network: Option<Network>) -> Result<Image> {
         let flat = recipe.flatten()?;
         // The base layer, then one per step; the hashing, the base and each step nest under it.
         let task = self.progress.task(
@@ -67,6 +84,9 @@ impl Engine {
         // A host that cannot run the guest has no builder for it either: the refusal names the host.
         let backend = self.backends().for_guest(flat.guest)?;
         // Before anything is downloaded or an ISO is hashed.
+        if let Some(network) = network {
+            backend.check_network(network)?;
+        }
         backend.check_available()?;
         let builder = self.guests.builder(flat.guest)?;
         let store = self.store()?;

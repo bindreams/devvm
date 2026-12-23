@@ -130,6 +130,17 @@ pub(super) struct Started {
     pub log_from: u64,
 }
 
+/// `NotSupported` for a network a macOS guest cannot be given.
+fn check_vz_network(network: Network) -> Result<()> {
+    if network == Network::None {
+        return Err(Error::new(
+            ErrorKind::NotSupported,
+            "macOS guests do not support network: none yet (https://github.com/bindreams/devvm/issues/251)",
+        ));
+    }
+    Ok(())
+}
+
 /// The contract of a VZ launch on `spec`, checked before anything starts: `NotSupported` naming what the helper cannot
 /// run. The helper runs an arm64 macOS VM from the bundle that holds `disk`, with NAT, raw disks only, and SSH relayed
 /// to the guest's port 22.
@@ -139,11 +150,7 @@ pub(crate) fn check_vz_spec(spec: &MachineSpec) -> Result<()> {
     if spec.arch != Arch::Arm64 {
         return refuse(format!("macOS guests are arm64, not {}", spec.arch.as_str()));
     }
-    if spec.network == Network::None {
-        return refuse(
-            "macOS guests do not support network: none yet (https://github.com/bindreams/devvm/issues/251)".to_owned(),
-        );
-    }
+    check_vz_network(spec.network)?;
     if spec.forwards.contains(&Endpoint::Elevated) {
         return refuse("a macOS guest has no elevated SSH endpoint: it elevates with sudo".to_owned());
     }
@@ -346,6 +353,10 @@ impl Backend for VzBackend {
     /// Always `Ok`: a Mac that cannot run macOS guests still runs Linux and Windows guests.
     fn check_available(&self) -> Result<()> {
         Ok(())
+    }
+
+    fn check_network(&self, network: Network) -> Result<()> {
+        check_vz_network(network)
     }
 
     fn checks(&self) -> Vec<Check> {

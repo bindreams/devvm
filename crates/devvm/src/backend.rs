@@ -69,6 +69,10 @@ pub(crate) trait Backend: Send + Sync {
     /// backend whose guests a host may lack while it runs others (macOS guests) answers `Ok`.
     fn check_available(&self) -> Result<()>;
 
+    /// Fails, `NotSupported`, when this backend's machines cannot be given `network`, as [`Backend::launch`] then does.
+    /// Nothing is downloaded or started.
+    fn check_network(&self, network: Network) -> Result<()>;
+
     /// What `devvm doctor` asks about this backend: one line per piece the backend needs, in the order to show them. A
     /// line is a [`Check`] that passes or fails; none of them fails the call. The line of a piece that
     /// [`Backend::check_available`] asks for fails when that does, with its message. Nothing is downloaded or started.

@@ -59,6 +59,10 @@ impl Backend for ShutdownAfterBoot {
         self.0.check_available()
     }
 
+    fn check_network(&self, network: crate::Network) -> crate::Result<()> {
+        self.0.check_network(network)
+    }
+
     fn checks(&self) -> Vec<Check> {
         self.0.checks()
     }
@@ -234,6 +238,10 @@ impl Backend for DeletesLeftoversOnResume {
 
     fn check_available(&self) -> crate::Result<()> {
         self.0.check_available()
+    }
+
+    fn check_network(&self, network: crate::Network) -> crate::Result<()> {
+        self.0.check_network(network)
     }
 
     fn checks(&self) -> Vec<Check> {

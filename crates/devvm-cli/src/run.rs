@@ -32,8 +32,9 @@ pub(crate) fn run(
     argv: &[String],
 ) -> Result<ExitStatus> {
     let recipe = recipe(reference)?;
-    let image = engine.build(&recipe, &build_options(flags))?;
-    let vm = image.start(&start_options(flags))?;
+    let start = start_options(flags);
+    let image = engine.build_to_start(&recipe, &build_options(flags), &start)?;
+    let vm = image.start(&start)?;
     let status = vm.run_to(
         &guest_command(argv, elevated),
         &mut Streaming(std::io::stdout()),
@@ -46,8 +47,9 @@ pub(crate) fn run(
 /// Creates an instance that stays until `rm` and prints its name.
 pub(crate) fn up(engine: &Arc<Engine>, reference: &str, name: &str, flags: &VmFlags) -> Result<ExitStatus> {
     let recipe = recipe(reference)?;
-    let image = engine.build(&recipe, &build_options(flags))?;
-    let instance = image.up(name, &start_options(flags))?;
+    let start = start_options(flags);
+    let image = engine.build_to_start(&recipe, &build_options(flags), &start)?;
+    let instance = image.up(name, &start)?;
     writeln!(std::io::stdout().lock(), "{}", instance.name()).map_err(crate::stdout_error)?;
     Ok(ExitStatus::Code(0))
 }
