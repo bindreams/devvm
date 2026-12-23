@@ -382,12 +382,13 @@ fn stop_takes_a_shutdown_command_hung_up_on_as_the_shutdown_under_way(#[fixture(
 /// A crash is not the guest going down: the command failed, and the machine still runs.
 fn assert_stop_fails_naming(home: &Path, command: &str, named: &str) {
     let (_fx, stub, instance) = shut_down_by(home, command);
+    stub.never_end();
 
     let error = instance.stop(&TO_THE_END).expect_err("the shutdown command crashed");
 
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert!(error.message().contains(named), "{error}");
-    assert!(!stub.calls().contains(&"await_end".to_owned()), "{:?}", stub.calls());
+    assert_eq!(stub.calls(), ["attach", "await_end"], "nothing is killed");
     assert!(recorded(&instance).is_some(), "the machine is still recorded");
 }
 
@@ -408,6 +409,7 @@ fn stop_fails_naming_the_status_of_a_failed_shutdown_command_and_leaves_the_mach
     #[fixture(unicode_home)] home: &Path,
 ) {
     let (_fx, stub, instance) = shut_down_by(home, "exit 3");
+    stub.never_end();
 
     let error = instance.stop(&TO_THE_END).expect_err("the guest refused to shut down");
 
@@ -415,7 +417,7 @@ fn stop_fails_naming_the_status_of_a_failed_shutdown_command_and_leaves_the_mach
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert!(error.message().contains("exit code 3"), "{error}");
     assert!(error.message().contains("exit 3"), "names the command: {error}");
-    assert!(!stub.calls().contains(&"await_end".to_owned()), "{:?}", stub.calls());
+    assert_eq!(stub.calls(), ["attach", "await_end"], "nothing is killed");
     assert!(recorded(&instance).is_some(), "the machine is still recorded");
 }
 
@@ -796,6 +798,7 @@ fn stop_with_kill_kills_a_machine_whose_shutdown_command_failed_and_keeps_that_e
     #[fixture(unicode_home)] home: &Path,
 ) {
     let (_fx, stub, instance) = shut_down_by(home, "exit 3");
+    stub.never_end();
 
     let error = instance
         .stop(&StopOptions {

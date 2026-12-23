@@ -39,10 +39,11 @@ pub struct StopFlags {
     /// Wait until the guest powers off, however long it takes.
     ///
     /// A request to shut down that cannot be sent (over SSH, for a macOS guest) is still given up on after 10 minutes.
+    /// The guest is then waited for only if an earlier `stop` asked it.
     #[arg(long, conflicts_with = "timeout")]
     pub(crate) no_timeout: bool,
-    /// Kill the VM when the time runs out or the guest cannot be asked to shut down. The exit code stays 124 when the
-    /// time ran out.
+    /// Kill the VM when the time runs out, or when the guest cannot be asked to shut down and no earlier `stop` asked
+    /// it. The exit code stays 124 when the time ran out.
     ///
     /// After a kill, macOS gets up to 30 seconds to end its own process for the VM of a macOS guest. The exit code is
     /// the same if it does not.

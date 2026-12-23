@@ -292,20 +292,16 @@ enum AfterRequest {
     Fails(Error),
 }
 
-/// Why a guest that may be shutting down did not confirm this stop's request.
+/// What became of a request that the guest did not confirm, and the error that says so.
 struct Unconfirmed {
     what: &'static str,
     error: Error,
 }
 
-/// Waits for the end of `machine` as the end of its `request` asks for, and says what the stop does then.
+/// Waits for the end of `machine` once the `request` to its guest has ended, and says what the stop does then.
 ///
-/// - A guest that answered may be shutting down. So may one whose answer was lost, and one that refuses after an earlier
-///   stop asked it (`found`). It gets the end phase of `bounds`; a failure names the lost answer or the refusal, and a
-///   wait without a bound is preceded by a warning that does.
-/// - A guest that the request did not reach was not asked by this stop, and gets one look: the VM may have ended
-///   meanwhile. When it has, macOS's process for it gets the time that a VM found ended gets ([`StopBounds::find`]).
-/// - A guest that refuses, and that no stop asked before, is not waited for.
+/// A guest that an earlier stop asked (`found`), or that this request may have reached without a refusal, gets the end
+/// phase of `bounds`. Any other gets one look, and then the stop fails with what became of the request.
 fn after_request(
     request: std::result::Result<(), RequestError>,
     found: bool,
@@ -315,38 +311,34 @@ fn after_request(
     task: &Task,
     warn: &mut dyn FnMut(String),
 ) -> AfterRequest {
-    let unconfirmed = match (request, found) {
-        (Ok(()), _) => None,
-        (Err(RequestError::Unanswered(e)), _) => Some(Unconfirmed {
+    let gets_time = match &request {
+        Ok(()) | Err(RequestError::Unanswered(_)) => true,
+        Err(RequestError::Refused(_) | RequestError::NotSent(_)) => found,
+    };
+    let sent = !matches!(request, Err(RequestError::NotSent(_)));
+    let unconfirmed = match request {
+        Ok(()) => None,
+        Err(RequestError::Unanswered(e)) => Some(Unconfirmed {
             what: "the answer to the request to shut down was lost",
             error: e.into(),
         }),
-        (Err(RequestError::Refused(error)), true) => Some(Unconfirmed {
+        Err(RequestError::Refused(error)) => Some(Unconfirmed {
             what: "the request to shut down was refused",
             error,
         }),
-        (Err(RequestError::Refused(error)), false) => return AfterRequest::Fails(error),
-        (Err(RequestError::NotSent(e)), _) => {
-            let error = match (e.map(|e| e.with_step(NOT_ASKED)), bounds) {
-                (WaitError::OutOfTime(e), StopBounds::Within(deadline)) => e.with_context(
+        Err(RequestError::NotSent(e)) => Some(Unconfirmed {
+            what: "the request to shut down could not be sent",
+            error: match (e.map(|e| e.with_step(NOT_ASKED)), bounds) {
+                (WaitError::OutOfTime(e), StopBounds::Within(deadline)) if !gets_time => e.with_context(
                     ErrorKind::TimedOut,
                     format!("the guest did not shut down within {}", humanly(deadline.limit())),
                 ),
-                (WaitError::OutOfTime(e), StopBounds::NoWait(_) | StopBounds::Unbounded { .. })
-                | (WaitError::Failed(e), _) => e,
-            };
-            return match machine.await_end_by(Instant::now()) {
-                Ok(AwaitEndOutcome::Ended) => AfterRequest::Ended,
-                Ok(AwaitEndOutcome::StillRunning) => AfterRequest::Fails(error),
-                Ok(AwaitEndOutcome::ProcessRemains) => await_process_end(machine, bounds.find()),
-                Err(look) => AfterRequest::Fails(error.with_step_naming(&look, |look| {
-                    format!("looking whether the VM has ended failed ({look})")
-                })),
-            };
-        }
+                (WaitError::OutOfTime(e) | WaitError::Failed(e), _) => e,
+            },
+        }),
     };
-    match bounds {
-        StopBounds::Within(deadline) => {
+    match (bounds, gets_time) {
+        (StopBounds::Within(deadline), true) => {
             task.status(POWERING_OFF);
             match machine.await_end_by(deadline.at()) {
                 Ok(AwaitEndOutcome::Ended) => AfterRequest::Ended,
@@ -359,19 +351,7 @@ fn after_request(
                 Err(e) => AfterRequest::Fails(naming_unconfirmed(e, unconfirmed)),
             }
         }
-        StopBounds::NoWait(_) => match (machine.await_end_by(Instant::now()), unconfirmed, kill) {
-            (Ok(AwaitEndOutcome::Ended), _, _) => AfterRequest::Ended,
-            (Ok(AwaitEndOutcome::StillRunning), Some(unconfirmed), _) => AfterRequest::Fails(unconfirmed.error),
-            (Ok(AwaitEndOutcome::StillRunning), None, true) => {
-                AfterRequest::Fails(Error::new(ErrorKind::TimedOut, "the guest was asked to shut down"))
-            }
-            (Ok(AwaitEndOutcome::StillRunning), None, false) | (Ok(AwaitEndOutcome::ProcessRemains), _, false) => {
-                AfterRequest::Requested
-            }
-            (Ok(AwaitEndOutcome::ProcessRemains), _, true) => AfterRequest::ProcessRemains,
-            (Err(e), unconfirmed, _) => AfterRequest::Fails(naming_unconfirmed(e, unconfirmed)),
-        },
-        StopBounds::Unbounded { .. } => {
+        (StopBounds::Unbounded { .. }, true) => {
             // This wait may not end, and then no error names it.
             if let Some(Unconfirmed { what, error }) = &unconfirmed {
                 warn(format!("{what} ({})", error.message()));
@@ -380,6 +360,28 @@ fn after_request(
             match machine.await_end() {
                 Ok(()) => AfterRequest::Ended,
                 Err(e) => AfterRequest::Fails(naming_unconfirmed(e, unconfirmed)),
+            }
+        }
+        (StopBounds::NoWait(_), _) | (StopBounds::Within(_) | StopBounds::Unbounded { .. }, false) => {
+            match (machine.await_end_by(Instant::now()), unconfirmed) {
+                (Ok(AwaitEndOutcome::Ended), _) => AfterRequest::Ended,
+                (Ok(AwaitEndOutcome::StillRunning), Some(unconfirmed)) => AfterRequest::Fails(unconfirmed.error),
+                (Ok(AwaitEndOutcome::StillRunning), None) if kill => {
+                    AfterRequest::Fails(Error::new(ErrorKind::TimedOut, "the guest was asked to shut down"))
+                }
+                (Ok(AwaitEndOutcome::StillRunning), None) => AfterRequest::Requested,
+                // The VM ended without this stop, as one that is found ended does.
+                (Ok(AwaitEndOutcome::ProcessRemains), _) if !(sent && gets_time) => {
+                    await_process_end(machine, bounds.find())
+                }
+                (Ok(AwaitEndOutcome::ProcessRemains), _) if kill => AfterRequest::ProcessRemains,
+                (Ok(AwaitEndOutcome::ProcessRemains), _) => AfterRequest::Requested,
+                (Err(look), Some(unconfirmed)) => {
+                    AfterRequest::Fails(unconfirmed.error.with_step_naming(&look, |look| {
+                        format!("looking whether the VM has ended failed ({look})")
+                    }))
+                }
+                (Err(e), None) => AfterRequest::Fails(e),
             }
         }
     }
@@ -398,7 +400,7 @@ fn await_process_end(machine: &mut dyn Machine, deadline: Option<Instant>) -> Af
     }
 }
 
-/// `error`, met while a guest that may be shutting down was waited for, naming why it is not known to be.
+/// `error`, met while the guest was given its time, naming what became of the request.
 fn naming_unconfirmed(error: Error, unconfirmed: Option<Unconfirmed>) -> Error {
     match unconfirmed {
         Some(Unconfirmed { what, error: why }) => error.with_step_naming(&why, |why| format!("{what} ({why})")),

@@ -138,9 +138,9 @@ enum Given {
 /// that would leave the guest to its shutdown kills it and exits 124; when the VM has ended, nothing is killed, and it
 /// exits 124 for the process that remains. The other endings are the same.
 ///
-/// A guest that answered, whose answer was lost, or that refuses after an earlier stop had asked it may be shutting down:
-/// it gets the time of the wait. One that the request did not reach gets one look, and the time only for macOS's process
-/// of a VM that has ended. One that refuses and was not asked before gets none.
+/// A guest that an earlier stop asked, or that this request may have reached without a refusal, gets the time of the
+/// wait. Any other gets one look, and then the stop reports what became of its request. macOS's process of a VM that had
+/// ended without being asked by this stop gets the time that is left.
 #[skuld::test]
 fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path) {
     use Ending::{Fails, ProcessLeft, Requested, Stopped};
@@ -168,25 +168,31 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
         (Refused, second, TIMEOUT, [Stopped, Fails(124), ProcessLeft, Fails(125)]),
         (Refused, second, ZERO, [Stopped, Fails(125), Requested, Fails(125)]),
         (Refused, second, NO_TIMEOUT, [Stopped, Stopped, Stopped, Fails(125)]),
-        (Refused, first, TIMEOUT, [Fails(125); 4]),
-        (Refused, first, ZERO, [Fails(125); 4]),
-        (Refused, first, NO_TIMEOUT, [Fails(125); 4]),
-        (NotSent, either, TIMEOUT, [Stopped, Fails(125), ProcessLeft, Fails(125)]),
-        (NotSent, either, ZERO, [Stopped, Fails(125), ProcessLeft, Fails(125)]),
-        (NotSent, either, NO_TIMEOUT, [Stopped, Fails(125), Stopped, Fails(125)]),
+        (Refused, first, TIMEOUT, [Stopped, Fails(125), ProcessLeft, Fails(125)]),
+        (Refused, first, ZERO, [Stopped, Fails(125), ProcessLeft, Fails(125)]),
+        (Refused, first, NO_TIMEOUT, [Stopped, Fails(125), Stopped, Fails(125)]),
+        (NotSent, second, TIMEOUT, [Stopped, Fails(124), ProcessLeft, Fails(125)]),
+        (NotSent, second, ZERO, [Stopped, Fails(125), ProcessLeft, Fails(125)]),
+        (NotSent, second, NO_TIMEOUT, [Stopped, Stopped, Stopped, Fails(125)]),
+        (NotSent, first, TIMEOUT, [Stopped, Fails(125), ProcessLeft, Fails(125)]),
+        (NotSent, first, ZERO, [Stopped, Fails(125), ProcessLeft, Fails(125)]),
+        (NotSent, first, NO_TIMEOUT, [Stopped, Fails(125), Stopped, Fails(125)]),
         (
             OutOfTime,
-            either,
+            second,
+            TIMEOUT,
+            [Stopped, Fails(124), ProcessLeft, Fails(125)],
+        ),
+        (OutOfTime, second, ZERO, [Stopped, Fails(125), ProcessLeft, Fails(125)]),
+        (OutOfTime, second, NO_TIMEOUT, [Stopped, Stopped, Stopped, Fails(125)]),
+        (
+            OutOfTime,
+            first,
             TIMEOUT,
             [Stopped, Fails(124), ProcessLeft, Fails(124)],
         ),
-        (OutOfTime, either, ZERO, [Stopped, Fails(125), ProcessLeft, Fails(125)]),
-        (
-            OutOfTime,
-            either,
-            NO_TIMEOUT,
-            [Stopped, Fails(125), Stopped, Fails(125)],
-        ),
+        (OutOfTime, first, ZERO, [Stopped, Fails(125), ProcessLeft, Fails(125)]),
+        (OutOfTime, first, NO_TIMEOUT, [Stopped, Fails(125), Stopped, Fails(125)]),
     ];
     let thens = [Then::PowersOff, Then::StaysUp, Then::ProcessRemains, Then::VmStops];
     let kills = [Kill::No, Kill::Clean, Kill::ProcessRemains];
@@ -216,7 +222,7 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
         };
         let only_process = ending == ProcessLeft || (ending == Requested && exit != 0 && !killed);
         let failed = exit != 0 && !only_process;
-        let may_go_down = matches!(request, Answered | Unanswered) || (request == Refused && found);
+        let gets_time = found || matches!(request, Answered | Unanswered);
         let still_recorded = ending != Stopped && !(killed && kill == Kill::Clean);
         let of_wait = match wait {
             StopWait::Within(_) => Given::Time,
@@ -236,19 +242,24 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
             marked: still_recorded.then_some(found || matches!(request, Answered | Unanswered)),
             not_asked: failed && matches!(request, NotSent | OutOfTime),
             names_request: failed && request != Answered,
-            names_vm_stop: failed && then == Then::VmStops && (may_go_down || request != Refused),
-            names_timeout: failed && then == Then::StaysUp && may_go_down && wait == TIMEOUT,
-            warned: if may_go_down && request != Answered && wait == NO_TIMEOUT {
+            names_vm_stop: failed && then == Then::VmStops,
+            names_timeout: failed && then == Then::StaysUp && gets_time && wait == TIMEOUT,
+            warned: if gets_time && request != Answered && wait == NO_TIMEOUT {
                 (1, 1)
             } else {
                 (0, 0)
             },
-            given: match (may_go_down, request, then) {
-                (true, _, _) => vec![of_wait],
-                (false, Refused, _) => vec![],
-                (false, _, Then::ProcessRemains) if wait == NO_TIMEOUT => vec![Given::Look, Given::NoLimit],
-                (false, _, Then::ProcessRemains) => vec![Given::Look, Given::Time],
-                (false, _, _) => vec![Given::Look],
+            given: if gets_time && wait != ZERO {
+                vec![of_wait]
+            } else if ending == ProcessLeft || (then == Then::ProcessRemains && ending == Stopped) {
+                let left = if wait == NO_TIMEOUT {
+                    Given::NoLimit
+                } else {
+                    Given::Time
+                };
+                vec![Given::Look, left]
+            } else {
+                vec![Given::Look]
             },
         };
         println!("{row}: {seen:?} {text}");

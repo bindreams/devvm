@@ -92,8 +92,8 @@ pub struct StartOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StopOptions {
     pub wait: StopWait,
-    /// Kill the VM when the time runs out or the guest cannot be asked to shut down. macOS then gets 30 seconds to end
-    /// its own process for the VM.
+    /// Kill the VM when the time runs out, or when the guest cannot be asked to shut down and no earlier stop asked it.
+    /// macOS then gets 30 seconds to end its own process for the VM.
     pub kill: bool,
 }
 
@@ -116,7 +116,8 @@ pub enum StopWait {
     /// has no limit. Finding the machine and asking the guest, over SSH for a macOS guest, are part of it. A time too
     /// long for the clock is `Unbounded`.
     Within(Duration),
-    /// Until the guest powers off; a request that cannot be sent is still given up on after 10 minutes.
+    /// Until the guest powers off. A request that cannot be sent is still given up on after 10 minutes; the guest is
+    /// then waited for only if an earlier stop asked it.
     Unbounded,
 }
 
