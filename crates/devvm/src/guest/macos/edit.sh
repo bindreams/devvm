@@ -95,8 +95,9 @@ for group in admin com.apple.access_ssh; do
 done
 
 # The home as macOS makes it for a new account, from the installed system's own user template and with the modes, the
-# access control lists and the flag that macOS 27's provisioning sets and the template lacks. That system has not booted
-# yet, so none of its programs writes to the home or protects folders of it from root.
+# access control lists and the flag that macOS 27's provisioning sets and the template lacks. A path that this release's
+# template does not have is left out. That system has not booted yet, so none of its programs writes to the home or
+# protects folders of it from root.
 home=$root/Users/$user
 templates="$root/Library/User Template"
 mkdir -p "$home"
@@ -111,20 +112,30 @@ chown -R 501:20 "$home"
 chmod 750 "$home"
 find "$home" -mindepth 1 -type d -exec chmod 700 {} +
 find "$home" -type f ! -name .localized -exec chmod 600 {} +
-chmod 755 "$home/Public"
-chmod 733 "$home/Public/Drop Box"
-chmod 400 "$home/.CFUserTextEncoding"
+if [ -d "$home/Public" ]; then
+    chmod 755 "$home/Public"
+fi
+if [ -f "$home/.CFUserTextEncoding" ]; then
+    chmod 400 "$home/.CFUserTextEncoding"
+fi
 for kept in "$home" "$home/Desktop" "$home/Documents" "$home/Downloads" "$home/Library" \
     "$home/Library/Compositions" "$home/Library/Favorites" "$home/Library/FontCollections" \
     "$home/Library/Input Methods" "$home/Library/Preferences" "$home/Music" "$home/Pictures" "$home/Public" \
     "$home/Public/Drop Box"; do
-    chmod +a "group:everyone deny delete" "$kept"
+    if [ -d "$kept" ]; then
+        chmod +a "group:everyone deny delete" "$kept"
+    fi
 done
-rights=list,add_file,search,delete,add_subdirectory,delete_child,readattr,writeattr,readextattr,writeextattr
-rights=$rights,readsecurity,writesecurity,chown,file_inherit,directory_inherit
-chmod +a "$temporary allow $rights" "$home/Public/Drop Box"
+if [ -d "$home/Public/Drop Box" ]; then
+    chmod 733 "$home/Public/Drop Box"
+    rights=list,add_file,search,delete,add_subdirectory,delete_child,readattr,writeattr,readextattr,writeextattr
+    rights=$rights,readsecurity,writesecurity,chown,file_inherit,directory_inherit
+    chmod +a "$temporary allow $rights" "$home/Public/Drop Box"
+fi
 dscl . -delete "/Users/$temporary"
-chflags hidden "$home/Library"
+if [ -d "$home/Library" ]; then
+    chflags hidden "$home/Library"
+fi
 
 touch "$root/private/var/db/.AppleSetupDone"
 

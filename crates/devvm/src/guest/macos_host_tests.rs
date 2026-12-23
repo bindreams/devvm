@@ -494,6 +494,48 @@ fn an_edit_of_a_system_without_its_user_template_fails_naming_the_template(#[fix
     }
 }
 
+/// Any restore image can be installed, and what its template holds differs by release.
+#[skuld::test]
+fn an_edit_of_a_system_whose_template_lacks_a_path_leaves_it_out_and_protects_the_rest(
+    #[fixture(unicode_home)] dir: &Path,
+) {
+    for (n, lacks) in [
+        &["Library/Compositions", "Public/Drop Box"][..],
+        &["Public"],
+        &["Library"],
+        &[".CFUserTextEncoding"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = dir.join(n.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let disk = InstalledDisk::new(&dir);
+        for path in lacks {
+            for template in ["Non_localized", "English.lproj"] {
+                let path = disk.template(template).join(path);
+                if path.is_dir() {
+                    std::fs::remove_dir_all(path).unwrap();
+                } else if path.exists() {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+        }
+
+        let output = disk.edit();
+
+        assert!(output.status.success(), "{lacks:?}: {output:?}");
+        let home = disk.volume.join("Users/user");
+        for path in lacks {
+            assert!(!home.join(path).exists(), "{path}");
+        }
+        for path in ["", "Desktop", "Pictures"] {
+            let (acl, _) = protection(&home.join(path));
+            assert_eq!(acl, "0: group:everyone deny delete\n", "{lacks:?}: {path}");
+        }
+    }
+}
+
 /// The account's files must keep their owner: a volume `mount` does not list is not known to keep it.
 #[skuld::test]
 fn an_edit_of_a_volume_not_known_to_keep_ownership_fails_before_it_writes_the_account(
