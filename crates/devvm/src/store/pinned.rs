@@ -18,11 +18,13 @@
 //!
 //! # Lock order
 //!
-//! `.extract.lock`, a build's lock, `.clients/.lock`. Only the first and the last are ever waited for:
+//! `.extract.lock`, a build's lock, `.clients/.lock`:
 //!
 //! - whoever finds a build under its shared hold may wait for `.clients/.lock`, whose holder waits for nothing;
 //! - whoever waits for `.extract.lock` holds neither of the others;
-//! - a cleanup has `.extract.lock` throughout and only tries for a build's lock.
+//! - a cleanup has `.extract.lock` throughout and only tries for a build's lock;
+//! - so a build's lock that is busy to a user who has `.extract.lock` is open in a program that is not devvm. The user
+//!   waits for that program, which knows nothing of these locks.
 //!
 //! So nobody waits in a cycle. And no build is removed in use: a user takes its hold and only then looks whether the
 //! build is whole, so either the cleanup finds the hold busy and leaves the build, or the user finds the cleanup's hold
@@ -31,6 +33,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -79,6 +82,9 @@ fn lock_file(published: &Path) -> PathBuf {
 /// name before it is deleted.
 const EXTRACTION: &str = ".extract";
 const EXTRACTION_PREFIX: &str = ".extract-";
+
+/// Between two tries for a build's lock that another program has open: nothing tells when it is closed.
+const HOLD_PAUSE: Duration = Duration::from_millis(200);
 
 impl PinnedZip<'_> {
     /// `<root>/<version>-<12 hex of the zip sha256>`.
@@ -306,19 +312,30 @@ impl Cache<'_> {
     }
 
     /// The install at `published`, held, whether or not it is there. Under the extraction lock no cleanup runs, so a busy
-    /// hold is a program that is not devvm.
+    /// hold is a program that is not devvm (a backup agent, an antivirus), and is waited for, with no time limit: without
+    /// the hold a cleanup could remove the install in use.
     fn hold_locked(&self, published: &Path, _lock: &FileLock) -> Result<Install> {
         let hold = match self.superseded {
             Superseded::Kept => None,
-            Superseded::Removed { .. } => match self.hold(published, true)? {
-                HoldOutcome::Taken(hold) => Some(Arc::from(hold)),
-                HoldOutcome::Busy | HoldOutcome::Absent => {
-                    return Err(Error::new(
-                        ErrorKind::Io,
-                        format!("another program has {} open", lock_file(published).display()),
-                    ));
+            Superseded::Removed { .. } => {
+                let mut told = false;
+                let file = lock_file(published);
+                loop {
+                    match self.hold(published, true)? {
+                        HoldOutcome::Taken(hold) => break Some(Arc::from(hold)),
+                        HoldOutcome::Busy => {}
+                        HoldOutcome::Absent => {
+                            return Err(Error::new(ErrorKind::Io, format!("cannot make {}", file.display())));
+                        }
+                    }
+                    if !told {
+                        self.progress
+                            .message(&format!("waiting for another program to close {}", file.display()));
+                        told = true;
+                    }
+                    std::thread::sleep(HOLD_PAUSE);
                 }
-            },
+            }
         };
         let root = published.to_owned();
         Ok(Install { root, hold })

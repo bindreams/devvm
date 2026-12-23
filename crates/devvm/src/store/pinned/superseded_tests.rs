@@ -210,22 +210,29 @@ fn while_a_cleanup_has(devvm: &Devvm, build: &Path, cleanup: impl FnOnce()) -> I
     let HoldOutcome::Taken(hold) = host::current().hold_existing(&lock_file(build)).unwrap() else {
         panic!("nobody uses the build");
     };
+    installed_once(devvm, "waiting for another devvm process to extract", || {
+        cleanup();
+        drop(hold);
+        drop(extraction);
+    })
+}
+
+/// The install of `devvm`, which says `waiting` and goes on after `free`.
+fn installed_once(devvm: &Devvm, waiting: &str, free: impl FnOnce()) -> Install {
     std::thread::scope(|scope| {
         let installing = scope.spawn(|| devvm.install());
-        // The devvm says that it waits before it does. One that returns instead ends the test in the join below.
+        // The devvm says that it waits before it does. One that returns instead ends the test.
         while !installing.is_finished()
             && !devvm
                 .progress
                 .messages()
                 .iter()
-                .any(|message| message.contains("waiting for another devvm process to extract"))
+                .any(|message| message.contains(waiting))
         {
             std::thread::yield_now();
         }
-        assert!(!installing.is_finished(), "the devvm did not wait for the cleanup");
-        cleanup();
-        drop(hold);
-        drop(extraction);
+        assert!(!installing.is_finished(), "the devvm did not wait");
+        free();
         installing.join().unwrap()
     })
 }
@@ -255,6 +262,22 @@ fn a_devvm_that_meets_a_cleanup_uses_the_build_when_it_was_kept_and_downloads_no
 
     assert_eq!(devvm.extractions(), 1);
     assert_eq!(devvm.transport.gets(), 1);
+}
+
+/// Such a program is not devvm (a backup agent, an antivirus): no cleanup runs, so the build is there to be used.
+#[skuld::test]
+fn a_devvm_waits_until_another_program_closes_the_lock_file_of_its_build(#[fixture(unicode_home)] home: &Path) {
+    let devvm = devvm(home, "devvm", "1.0");
+    let build = devvm.run();
+    let HoldOutcome::Taken(open) = host::current().hold_existing(&lock_file(&build)).unwrap() else {
+        panic!("nobody uses the build");
+    };
+
+    let waiting = format!("waiting for another program to close {}", lock_file(&build).display());
+    let install = installed_once(&devvm, &waiting, || drop(open));
+
+    assert!(install.hold.is_some(), "the build is held");
+    assert_eq!(devvm.extractions(), 1);
 }
 
 /// Which build the program of such a file needs is not known, so all of them stay.
