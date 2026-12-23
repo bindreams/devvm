@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use super::args::{ArchFiles, EVERY_GUESTS_ROMS};
 use crate::config::{Config, ConfigFile};
-use crate::host::{HeldFile, Host, SystemDirs, canonical_or_raw};
+use crate::host::{HeldFile, Host, SystemDirs, canonical_or_raw, require_macos};
 use crate::lazy::Lazy;
 use crate::progress::Progress;
 use crate::store::fetch::{Artifact, Fetcher};
@@ -72,21 +72,6 @@ pub(crate) fn manifest_entry(triple: &str) -> Result<ManifestEntry> {
             format!("devvm publishes no QEMU build for {triple}; set qemu.path in the configuration to use your own"),
         )
     })
-}
-
-/// `Unavailable` unless a build that needs macOS `min` or later runs on the host whose [`Host::macos_version`] is
-/// `version`.
-fn require_macos(min: u32, version: &std::io::Result<Option<(u32, u32)>>) -> Result<()> {
-    let lacks = match version {
-        Ok(Some((major, _))) if *major >= min => return Ok(()),
-        Ok(Some((major, minor))) => format!("this Mac runs macOS {major}.{minor}"),
-        Ok(None) => "this host is not macOS".to_owned(),
-        Err(e) => format!("cannot tell this Mac's version: {e}"),
-    };
-    Err(Error::new(
-        ErrorKind::Unavailable,
-        format!("devvm's QEMU needs macOS {min} or later; {lacks}"),
-    ))
 }
 
 // Install =============================================================================================================
@@ -223,7 +208,8 @@ impl Source {
     fn entry(&self) -> Result<&ManifestEntry> {
         let entry = self.download.entry.as_ref().map_err(Error::clone)?;
         if let Some(min) = entry.min_macos {
-            require_macos(min, &self.host.macos_version())?;
+            let need = format!("devvm's QEMU needs macOS {min} or later");
+            require_macos(min, &need, "this Mac", &self.host.macos_version())?;
         }
         Ok(entry)
     }

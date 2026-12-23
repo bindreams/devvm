@@ -9,7 +9,7 @@ use zip::write::SimpleFileOptions;
 
 use super::{
     Download, LazyInstall, ManifestEntry, QemuInstall, Source, Verify, client_at, configured, manifest_entry,
-    require_macos, run_version,
+    run_version,
 };
 use crate::backend::qemu::args::ArchFiles;
 use crate::config::{Config, ConfigFile};
@@ -284,34 +284,6 @@ fn a_manifest_table_may_state_the_oldest_macos_or_leave_it_out() {
 
     assert_eq!(table("min_macos = 26\n").min_macos, Some(26));
     assert_eq!(table("").min_macos, None);
-}
-
-#[skuld::test]
-fn a_mac_runs_the_build_from_the_oldest_macos_it_states_on() {
-    type Version = std::io::Result<Option<(u32, u32)>>;
-    let cases: [(Version, Option<&str>); 7] = [
-        (Ok(Some((15, 6))), Some("this Mac runs macOS 15.6")),
-        (Ok(Some((25, 9))), Some("this Mac runs macOS 25.9")),
-        (Ok(Some((26, 0))), None),
-        (Ok(Some((26, 4))), None),
-        (Ok(Some((27, 3))), None),
-        (Ok(None), Some("this host is not macOS")),
-        (
-            Err(std::io::Error::other("sysctl said no")),
-            Some("cannot tell this Mac's version: sysctl said no"),
-        ),
-    ];
-    for (version, refusal) in cases {
-        let told = require_macos(26, &version).err();
-        assert_eq!(
-            told.map(|e| (e.kind(), e.message().to_owned())),
-            refusal.map(|why| (
-                ErrorKind::Unavailable,
-                format!("devvm's QEMU needs macOS 26 or later; {why}")
-            )),
-            "{version:?}"
-        );
-    }
 }
 
 /// A launch of an image that is already built resolves QEMU without a build before it.

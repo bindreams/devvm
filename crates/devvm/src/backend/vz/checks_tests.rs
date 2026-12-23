@@ -10,7 +10,7 @@ use crate::store::fetch::Fetcher;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::TestHost;
 use crate::test_support::qemu::write_config;
-use crate::{Dirs, Sha256, host};
+use crate::{Dirs, ErrorKind, Sha256, host};
 
 /// What `Host::macos_version` answers.
 type Version = std::io::Result<Option<(u32, u32)>>;
@@ -21,27 +21,31 @@ fn version(major: u32, minor: u32) -> Version {
 
 #[skuld::test]
 fn macos_guests_need_macos_27_and_the_line_says_what_the_host_runs_without_failing() {
-    let cases: [(Version, Option<&str>, &str); 5] = [
-        (version(27, 2), None, "macOS 27.2"),
-        (version(28, 0), None, "macOS 28.0"),
-        (version(26, 4), Some("macOS 26.4"), "macOS 26.4"),
-        (Ok(None), Some("not macOS"), "not macOS"),
+    let cases: [(Version, bool, &str); 5] = [
+        (version(27, 2), true, "this host runs macOS 27.2"),
+        (version(28, 0), true, "this host runs macOS 28.0"),
+        (
+            version(26, 4),
+            false,
+            "macOS guests need macOS 27; this host runs macOS 26.4",
+        ),
+        (Ok(None), false, "macOS guests need macOS 27; this host is not macOS"),
         (
             Err(std::io::Error::other("sysctl said no")),
-            Some("sysctl said no"),
-            "sysctl said no",
+            false,
+            "macOS guests need macOS 27; cannot tell this host's version: sysctl said no",
         ),
     ];
-    for (read, missing, line) in cases {
-        match (missing, macos_27(&read)) {
-            (None, Ok(_)) => {}
-            (Some(says), Err(found)) => assert!(found.contains("macOS 27") && found.contains(says), "{found}"),
-            (_, found) => panic!("{read:?}: {found:?}"),
-        }
+    for (read, runs, line) in cases {
+        let refusal = macos_27(&read).err().map(|e| (e.kind(), e.message().to_owned()));
+        assert_eq!(
+            refusal,
+            (!runs).then(|| (ErrorKind::Unavailable, line.to_owned())),
+            "{read:?}"
+        );
         let check = macos_check(&read);
         assert_eq!(check.name, "macos guests");
-        let text = check.outcome.expect("the line never fails");
-        assert!(text.contains(line), "{text}");
+        assert_eq!(check.outcome.expect("the line never fails"), line);
     }
 }
 

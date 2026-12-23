@@ -238,7 +238,7 @@ impl VzBackend {
     /// ([`wait_for_vm_end`]) so the helper's lock does not block unseen.
     fn launch_helper(&self, spec: &MachineSpec, mode: &Mode) -> Result<Launched> {
         check_vz_spec(spec)?;
-        macos_27(&self.host.macos_version()).map_err(|missing| Error::new(ErrorKind::Unavailable, missing))?;
+        macos_27(&self.host.macos_version())?;
         wait_for_vm_end(self.host, &*self.progress, &spec.serial_log)?;
         let run = self.run()?;
         QmpEndpoint::prepare_run_dir(self.host, run)?;
