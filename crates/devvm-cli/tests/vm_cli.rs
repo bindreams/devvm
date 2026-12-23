@@ -649,8 +649,8 @@ fn cli_a_first_up_of_a_blank_disk_fails_at_the_firmware_shell_and_keeps_the_seri
     assert!(error.contains("stopped at the UEFI shell"), "{error}");
     let log = error
         .split_once(" (serial log: ")
-        .and_then(|(_, rest)| rest.strip_suffix(')'))
-        .map(Path::new)
+        .and_then(|(_, rest)| rest.split_once(r")\n"))
+        .map(|(log, _tail)| Path::new(log))
         .unwrap_or_else(|| panic!("the error names no serial log: {error}"));
     assert_eq!(log.parent(), Some(cli.home.state().join("logs").as_path()), "{error}");
     let console = std::fs::read(log).unwrap_or_else(|e| panic!("the kept serial log cannot be read: {e}: {error}"));
