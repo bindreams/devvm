@@ -73,7 +73,6 @@ fn a_record_write_that_fails_after_the_spawn_kills_the_unrecorded_machine(#[fixt
     hooks.release();
     assert_eq!(error.kind(), ErrorKind::Io, "{error}");
     assert_eq!(error.serial_log(), None, "the machine never ran: {error}");
-    assert!(!dir.serial_log().exists(), "the log of the previous start is gone");
     assert_eq!(fx.fake.launches(), 1);
     assert_eq!(kills.load(Ordering::SeqCst), 1, "the unrecorded machine is killed");
     let machine = &fx.fake.launched()[0];

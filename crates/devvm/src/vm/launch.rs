@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use crate::access::keys::{InstanceKeys, client_key_path};
 use crate::access::ssh_config::SshConfigEntry;
@@ -12,7 +13,6 @@ use crate::engine::keys::{ensure_keys, keys_dir, read_record, target_for};
 use crate::engine::ready::connect_ready;
 use crate::engine::{Engine, LaunchStep};
 use crate::guest::{GuestOs, SeedKeys, SeedSpec};
-use crate::host::remove_if_present;
 use crate::instance::dir::{EndMachineError, InstanceDir, OpExclusive};
 use crate::instance::record::RecordedMachine;
 use crate::vm::{remove_leftovers, warn_for};
@@ -75,10 +75,7 @@ pub(super) fn launch(
     };
     match finish() {
         Ok(session) => Ok(Some(Started { machine, session })),
-        Err(e) => Err(naming_its_log(
-            abandon(engine, dir, op, &mut *machine, e),
-            &running.serial_log,
-        )),
+        Err(e) => Err(abandon(engine, dir, op, &mut *machine, e).of_guest(&running.serial_log)),
     }
 }
 
@@ -162,14 +159,8 @@ fn launch_machine(
         lifetime,
     };
 
-    // So that a log at that path is this launch's from here on ([`naming_its_log`]).
-    if let Err(e) = remove_if_present(&spec.serial_log) {
-        warn_for(engine, dir)(format!(
-            "cannot remove the serial log of the previous start, {}: {e}",
-            spec.serial_log.display()
-        ));
-    }
     let mut machine = backend.launch(&spec)?;
+    let previous_log = state_of(&spec.serial_log);
     let machine_record = machine.record();
     engine.hooks().reached(LaunchStep::Spawned, &machine_record);
     let unfinished = RecordedMachine {
@@ -178,18 +169,21 @@ fn launch_machine(
     };
     if let Err(e) = dir.update(op, &mut |record| record.machine = Some(unfinished.clone())) {
         // Not recorded, so nothing could find it again: it must not run.
-        let error = match kill_unrecorded(engine, dir, &mut *machine) {
+        return Err(match kill_unrecorded(engine, dir, &mut *machine) {
             Ok(()) => e,
             Err(kill) => survivor(e, kill, "it was never recorded, so nothing can find it"),
-        };
-        return Err(naming_its_log(error, &spec.serial_log));
+        });
     }
     engine.hooks().reached(LaunchStep::Recorded, &machine_record);
     if let Err(e) = machine.resume() {
-        return Err(naming_its_log(
-            abandon(engine, dir, op, &mut *machine, e),
-            &spec.serial_log,
-        ));
+        let error = abandon(engine, dir, op, &mut *machine, e);
+        // The machine may have run all the same. If it did not, the log is an earlier launch's.
+        let log = state_of(&spec.serial_log);
+        return Err(if log.is_some() && log != previous_log {
+            error.of_guest(&spec.serial_log)
+        } else {
+            error
+        });
     }
     let running = machine.record();
     engine.hooks().reached(LaunchStep::Resumed, &running);
@@ -236,14 +230,11 @@ fn await_ready(
     connect_ready(engine, guest, dir.name(), &target, running)
 }
 
-/// `error` of a failed launch, naming its serial log when the machine wrote one. Asked of the file: a machine whose
-/// resume failed may have run all the same.
-fn naming_its_log(error: Error, serial_log: &Path) -> Error {
-    if serial_log.is_file() {
-        error.of_guest(serial_log)
-    } else {
-        error
-    }
+/// The length and time of a serial log, by which a launch's output is told from an earlier one's. `None` when there is
+/// no log or it cannot be looked at.
+fn state_of(serial_log: &Path) -> Option<(u64, SystemTime)> {
+    let found = std::fs::metadata(serial_log).ok()?;
+    Some((found.len(), found.modified().ok()?))
 }
 
 /// A recorded machine that must not run after all: kills it and clears the record that names it. `cause` is why the
