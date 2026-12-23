@@ -51,7 +51,7 @@ fn recorded(instance: &Instance) -> Option<MachineRecord> {
 }
 
 /// A writer that tells a channel every chunk it is given.
-struct Tell(mpsc::Sender<Vec<u8>>);
+pub(crate) struct Tell(pub(crate) mpsc::Sender<Vec<u8>>);
 
 impl Write for Tell {
     fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
@@ -411,6 +411,7 @@ fn stop_fails_naming_the_status_of_a_failed_shutdown_command_and_leaves_the_mach
 
     let error = instance.stop(&TO_THE_END).expect_err("the guest refused to shut down");
 
+    assert_eq!(error.serial_log(), Some(home.join("serial.log").as_path()), "{error}");
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert!(error.message().contains("exit code 3"), "{error}");
     assert!(error.message().contains("exit 3"), "names the command: {error}");
@@ -418,11 +419,20 @@ fn stop_fails_naming_the_status_of_a_failed_shutdown_command_and_leaves_the_mach
     assert!(recorded(&instance).is_some(), "the machine is still recorded");
 }
 
-/// `shut_down_by` with the machine's SSH endpoint where nothing listens and its process `process`, under a boot bound of
-/// 300 ms, which is not a stop's: `fx.engine` is the engine the instance is opened through, over the same stub.
+/// [`answering_at`] an address where nothing listens.
 pub(super) fn unreachable_by(home: &Path, process: ProcessIdRecord) -> (EngineFixture, Arc<StubBackend>, Instance) {
+    answering_at(home, refused_addr(), process)
+}
+
+/// `shut_down_by` with the machine's SSH endpoint at `addr` and its process `process`, under a boot bound of 300 ms,
+/// which is not a stop's: `fx.engine` is the engine the instance is opened through, over the same stub.
+fn answering_at(
+    home: &Path,
+    addr: std::net::SocketAddr,
+    process: ProcessIdRecord,
+) -> (EngineFixture, Arc<StubBackend>, Instance) {
     let (mut fx, stub, instance) = shut_down_by(home, "exit 0");
-    let mut machine = running_machine(home, refused_addr());
+    let mut machine = running_machine(home, addr);
     machine.process = process;
     record_machine(instance.dir(), &machine);
     fx.engine = engine_with_bound(
@@ -869,6 +879,21 @@ fn stop_of_a_guest_shut_down_by_a_command_shows_that_it_waits_for_ssh(#[fixture(
         ["waiting for SSH", "waiting for the guest to power off"]
     );
     assert_eq!(progress.messages().last().unwrap(), "instance foo is stopped");
+}
+
+#[skuld::test]
+fn stop_of_a_guest_with_another_host_key_until_the_boot_bound_names_the_serial_log(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    // Not the server of the instance's keys: a guest that did not take its seed.
+    let other = TestSshd::awaiting_keys();
+    let (_fx, _stub, instance) = answering_at(home, other.addr(), ProcessId::current().to_record().unwrap());
+
+    let error = instance
+        .stop(&TO_THE_END)
+        .expect_err("the guest was never told to shut down");
+
+    assert_eq!(error.serial_log(), Some(home.join("serial.log").as_path()), "{error}");
 }
 
 #[skuld::test]

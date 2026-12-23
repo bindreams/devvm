@@ -221,6 +221,8 @@ pub(crate) struct State {
     on_login: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// What [`TestSshd::on_exec`] set.
     on_exec: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// How many more commands the server refuses to run.
+    refuse_execs: AtomicUsize,
     /// Fired to end every connection with a reset (`RST`) instead of an orderly close.
     reset: Notify,
     /// How many requests are held (see [`SshdOptions::hold_realpath`], [`SshdOptions::hold_channel_opens`] and the
@@ -305,6 +307,7 @@ impl TestSshd {
             drop_on_channels: AtomicUsize::new(0),
             on_login: Mutex::default(),
             on_exec: Mutex::default(),
+            refuse_execs: AtomicUsize::new(0),
             reset: Notify::new(),
             held: AtomicUsize::new(0),
             held_notify: Notify::new(),
@@ -455,6 +458,11 @@ impl TestSshd {
     /// Runs `hook` at each command that arrives, before it is answered or counted.
     pub fn on_exec(&self, hook: impl FnMut() + Send + 'static) {
         *self.state.on_exec.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Refuses to run the next `count` commands, on any connection; the connections stay up.
+    pub fn refuse_execs(&self, count: usize) {
+        self.state.refuse_execs.store(count, Ordering::SeqCst);
     }
 
     /// Drops every open connection without a word.
@@ -820,6 +828,10 @@ impl Handler for Connection {
     ) -> Result<(), Self::Error> {
         if let Some(hook) = self.state.on_exec.lock().unwrap().as_mut() {
             hook();
+        }
+        if take(&self.state.refuse_execs) {
+            session.channel_failure(channel)?;
+            return Ok(());
         }
         let command = String::from_utf8_lossy(data).into_owned();
         if command == "refuse-exec" {

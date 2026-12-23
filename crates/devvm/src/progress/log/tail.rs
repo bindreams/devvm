@@ -8,7 +8,7 @@ use crate::host::is_absent;
 
 #[cfg(test)]
 #[path = "tail_tests.rs"]
-mod tail_tests;
+pub(super) mod tail_tests;
 
 impl Error {
     /// This error with the last [`TAIL_LINES`](crate::error::TAIL_LINES) lines of the file at `path`, which `what`

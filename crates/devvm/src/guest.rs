@@ -1,6 +1,6 @@
 //! Guest operating systems: what differs between Linux, Windows and macOS guests, behind traits.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use crate::backend::{DeviceProfile, Media};
 use crate::host::Host;
 use crate::instance::record::InstanceId;
 use crate::iso::IsoRoot;
-use crate::progress::Progress;
+use crate::progress::{Progress, keep_serial_log};
 use crate::recipe::{Resources, Setting, Shell, Source};
 use crate::store::layers::{Clock, LayerDir, LayerMeta};
 use crate::{Arch, Command, Dirs, Error, ErrorKind, GuestKind, Result};
@@ -223,6 +223,21 @@ pub(crate) struct BuildCtx {
     /// The held ISO of an ISO root, which the build takes: it is read once, by the builder that installs from it, which
     /// keeps it held until the guest's disk has opened it. `None` for any other root, and once taken.
     pub iso: Mutex<Option<IsoRoot>>,
+}
+
+impl BuildCtx {
+    /// `error` of a machine of this build whose serial log is `serial`, naming a copy of the log ([`keep_serial_log`]):
+    /// the log goes with [`BuildCtx::work`].
+    pub(crate) fn keep_serial_log(&self, serial: &Path, error: Error) -> Error {
+        keep_serial_log(
+            &self.dirs.logs(),
+            &*self.clock,
+            serial,
+            &mut None,
+            &mut |warning| self.progress.warn(warning),
+            error,
+        )
+    }
 }
 
 /// The `recipe` error of a guest of `kind` that does not have `setting`.

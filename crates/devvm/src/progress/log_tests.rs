@@ -5,7 +5,8 @@ use std::time::SystemTime;
 use crate::error::{Error, ErrorKind};
 use crate::exit::format_error_line;
 use crate::host::Host;
-use crate::progress::log::{FileLog, keep_copy, keep_copy_with, owner_of, prune_one};
+use crate::progress::log::tail::tail_tests::InterruptedOnce;
+use crate::progress::log::{FileLog, begins_with, keep_copy, keep_copy_with, owner_of, prune_one};
 use crate::progress::{Event, Progress, Task, Total};
 use crate::store::layers::Clock;
 use crate::test_support::file_mode;
@@ -360,6 +361,7 @@ pub(super) fn copy_of(dir: &Path, source: &Path, warnings: &mut Vec<String>) -> 
     keep_copy(dir, &FixedClock(noon()), source, &mut |warning| {
         warnings.push(warning.to_owned())
     })
+    .map(|copy| copy.expect("the source is there"))
 }
 
 #[skuld::test]
@@ -384,6 +386,13 @@ fn a_kept_copy_has_the_content_and_a_serial_log_name(#[fixture(unicode_home)] ho
     );
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(source.exists(), "the original stays");
+}
+
+#[skuld::test]
+fn an_interrupted_read_of_a_copy_is_retried() {
+    let begins = |whole: &[u8]| begins_with(&mut &*whole, &mut InterruptedOnce::over(b"boot\n")).unwrap();
+    assert!(begins(b"boot\nlogin:\n"));
+    assert!(!begins(b"other\n"));
 }
 
 #[skuld::test]
@@ -434,7 +443,7 @@ fn owner_of_a_kept_copy_is_this_process(#[fixture(unicode_home)] home: &Path) {
 }
 
 #[skuld::test]
-fn keeping_a_copy_prunes_old_copies_and_the_old_logs_of_processes_that_are_gone(#[fixture(unicode_home)] home: &Path) {
+fn keeping_a_copy_prunes_the_old_logs_and_copies_of_processes_that_are_gone(#[fixture(unicode_home)] home: &Path) {
     let dir = home.join("logs");
     std::fs::create_dir_all(&dir).unwrap();
     let put = |name: &str, days: u64| -> PathBuf {
@@ -450,16 +459,15 @@ fn keeping_a_copy_prunes_old_copies_and_the_old_logs_of_processes_that_are_gone(
     let recent_copy = put("devvm-20261110T000000Z-8-eeee.serial.log", 5);
     let source = source_of(home, b"x");
 
-    let copy = keep_copy_with(&dir, &FixedClock(noon()), &source, &mut |_| {}, &|pid| pid == 7).unwrap();
+    let copy = keep_copy_with(&dir, &FixedClock(noon()), &source, &mut |_| {}, &|pid| pid == 7)
+        .unwrap()
+        .expect("the source is there");
 
     assert!(
-        running_log.exists(),
-        "the process 7 is running, and may still write its log"
+        running_log.exists() && running_copy.exists(),
+        "the process 7 is running, and may still write its log and extend its copy"
     );
-    assert!(
-        !running_copy.exists() && !gone_log.exists() && !gone_copy.exists(),
-        "a copy is complete when made, whoever made it; the process 8 is gone"
-    );
+    assert!(!gone_log.exists() && !gone_copy.exists(), "the process 8 is gone");
     assert!(recent_copy.exists() && copy.exists());
 }
 
@@ -518,7 +526,7 @@ fn a_prune_warning_goes_to_warn_and_the_copy_is_still_made(#[fixture(unicode_hom
     );
     drop(held);
 
-    let copy = copy.unwrap();
+    let copy = copy.unwrap().expect("the source is there");
     assert_eq!(std::fs::read(copy).unwrap(), b"kept");
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(
@@ -528,11 +536,9 @@ fn a_prune_warning_goes_to_warn_and_the_copy_is_still_made(#[fixture(unicode_hom
 }
 
 #[skuld::test]
-fn a_source_that_is_not_there_is_an_error_naming_it_and_makes_no_file(#[fixture(unicode_home)] home: &Path) {
+fn a_source_that_is_not_there_is_no_copy_and_makes_no_file(#[fixture(unicode_home)] home: &Path) {
     let dir = home.join("logs");
-    let source = home.join("absent.log");
-    let error = copy_of(&dir, &source, &mut Vec::new()).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
-    assert!(error.to_string().contains(&source.display().to_string()), "{error}");
+    let copy = keep_copy(&dir, &FixedClock(noon()), &home.join("absent.log"), &mut |_| {}).unwrap();
+    assert_eq!(copy, None);
     assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none());
 }

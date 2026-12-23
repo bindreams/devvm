@@ -40,20 +40,19 @@ pub(super) fn run(guest: &dyn GuestOs, session: &SshSession, cmd: &Command) -> R
 }
 
 /// Runs `cmd`, writing its output to `out` and `err` as it arrives. The command's status is the result: what could not
-/// be carried after it (`FinishedWithLoss`) goes to the progress channel, and a host writer that closed is an `io`
-/// error.
+/// be carried after it (`FinishedWithLoss`) goes to `warn`, and a host writer that closed is an `io` error.
 pub(super) fn run_to(
-    engine: &Engine,
     guest: &dyn GuestOs,
     session: &SshSession,
     cmd: &Command,
     out: &mut dyn Write,
     err: &mut dyn Write,
+    warn: &dyn Fn(Error),
 ) -> Result<ExitStatus> {
     match session.exec(&guest.wrap(cmd)?, out, err)? {
         ExecEnd::Finished(status) => Ok(status),
         ExecEnd::FinishedWithLoss { status, lost } => {
-            engine.progress().warn(lost.message());
+            warn(lost);
             Ok(status)
         }
         ExecEnd::HostOutputClosed { error, status, lost } => {
@@ -101,8 +100,19 @@ pub(super) fn copy_out(
 
 /// Ends `machine`, the machine of `dir`, gracefully, as `guest` is shut down ([`GuestOs::shutdown`]), and returns once
 /// its process has exited, however long the guest takes: a stop within [`StopBounds::of_build`]. A guest that cannot be
-/// asked is the error, and the machine is left running.
+/// asked is the error, and the machine is left running. Any failure names the serial log.
 pub(super) fn shut_down(
+    engine: &Engine,
+    dir: &InstanceDir,
+    op: &impl OpHeld,
+    guest: &dyn GuestOs,
+    machine: &mut dyn Machine,
+) -> Result<()> {
+    let serial_log = machine.record().serial_log;
+    end_by_guest(engine, dir, op, guest, machine).map_err(|e| e.of_guest(&serial_log))
+}
+
+fn end_by_guest(
     engine: &Engine,
     dir: &InstanceDir,
     op: &impl OpHeld,
@@ -236,7 +246,7 @@ pub(super) enum StopOutcome {
 pub(super) const POWERING_OFF: &str = "waiting for the guest to power off";
 
 /// Stops `machine`, the machine of `dir`, within `bounds`, and with `kill` kills it when that fails. An error leaves the
-/// machine recorded: it still runs, or macOS's process for it does. `found` is its
+/// machine recorded: it still runs, or macOS's process for it does. Any failure names the serial log. `found` is its
 /// [`shutdown_requested`](crate::instance::record::RecordedMachine::shutdown_requested), read under `op`.
 #[allow(clippy::too_many_arguments, reason = "one caller, which has each of them")]
 pub(super) fn stop(
@@ -295,7 +305,8 @@ pub(super) fn stop(
             ),
             (e, _) => e.into(),
         },
-    };
+    }
+    .of_guest(&serial_log);
     if !kill {
         return Err(match error.kind() {
             ErrorKind::TimedOut => error.with_step("the VM is still running, and --kill would end it"),
@@ -336,7 +347,9 @@ pub(super) const START_WAITS: &str = "the next `start` waits for it";
 
 /// The error of a stop whose time ran out when the VM had ended and macOS's process for it had not.
 pub(super) fn process_remains_in_time(serial_log: &Path) -> Error {
-    Error::new(ErrorKind::TimedOut, process_remains_text(serial_log)).with_step(START_WAITS)
+    Error::new(ErrorKind::TimedOut, process_remains_text(serial_log))
+        .with_step(START_WAITS)
+        .with_serial_log(serial_log)
 }
 
 /// Keeps [`shutdown_requested`](crate::instance::record::RecordedMachine::shutdown_requested), by the field's contract,

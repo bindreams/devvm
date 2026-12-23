@@ -24,13 +24,21 @@ pub(crate) fn connect_ready(
     target: &SshTarget,
     machine: &MachineRecord,
 ) -> Result<SshSession> {
-    let task = waiting_for_ssh(engine, "starting", name);
-    let bound = Deadline::start(engine.boot_bound())?;
-    let vm = engine.vm_exit(machine).map_err(|e| awaiting_ssh(e, target))?;
-    let session = connect(engine, target, &vm, &bound)?;
-    let session = ready_session(engine, guest, name, target, &vm, &bound, session)?;
-    task.finish();
-    Ok(session)
+    naming_the_serial_log(target, || {
+        let task = waiting_for_ssh(engine, "starting", name);
+        let bound = Deadline::start(engine.boot_bound())?;
+        let vm = engine.vm_exit(machine).map_err(|e| awaiting_ssh(e, target))?;
+        let session = connect(engine, target, &vm, &bound)?;
+        let session = ready_session(engine, guest, name, target, &vm, &bound, session)?;
+        task.finish();
+        Ok(session)
+    })
+}
+
+/// The result of `wait`, a wait for the guest at `target` that the boot bound ends. Any failure of it names the guest's
+/// serial log: a guest that did not take its seed answers with the wrong host key or refuses the client key.
+fn naming_the_serial_log(target: &SshTarget, wait: impl FnOnce() -> Result<SshSession>) -> Result<SshSession> {
+    wait().map_err(|error| error.of_guest(&target.serial_log))
 }
 
 /// The status of a wait for the guest to answer.
@@ -140,30 +148,33 @@ pub(crate) fn reconnect_after_reset(
     machine: &MachineRecord,
     old_id: &str,
 ) -> Result<SshSession> {
-    let task = waiting_for_ssh(engine, "restarting", name);
-    let bound = Deadline::start(engine.boot_bound())?;
-    let vm = engine.vm_exit(machine).map_err(|e| awaiting_ssh(e, target))?;
-    let mut last_failed_read: Option<Error> = None;
-    loop {
-        let session = connect(engine, target, &vm, &bound).map_err(|e| connect_failed(e, last_failed_read.as_ref()))?;
-        last_failed_read = match read_boot_id(guest, &session) {
-            Ok(ReadBootIdOutcome::Id(id)) if id != old_id => {
-                let session = ready_session(engine, guest, name, target, &vm, &bound, session)?;
-                task.finish();
-                return Ok(session);
+    naming_the_serial_log(target, || {
+        let task = waiting_for_ssh(engine, "restarting", name);
+        let bound = Deadline::start(engine.boot_bound())?;
+        let vm = engine.vm_exit(machine).map_err(|e| awaiting_ssh(e, target))?;
+        let mut last_failed_read: Option<Error> = None;
+        loop {
+            let session =
+                connect(engine, target, &vm, &bound).map_err(|e| connect_failed(e, last_failed_read.as_ref()))?;
+            last_failed_read = match read_boot_id(guest, &session) {
+                Ok(ReadBootIdOutcome::Id(id)) if id != old_id => {
+                    let session = ready_session(engine, guest, name, target, &vm, &bound, session)?;
+                    task.finish();
+                    return Ok(session);
+                }
+                Ok(ReadBootIdOutcome::Id(_)) => None,
+                Ok(ReadBootIdOutcome::CommandFailed(e)) => Some(e),
+                Err(e) if e.kind() == ErrorKind::ConnectionLost => Some(e),
+                Err(e) => return Err(e),
+            };
+            if bound.has_passed() {
+                return Err(boot_id_unchanged(target, old_id, &bound, last_failed_read.as_ref()));
             }
-            Ok(ReadBootIdOutcome::Id(_)) => None,
-            Ok(ReadBootIdOutcome::CommandFailed(e)) => Some(e),
-            Err(e) if e.kind() == ErrorKind::ConnectionLost => Some(e),
-            Err(e) => return Err(e),
-        };
-        if bound.has_passed() {
-            return Err(boot_id_unchanged(target, old_id, &bound, last_failed_read.as_ref()));
+            // The read is asked again, paced as a connection retry is: a guest that answers at once with "not yet" (a
+            // Windows guest's session 0 does, with 126) would otherwise be asked in a tight loop.
+            std::thread::sleep(RETRY_PAUSE);
         }
-        // The read is asked again, paced as a connection retry is: a guest that answers at once with "not yet" (a
-        // Windows guest's session 0 does, with 126) would otherwise be asked in a tight loop.
-        std::thread::sleep(RETRY_PAUSE);
-    }
+    })
 }
 
 /// The failure of a connect after a reset, `error`, naming the read of the boot id before it that failed, if any.
@@ -190,8 +201,7 @@ pub(super) fn boot_id_unchanged(
             target.addr,
             crate::access::session::humanly(bound.limit()),
         ),
-    )
-    .with_serial_log(&target.serial_log);
+    );
     match last_failed_read {
         Some(read) => error.with_step_naming(read, |read| format!("the last read failed ({read})")),
         None => error,

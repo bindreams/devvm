@@ -5,7 +5,6 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::mpsc::TryRecvError;
 
 use super::bounds::BOOT_BOUND;
 use super::session::ssh_remote;
@@ -173,16 +172,8 @@ fn windows_a_hard_reset_right_after_the_seed_write_keeps_the_seeded_host_key(
             "the machine resuming and the boot task writing the host key",
             BOOT_BOUND,
         );
-        // The machine's record, once it runs. A start that ended before it was looked at is read after it ended, so a
-        // record sent before the end is found; a start that ends without one has failed, and the join reports it.
-        let record = loop {
-            let ended = start.is_finished();
-            match held.records.try_recv() {
-                Ok(record) => break Some(record),
-                Err(TryRecvError::Empty) if !ended => std::thread::sleep(PACE),
-                Err(_) => break None,
-            }
-        };
+        // A start that ends without a record has failed, and the join reports it.
+        let record = held.next_record(|| start.is_finished());
         // The start waits on `held` here, so nothing but the guest moves until the reset.
         let reset = record.map(|record| {
             loop {

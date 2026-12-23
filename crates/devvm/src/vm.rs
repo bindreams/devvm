@@ -12,7 +12,7 @@ use crate::engine::Engine;
 use crate::engine::keys::{read_record, read_target};
 use crate::exit::{ExitStatus, Output};
 use crate::guest::GuestOs;
-use crate::instance::dir::{EndMachineError, InstanceDir, OpShared};
+use crate::instance::dir::{EndMachineError, InstanceDir, OpExclusive, OpShared};
 use crate::instance::name::InstanceName;
 use crate::instance::registry::Owned;
 use crate::store::fetch::LazyHttp;
@@ -151,12 +151,11 @@ impl Instance {
         .map(drop)
     }
 
-    /// Launches under the exclusive op lock and waits for the guest; `None` when the machine already runs. The machine
-    /// is resumed and still contained: the caller keeps it, and the session that found the guest ready.
-    pub(crate) fn start_with(&self, lifetime: Lifetime) -> Result<Option<Started>> {
-        let dir = self.dir();
-        let op = dir.op_exclusive()?;
-        launch::launch(&self.engine, dir, &op, lifetime, &mut |_| Ok(()))
+    /// Launches under `op`, the exclusive op lock the caller took, and waits for the guest; `None` when the machine
+    /// already runs. The machine is resumed and still contained: the caller keeps it, and the session that found the
+    /// guest ready.
+    pub(crate) fn start_with(&self, op: &OpExclusive, lifetime: Lifetime) -> Result<Option<Started>> {
+        launch::launch(&self.engine, self.dir(), op, lifetime, &mut |_| Ok(()))
     }
 
     /// Asks the guest to shut down and waits for its VM to end, as long as `options` say. Does nothing to an instance
@@ -306,7 +305,9 @@ impl Instance {
     /// already ended: the error then names its status.
     pub fn run_to(&self, cmd: &Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<ExitStatus> {
         let (guest, session, _op) = self.reached()?;
-        ops::run_to(&self.engine, &*guest, &session, cmd, out, err)
+        ops::run_to(&*guest, &session, cmd, out, err, &|lost| {
+            self.engine.progress().warn(lost.message())
+        })
     }
 }
 

@@ -264,7 +264,7 @@ impl<'a> Build<'a> {
         });
         match ran {
             Ok(()) => Ok(()),
-            Err(error) => Err(after_kill(error, install.kill(None), &spec.serial_log)),
+            Err(error) => Err(self.failed(error, install.kill(None), &spec.serial_log)),
         }
     }
 
@@ -299,8 +299,13 @@ impl<'a> Build<'a> {
             });
         match provisioned {
             Ok(()) => Ok(()),
-            Err(error) => Err(after_kill(error, machine.kill(None), &spec.serial_log)),
+            Err(error) => Err(self.failed(error, machine.kill(None), &spec.serial_log)),
         }
+    }
+
+    /// `error` of a machine that was then killed with `killed` ([`after_kill`]), with a copy of its serial log `log` kept.
+    fn failed(&self, error: Error, killed: Result<KillOutcome>, log: &Path) -> Error {
+        self.ctx.keep_serial_log(log, after_kill(error, killed, log))
     }
 
     /// A session as the build-only account to the guest of `machine`, once it answers.

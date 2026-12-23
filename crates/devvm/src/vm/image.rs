@@ -1,8 +1,10 @@
 //! Images, and the VMs started from them.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+
+use cosca::identity::ProcessIdRecord;
 
 use crate::access::sftp::Sftp;
 use crate::access::{SshSession, is_not_started};
@@ -13,10 +15,11 @@ use crate::engine::keys::read_record;
 use crate::exit::{ExitStatus, Output};
 use crate::guest::GuestOs;
 use crate::host::Unavailable;
-use crate::instance::dir::OpShared;
+use crate::instance::dir::{OpExclusive, OpHeld, OpShared};
 use crate::instance::name::InstanceName;
 use crate::instance::record::InstanceRecord;
 use crate::instance::registry::{NewInstance, Owned};
+use crate::progress::{KeepLog, copy_serial_log, keep_serial_log};
 use crate::recipe::{Flattened, Recipe};
 use crate::store::fetch::LazyHttp;
 use crate::store::layers::ChainLease;
@@ -105,8 +108,17 @@ impl Image {
             }),
             machine: Mutex::new(None),
             session: Mutex::new(None),
+            kept: Mutex::new(None),
         };
-        let Started { machine, session } = vm.instance().start_with(lifetime)?.ok_or_else(|| {
+        let started = {
+            // Released before `vm` drops: the drop takes this lock to destroy the instance.
+            let op = vm.instance().dir().op_exclusive()?;
+            let started = vm.instance().start_with(&op, lifetime);
+            // The instance is new, so a log in it is this guest's, whether or not the error names it.
+            let log = vm.instance().dir().serial_log();
+            vm.kept(&op, started.map_err(|e| e.of_guest(&log)))?
+        };
+        let Started { machine, session } = started.ok_or_else(|| {
             Error::new(
                 ErrorKind::Internal,
                 format!("the new instance {} is already running", vm.name()),
@@ -181,6 +193,8 @@ pub struct Vm {
     /// connection may still look alive while it is to the old boot. An operation connects again for a session that is
     /// `None` or no longer alive, and once more when the session it found cannot open a channel (`on_session`).
     session: Mutex<Option<SshSession>>,
+    /// The copy of the serial log made last ([`keep_serial_log`]) and the process of the launch whose log it is.
+    kept: Mutex<Option<(ProcessIdRecord, PathBuf)>>,
 }
 
 impl Vm {
@@ -322,36 +336,91 @@ impl Vm {
     /// Runs `f` with an SFTP session to the guest, over the connection that found it ready, under the shared op lock
     /// that keeps `stop`, `remove` and `reboot` from ending the machine while `f` uses it.
     pub(crate) fn with_sftp<T>(&self, f: impl FnOnce(&Sftp) -> Result<T>) -> Result<T> {
-        let (_, session, op) = self.reached()?;
-        f(&self.on_session(&op, &session, SshSession::sftp)?)
+        let op = self.instance().dir().op_shared()?;
+        self.kept(
+            &op,
+            self.reached(&op)
+                .and_then(|(_, session)| f(&self.on_session(&op, &session, SshSession::sftp)?)),
+        )
     }
 
     /// Shuts the guest down ([`ops::shut_down`]) and returns once its process has exited, under the exclusive op lock.
     /// The VM is not running afterwards, and the handle can no longer run anything. A shutdown that fails leaves the
     /// machine for the drop to kill: it is never forced here.
     pub(crate) fn shutdown(&self) -> Result<()> {
+        let op = self.instance().dir().op_exclusive()?;
+        self.kept(&op, self.shut_down(&op))
+    }
+
+    fn shut_down(&self, op: &OpExclusive) -> Result<()> {
         let instance = self.instance();
         let dir = instance.dir();
-        let op = dir.op_exclusive()?;
         let mut slot = self.machine.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(machine) = slot.as_mut() else {
             return Err(Error::new(ErrorKind::Internal, "this VM is no longer running"));
         };
         // A connection to a guest that shuts down is of no further use.
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        let record = read_record(&instance.engine, dir, &op)?;
+        let record = read_record(&instance.engine, dir, op)?;
         let guest = instance.engine.guests().os(record.guest)?;
-        ops::shut_down(&instance.engine, dir, &op, &*guest, &mut **machine)?;
+        ops::shut_down(&instance.engine, dir, op, &*guest, &mut **machine)?;
         let dead = slot.take().expect("the machine was just shut down").record();
-        dir.retire_machine(&op, &dead, instance.engine.host(), &mut warn_for(&instance.engine, dir))
+        dir.retire_machine(op, &dead, instance.engine.host(), &mut warn_for(&instance.engine, dir))
     }
 
-    /// The guest, the session and the shared op lock for one operation.
-    fn reached(&self) -> Result<(Arc<dyn GuestOs>, SshSession, OpShared)> {
+    fn rebooted(&self, op: &OpExclusive) -> Result<()> {
         let instance = self.instance();
-        let dir = instance.dir();
-        let op = dir.op_shared()?;
-        let record = read_record(&instance.engine, dir, &op)?;
+        let session = ops::reboot(&instance.engine, instance.dir(), op);
+        // After a failed reboot the old session can still look alive while it points at the old boot: drop it.
+        *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session.as_ref().ok().cloned();
+        session.map(drop)
+    }
+
+    /// `result` of an operation that still holds `op`, with the serial log an error names copied beside the run's log
+    /// and its end added ([`keep_serial_log`]).
+    fn kept<T>(&self, op: &impl OpHeld, result: Result<T>) -> Result<T> {
+        result.map_err(|error| self.keep_with(op, error, keep_serial_log))
+    }
+
+    /// `error` of an operation that still holds `_op`, through `keep` when it is about the guest (it names a serial log),
+    /// unless it names a copy already: the log is removed with the instance, possibly before the error is read. Under the
+    /// lock no other command removes the instance or puts another in its place.
+    fn keep_with(&self, _op: &impl OpHeld, error: Error, keep: KeepLog) -> Error {
+        let instance = self.instance();
+        let engine = &instance.engine;
+        let logs = engine.dirs().logs();
+        // Any other log is this guest's, whatever the path says: the machine's record has the path as the command that
+        // launched it spelled it.
+        if error.serial_log().is_none_or(|log| log.starts_with(&logs)) {
+            return error;
+        }
+        // Each launch empties the log, and another command can have launched the instance since the last copy. A launch
+        // that is not known shares no copy.
+        let launch = match instance.dir().record() {
+            Ok(record) => record.machine.map(|recorded| recorded.machine.process),
+            Err(e) => {
+                engine.progress().warn(e.message());
+                None
+            }
+        };
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut last = kept.take().and_then(|(of, copy)| (Some(of) == launch).then_some(copy));
+        let error = keep(
+            &logs,
+            &**engine.clock(),
+            &instance.dir().serial_log(),
+            &mut last,
+            &mut |warning| engine.progress().warn(warning),
+            error,
+        );
+        *kept = launch.zip(last);
+        error
+    }
+
+    /// The guest and the session for one operation, which holds `op`.
+    fn reached(&self, op: &OpShared) -> Result<(Arc<dyn GuestOs>, SshSession)> {
+        let instance = self.instance();
+        let record = read_record(&instance.engine, instance.dir(), op)?;
         let guest = instance.engine.guests().os(record.guest)?;
         let cached = self
             .session
@@ -362,9 +431,9 @@ impl Vm {
             .cloned();
         let session = match cached {
             Some(session) => session,
-            None => self.connect_and_cache(&record, &op)?,
+            None => self.connect_and_cache(&record, op)?,
         };
-        Ok((guest, session, op))
+        Ok((guest, session))
     }
 
     /// A new connection to the guest `record` names, which becomes the cached session: the one stored last stays.
@@ -379,7 +448,7 @@ impl Vm {
     /// of it reached the guest ([`is_not_started`]) is run once more on a new connection, which replaces the cached
     /// one. Any other failure is the result: a command that was sent is never run again. When the new connection cannot
     /// be made, the result is that failure, kind kept, with the first one named after it. `op` is the lock `reached`
-    /// returned.
+    /// was given.
     fn on_session<T>(
         &self,
         op: &OpShared,
@@ -407,45 +476,56 @@ impl Vm {
         self.connect_and_cache(&record, op)
     }
 
+    /// Runs `attempt` on the guest and its session ([`Vm::on_session`]) under the shared op lock, and keeps the serial
+    /// log of a failure.
+    fn on_guest<T>(
+        &self,
+        mut attempt: impl FnMut(&OpShared, &Arc<dyn GuestOs>, &SshSession) -> Result<T>,
+    ) -> Result<T> {
+        let op = self.instance().dir().op_shared()?;
+        self.kept(
+            &op,
+            self.reached(&op)
+                .and_then(|(guest, session)| self.on_session(&op, &session, |session| attempt(&op, &guest, session))),
+        )
+    }
+
     /// Runs `cmd` in the guest, writing its output to `out` and `err` as it arrives. As [`Instance::run_to`].
     pub fn run_to(&self, cmd: &Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<ExitStatus> {
-        let (guest, session, op) = self.reached()?;
         let engine = &self.instance().engine;
-        self.on_session(&op, &session, |session| {
-            ops::run_to(engine, &*guest, session, cmd, &mut *out, &mut *err)
+        self.on_guest(|op, guest, session| {
+            // A warning is one line, so it names the log and holds no lines of it.
+            let warn = &|lost| {
+                engine
+                    .progress()
+                    .warn(self.keep_with(op, lost, copy_serial_log).message())
+            };
+            ops::run_to(&**guest, session, cmd, &mut *out, &mut *err, warn)
         })
     }
 }
 
 impl Guest for Vm {
     fn run(&self, cmd: &Command) -> Result<Output> {
-        let (guest, session, op) = self.reached()?;
-        self.on_session(&op, &session, |session| ops::run(&*guest, session, cmd))
+        self.on_guest(|op, guest, session| {
+            let mut output = ops::run(&**guest, session, cmd)?;
+            output.loss = output.loss.map(|lost| self.keep_with(op, lost, keep_serial_log));
+            Ok(output)
+        })
     }
 
     fn reboot(&self) -> Result<()> {
-        let instance = self.instance();
-        let dir = instance.dir();
-        let op = dir.op_exclusive()?;
-        let session = ops::reboot(&instance.engine, dir, &op);
-        // After a failed reboot the old session can still look alive while it points at the old boot: drop it.
-        *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session.as_ref().ok().cloned();
-        session.map(drop)
+        let op = self.instance().dir().op_exclusive()?;
+        self.kept(&op, self.rebooted(&op))
     }
 
     fn copy_in(&self, src: &Path, dest: &str) -> Result<()> {
-        let (guest, session, op) = self.reached()?;
         let engine = &self.instance().engine;
-        self.on_session(&op, &session, |session| {
-            ops::copy_in(engine, &guest, session, src, dest)
-        })
+        self.on_guest(|_, guest, session| ops::copy_in(engine, guest, session, src, dest))
     }
 
     fn copy_out(&self, src: &str, dest: &Path) -> Result<()> {
-        let (guest, session, op) = self.reached()?;
         let engine = &self.instance().engine;
-        self.on_session(&op, &session, |session| {
-            ops::copy_out(engine, &guest, session, src, dest)
-        })
+        self.on_guest(|_, guest, session| ops::copy_out(engine, guest, session, src, dest))
     }
 }
