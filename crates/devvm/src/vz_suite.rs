@@ -126,6 +126,10 @@ impl Backend for Recording {
         self.inner.check_available()
     }
 
+    fn check_network(&self, network: crate::Network) -> crate::Result<()> {
+        self.inner.check_network(network)
+    }
+
     fn checks(&self) -> Vec<Check> {
         self.inner.checks()
     }

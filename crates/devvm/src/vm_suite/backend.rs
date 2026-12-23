@@ -131,6 +131,10 @@ impl Backend for Observing {
         self.inner.check_available()
     }
 
+    fn check_network(&self, network: Network) -> Result<()> {
+        self.inner.check_network(network)
+    }
+
     fn checks(&self) -> Vec<Check> {
         self.inner.checks()
     }

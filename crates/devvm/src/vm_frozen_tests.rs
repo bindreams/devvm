@@ -482,6 +482,10 @@ impl Backend for LateRecords {
         self.0.check_available()
     }
 
+    fn check_network(&self, network: crate::Network) -> crate::Result<()> {
+        self.0.check_network(network)
+    }
+
     fn checks(&self) -> Vec<Check> {
         self.0.checks()
     }
@@ -847,6 +851,10 @@ impl Backend for Spied {
         self.inner.check_available()
     }
 
+    fn check_network(&self, network: crate::Network) -> crate::Result<()> {
+        self.inner.check_network(network)
+    }
+
     fn checks(&self) -> Vec<Check> {
         self.inner.checks()
     }
@@ -971,6 +979,10 @@ impl Backend for NotesOpLock {
 
     fn check_available(&self) -> crate::Result<()> {
         self.inner.check_available()
+    }
+
+    fn check_network(&self, network: crate::Network) -> crate::Result<()> {
+        self.inner.check_network(network)
     }
 
     fn checks(&self) -> Vec<Check> {

@@ -35,6 +35,14 @@ mod build_windows_tests;
 mod build_unix_tests;
 
 impl Engine {
+    /// Fails with `NotSupported` when the guest `recipe` describes cannot be started with the network of `opts`: a macOS
+    /// guest has no `network: none`. A start refuses that too, but only after the image is built; a caller that builds in
+    /// order to start asks this before [`Engine::build`]. Builds and downloads nothing.
+    pub fn check_start_options(&self, recipe: &Recipe, opts: &StartOptions) -> Result<()> {
+        let guest = recipe.flatten()?.guest;
+        self.backends().for_guest(guest)?.check_network(opts.network)
+    }
+
     /// Builds the image `recipe` describes: a layer for its base, then one per step. A layer whose inputs match one
     /// already built is reused, so a step runs only when it or an earlier step changed. A `copy` step's layer is
     /// keyed by the files it copies, so touching an untracked file reuses it too.

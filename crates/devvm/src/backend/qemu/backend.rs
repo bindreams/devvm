@@ -17,7 +17,7 @@ use crate::backend::{
 use crate::contain::{VmCommand, VmProcess};
 use crate::host::{HeldFile, Hold, Host, is_absent, remove_tree};
 use crate::progress::Progress;
-use crate::{Error, ErrorKind, Result};
+use crate::{Error, ErrorKind, Network, Result};
 
 #[cfg(test)]
 #[path = "backend_tests.rs"]
@@ -252,6 +252,10 @@ impl Backend for QemuBackend {
 
     fn check_available(&self) -> Result<()> {
         check_available(&self.install)
+    }
+
+    fn check_network(&self, _network: Network) -> Result<()> {
+        Ok(())
     }
 
     fn checks(&self) -> Vec<Check> {

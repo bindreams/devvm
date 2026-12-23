@@ -27,7 +27,7 @@ use crate::store::layers::{LayerDir, LayerMeta, LayerRef};
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::TestHost;
 use crate::test_support::sshd::{SshdOptions, TestSshd};
-use crate::{Arch, BuildOptions, Dirs, ErrorKind, GuestKind, Result};
+use crate::{Arch, BuildOptions, Dirs, Error, ErrorKind, GuestKind, Network, Result, StartOptions};
 
 // Fixtures ============================================================================================================
 
@@ -390,6 +390,33 @@ fn a_macos_guest_on_a_host_without_vz_gets_the_for_guest_refusal(#[fixture(unico
             std::env::consts::OS
         )
     );
+}
+
+/// The backend asked is the one of the guest at the root of the recipe's `from:` chain.
+#[skuld::test]
+fn start_options_are_refused_as_the_backend_of_the_recipes_guest_refuses_them(#[fixture(unicode_home)] home: &Path) {
+    let refusal = Error::new(ErrorKind::NotSupported, "no such network");
+    let fake = FakeBackend::new(&TestHost).with_refused_network(Network::None, refusal);
+    let engine = engine_with(
+        Dirs::under(home),
+        &TestHost,
+        routed(GuestKind::Macos, Arc::new(fake)),
+        Arc::new(FakeGuests),
+        memory(),
+    );
+    let recipe = Recipe::parse("from: macos-27\nsteps: []\n", &home.join("r.devvm.yaml")).unwrap();
+    let none = StartOptions {
+        network: Network::None,
+        ..StartOptions::default()
+    };
+
+    let error = engine.check_start_options(&recipe, &none).unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::NotSupported, "{error}");
+    assert_eq!(error.message(), "no such network");
+    engine
+        .check_start_options(&recipe, &StartOptions::default())
+        .expect("the backend takes this network");
 }
 
 fn linux() -> Arc<dyn GuestOs> {

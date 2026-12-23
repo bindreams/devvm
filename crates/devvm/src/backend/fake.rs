@@ -70,6 +70,8 @@ pub(crate) struct FakeBackend {
     checks: Vec<Check>,
     /// What `check_available` fails with.
     unavailable: Option<Error>,
+    /// The network `check_network` refuses, and with what.
+    refused_network: Option<(Network, Error)>,
     /// What `sweep` warns.
     sweep_warning: Option<String>,
     /// Where the machines report their SSH endpoint instead of the fake VM's own port.
@@ -146,6 +148,7 @@ impl FakeBackend {
             storage: FakeStorage::default(),
             checks: Vec::new(),
             unavailable: None,
+            refused_network: None,
             sweep_warning: None,
             ssh_endpoint: None,
             shutdown_fails: false,
@@ -239,6 +242,12 @@ impl FakeBackend {
     /// A backend whose `check_available` fails with `error`.
     pub(crate) fn with_unavailable(mut self, error: Error) -> FakeBackend {
         self.unavailable = Some(error);
+        self
+    }
+
+    /// A backend whose `check_network` fails with `error` for `network`.
+    pub(crate) fn with_refused_network(mut self, network: Network, error: Error) -> FakeBackend {
+        self.refused_network = Some((network, error));
         self
     }
 
@@ -441,6 +450,13 @@ impl Backend for FakeBackend {
 
     fn check_available(&self) -> Result<()> {
         self.unavailable.clone().map_or(Ok(()), Err)
+    }
+
+    fn check_network(&self, network: Network) -> Result<()> {
+        match &self.refused_network {
+            Some((refused, error)) if *refused == network => Err(error.clone()),
+            _ => Ok(()),
+        }
     }
 
     fn checks(&self) -> Vec<Check> {

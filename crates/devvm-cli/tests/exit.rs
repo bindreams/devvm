@@ -24,6 +24,9 @@ use unicode::UNICODE_DIR;
 #[path = "support/isolate.rs"]
 mod isolate;
 use isolate::isolate;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "exit/macos_guest.rs"]
+mod macos_guest;
 
 const HELPER_VAR: &str = "DEVVM_CLI_TEST_HELPER";
 
@@ -245,6 +248,41 @@ fn configure_qemu(home: &Path) {
     std::fs::write(config.join("config.yaml"), format!("qemu:\n  path: {bin}\n")).unwrap();
 }
 
+/// Runs `devvm <args>` in `cwd` on the roots below `home`, through the real entry point with a transport that panics when
+/// anything is fetched.
+fn devvm_that_cannot_fetch(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .env(HELPER_VAR, "fault-in-dispatch")
+        .env_remove("DEVVM_STATUS_FILE")
+        .current_dir(cwd)
+        .args(args)
+        .stdin(Stdio::null());
+    isolate(&mut command, home);
+    command.output().unwrap()
+}
+
+/// `up` and `run` of `reference` with `--network none`.
+fn commands_with_no_network(reference: &str) -> [Vec<&str>; 2] {
+    [
+        vec!["up", reference, "--name", "box", "--network", "none"],
+        vec!["run", reference, "--network", "none", "--", "true"],
+    ]
+}
+
+/// A guest that can do without a network is not refused one: the command goes on to fetch it.
+#[skuld::test]
+fn up_and_run_of_a_linux_guest_with_no_network_go_on_to_the_download() {
+    let dir = temp();
+    let home = dir.join(UNICODE_DIR);
+    configure_qemu(&home);
+    for args in commands_with_no_network("ubuntu-24.04") {
+        let output = devvm_that_cannot_fetch(&home, &home, &args);
+        let line = one_error_line(&output, "panic");
+        assert!(line.contains("injected transport fault"), "{args:?}: {line}");
+    }
+}
+
 #[skuld::test]
 fn a_fault_injected_through_deps_reaches_the_engines_fetch() {
     let dir = temp();
@@ -257,15 +295,7 @@ fn a_fault_injected_through_deps_reaches_the_engines_fetch() {
     )
     .unwrap();
     configure_qemu(&home);
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command
-        .env(HELPER_VAR, "fault-in-dispatch")
-        .env_remove("DEVVM_STATUS_FILE")
-        .current_dir(&project)
-        .args(["build", "r.devvm.yaml"])
-        .stdin(Stdio::null());
-    isolate(&mut command, &home);
-    let output = command.output().unwrap();
+    let output = devvm_that_cannot_fetch(&home, &project, &["build", "r.devvm.yaml"]);
     assert_eq!(output.status.code(), Some(125));
     let line = one_error_line(&output, "panic");
     assert!(line.contains("injected transport fault"), "{line}");
