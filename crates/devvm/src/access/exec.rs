@@ -227,7 +227,7 @@ pub(crate) struct ExecChannel {
 }
 
 impl ExecChannel {
-    /// Opens a channel for `command`, until the VM ends or the session's deadline passes.
+    /// Opens a channel for `command`, unless the VM or the session's deadline ends the wait first.
     pub(super) async fn open(inner: Arc<Inner>, command: CommandLine) -> Result<ExecChannel, RequestError> {
         let awaiting = awaiting(&command);
         let channel = tokio::select! {

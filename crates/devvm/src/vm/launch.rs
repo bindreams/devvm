@@ -16,7 +16,7 @@ use crate::guest::{GuestOs, SeedKeys, SeedSpec};
 use crate::instance::dir::{EndMachineError, InstanceDir, OpExclusive};
 use crate::instance::record::RecordedMachine;
 use crate::progress::Total;
-use crate::vm::ops::{POWERING_OFF, START_WAITS};
+use crate::vm::ops::{BootFailed, POWERING_OFF, START_WAITS};
 use crate::vm::{remove_leftovers, warn_for};
 use crate::{Error, ErrorKind, Result};
 
@@ -46,12 +46,14 @@ pub(crate) struct Started {
 ///   launch, whose caller releases the machine later), the machine runs until the next devvm command reaps the
 ///   instance.
 ///
-/// A failure at any step after the resume kills the machine and clears its record.
+/// A failure at any step after the resume kills the machine and clears its record. `boot_failed` makes the error of a
+/// guest that did not become ready.
 pub(super) fn launch(
     engine: &Engine,
     dir: &InstanceDir,
     op: &OpExclusive,
     lifetime: Lifetime,
+    boot_failed: BootFailed,
     hand_over: &mut dyn FnMut(&mut dyn Machine) -> Result<()>,
 ) -> Result<Option<Started>> {
     let Some(Launched {
@@ -65,7 +67,10 @@ pub(super) fn launch(
     };
     let session = match await_ready(engine, dir, &keys, &*guest, &running) {
         Ok(session) => session,
-        Err(e) => return Err(abandon(engine, dir, op, &mut *machine, e)),
+        Err(e) => {
+            let error = boot_failed(e, &running.serial_log);
+            return Err(abandon(engine, dir, op, &mut *machine, error));
+        }
     };
     engine.hooks().reached(LaunchStep::Answered, &running);
     if let Err(e) = hand_over(&mut *machine) {

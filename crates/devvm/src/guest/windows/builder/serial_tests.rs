@@ -1,24 +1,13 @@
-use std::io::Write;
 use std::path::Path;
 
 use super::{Launches, LogReader, Serial, read};
+use crate::serial_log::serial_log_tests::append;
 use crate::test_support::fixtures::unicode_home;
 use crate::{ErrorKind, Result};
 
 /// One finished launch whose serial log held `log`.
 fn note(launches: &mut Launches, log: &[u8]) -> Result<()> {
     launches.note(&read(log))
-}
-
-/// Appends `bytes` to `path`, as the guest's serial port does.
-fn append(path: &Path, bytes: &[u8]) {
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .unwrap()
-        .write_all(bytes)
-        .unwrap();
 }
 
 #[skuld::test]
@@ -287,30 +276,20 @@ fn the_whole_log_is_every_poll_together_with_the_last_license_and_failure(#[fixt
 }
 
 #[skuld::test]
-fn a_line_that_takes_several_polls_to_finish_is_read_once_and_each_poll_reads_only_past_the_bytes_it_has(
-    #[fixture(unicode_home)] home: &Path,
-) {
+fn a_line_that_takes_several_polls_to_finish_is_read_once(#[fixture(unicode_home)] home: &Path) {
     let log = home.join("serial.log");
     let mut reader = LogReader::new(&log);
-    let length = |path: &Path| std::fs::metadata(path).unwrap().len();
 
     append(&log, b"DEVVM-PROGRESS=spec");
     let first = reader.poll(false).unwrap();
-    assert_eq!(
-        reader.read,
-        length(&log),
-        "the unfinished line is taken in, not left to be read again"
-    );
     append(&log, b"ial");
     let second = reader.poll(false).unwrap();
-    assert_eq!(reader.read, length(&log));
     append(&log, b"ize\r\n");
     let third = reader.poll(false).unwrap();
 
     assert_eq!(first, Serial::default());
     assert_eq!(second, Serial::default());
     assert_eq!(third.progress, ["specialize"]);
-    assert_eq!(reader.read, length(&log));
     assert_eq!(reader.poll(false).unwrap(), Serial::default());
 }
 

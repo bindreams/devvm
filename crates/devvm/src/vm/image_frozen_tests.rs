@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::image_tests::LockProbe;
+use super::ops::ops_tests::{FAILED_BOOT_TASK, assert_quotes_the_failed_boot_task};
 use crate::backend::MachineRecord;
 use crate::backend::fake::{FakeBackend, GuestScript};
 use crate::backend::table::table_tests::as_qemu;
@@ -17,6 +18,7 @@ use crate::guest::fake::ServedGuests;
 use crate::instance::name::InstanceName;
 use crate::instance::record::{MarkerRead, Owner, read_marker};
 use crate::instance::registry::registry_tests::lock_files_in;
+use crate::serial_log::serial_log_tests::append;
 use crate::store::layers::layers_tests::names;
 use crate::test_support::fake_vm::{connect_when_up, started_port};
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
@@ -436,6 +438,30 @@ fn booting_fixture(home: &Path) -> EngineFixture {
     )
 }
 
+/// The fixture of a guest whose boot task fails, and an engine over it with a short boot bound: `sshd`, which only the
+/// task starts, never comes to answer.
+fn failed_boot_task_fixture(home: &Path) -> (EngineFixture, Arc<Engine>) {
+    let script: GuestScript = Arc::new(|_, spec, _| append(&spec.serial_log, FAILED_BOOT_TASK.as_bytes()));
+    let fx = engine_fixture_from(
+        home,
+        Arc::new(MemoryProgress::default()),
+        Arc::new(NoHooks),
+        FakeBackend::new(&TestHost).with_guest(script),
+        |fake| fake,
+    );
+    fx.guests.ready_when("hold");
+    let engine = engine_with_bound(
+        fx.env.dirs.clone(),
+        &TestHost,
+        as_qemu(fx.fake.clone()),
+        fx.guests.clone(),
+        Arc::new(MemoryProgress::default()),
+        Duration::from_millis(300),
+        Arc::new(NoHooks),
+    );
+    (fx, engine)
+}
+
 #[skuld::test]
 fn a_first_start_whose_guest_never_shows_its_host_key_until_the_boot_bound_leaves_its_serial_log(
     #[fixture(unicode_home)] home: &Path,
@@ -485,4 +511,33 @@ fn a_first_start_whose_guest_reports_a_failed_boot_leaves_its_serial_log(#[fixtu
     fx.guests.ready_when("exit 3");
 
     assert_first_starts_leave_their_serial_logs(&fx, &fx.engine);
+}
+
+#[skuld::test]
+fn a_first_up_whose_boot_task_failed_quotes_its_error_once_at_the_boot_bound(#[fixture(unicode_home)] home: &Path) {
+    let (fx, engine) = failed_boot_task_fixture(home);
+
+    let error = image_of(&engine).up("foo", &StartOptions::default()).err().unwrap();
+
+    assert_quotes_the_failed_boot_task(&error);
+    assert_eq!(
+        error.serial_log().unwrap().parent(),
+        Some(fx.env.dirs.logs().as_path()),
+        "{error}"
+    );
+}
+
+#[skuld::test]
+fn a_start_whose_boot_task_failed_quotes_its_error_once_at_the_boot_bound(#[fixture(unicode_home)] home: &Path) {
+    let (_fx, engine) = failed_boot_task_fixture(home);
+    let instance = image_of(&engine).create("foo", &StartOptions::default()).unwrap();
+
+    let error = instance.start().unwrap_err();
+
+    assert_quotes_the_failed_boot_task(&error);
+    assert_eq!(
+        error.serial_log(),
+        Some(instance.dir().serial_log().as_path()),
+        "{error}"
+    );
 }

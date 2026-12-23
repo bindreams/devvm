@@ -8,6 +8,7 @@ use crate::test_harness::VM;
 skuld::default_labels!(VM);
 
 pub(crate) mod backend;
+mod boot;
 mod build;
 mod exec;
 pub(crate) mod fixture;

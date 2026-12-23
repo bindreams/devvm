@@ -187,7 +187,7 @@ impl StopBounds {
         match self {
             StopBounds::NoWait(deadline) => Attempts::Once(deadline.clone()),
             StopBounds::Within(deadline) | StopBounds::Unbounded { connect: deadline, .. } => {
-                Attempts::UntilUp(deadline.clone())
+                Attempts::UntilUp(deadline.clone().into())
             }
         }
     }
@@ -711,7 +711,14 @@ fn connect_once(engine: &Engine, running: &Running) -> Result<SshSession> {
 ///
 /// A guest that a `stop` asked to shut down is `unavailable`, and nothing is reset: a press of the power button that it
 /// has not read would reach the new boot. QEMU 11.1.2 keeps one over a reset of its arm64 machine.
-pub(super) fn reboot(engine: &Engine, dir: &InstanceDir, op: &OpExclusive) -> Result<SshSession> {
+///
+/// `boot_failed` makes the error of a failed wait for the new boot.
+pub(super) fn reboot(
+    engine: &Engine,
+    dir: &InstanceDir,
+    op: &OpExclusive,
+    boot_failed: BootFailed,
+) -> Result<SshSession> {
     let record = read_record(engine, dir, op)?;
     let guest = engine.guests().os(record.guest)?;
     let mut running = running_of(engine, dir, &record, op)?;
@@ -735,4 +742,18 @@ pub(super) fn reboot(engine: &Engine, dir: &InstanceDir, op: &OpExclusive) -> Re
     // The connection to the old boot is no use to anyone now.
     drop(before);
     reconnect_after_reset(engine, &*guest, dir.name(), &running.target, &running.record, &old_id)
+        .map_err(|e| boot_failed(e, &running.target.serial_log))
+}
+
+/// Makes the error of a failed boot wait from the wait's own and the path of the serial log, under the op lock.
+pub(super) type BootFailed = fn(Error, &Path) -> Error;
+
+/// The [`BootFailed`] of an [`Instance`](crate::Instance): the error ends with the end of the serial log.
+pub(super) fn quoting_the_serial_log(error: Error, serial_log: &Path) -> Error {
+    error.with_log_tail("the serial log", serial_log)
+}
+
+/// The [`BootFailed`] of a [`Vm`](crate::Vm), which quotes the log in every error about its guest.
+pub(super) fn left_to_the_vm(error: Error, _serial_log: &Path) -> Error {
+    error
 }

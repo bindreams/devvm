@@ -16,7 +16,7 @@ use super::MacosGuest;
 use super::restore_image::{FirstBoot, first_boot, restore_image_version};
 use super::seed::{APPLY_SCRIPT, APPLY_SCRIPT_PATH, DAEMON, DAEMON_PATH, SSHD_CONFIG, SSHD_CONFIG_PATH};
 use crate::access::keys::InstanceKeys;
-use crate::access::{Deadline, Keepalive, PasswordTarget, SshSession};
+use crate::access::{BootWait, Deadline, Keepalive, PasswordTarget, SshSession};
 use crate::backend::vz::backend::{VzBackend, check_vz_spec};
 use crate::backend::vz::checks::macos_27;
 use crate::backend::vz::control::Provision;
@@ -413,7 +413,7 @@ impl<'a> Build<'a> {
             EDITOR,
             &target_for(EDITOR, machine, keys)?,
             &watch_vm(machine)?,
-            &Deadline::start(self.ctx.boot_bound)?,
+            &Deadline::start(self.ctx.boot_bound)?.into(),
         )
     }
 
@@ -464,17 +464,17 @@ impl<'a> Build<'a> {
             serial_log: machine.serial_log.clone(),
         };
         let vm = watch_vm(machine)?;
-        let bound = Deadline::start(self.ctx.boot_bound)?;
+        let wait = BootWait::from(Deadline::start(self.ctx.boot_bound)?);
         let connect = || {
             SshSession::connect_with_password(
                 &target,
                 Keepalive::STANDARD,
                 vm.clone(),
-                Some(bound.clone()),
+                Some(wait.clone()),
                 &*self.ctx.progress,
             )
         };
-        past_boot(connect()?, &vm, &bound, connect, |session| match first_boot {
+        past_boot(connect()?, &vm, &wait, connect, |session| match first_boot {
             FirstBoot::Provisioned => {
                 self.task.status("waiting for the first login");
                 await_first_login(session)

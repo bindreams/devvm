@@ -370,7 +370,7 @@ impl Vm {
 
     fn rebooted(&self, op: &OpExclusive) -> Result<()> {
         let instance = self.instance();
-        let session = ops::reboot(&instance.engine, instance.dir(), op);
+        let session = ops::reboot(&instance.engine, instance.dir(), op, ops::left_to_the_vm);
         // After a failed reboot the old session can still look alive while it points at the old boot: drop it.
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session.as_ref().ok().cloned();
         session.map(drop)
