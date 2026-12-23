@@ -2,21 +2,19 @@
 //! on. The backend's answers are stated ([`StubBackend`]), so nothing here waits.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use secrecy::ExposeSecret;
 
-use super::ops_tests::{shut_down_by, stop_within};
+use super::ops_tests::{shut_down_by, shut_down_by_telling, stop_within};
 use super::{StopBounds, StopOutcome, request_shutdown, send_request, shut_down};
 use crate::access::session::session_tests::{deadline_on_demand, wait_until_passed};
 use crate::access::{Keepalive, RequestError, VmExit, WaitError};
 use crate::backend::table::table_tests::as_qemu;
-use crate::backend::{
-    AwaitEndOutcome, AwaitGoneOutcome, Backend, KillOutcome, MachineRecord, NOT_ASKED, process_remains_text,
-};
+use crate::backend::{AwaitEndOutcome, AwaitGoneOutcome, Backend, KillOutcome, MachineRecord, NOT_ASKED};
 use crate::engine::engine_tests::{
-    EngineFixture, dead_machine, engine_with_bound, instance_in, record_machine, running_machine, stub_fixture,
+    EngineFixture, dead_machine, engine_with_bound, instance_in, memory, record_machine, running_machine, stub_fixture,
     watch_with,
 };
 use crate::engine::keys::ensure_keys;
@@ -30,6 +28,9 @@ use crate::test_support::sshd::{SshdOptions, TestSshd};
 use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
 use crate::vm::vm_tests::queued;
 use crate::{Error, ErrorKind, Instance, StopOptions, StopWait};
+
+/// What an error that names the serial log says of macOS's process for a VM that has ended.
+const PROCESS_HOLDS: &str = "the VM has ended, but macOS's process for it still holds its serial log;";
 
 /// No wait in these tests lasts: the stub says at once that its deadline has passed.
 const HOUR: Duration = Duration::from_secs(3600);
@@ -175,12 +176,14 @@ fn a_stop_that_stalls_reports_and_kills_by_the_phase_and_the_flags(#[fixture(uni
         });
 
         let text = stopped.as_ref().err().map_or(String::new(), |e| e.message().to_owned());
+        let log = home.join("serial.log").display().to_string();
         let seen = (
             conclude(None, &stopped.map(|()| ExitStatus::Code(0)), ExitWidth::LowByte).exit,
             match (
                 text.contains("--kill"),
                 text.contains("the VM was killed"),
-                text.contains(&process_remains_text(&home.join("serial.log")))
+                text.contains(PROCESS_HOLDS)
+                    && text.matches(&log).count() == 1
                     && text.contains("the next `start` waits for it"),
             ) {
                 (false, false, false) => Says::Nothing,
@@ -236,6 +239,7 @@ enum Stopped {
 }
 
 /// A guest whose answer was lost may be shutting down: it gets the time of any guest that was asked, and stays marked.
+/// A wait without a bound may not end, so a warning names the lost answer before it.
 #[skuld::test]
 fn a_guest_whose_answer_was_lost_is_given_its_time_to_power_off(#[fixture(unicode_home)] home: &Path) {
     let mut wrong = Vec::new();
@@ -259,7 +263,14 @@ fn a_guest_whose_answer_was_lost_is_given_its_time_to_power_off(#[fixture(unicod
                 }]
             ));
             std::fs::create_dir_all(home).unwrap();
-            let (fx, stub, instance) = shut_down_by(home, "close-no-status");
+            let progress = memory();
+            let (fx, stub, instance) = shut_down_by_telling(home, "close-no-status", progress.clone());
+            // The warnings given by the time of each call that the machine records.
+            let warned_by: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+            stub.on_stop({
+                let (progress, warned_by) = (progress.clone(), warned_by.clone());
+                move || warned_by.lock().unwrap().push(progress.warnings())
+            });
             if let Lost::ControlSocket = lost {
                 fx.guests.shuts_down_by_power_button();
                 stub.fail_request(RequestError::unanswered(Error::new(cause, why)));
@@ -315,8 +326,21 @@ fn a_guest_whose_answer_was_lost_is_given_its_time_to_power_off(#[fixture(unicod
                     && text.contains("did not power off within 1h") == (then == Then::StaysUp && wait == TIMEOUT));
             let killed = stub.calls().contains(&"kill".to_owned());
             let marked = instance.dir().record().unwrap().machine.unwrap().shutdown_requested;
+            let losses = |warnings: &[String]| {
+                let lost = "the answer to the request to shut down was lost";
+                warnings.iter().filter(|w| w.contains(lost) && w.contains(why)).count()
+            };
+            let calls = stub.calls();
+            let wait_call = calls
+                .iter()
+                .filter(|call| *call != "attach")
+                .position(|call| call == "await_end");
+            let warned_before = wait_call.map(|n| losses(&warned_by.lock().unwrap()[n]));
+            let warned = (warned_before, losses(&progress.warnings()));
+            let warnings = usize::from(wait == NO_TIMEOUT);
             println!("{row}: {stopped:?} {text}");
             if stopped != expected
+                || warned != (Some(warnings), warnings)
                 || !given_its_time
                 || !explained
                 || !marked
@@ -324,7 +348,7 @@ fn a_guest_whose_answer_was_lost_is_given_its_time_to_power_off(#[fixture(unicod
             {
                 wrong.push(format!(
                     "{row}: expected {expected:?}, seen {stopped:?}, given its time {given_its_time}, marked {marked}, \
-                     killed {killed}\n  {text}"
+                     killed {killed}, warned (before the wait, in all) {warned:?}\n  {text}"
                 ));
             }
         }
@@ -353,12 +377,9 @@ fn stop_of_an_unfinished_launch_whose_kill_leaves_the_process_says_so(#[fixture(
     let during = [before, Instant::now()];
 
     assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
-    assert!(
-        error
-            .message()
-            .contains(&process_remains_text(&home.join("serial.log"))),
-        "{error}"
-    );
+    assert!(error.message().contains(PROCESS_HOLDS), "{error}");
+    let log = home.join("serial.log").display().to_string();
+    assert_eq!(error.message().matches(&log).count(), 1, "{error}");
     assert_eq!(stub.calls(), ["attach", "kill"]);
     let [(WaitKind::Kill, deadline)] = stub.deadlines()[..] else {
         panic!("{:?}", stub.deadlines());

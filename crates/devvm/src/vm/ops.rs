@@ -137,8 +137,8 @@ fn end_by_guest(
 ///
 /// A request that was sent and whose answer was lost ([`RequestError::Unanswered`]) goes on to the end phase as an
 /// answered one does: the guest may be shutting down. A guest still up at the end of that phase is the error of a passed
-/// bound, which names the lost answer; under `NoWait` it is the lost answer's own error. A build does not go on: it
-/// ends with the lost answer's error.
+/// bound, which names the lost answer; under `NoWait` it is the lost answer's own error. Under `Unbounded`, a warning
+/// names the lost answer before the wait. A build does not go on: it ends with the lost answer's error.
 ///
 /// The wait for the op lock comes before these and has none. A kill comes after them, with a bound of its own
 /// ([`Machine::kill`]).
@@ -275,6 +275,10 @@ pub(super) fn stop(
         Err(RequestError::Refused(e)) => Err(WaitError::Failed(e)),
     };
     let ended = asked.and_then(|unanswered| {
+        // This wait may not end, and then no error names the lost answer.
+        if let (StopBounds::Unbounded { .. }, Some(lost)) = (bounds, &unanswered) {
+            warn_for(engine, dir)(format!("{ANSWER_LOST} ({})", lost.message()));
+        }
         if !no_wait {
             task.status(POWERING_OFF);
         }
@@ -326,18 +330,20 @@ pub(super) fn stop(
     };
     match killed {
         KillOutcome::Ended => Ok(StopOutcome::Killed(error)),
-        KillOutcome::ProcessRemains => Err(error
-            .with_step(process_remains_text(&serial_log))
-            .with_step(START_WAITS)),
+        KillOutcome::ProcessRemains => {
+            let remains = process_remains_text(&serial_log, error.serial_log());
+            Err(error.with_step(remains).with_step(START_WAITS))
+        }
     }
 }
+
+/// What a warning or an error says of a request to shut down that was sent and not answered.
+const ANSWER_LOST: &str = "the answer to the request to shut down was lost";
 
 /// `error`, met after the guest was sent the request to shut down, naming what its answer was `lost` to.
 fn naming_lost_answer(error: Error, lost: Option<Error>) -> Error {
     match lost {
-        Some(lost) => error.with_step_naming(&lost, |lost| {
-            format!("the answer to the request to shut down was lost ({lost})")
-        }),
+        Some(lost) => error.with_step_naming(&lost, |lost| format!("{ANSWER_LOST} ({lost})")),
         None => error,
     }
 }
@@ -347,7 +353,7 @@ pub(super) const START_WAITS: &str = "the next `start` waits for it";
 
 /// The error of a stop whose time ran out when the VM had ended and macOS's process for it had not.
 pub(super) fn process_remains_in_time(serial_log: &Path) -> Error {
-    Error::new(ErrorKind::TimedOut, process_remains_text(serial_log))
+    Error::new(ErrorKind::TimedOut, process_remains_text(serial_log, Some(serial_log)))
         .with_step(START_WAITS)
         .with_serial_log(serial_log)
 }

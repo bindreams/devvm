@@ -301,9 +301,8 @@ fn kill_unrecorded(engine: &Engine, dir: &InstanceDir, machine: &mut dyn Machine
 
 /// The error of a start that failed (`cause`) and killed `machine`, which left macOS's process for it.
 fn left_process(cause: Error, machine: &MachineRecord) -> Error {
-    cause
-        .with_step(process_remains_text(&machine.serial_log))
-        .with_step(START_WAITS)
+    let remains = process_remains_text(&machine.serial_log, cause.serial_log());
+    cause.with_step(remains).with_step(START_WAITS)
 }
 
 /// The error of a start that failed (`cause`) while the machine it had launched could not be killed (`kill`).

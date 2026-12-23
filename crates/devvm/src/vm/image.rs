@@ -269,7 +269,7 @@ impl Drop for Vm {
             Some(mut machine) => {
                 let why = match machine.kill(None) {
                     Ok(KillOutcome::Ended) => None,
-                    Ok(KillOutcome::ProcessRemains) => Some(process_remains_text(machine.serial_log())),
+                    Ok(KillOutcome::ProcessRemains) => Some(process_remains_text(machine.serial_log(), None)),
                     Err(e) => Some(format!("its VM could not be killed ({})", e.message())),
                 };
                 if let Some(why) = why {

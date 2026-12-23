@@ -675,10 +675,26 @@ fn a_kill_that_leaves_the_hosts_process_is_named_and_no_success() {
     let after_failure = after_kill(failed, remains, log()).unwrap_err();
     let after_success = after_kill(Ok(5), Ok(KillOutcome::ProcessRemains), log()).unwrap_err();
 
-    let text = process_remains_text(log());
+    let text = process_remains_text(log(), None);
     assert!(after_failure.message().starts_with("failed"), "{after_failure}");
     assert!(after_failure.message().contains(&text), "{after_failure}");
     assert!(after_success.message().contains(&text), "{after_success}");
+}
+
+#[skuld::test]
+fn an_error_that_names_the_log_the_hosts_process_holds_does_not_repeat_its_path() {
+    let failed: Result<()> = Err(Error::new(ErrorKind::Unavailable, "failed").with_serial_log(log()));
+
+    let error = after_kill(failed, Ok(KillOutcome::ProcessRemains), log()).unwrap_err();
+
+    let path = log().display().to_string();
+    assert_eq!(error.message().matches(&path).count(), 1, "{error}");
+    assert!(
+        error
+            .message()
+            .contains("macOS's process for it still holds its serial log"),
+        "{error}"
+    );
 }
 
 // What a launch that was stopped at its bound came to =================================================================

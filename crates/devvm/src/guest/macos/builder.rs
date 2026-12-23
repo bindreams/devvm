@@ -438,7 +438,10 @@ fn install_files(
 fn after_kill(error: Error, killed: Result<KillOutcome>, serial_log: &Path) -> Error {
     match killed {
         Ok(KillOutcome::Ended) => error,
-        Ok(KillOutcome::ProcessRemains) => error.with_step(process_remains_text(serial_log)),
+        Ok(KillOutcome::ProcessRemains) => {
+            let remains = process_remains_text(serial_log, error.serial_log());
+            error.with_step(remains)
+        }
         Err(kill) => error.with_step_naming(&kill, |kill| {
             format!("cleaning up failed as well, so a VM process that may still run remains ({kill})")
         }),

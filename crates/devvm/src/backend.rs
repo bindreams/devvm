@@ -379,15 +379,17 @@ pub(crate) const MACOS_PROCESS_END_BOUND: Duration = Duration::from_secs(30);
 
 /// The error for a VM that has ended while macOS's process for it still holds `serial_log`.
 pub(crate) fn process_remains(serial_log: &Path) -> Error {
-    Error::new(ErrorKind::Unavailable, process_remains_text(serial_log))
+    Error::new(ErrorKind::Unavailable, process_remains_text(serial_log, None))
 }
 
-/// The message of [`process_remains`].
-pub(crate) fn process_remains_text(serial_log: &Path) -> String {
-    format!(
-        "the VM has ended, but macOS's process for it still holds {}",
-        serial_log.display()
-    )
+/// The message of [`process_remains`]. `named` is the serial log that the error it goes into names already: the path of
+/// `serial_log` is not repeated.
+pub(crate) fn process_remains_text(serial_log: &Path, named: Option<&Path>) -> String {
+    let held = match named {
+        Some(named) if named == serial_log => "its serial log".to_owned(),
+        _ => serial_log.display().to_string(),
+    };
+    format!("the VM has ended, but macOS's process for it still holds {held}")
 }
 
 /// What an error adds when nothing of the shutdown request reached the guest. It speaks of the failing command only: an

@@ -721,7 +721,10 @@ fn after_kill<T>(outcome: Result<T>, killed: Result<KillOutcome>, serial_log: &P
             format!("cleaning up failed as well, so a VM process that may still run remains ({kill})")
         })),
         (outcome, Ok(KillOutcome::Ended)) => outcome,
-        (Err(error), Ok(KillOutcome::ProcessRemains)) => Err(error.with_step(process_remains_text(serial_log))),
+        (Err(error), Ok(KillOutcome::ProcessRemains)) => {
+            let remains = process_remains_text(serial_log, error.serial_log());
+            Err(error.with_step(remains))
+        }
         (Ok(_), Ok(KillOutcome::ProcessRemains)) => Err(process_remains(serial_log)),
         (Ok(_), Err(kill)) => Err(kill),
     }
