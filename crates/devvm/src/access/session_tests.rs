@@ -526,6 +526,7 @@ fn the_boot_bound_ends_a_connect_with_the_failure_it_last_saw() {
     assert_eq!(error.kind(), ErrorKind::HostKey, "{error}");
     assert!(error.message().contains(&presented), "{error}");
     assert!(error.message().contains(&pinned), "{error}");
+    assert_eq!(error.serial_log(), Some(Path::new("serial.log")), "{error}");
 
     let rejected = Failure::Rejected {
         credential: "the client key",
@@ -533,6 +534,7 @@ fn the_boot_bound_ends_a_connect_with_the_failure_it_last_saw() {
     };
     let error = connect.out_of_time(Some(rejected), awaiting, bound);
     assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    assert_eq!(error.serial_log(), Some(Path::new("serial.log")), "{error}");
     assert!(error.message().contains("`user`"), "{error}");
 
     let refused = Failure::Tcp(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));

@@ -723,9 +723,13 @@ impl Connect {
         }
     }
 
+    /// The error of a boot wait that `bound` ended, after the failure `last`. It names the serial log whatever the
+    /// failure: a guest that boots and does not take its seed answers with the wrong host key or refuses the client key.
     fn out_of_time(&self, last: Option<Failure>, awaiting: &str, bound: BootBound) -> Error {
         match last {
-            Some(failure) => failure.into_error(&self.ctx, Some(bound.limit)),
+            Some(failure) => failure
+                .into_error(&self.ctx, Some(bound.limit))
+                .with_serial_log(&self.ctx.serial_log),
             None => self.ctx.bound_passed(awaiting, bound.limit),
         }
     }

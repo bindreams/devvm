@@ -54,7 +54,8 @@ fn connect(engine: &Engine, target: &SshTarget, vm: &VmExit, bound: BootBound) -
 /// Waits for the guest's readiness on `session`, past its boot phase. A guest that restarts during its boot ends the
 /// connection: that is not an end of the wait while the VM lives and the boot bound has not passed, so the wait goes
 /// on over a new connection, which reaches the new boot, after the connection retry's pause: a guest that answers and
-/// drops the connection at once would otherwise be asked in a tight loop. Any other failure ends it.
+/// drops the connection at once would otherwise be asked in a tight loop. Any other failure ends it,
+/// and names the serial log.
 fn ready_session(
     engine: &Engine,
     guest: &dyn GuestOs,
@@ -74,6 +75,7 @@ fn ready_session(
                 std::thread::sleep(RETRY_PAUSE);
                 session = connect(engine, target, vm, bound)?;
             }
+            Err(e) if e.serial_log().is_none() => return Err(e.with_serial_log(&target.serial_log)),
             Err(e) => return Err(e),
         }
     }
