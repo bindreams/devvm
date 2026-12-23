@@ -7,7 +7,7 @@ use std::process::Output;
 use crate::backend::MediaKind;
 use crate::guest::GuestOs;
 use crate::guest::macos::MacosGuest;
-use crate::guest::macos::builder::edited_disk_is_mounted_command;
+use crate::guest::macos::builder::{edited_disk_is_mounted_command, first_login_command};
 use crate::media::write_cidata_image;
 use crate::test_groups::{Group, disk_image};
 use crate::test_harness::DISK_IMAGE;
@@ -37,24 +37,35 @@ fn the_boot_id_is_a_uuid_that_stays_the_same_within_a_boot() {
     assert_eq!(stdout_of(&MacosGuest.boot_id_command()), first);
 }
 
-/// The flush run here as the user, with `stub_dir` (if any) first on `PATH`.
-fn flush(stub_dir: Option<&Path>) -> Output {
-    let argv = MacosGuest.flush_command().argv;
+/// `argv` to run here as the user, with `stub_dir` (if any) first on `PATH`.
+fn host_command(argv: &[String], stub_dir: Option<&Path>) -> std::process::Command {
     let mut command = std::process::Command::new(&argv[0]);
     command.args(&argv[1..]);
     if let Some(dir) = stub_dir {
         let path = std::env::var("PATH").unwrap();
         command.env("PATH", format!("{}:{path}", dir.display()));
     }
-    command.output().unwrap()
+    command
+}
+
+/// The flush run here as the user, with `stub_dir` (if any) first on `PATH`.
+fn flush(stub_dir: Option<&Path>) -> Output {
+    host_command(&MacosGuest.flush_command().argv, stub_dir)
+        .output()
+        .unwrap()
+}
+
+/// An executable `name` in `dir` that runs `script`.
+fn stub(dir: &Path, name: &str, script: &str) {
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// A `df` in `dir` that prints `output` and exits with `status`.
 fn stub_df(dir: &Path, output: &str, status: i32) {
     std::fs::write(dir.join("df.out"), output).unwrap();
-    let df = dir.join("df");
-    std::fs::write(&df, format!("#!/bin/sh\ncat \"$0.out\"\nexit {status}\n")).unwrap();
-    std::fs::set_permissions(&df, std::fs::Permissions::from_mode(0o755)).unwrap();
+    stub(dir, "df", &format!("cat \"$0.out\"\nexit {status}"));
 }
 
 /// `df`'s JSON listing of local file systems mounted on `mount_points`.
@@ -141,25 +152,48 @@ fn a_flush_whose_df_fails_fails(#[fixture(unicode_home)] dir: &Path) {
 fn edited_disk_is_mounted(dir: &Path, volume: &str) -> Output {
     std::fs::write(dir.join("edited"), format!("{volume}\n")).unwrap();
     let argv = edited_disk_is_mounted_command(dir.to_str().unwrap()).argv;
-    std::process::Command::new(&argv[0]).args(&argv[1..]).output().unwrap()
+    host_command(&argv, None).output().unwrap()
 }
 
-/// The flush skips a volume that is gone, so an edited disk that is no longer mounted was not flushed by it.
+/// The flush skips a volume that is gone or read-only, so it did not flush an edited disk that is either.
 #[skuld::test]
-fn an_edited_disk_is_mounted_only_while_mount_lists_its_volume_there(#[fixture(unicode_home)] dir: &Path) {
+fn an_edited_disk_passes_only_while_mount_lists_its_volume_there_writable(#[fixture(unicode_home)] dir: &Path) {
     let mounts = std::process::Command::new("mount").output().unwrap();
     let mounts = String::from_utf8(mounts.stdout).unwrap();
-    let root = mounts.lines().find(|line| line.contains(" on / (")).unwrap();
-    let (root, _) = root.split_once(" (").unwrap();
+    let volume_on = |point: &str| {
+        let on = format!(" on {point} (");
+        let line = mounts.lines().find(|line| line.contains(&on)).unwrap();
+        line.split_once(" (").unwrap().0.to_owned()
+    };
+    // `/` is the sealed system volume, mounted read-only.
+    let writable = volume_on("/System/Volumes/Data");
+    let read_only = volume_on("/");
+    let elsewhere = writable.replace(" on /", " on /Volumes/Data");
 
-    let output = edited_disk_is_mounted(dir, root);
-    assert!(output.status.success(), "{root}: {output:?}");
+    let output = edited_disk_is_mounted(dir, &writable);
+    assert!(output.status.success(), "{writable}: {output:?}");
 
-    let elsewhere = root.replace(" on /", " on /Volumes/Data");
-    let output = edited_disk_is_mounted(dir, &elsewhere);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert_eq!(
-        String::from_utf8(output.stderr).unwrap(),
-        format!("not mounted any more: {elsewhere}\n")
-    );
+    for (volume, says) in [(read_only, "mounted read-only"), (elsewhere, "not mounted any more")] {
+        let output = edited_disk_is_mounted(dir, &volume);
+        assert_eq!(output.status.code(), Some(1), "{volume}: {output:?}");
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), format!("{says}: {volume}\n"));
+    }
+}
+
+/// Finder makes the account's Trash after it has started. `stat` and `pgrep` answer that `user` is at the console with a
+/// running Finder; the first `sleep` of the wait makes the Trash, and a second one, after a wait that missed it, kills
+/// the waiting shell.
+#[skuld::test]
+fn the_wait_for_the_first_login_lasts_until_the_account_has_its_trash(#[fixture(unicode_home)] home: &Path) {
+    stub(home, "stat", "echo user");
+    stub(home, "pgrep", "exit 0");
+    stub(home, "sleep", r#"mkdir "$HOME/.Trash" || kill "$PPID""#);
+
+    let output = host_command(&first_login_command("user").argv, Some(home))
+        .env("HOME", home)
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(home.join(".Trash").is_dir(), "the wait ended with no Trash");
 }

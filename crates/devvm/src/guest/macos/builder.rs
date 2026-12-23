@@ -61,17 +61,30 @@ const HOME: &str = include_str!("home.sh");
 /// The shell condition that the account `$1` is logged in at the console: it owns the console and its Finder runs.
 pub(crate) const LOGGED_IN: &str = r#"[ "$(stat -f %Su /dev/console)" = "$1" ] && pgrep -x -u "$1" Finder > /dev/null"#;
 
-/// Returns once the account `$1` is [`LOGGED_IN`]. The boot bound of the session ends it.
+/// Run by the account `$1` itself: returns once it is [`LOGGED_IN`] and has its Trash, which Finder makes after it has
+/// started. The boot bound of the session ends it.
 fn first_login() -> String {
-    format!("until {LOGGED_IN}; do sleep 1; done")
+    format!(r#"until {LOGGED_IN} && [ -d "$HOME/.Trash" ]; do sleep 1; done"#)
 }
 
-/// Exits 0 only while the volume that [`EDIT`] named in `$1/edited` is mounted where it was.
+/// [`first_login`] for `account`, who runs it.
+pub(crate) fn first_login_command(account: &str) -> Command {
+    Command::new(["sh", "-c", &first_login(), "devvm-login", account])
+}
+
+/// Exits 0 only while the volume that [`EDIT`] named in `$1/edited` is mounted where it was, and writable.
 const EDITED_DISK_IS_MOUNTED: &str = r#"edited=$(cat "$1/edited") || exit 1
-if ! mount | grep -qF "$edited ("; then
+line=$(mount | grep -F "$edited (")
+if [ -z "$line" ]; then
     echo "not mounted any more: $edited" >&2
     exit 1
 fi
+case ${line#*"$edited ("} in
+*read-only*)
+    echo "mounted read-only: $edited" >&2
+    exit 1
+    ;;
+esac
 "#;
 
 /// The guest directory the edit's files and the build password are copied to.
@@ -404,8 +417,8 @@ impl<'a> Build<'a> {
 
     /// Boots `machine`, the installed disk, whose build-only account has `password`; installs the seed daemon,
     /// passwordless `sudo` and devvm's sshd configuration over SSH as that account, and returns once the guest has shut
-    /// itself down. An account that `first_boot` made is waited for until it has logged in at the console, so that no
-    /// instance inherits a login cut short; another gets its home filled.
+    /// itself down. An account that `first_boot` made is first waited for until it is [`LOGGED_IN`] and has its Trash;
+    /// another gets its home filled.
     fn set_up(&self, mut machine: Box<dyn Machine>, password: SecretString, first_boot: FirstBoot) -> Result<()> {
         let record = machine.record();
         let provisioned = self
@@ -592,18 +605,18 @@ pub(crate) fn home_command(account: &str) -> Command {
     }
 }
 
-/// Returns once the account that provisioning made has logged in at the console, which happens after sshd first answers.
-/// `session` is still booting: its boot bound ends the wait.
+/// Returns once the account that provisioning made is [`LOGGED_IN`] and has its Trash ([`first_login`]), both of which
+/// happen after sshd first answers. `session` is still booting: its boot bound ends the wait.
 fn await_first_login(session: &SshSession) -> Result<()> {
-    let command = Command::new(["sh", "-c", &first_login(), "devvm-login", SSH_USER]);
-    run_checked(session, &command, "the wait for it failed").map_err(|e| {
+    run_checked(session, &first_login_command(SSH_USER), "the wait for it failed").map_err(|e| {
         let kind = e.kind();
         e.with_context(kind, "the account's first login did not finish")
     })
 }
 
 /// Puts what [`EDIT`] wrote on the edited disk, from the guest of `session` whose directory `guest_dir` it ran in. The
-/// flush skips a volume that is not mounted, so the disk is checked to be mounted still.
+/// flush skips a volume that is not mounted or is read-only, as the kernel makes one after a write error, so the disk is
+/// checked to be mounted and writable still.
 fn flush_edited_disk(session: &SshSession, guest_dir: &str) -> Result<()> {
     run_checked(
         session,

@@ -25,6 +25,7 @@
 //! | a command holding [`READY_PROBE`] | answers from [`SshdOptions::ready_probes`], one reply per probe, the last one for every probe after it |
 //! | `read-stdin` | waits for the client to send EOF, then prints `stdin ended` and exits 0 |
 //! | `stall-on-data` | the connection stops reading and writing once the client sends data on this channel (see [`TestSshd::wait_for_held_request`]) |
+//! | any command, with [`SshdOptions::hold_exec`] | as `hold` |
 //!
 //! Options make connections misbehave: a host key other than the advertised one, a refused client key, a peer that
 //! accepts the connection and never speaks. The SFTP part serves a directory, with virtual symlinks, modes,
@@ -115,6 +116,8 @@ pub struct SshdOptions {
     /// What the probe of a Windows guest's `wait_ready` (a command that holds [`READY_PROBE`]) answers, one reply for
     /// each probe in turn and the last one for every probe after it. Empty leaves the command unknown.
     pub ready_probes: Vec<ProbeReply>,
+    /// Hold every `exec` command, whatever it is, as `hold`.
+    pub hold_exec: bool,
 }
 
 /// What the server answers a probe of a Windows guest.
@@ -768,6 +771,7 @@ impl Handler for Connection {
         let connection = self.index;
         let words: Vec<&str> = command.split_whitespace().collect();
         match words.as_slice() {
+            _ if self.state.options.hold_exec => {}
             // Stops this connection's loop: nothing is read or written from now on.
             ["freeze"] => std::future::pending::<()>().await,
             ["drop-connection"] => {

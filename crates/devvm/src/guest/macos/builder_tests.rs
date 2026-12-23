@@ -208,11 +208,20 @@ fn installing_the_build_files_is_not_ended_by_a_boot_bound_that_has_passed(#[fix
 /// The boot bound covers the first console login of a provisioned guest, which ends after sshd first answers.
 #[skuld::test]
 fn a_boot_bound_that_passes_before_the_first_login_says_the_login_did_not_finish(#[fixture(unicode_home)] home: &Path) {
-    let rig = Rig::new(home);
-    let session = rig.connect();
-    arm_boot_bound(&session, Duration::ZERO);
+    let rig = Rig::with(home, |options| options.hold_exec = true);
+    let session = rig
+        .connect_with(
+            VmExit::never(),
+            Some(BootBound::start(Duration::from_secs(3600)).unwrap()),
+        )
+        .expect("connects within the bound");
 
-    let error = await_first_login(&session).expect_err("the bound has passed");
+    let error = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| await_first_login(&session));
+        rig.sshd.wait_for_commands(1);
+        arm_boot_bound(&session, Duration::ZERO);
+        waiting.join().unwrap().expect_err("the bound has passed")
+    });
 
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     let message = error.message();

@@ -229,7 +229,7 @@ fn vm_macos_27_base_builds_and_an_instance_answers_ssh_as_user_and_root(
 }
 
 /// An instance's first boot logs the account in at the console, and not for the account's first time: the base was shut
-/// down only after that login had finished, down to the Trash its Finder makes.
+/// down only after that login had made the account's Trash.
 #[skuld::test]
 fn vm_the_first_boot_of_a_macos_27_instance_logs_in_an_account_that_logged_in_before(
     #[fixture(vz_slot)] _slot: &Slot,
