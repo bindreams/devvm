@@ -292,7 +292,12 @@ info) echo "   Mount Point:              $(dirname "$0")/volume" ;;
 esac"#,
         );
         stub(dir, "mount", r#"[ $# -gt 0 ] || cat "$(dirname "$0")/mounts""#);
-        stub(dir, "dscl", r#"printf 'dscl %s\n' "$*" >> "$(dirname "$0")/calls""#);
+        stub(
+            dir,
+            "dscl",
+            r#"printf 'dscl %s\n' "$*" >> "$(dirname "$0")/calls"
+[ "$2" != -list ] || printf '%s\n' '_www    70' 'user    501' 'other    503' 'nobody    -2' 'root    0'"#,
+        );
         stub(
             dir,
             "chmod",
@@ -426,8 +431,8 @@ fn the_edit_fills_the_home_from_the_installed_systems_own_template(#[fixture(uni
     assert_eq!(std::fs::read_to_string(home.join("Library/words")).unwrap(), "English");
 }
 
-/// An access control entry holds a UUID, and `chmod` takes only the name of an account of the guest it runs in: the
-/// account the entry names there has the installed account's UUID until the entry is written.
+/// An access control entry holds a UUID, and `chmod` takes only the name of an account of the guest it runs in, one with
+/// a user ID and a group: the account the entry names there has the installed account's UUID until the entry is written.
 #[skuld::test]
 fn the_edit_writes_the_drop_boxs_user_entry_for_the_installed_accounts_uuid(#[fixture(unicode_home)] dir: &Path) {
     let disk = InstalledDisk::new(dir);
@@ -456,8 +461,10 @@ fn the_edit_writes_the_drop_boxs_user_entry_for_the_installed_accounts_uuid(#[fi
     let drop_box = disk.volume.join("Users/user/Public/Drop Box");
     let entry = format!("chmod +a {name} allow {DROP_BOX_RIGHTS} {}", drop_box.display());
     let written = position(&|call| call == entry);
+    let id = position(&|call| call == format!("dscl . -create {account} UniqueID 504"));
+    let group = position(&|call| call == format!("dscl . -create {account} PrimaryGroupID 20"));
     let removed = position(&|call| call == format!("dscl . -delete {account}"));
-    assert!(given < written && written < removed, "{calls:#?}");
+    assert!(given.max(id).max(group) < written && written < removed, "{calls:#?}");
 }
 
 /// A failed edit is discarded with its build directory, the guest's disk included.

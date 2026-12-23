@@ -67,6 +67,11 @@ uuid=$(uuidgen)
 temporary=devvm-edit-$$
 dscl . -create "/Users/$temporary"
 dscl . -create "/Users/$temporary" GeneratedUID "$uuid"
+# Without a user ID and a group, chmod does not find the account.
+ids=$(dscl . -list /Users UniqueID)
+free=$(printf '%s\n' "$ids" | awk '$2 > max { max = $2 } END { print max + 1 }')
+dscl . -create "/Users/$temporary" UniqueID "$free"
+dscl . -create "/Users/$temporary" PrimaryGroupID 20
 dscl . -passwd "/Users/$temporary" "$password"
 plutil -extract ShadowHashData xml1 -o "$d/shadow.plist" "/var/db/dslocal/nodes/Default/users/$temporary.plist"
 
