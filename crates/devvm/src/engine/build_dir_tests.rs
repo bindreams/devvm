@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
-use crate::backend::AwaitEndOutcome;
 use crate::backend::table::table_tests::{no_backends, routed};
+use crate::backend::{AwaitEndOutcome, MACOS_PROCESS_END_BOUND};
 use crate::engine::build_dir::{BuildDir, is_directory, read_machine, record_machine, sweep};
 use crate::engine::engine_tests::{dead_machine, engine_with, is_there, memory};
 use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, NoHooks};
@@ -422,7 +423,6 @@ fn a_build_whose_machine_may_still_run_keeps_its_directory_and_record_until_a_sw
     assert!(!lock_is_there(&engine, &hex));
 }
 
-/// The sweep of a later command only looks.
 #[skuld::test]
 fn a_sweep_leaves_a_build_whose_vm_has_ended_but_not_its_process(#[fixture(unicode_home)] home: &Path) {
     let stub = StubBackend::new(Attach::Gone);
@@ -432,13 +432,18 @@ fn a_sweep_leaves_a_build_whose_vm_has_ended_but_not_its_process(#[fixture(unico
     let (hex, dir) = dead_build(&engine, &Dirs::under(home));
     record_machine(&TestHost, &dir, GuestKind::Windows, &dead_machine(Vec::new())).unwrap();
 
+    let before = Instant::now();
     sweep(&engine);
+    let during = before..=Instant::now();
 
     assert!(is_there(&dir), "its machine is not over");
     let [(WaitKind::Gone, Some(deadline))] = stub.deadlines()[..] else {
         panic!("{:?}", stub.deadlines());
     };
-    assert!(deadline <= std::time::Instant::now(), "the sweep waits");
+    assert!(
+        during.contains(&(deadline - MACOS_PROCESS_END_BOUND)),
+        "the sweep gives macOS another time than {MACOS_PROCESS_END_BOUND:?}"
+    );
     let warnings = progress.warnings();
     assert!(
         warnings.iter().any(

@@ -3,9 +3,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
-use crate::backend::MachineRecord;
 use crate::backend::fake::FakeBackend;
 use crate::backend::table::table_tests::{as_qemu, no_backends, routed};
+use crate::backend::{MachineRecord, process_remains};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::engine_tests::{
@@ -25,7 +25,7 @@ use crate::test_support::fake_vm::{connect_when_up, started_port};
 use crate::test_support::fixtures::{ChannelProgress, MemoryProgress, TO_THE_END, stderr_progress, unicode_home};
 use crate::test_support::host::{NO_ACCELERATOR, NoAccelHost, TestHost};
 use crate::test_support::sshd::TestSshd;
-use crate::test_support::stub_backend::{Attach, StubBackend};
+use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
 use crate::{
     Command, Dirs, ErrorKind, Guest, GuestKind, Instance, InstanceState, ListFilter, StartOptions, StopOptions,
 };
@@ -311,6 +311,21 @@ fn remove_that_cannot_kill_the_machine_keeps_the_instance_and_its_record(#[fixtu
     );
     assert!(socket.exists(), "a machine that may still run keeps its files");
     assert!(dir.try_op_exclusive().unwrap().is_some(), "the op lock is released");
+}
+
+/// The VM is killed, and macOS's process for it outlasts the kill's bound: a removal waits on, without one.
+#[skuld::test]
+fn remove_waits_for_the_process_a_killed_vm_leaves_however_long_it_takes(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Running);
+    stub.fail_with("kill", process_remains(&home.join("serial.log")));
+    let dir = instance_in(&fx, "foo", home);
+    record_machine(&dir, &dead_machine(Vec::new()));
+
+    Instance::open_in(&fx.engine, "foo").unwrap().remove().unwrap();
+
+    assert_eq!(stub.calls(), ["attach", "kill", "await_gone"]);
+    assert_eq!(stub.deadlines(), [(WaitKind::Gone, None)]);
+    assert!(names(&fx.env.dirs.instances()).is_empty());
 }
 
 #[skuld::test]

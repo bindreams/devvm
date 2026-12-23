@@ -83,10 +83,6 @@ impl StubBackend {
         })
     }
 
-    #[cfg_attr(
-        not(windows),
-        allow(dead_code, reason = "only a test that needs Windows file locking uses it")
-    )]
     /// Runs `hook` each time a machine found by `attach` is shut down or killed, once the machine is counted dead.
     pub fn on_stop(&self, hook: impl FnMut() + Send + 'static) {
         *self.on_stop.lock().unwrap() = Some(Box::new(hook));

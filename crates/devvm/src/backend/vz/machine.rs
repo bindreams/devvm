@@ -14,8 +14,8 @@ use super::control::{Request, Session, installed, started};
 use crate::backend::qemu::machine::{printed_since, unreadable_log};
 use crate::backend::qemu::qmp::QmpEndpoint;
 use crate::backend::{
-    AwaitEndOutcome, Endpoint, FileClaim, Machine, MachineExit, MachineRecord, PRINTED_NOTHING, RequestBounds,
-    SshEndpoint, directory_of, process_remains,
+    AwaitEndOutcome, Endpoint, FileClaim, MACOS_PROCESS_END_BOUND, Machine, MachineExit, MachineRecord,
+    PRINTED_NOTHING, RequestBounds, SshEndpoint, directory_of, process_remains,
 };
 use crate::contain::VmProcess;
 use crate::host::watch::RETRY;
@@ -30,10 +30,6 @@ mod machine_macos_tests;
 #[cfg(test)]
 #[path = "machine_tests.rs"]
 mod machine_tests;
-
-/// How long macOS gets, from the exit of a killed helper, to end its process for the VM. macOS normally takes a few
-/// milliseconds.
-const KILL_BOUND: Duration = Duration::from_secs(30);
 
 /// What the helper wrote to its standard output and error: `vz-helper.log` in the instance directory.
 pub(super) fn helper_log(dir: &Path) -> PathBuf {
@@ -169,9 +165,9 @@ impl Helper {
     }
 
     /// Kills the helper, which ends its VM, and returns once its VM's process has exited too. One that has not within
-    /// [`KILL_BOUND`] is the error ([`process_remains`]).
+    /// [`MACOS_PROCESS_END_BOUND`] is the error ([`process_remains`]).
     fn kill(&mut self) -> Result<()> {
-        self.kill_within(KILL_BOUND)
+        self.kill_within(MACOS_PROCESS_END_BOUND)
     }
 
     /// [`Helper::kill`] that gives macOS `bound`.

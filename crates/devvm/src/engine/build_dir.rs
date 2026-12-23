@@ -14,7 +14,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use super::Engine;
-use crate::backend::{EndError, MachineRecord, end_machine};
+use crate::backend::{EndError, MACOS_PROCESS_END_BOUND, MachineRecord, end_machine};
 use crate::host::{Host, remove_tree, symlink_metadata_if_present};
 use crate::instance::locks::Probe;
 use crate::instance::record::{guest_parse, write_file};
@@ -111,7 +111,7 @@ pub(super) fn sweep(engine: &Engine) {
         match locks.try_build(&hex) {
             Ok(Probe::Held) => {}
             Ok(Probe::Free(_lock)) => {
-                if end_recorded_machine(engine, &hex, Some(Instant::now()))
+                if end_recorded_machine(engine, &hex, Some(Instant::now() + MACOS_PROCESS_END_BOUND))
                     && remove_directory(engine, &hex)
                     && let Err(e) = locks.remove_build(&hex)
                 {
@@ -122,7 +122,8 @@ pub(super) fn sweep(engine: &Engine) {
             // does not hold `dead.lock` leaves it to the next sweep.
             Ok(Probe::Gone) => {
                 match locks.deleting(|| {
-                    end_recorded_machine(engine, &hex, Some(Instant::now())) && remove_directory(engine, &hex)
+                    end_recorded_machine(engine, &hex, Some(Instant::now() + MACOS_PROCESS_END_BOUND))
+                        && remove_directory(engine, &hex)
                 }) {
                     Ok(_) => {}
                     Err(e) => progress.warn(&format!("cannot delete build {hex}: {}", e.message())),
@@ -241,8 +242,8 @@ pub(crate) fn read_machine(build: &Path) -> std::result::Result<Option<BuildMach
 
 /// Ends the machine the build `hex` recorded, if any ([`end_machine`]); whether its directory may go. A machine that
 /// may still run keeps it, with a warning: one that a later devvm command may end is left to it, and one that no devvm
-/// command can end (its record cannot be read or checked, or no backend runs its guest) names the step by hand. The end
-/// of a machine that no longer runs is waited for until `deadline`; `None` is no limit.
+/// command can end (its record cannot be read or checked, or no backend runs its guest) names the step by hand.
+/// `deadline` is [`end_machine`]'s; `None` is no limit.
 fn end_recorded_machine(engine: &Engine, hex: &str, deadline: Option<Instant>) -> bool {
     let dir = engine.dirs.builds().join(hex);
     let progress = engine.progress();

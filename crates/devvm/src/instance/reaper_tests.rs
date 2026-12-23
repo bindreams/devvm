@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use crate::backend::fake::FakeBackend;
 use crate::backend::table::table_tests::{as_qemu, no_backends, routed, split};
-use crate::backend::{AwaitEndOutcome, Backend, MachineRecord};
+use crate::backend::{AwaitEndOutcome, Backend, MACOS_PROCESS_END_BOUND, MachineRecord};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::engine_tests::dead_machine;
@@ -134,7 +135,7 @@ fn the_vm_of_a_dead_owner_is_killed_through_the_backend_of_its_guest_kind(#[fixt
     }
 }
 
-/// Every devvm command reaps first, so a pass only looks.
+/// Every devvm command reaps first: a process that never ends must not hold it for ever.
 #[skuld::test]
 fn an_instance_whose_vm_has_ended_but_not_its_process_is_left_for_the_next_pass(#[fixture(unicode_home)] home: &Path) {
     let stub = StubBackend::new(Attach::Gone);
@@ -144,7 +145,9 @@ fn an_instance_whose_vm_has_ended_but_not_its_process_is_left_for_the_next_pass(
     set_machine(owned.dir(), dead_machine(Vec::new()));
     drop(owned);
 
+    let before = Instant::now();
     let report = fx.registry.reap();
+    let during = before..=Instant::now();
 
     assert!(report.reaped.is_empty());
     let [warning] = &report.warnings[..] else {
@@ -161,7 +164,10 @@ fn an_instance_whose_vm_has_ended_but_not_its_process_is_left_for_the_next_pass(
     let [(WaitKind::Gone, Some(deadline))] = stub.deadlines()[..] else {
         panic!("{:?}", stub.deadlines());
     };
-    assert!(deadline <= std::time::Instant::now(), "the pass waits");
+    assert!(
+        during.contains(&(deadline - MACOS_PROCESS_END_BOUND)),
+        "the pass gives macOS another time than {MACOS_PROCESS_END_BOUND:?}"
+    );
     stub.gone_as(AwaitEndOutcome::Ended);
     assert_eq!(fx.registry.reap().reaped, ["foo"]);
 }
@@ -586,7 +592,7 @@ fn a_record_or_marker_from_a_newer_devvm_is_left_alone_with_a_warning(#[fixture(
         set_machine(owned.dir(), machine(&sleeper));
         drop(owned);
         let path = root(&fx).join(name).join(file);
-        std::fs::write(&path, r#"{"schema": 3, "from": "the future"}"#).unwrap();
+        std::fs::write(&path, r#"{"schema": 4, "from": "the future"}"#).unwrap();
 
         let report = fx.registry.reap();
         assert_eq!(report.warnings.len(), 1, "{name}: {report:?}");
@@ -597,7 +603,7 @@ fn a_record_or_marker_from_a_newer_devvm_is_left_alone_with_a_warning(#[fixture(
         );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            r#"{"schema": 3, "from": "the future"}"#
+            r#"{"schema": 4, "from": "the future"}"#
         );
         assert!(root(&fx).join(name).join("disk.img").is_file());
         assert!(alive(&machine(&sleeper)), "{name}: nothing is killed");

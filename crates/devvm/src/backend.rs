@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cosca::identity::ProcessIdRecord;
 use serde::{Deserialize, Serialize};
@@ -355,6 +355,10 @@ impl RequestBounds {
     };
 }
 
+/// How long a devvm command waits for macOS to end its process for a VM that has ended, before it leaves that process
+/// ([`process_remains`]). macOS normally takes a few milliseconds.
+pub(crate) const MACOS_PROCESS_END_BOUND: Duration = Duration::from_secs(30);
+
 /// The error for a VM that has ended while macOS's process for it still holds `serial_log`
 /// ([`is_process_remains`]).
 pub(crate) fn process_remains(serial_log: &Path) -> Error {
@@ -500,9 +504,9 @@ impl MachineRecord {
 pub(crate) enum EndError {
     /// The backend cannot tell whether the machine runs, or cannot wait for its end.
     Find(Error),
-    /// The kill failed, or left the host's process for the VM ([`process_remains`]).
+    /// The kill failed.
     Kill(Error),
-    /// The machine was not running, and the deadline passed before the host's process for it was gone
+    /// The VM has ended, by itself or by the kill, and the deadline passed before the host's process for it was gone
     /// ([`process_remains`]).
     Remains(Error),
 }
@@ -534,7 +538,8 @@ pub(crate) fn find_or_await_gone(
 
 /// Ends the machine `record` names, whose owner is gone: kills it if `backend` finds it running, then deletes its
 /// `leftovers` (a file that cannot be deleted goes to `warn`). Nothing is deleted while the machine may still run. The
-/// caller holds the machine's lock. `deadline` is [`find_or_await_gone`]'s; it does not bound a kill.
+/// caller holds the machine's lock. `deadline` bounds the wait for the host's process for a VM that has ended
+/// ([`find_or_await_gone`]), also for one that the kill gave up on; it does not bound the kill.
 pub(crate) fn end_machine(
     backend: &dyn Backend,
     record: &MachineRecord,
@@ -542,10 +547,19 @@ pub(crate) fn end_machine(
     deadline: Option<Instant>,
     warn: &mut dyn FnMut(String),
 ) -> std::result::Result<(), EndError> {
-    match find_or_await_gone(backend, record, deadline).map_err(EndError::Find)? {
-        FindOrAwaitGoneOutcome::Running(mut running) => running.kill().map_err(EndError::Kill)?,
-        FindOrAwaitGoneOutcome::Gone => {}
-        FindOrAwaitGoneOutcome::ProcessRemains => return Err(EndError::Remains(process_remains(&record.serial_log))),
+    let gone = match find_or_await_gone(backend, record, deadline).map_err(EndError::Find)? {
+        FindOrAwaitGoneOutcome::Running(mut running) => match running.kill() {
+            Ok(()) => true,
+            Err(e) if is_process_remains(&e) => {
+                backend.await_gone(record, deadline).map_err(EndError::Find)? == AwaitEndOutcome::Ended
+            }
+            Err(e) => return Err(EndError::Kill(e)),
+        },
+        FindOrAwaitGoneOutcome::Gone => true,
+        FindOrAwaitGoneOutcome::ProcessRemains => false,
+    };
+    if !gone {
+        return Err(EndError::Remains(process_remains(&record.serial_log)));
     }
     record.remove_leftovers(host, warn);
     Ok(())

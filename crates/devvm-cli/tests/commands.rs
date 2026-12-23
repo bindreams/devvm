@@ -172,6 +172,7 @@ fn seed_a_running_machine(home: &Home, name: &str) {
         "claim": { "path": dir.join("claim"), "id": "0:0" },
         "no_reboot": false,
         "launch_unfinished": false,
+        "shutdown_requested": false,
     });
     let path = dir.join("record.json");
     let mut record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

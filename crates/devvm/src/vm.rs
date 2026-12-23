@@ -54,6 +54,8 @@ mod vm_linux_tests;
 /// dies while a method works can fail it with `connection-lost` instead.
 pub trait Guest {
     fn run(&self, cmd: &Command) -> Result<Output>;
+    /// Resets the guest and waits until it has booted again. `unavailable` when an [`Instance::stop`] asked the guest to
+    /// shut down: [`Instance::start`] boots it once it has powered off.
     fn reboot(&self) -> Result<()>;
     /// Copies the host file, symlink or directory `src` to the guest path `dest`.
     ///
@@ -132,6 +134,10 @@ impl Instance {
     /// Starts the VM and leaves it running after this process exits. Does nothing if it already runs. Waits for other
     /// commands working on the instance; `not-found` if one of them removed it.
     ///
+    /// A VM that still runs after an [`Instance::stop`] asked its guest to shut down is waited for, up to 10 minutes, and
+    /// then booted again; a guest that is still up by then is `unavailable`, and the VM is left running. A shutdown that
+    /// was begun inside the guest is not noticed: the VM counts as running until it has powered off.
+    ///
     /// Returns once the guest has finished booting and answers over SSH, the instance record names the machine and the
     /// machine has been released from this process. A guest that does not answer fails the start and is killed.
     /// VMs start on Windows and macOS hosts; on Linux this is `not-supported`.
@@ -157,9 +163,10 @@ impl Instance {
     /// that is not running. With a timeout of zero, `Ok` also means that the guest was asked and still runs.
     ///
     /// A guest that is not down in time is `timed-out`, and a guest that cannot be asked is the error of that. The VM
-    /// is then left running, and a guest that is only slow still powers off. With [`StopOptions::kill`] it has been
-    /// killed instead, and the error says so. A VM that has ended in time while macOS's process for it has not is
-    /// `timed-out` too: nothing is killed, and the next [`Instance::start`] waits for that process.
+    /// is then left running, and a guest that is only slow still powers off; the next [`Instance::start`] waits for a
+    /// guest that was asked, or that an interrupted `stop` may have asked, and boots it. With [`StopOptions::kill`] it
+    /// has been killed instead, and the error says so. A VM that has ended in time while macOS's process for it has not
+    /// is `timed-out` too: nothing is killed, and the next [`Instance::start`] waits for that process.
     pub fn stop(&self, options: &StopOptions) -> Result<()> {
         if let StopOutcome::Requested = self.stop_machine(options)? {
             self.engine

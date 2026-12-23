@@ -33,7 +33,7 @@ pub struct StopFlags {
     ///
     /// The time starts once other devvm commands on the instance are done; waiting for them has no limit. For a macOS
     /// guest, which is shut down over SSH, it covers connecting to it. 0 sends the request, which may take up to 20
-    /// seconds, and does not wait for the guest.
+    /// seconds, and does not wait for the guest; the next `start` does.
     #[arg(long, value_name = "DURATION", value_parser = parse_timeout, allow_hyphen_values = true)]
     pub(crate) timeout: Option<Duration>,
     /// Wait until the guest powers off, however long it takes.
@@ -175,14 +175,17 @@ pub enum Cmd {
     /// Shut an instance down; its disk is kept.
     ///
     /// Exits 0 once the guest has powered off. Exits 124 when it has not in time: without --kill the VM is left running,
-    /// and a guest that is only slow still powers off. Exits 124 too when the VM has ended in time and macOS's process
-    /// for it has not; the next `start` waits for that process.
+    /// and a guest that is only slow still powers off. The next `start` waits for it to power off and boots it. Exits
+    /// 124 too when the VM has ended in time and macOS's process for it has not; the next `start` waits for that process.
     Stop {
         name: String,
         #[command(flatten)]
         flags: StopFlags,
     },
     /// Start a stopped instance.
+    ///
+    /// After a `stop` that did not see the guest power off, waits for that first, up to 10 minutes, then boots the guest.
+    /// Exits 125 when the guest is still up by then.
     Start { name: String },
     /// Kill an instance and delete it.
     Rm { name: String },

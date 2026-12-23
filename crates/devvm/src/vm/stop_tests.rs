@@ -15,7 +15,7 @@ use crate::engine::engine_tests::{
 use crate::engine::keys::ensure_keys;
 use crate::exit::{ExitStatus, ExitWidth, conclude};
 use crate::instance::dir::InstanceDir;
-use crate::instance::record::record_tests::unfinished;
+use crate::instance::record::record_tests::{launched, unfinished};
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::host::TestHost;
 use crate::test_support::sshd::{SshdOptions, TestSshd};
@@ -101,7 +101,7 @@ fn stalling(home: &Path, stall: Stall, kill: Kill) -> (EngineFixture, Arc<StubBa
     (fx, stub, instance)
 }
 
-fn record_unfinished(dir: &InstanceDir, machine: crate::backend::MachineRecord) {
+pub(super) fn record_unfinished(dir: &InstanceDir, machine: crate::backend::MachineRecord) {
     let op = dir.op_exclusive().unwrap();
     dir.update(&op, &mut |record| record.machine = Some(unfinished(machine.clone())))
         .unwrap();
@@ -200,6 +200,33 @@ fn a_stop_that_stalls_reports_and_kills_by_the_phase_and_the_flags(#[fixture(uni
     );
 }
 
+/// The machine of a launch that did not finish is killed, and macOS's process for it outlasts the time.
+#[skuld::test]
+fn stop_of_an_unfinished_launch_whose_kill_leaves_the_process_says_so(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Running);
+    let dir = instance_in(&fx, "foo", home);
+    let mut machine = dead_machine(Vec::new());
+    machine.serial_log = home.join("serial.log");
+    record_unfinished(&dir, machine);
+    stub.fail_with("kill", process_remains(&home.join("serial.log")));
+    stub.gone_as(AwaitEndOutcome::ProcessRemains);
+
+    let error = Instance::open_in(&fx.engine, "foo")
+        .unwrap()
+        .stop(&StopOptions::default())
+        .expect_err("the process remains");
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(
+        error
+            .message()
+            .contains(&process_remains_text(&home.join("serial.log"))),
+        "{error}"
+    );
+    assert_eq!(stub.calls(), ["attach", "kill", "await_gone"]);
+    assert!(dir.record().unwrap().machine.is_some(), "the machine is still recorded");
+}
+
 /// The deadlines a stop with `timeout` hands to its waits, over a backend that finds `attach`, and the time before and
 /// after the stop.
 fn deadlines(
@@ -217,7 +244,7 @@ fn deadlines(
 }
 
 /// Asserts that `deadline` is `bound` after a moment between `during`.
-fn assert_bounded(what: &str, deadline: Option<Instant>, bound: Duration, during: [Instant; 2]) {
+pub(super) fn assert_bounded(what: &str, deadline: Option<Instant>, bound: Duration, during: [Instant; 2]) {
     let deadline = deadline.unwrap_or_else(|| panic!("{what} has no bound"));
     assert!(
         (during[0] + bound..=during[1] + bound).contains(&deadline),
@@ -312,6 +339,8 @@ fn opening_the_channel_of_the_shutdown_command_is_under_the_bound_of_sending(#[f
         })
         .unwrap(),
     );
+    dir.update(&op, &mut |r| r.machine = Some(launched(record.clone())))
+        .unwrap();
     let mut machine = stub.attach(&record).unwrap();
     let guest = fx.engine.guests().os(dir.record().unwrap().guest).unwrap();
     let hour = BootBound::start(HOUR).unwrap();
@@ -325,7 +354,7 @@ fn opening_the_channel_of_the_shutdown_command_is_under_the_bound_of_sending(#[f
 
     let asked = request_shutdown(&fx.engine, &dir, &op, &*guest, &mut *machine, &bounds);
 
-    if let Err(RequestError::NotAsked(e) | RequestError::Refused(e)) = asked {
+    if let Err(RequestError::NotAsked(e) | RequestError::Refused(e) | RequestError::Unanswered(e)) = asked {
         panic!("another bound than the one of sending ended the wait: {e}");
     }
     assert!(sshd.commands().is_empty(), "{:?}", sshd.commands());

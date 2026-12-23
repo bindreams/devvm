@@ -537,7 +537,7 @@ fn list_names_why_a_marker_is_unusable(#[fixture(unicode_home)] home: &Path) {
     let torn = instance_in(&fx, "torn", home);
     std::fs::write(torn.path().join("owner.json"), "{ torn").unwrap();
     let newer = instance_in(&fx, "newer", home);
-    std::fs::write(newer.path().join("owner.json"), r#"{"schema": 3}"#).unwrap();
+    std::fs::write(newer.path().join("owner.json"), r#"{"schema": 4}"#).unwrap();
 
     assert!(fx.engine.list(ListFilter::All).unwrap().is_empty());
 

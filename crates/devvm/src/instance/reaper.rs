@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::GuestKind;
-use crate::backend::{EndError, MachineRecord};
+use crate::backend::{EndError, MACOS_PROCESS_END_BOUND, MachineRecord};
 use crate::host::remove_tree;
 use crate::instance::dir::{EndMachineError, InstanceDir, OpExclusive};
 use crate::instance::locks::Probe;
@@ -321,8 +321,8 @@ impl Registry {
     }
 
     /// Ends `machine`, the machine of the instance `name`, and clears the record that names it
-    /// ([`InstanceDir::end_machine`]). Whether the machine is ended: one that may still run, or whose end would have to be
-    /// waited for, is left for the next devvm command, with a warning.
+    /// ([`InstanceDir::end_machine`]). Whether the machine is ended: one that may still run, or whose process macOS has not
+    /// ended within [`MACOS_PROCESS_END_BOUND`], is left for the next devvm command, with a warning.
     fn end_machine_of(
         &self,
         name: &str,
@@ -345,8 +345,8 @@ impl Registry {
                 return false;
             }
         };
-        let now = Some(Instant::now());
-        let ended = dir.end_machine(op, &**backend, machine, self.host(), now, &mut |text| {
+        let deadline = Some(Instant::now() + MACOS_PROCESS_END_BOUND);
+        let ended = dir.end_machine(op, &**backend, machine, self.host(), deadline, &mut |text| {
             report.warn(self, format!("instance {name}: {text}"))
         });
         match ended {

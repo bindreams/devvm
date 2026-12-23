@@ -4,8 +4,10 @@ use std::sync::Arc;
 
 use crate::access::keys::{InstanceKeys, client_key_path};
 use crate::access::ssh_config::SshConfigEntry;
-use crate::access::{SshSession, SshTarget};
-use crate::backend::{Endpoint, FindOrAwaitGoneOutcome, Machine, MachineRecord, MachineSpec, process_remains};
+use crate::access::{BootBound, SshSession, SshTarget, humanly};
+use crate::backend::{
+    AwaitEndOutcome, Backend, Endpoint, FindOrAwaitGoneOutcome, Machine, MachineRecord, MachineSpec, process_remains,
+};
 use crate::contain::Lifetime;
 use crate::engine::keys::{ensure_keys, keys_dir, read_record, target_for};
 use crate::engine::ready::connect_ready;
@@ -13,6 +15,8 @@ use crate::engine::{Engine, LaunchStep};
 use crate::guest::{GuestOs, SeedKeys, SeedSpec};
 use crate::instance::dir::{EndMachineError, InstanceDir, OpExclusive};
 use crate::instance::record::RecordedMachine;
+use crate::progress::Total;
+use crate::vm::ops::POWERING_OFF;
 use crate::vm::{remove_leftovers, warn_for};
 use crate::{Error, ErrorKind, Result};
 
@@ -26,9 +30,9 @@ pub(crate) struct Started {
     pub session: SshSession,
 }
 
-/// Launches the machine of `dir` unless it already runs (`None`), waits until the guest answers, runs `hand_over` on the
-/// machine (`start` releases it there) and records it running. The machine comes back resumed, with the session that
-/// found the guest ready.
+/// Launches the machine of `dir` unless it already runs (`None`), once a guest that a `stop` asked to shut down has
+/// powered off ([`await_power_off`]), waits until the guest answers, runs `hand_over` on the machine (`start` releases it
+/// there) and records it running. The machine comes back resumed, with the session that found the guest ready.
 ///
 /// From before the resume until that last record, the record marks the launch unfinished. Contract: the mark is cleared
 /// only here, under `op`, so a command that takes the op lock and finds it knows this launch died before the hand-over.
@@ -71,6 +75,7 @@ pub(super) fn launch(
     let launched = RecordedMachine {
         machine: running,
         launch_unfinished: false,
+        shutdown_requested: false,
     };
     if let Err(e) = dir.update(op, &mut |record| record.machine = Some(launched.clone())) {
         return Err(abandon(engine, dir, op, &mut *machine, e));
@@ -101,11 +106,14 @@ fn launch_machine(
         match recorded.launched() {
             Some(machine) => {
                 match dir.find_or_await_gone(op, &**backend, machine, None)? {
+                    FindOrAwaitGoneOutcome::Running(mut running) if recorded.shutdown_requested => {
+                        await_power_off(engine, dir, &**backend, &mut *running)?;
+                    }
                     FindOrAwaitGoneOutcome::Running(_) => return Ok(None),
                     FindOrAwaitGoneOutcome::Gone => {}
                     FindOrAwaitGoneOutcome::ProcessRemains => return Err(process_remains(&machine.serial_log)),
                 }
-                // A stale record: the machine is dead, so its leftovers go.
+                // The machine is dead, so its leftovers go.
                 dir.retire_machine(op, machine, engine.host(), &mut warn_for(engine, dir))?;
             }
             // The mark is cleared only under this lock, so its launcher died: the machine was never handed over.
@@ -167,6 +175,7 @@ fn launch_machine(
     let unfinished = RecordedMachine {
         machine: machine_record.clone(),
         launch_unfinished: true,
+        shutdown_requested: false,
     };
     if let Err(e) = dir.update(op, &mut |record| record.machine = Some(unfinished.clone())) {
         // Not recorded, so nothing could find it again: it must not run.
@@ -187,6 +196,35 @@ fn launch_machine(
         keys,
         guest,
     }))
+}
+
+/// Waits for the end of `machine`, the machine of `dir`, whose guest a `stop` asked to shut down, up to the engine's boot
+/// bound. A guest that stays up is left running, as the error says. The wait for macOS's process for a VM that has ended
+/// has no bound, as for a machine that is found gone.
+fn await_power_off(engine: &Engine, dir: &InstanceDir, backend: &dyn Backend, machine: &mut dyn Machine) -> Result<()> {
+    let name = dir.name();
+    let task = engine.progress().task(format!("starting {name}"), Total::Unknown);
+    task.status(POWERING_OFF);
+    let bound = BootBound::start(engine.boot_bound())?;
+    let record = machine.record();
+    match machine.await_end(bound.deadline())? {
+        AwaitEndOutcome::Ended => {}
+        AwaitEndOutcome::ProcessRemains => {
+            backend.await_gone(&record, None)?;
+        }
+        AwaitEndOutcome::StillRunning => {
+            return Err(Error::new(
+                ErrorKind::Unavailable,
+                format!(
+                    "the guest was asked to shut down and still runs after {}; `devvm stop --kill {name}` ends it",
+                    humanly(bound.limit())
+                ),
+            )
+            .with_serial_log(&record.serial_log));
+        }
+    }
+    task.finish();
+    Ok(())
 }
 
 /// Writes the instance's `ssh_config` entry for plain `ssh` and editors: the top-level `config` and the entry for

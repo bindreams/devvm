@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::access::session::RETRY_PAUSE;
 use crate::access::{
     Attempts, BootBound, ExecEnd, Keepalive, SshSession, SshTarget, humanly, is_bound_passed, is_not_started,
     is_vm_exited,
@@ -26,6 +27,9 @@ use crate::{Command, Error, ErrorKind, Result, StopOptions};
 #[cfg(test)]
 #[path = "ops_tests.rs"]
 pub(crate) mod ops_tests;
+#[cfg(test)]
+#[path = "requested_tests.rs"]
+mod requested_tests;
 #[cfg(test)]
 #[path = "stop_tests.rs"]
 mod stop_tests;
@@ -185,12 +189,15 @@ pub(super) enum StopOutcome {
     Killed(Error),
 }
 
+/// The status of a wait for a guest that was asked to shut down.
+pub(super) const POWERING_OFF: &str = "waiting for the guest to power off";
+
 /// Stops `machine`, the machine of `dir`, within `bounds`, and with `kill` kills it when that fails. An error leaves the
 /// machine recorded: it still runs, or macOS's process for it does.
 pub(super) fn stop(
     engine: &Engine,
     dir: &InstanceDir,
-    op: &impl OpHeld,
+    op: &OpExclusive,
     guest: &dyn GuestOs,
     machine: &mut dyn Machine,
     bounds: &StopBounds,
@@ -207,12 +214,12 @@ pub(super) fn stop(
     let ended = match request_shutdown(engine, dir, op, guest, machine, bounds) {
         Ok(()) => {
             if !no_wait {
-                task.status("waiting for the guest to power off");
+                task.status(POWERING_OFF);
             }
             machine.await_end(bounds.end.deadline())
         }
         Err(RequestError::NotAsked(e)) => Err(e.with_step(NOT_ASKED)),
-        Err(RequestError::Refused(e)) => Err(e),
+        Err(RequestError::Refused(e) | RequestError::Unanswered(e)) => Err(e),
     };
     let limit = humanly(bounds.end.limit());
     let error = match ended {
@@ -281,48 +288,96 @@ enum RequestError {
     NotAsked(Error),
     /// The request was sent, and its answer is a failure.
     Refused(Error),
+    /// The request was sent, and the guest did not say whether it took it.
+    Unanswered(Error),
 }
 
 /// Asks the guest of `machine`, the machine of `dir`, to shut down, as `guest` is ([`GuestOs::shutdown`]): by the power
 /// button, or by the guest's own command, run over a new connection. `Ok` once the request was sent and answered, or the
 /// time for the answer ran out. A machine whose process has exited needs no asking.
+///
+/// A session that ends before the command is sent is tried again as a failed connect is, until the bound of sending
+/// passes: a guest that is going down may still accept connections.
 fn request_shutdown(
     engine: &Engine,
     dir: &InstanceDir,
-    op: &impl OpHeld,
+    op: &OpExclusive,
     guest: &dyn GuestOs,
     machine: &mut dyn Machine,
     bounds: &StopBounds,
 ) -> std::result::Result<(), RequestError> {
-    let failed = |e: Error| {
-        if is_not_started(&e) {
-            RequestError::NotAsked(e)
-        } else {
-            RequestError::Refused(e)
-        }
-    };
     let command = match guest.shutdown() {
         Shutdown::PowerButton => {
-            return machine
-                .request_shutdown(RequestBounds {
-                    sent: bounds.send.deadline(),
-                    answered: bounds.answer.deadline(),
-                })
-                .map_err(failed);
+            let bounds = RequestBounds {
+                sent: bounds.send.deadline(),
+                answered: bounds.answer.deadline(),
+            };
+            return ask(dir, op, || machine.request_shutdown(bounds));
         }
         Shutdown::Command(command) => command,
     };
     // A stop that does not wait for the guest does not wait for its SSH to come up either.
-    let attempts = match bounds.kind {
-        StopBoundsKind::NoWait => Attempts::Once(bounds.send),
-        StopBoundsKind::Timeout | StopBoundsKind::NoTimeout => Attempts::UntilUp(bounds.send),
+    let no_wait = bounds.kind == StopBoundsKind::NoWait;
+    let attempts = if no_wait {
+        Attempts::Once(bounds.send)
+    } else {
+        Attempts::UntilUp(bounds.send)
     };
-    let connected = connect_unless_gone(engine, dir, op, machine, attempts).map_err(RequestError::NotAsked)?;
-    let Some(session) = connected else {
+    let mut lost: Option<Error> = None;
+    let not_asked = |e: Error, lost: Option<&Error>| {
+        RequestError::NotAsked(match lost {
+            Some(lost) => e.with_step_naming(lost, |lost| {
+                format!("the last session ended before the request was sent ({lost})")
+            }),
+            None => e,
+        })
+    };
+    loop {
+        let connected =
+            connect_unless_gone(engine, dir, op, machine, attempts).map_err(|e| not_asked(e, lost.as_ref()))?;
+        let Some(session) = connected else {
+            return Ok(());
+        };
+        session.bound_by(Some(bounds.send));
+        match ask(dir, op, || {
+            run_shutdown_command(guest, &session, &command, bounds.answer)
+        }) {
+            Err(RequestError::NotAsked(e)) if !no_wait && is_not_started(&e) && !is_bound_passed(&e) => lost = Some(e),
+            Err(RequestError::NotAsked(e)) => return Err(not_asked(e, lost.as_ref())),
+            asked => return asked,
+        }
+        std::thread::sleep(RETRY_PAUSE);
+    }
+}
+
+/// Runs `send`, which asks the guest of the machine of `dir` to shut down, with the machine marked as asked
+/// ([`RecordedMachine::shutdown_requested`]) from before it. The mark goes back to what it was when the guest was not
+/// asked or refused.
+///
+/// [`RecordedMachine::shutdown_requested`]: crate::instance::record::RecordedMachine::shutdown_requested
+fn ask(
+    dir: &InstanceDir,
+    op: &OpExclusive,
+    send: impl FnOnce() -> Result<()>,
+) -> std::result::Result<(), RequestError> {
+    let found = dir.set_shutdown_requested(op, true).map_err(RequestError::NotAsked)?;
+    let Err(e) = send() else {
         return Ok(());
     };
-    session.bound_by(Some(bounds.send));
-    run_shutdown_command(guest, &session, &command, bounds.answer).map_err(failed)
+    if e.kind() == ErrorKind::NoExitStatus {
+        return Err(RequestError::Unanswered(e));
+    }
+    let e = match dir.set_shutdown_requested(op, found) {
+        Ok(_) => e,
+        Err(kept) => e.with_step_naming(&kept, |kept| {
+            format!("the instance's record still says that the guest was asked ({kept})")
+        }),
+    };
+    Err(if is_not_started(&e) {
+        RequestError::NotAsked(e)
+    } else {
+        RequestError::Refused(e)
+    })
 }
 
 /// A new connection to `machine`, the machine of `dir`, by `attempts`; `None` when the machine's process has exited.
@@ -397,9 +452,14 @@ pub(super) fn reach(
     op: &impl OpHeld,
 ) -> Result<(Running, SshSession)> {
     let running = running_of(engine, dir, record, op)?;
-    let attempts = Attempts::once(Keepalive::STANDARD)?;
-    let session = connect(engine, &running.target, &running.record, attempts)?;
+    let session = connect_once(engine, &running)?;
     Ok((running, session))
+}
+
+/// A new connection to `running`, whose guest should be up.
+fn connect_once(engine: &Engine, running: &Running) -> Result<SshSession> {
+    let attempts = Attempts::once(Keepalive::STANDARD)?;
+    connect(engine, &running.target, &running.record, attempts)
 }
 
 /// A new connection to `machine` at `target`, by `attempts`; the exit of the machine's process ends it (`is_vm_exited`).
@@ -417,10 +477,30 @@ fn connect(engine: &Engine, target: &SshTarget, machine: &MachineRecord, attempt
 /// Resets the running guest of `dir` in place and returns the session to the new boot, once the guest has booted and
 /// is ready. The new boot is the one whose boot id differs from the old one's, read on a connection of its own. The
 /// caller holds the exclusive op lock. A failure after the reset leaves the machine running.
+///
+/// A guest that a `stop` asked to shut down is `unavailable`, and nothing is reset: a press of the power button that it
+/// has not read would reach the new boot. QEMU 11.1.2 keeps one over a reset of its arm64 machine: the event stays set
+/// (`ged_reset_hold`), and so does its interrupt in macOS's interrupt controller, which QEMU resets by writing 0 to the
+/// registers that clear on 1 (`hvf_dist_putbmp`).
 pub(super) fn reboot(engine: &Engine, dir: &InstanceDir, op: &OpExclusive) -> Result<SshSession> {
     let record = read_record(engine, dir, op)?;
     let guest = engine.guests().os(record.guest)?;
-    let (mut running, before) = reach(engine, dir, &record, op)?;
+    let mut running = running_of(engine, dir, &record, op)?;
+    if record
+        .machine
+        .as_ref()
+        .is_some_and(|machine| machine.shutdown_requested)
+    {
+        let name = dir.name();
+        return Err(Error::new(
+            ErrorKind::Unavailable,
+            format!(
+                "the guest was asked to shut down and cannot be rebooted; `devvm start {name}` waits for it to power off \
+                 and boots it"
+            ),
+        ));
+    }
+    let before = connect_once(engine, &running)?;
     let old_id = read_boot_id(&*guest, &before)?.into_id()?;
     running.machine.reset()?;
     // The connection to the old boot is no use to anyone now.

@@ -119,6 +119,12 @@ pub struct SshdOptions {
     pub ready_probes: Vec<ProbeReply>,
 }
 
+/// Takes one of the `left`; whether there was one.
+fn take(left: &AtomicUsize) -> bool {
+    left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+        .is_ok()
+}
+
 /// What the server answers a probe of a Windows guest.
 #[derive(Clone)]
 pub struct ProbeReply {
@@ -202,6 +208,8 @@ pub(crate) struct State {
     pub(crate) kill: Notify,
     /// How many more channel opens the server refuses.
     refuse_channels: AtomicUsize,
+    /// How many more channel opens end their connection.
+    drop_on_channels: AtomicUsize,
     /// Fired to end every connection with a reset (`RST`) instead of an orderly close.
     reset: Notify,
     /// How many requests are held (see [`SshdOptions::hold_realpath`], [`SshdOptions::hold_channel_opens`] and the
@@ -282,6 +290,7 @@ impl TestSshd {
             unshown_modes: Mutex::default(),
             kill: Notify::new(),
             refuse_channels: AtomicUsize::new(0),
+            drop_on_channels: AtomicUsize::new(0),
             reset: Notify::new(),
             held: AtomicUsize::new(0),
             held_notify: Notify::new(),
@@ -410,6 +419,12 @@ impl TestSshd {
     /// Refuses the next `count` channel opens, on any connection; the connections stay up.
     pub fn refuse_channel_opens(&self, count: usize) {
         self.state.refuse_channels.store(count, Ordering::SeqCst);
+    }
+
+    /// Ends the connection of each of the next `count` channel opens, unanswered: a session that is lost before anything
+    /// is sent over it. Each counts as a held request ([`TestSshd::wait_for_held_request`]).
+    pub fn drop_on_channel_opens(&self, count: usize) {
+        self.state.drop_on_channels.store(count, Ordering::SeqCst);
     }
 
     /// Drops every open connection without a word.
@@ -667,24 +682,20 @@ impl Handler for Connection {
         reply: russh::server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if take(&self.state.drop_on_channels) {
+            self.held_opens.push(reply);
+            self.drop_now.notify_one();
+            self.state.held.fetch_add(1, Ordering::SeqCst);
+            self.state.held_notify.notify_waiters();
+            return Ok(());
+        }
         if self.state.options.hold_channel_opens {
             self.held_opens.push(reply);
             self.state.held.fetch_add(1, Ordering::SeqCst);
             self.state.held_notify.notify_waiters();
             return Ok(());
         }
-        let refuse = &self.state.refuse_channels;
-        let mut left = refuse.load(Ordering::SeqCst);
-        let refused = loop {
-            if left == 0 {
-                break false;
-            }
-            match refuse.compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => break true,
-                Err(now) => left = now,
-            }
-        };
-        if refused {
+        if take(&self.state.refuse_channels) {
             // A reply dropped unanswered sends `AdministrativelyProhibited`.
             return Ok(());
         }

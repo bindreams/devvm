@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::access::keys::InstanceKeys;
 use crate::access::{Keepalive, SshSession, VmExit};
 use crate::backend::contract::KillsOnDrop;
-use crate::backend::fake::FakeBackend;
+use crate::backend::fake::{FakeBackend, ask_to_exit};
 use crate::backend::table::table_tests::as_qemu;
 use crate::backend::{
     AwaitEndOutcome, Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, RequestBounds, Storage,
@@ -26,7 +26,7 @@ use crate::instance::dir::InstanceDir;
 use crate::instance::record::record_tests::{launched, unfinished};
 use crate::instance::record::{InstanceRecord, RecordRead};
 use crate::instance::registry::registry_tests::lock_files_in;
-use crate::progress::NullProgress;
+use crate::progress::{Event, NullProgress, Progress};
 use crate::store::layers::layers_tests::{build_expiring, days, key, names, t0};
 use crate::test_support::claimed::claimed;
 use crate::test_support::fake_vm::{answer, connect_when_up, started_port};
@@ -648,6 +648,65 @@ fn stop_at_its_timeout_leaves_the_vm_running_and_with_kill_ends_it(#[fixture(uni
     assert!(recorded(&instance).is_none());
     instance.start().expect("a killed instance starts again");
     instance.remove().unwrap();
+}
+
+/// Powers the VM at the address off once a command says that it waits for that.
+#[derive(Default)]
+struct PowersOffWhenWaitedFor(std::sync::Mutex<Option<std::net::SocketAddr>>);
+
+impl Progress for PowersOffWhenWaitedFor {
+    fn event(&self, event: &Event) {
+        if let Event::Status { text, .. } = event
+            && text == "waiting for the guest to power off"
+            && let Some(vm) = self.0.lock().unwrap().take()
+        {
+            ask_to_exit(vm).unwrap();
+        }
+    }
+}
+
+/// The guest was asked and powers off only during the start: what runs after it is a new boot.
+#[skuld::test]
+fn start_after_a_stop_that_did_not_see_the_power_off_boots_a_new_machine(#[fixture(unicode_home)] home: &Path) {
+    for (millis, stopped) in [(200, Err(ErrorKind::TimedOut)), (0, Ok(()))] {
+        let home = &home.join(millis.to_string());
+        std::fs::create_dir_all(home).unwrap();
+        let progress = Arc::new(PowersOffWhenWaitedFor::default());
+        let fx = engine_fixture_from(
+            home,
+            progress.clone(),
+            Arc::new(crate::engine::NoHooks),
+            FakeBackend::new(&TestHost).with_ignored_shutdown(),
+            |fake| fake,
+        );
+        instance_in(&fx, "foo", home);
+        let instance = Instance::open_in(&fx.engine, "foo").unwrap();
+        instance.start().unwrap();
+        let first = recorded(&instance).unwrap();
+        let _leak_guard = KillsOnDrop(&first);
+        let options = StopOptions {
+            timeout: Some(Duration::from_millis(millis)),
+            kill: false,
+        };
+        assert_eq!(instance.stop(&options).map_err(|e| e.kind()), stopped);
+        assert!(running(&first), "the guest has not powered off");
+        let port = started_port(first.serial_log.parent().unwrap());
+        *progress.0.lock().unwrap() = Some(([127, 0, 0, 1], port).into());
+
+        instance.start().unwrap();
+
+        assert!(
+            !running(&first),
+            "{millis} ms: the machine that was to power off still runs"
+        );
+        let second = recorded(&instance).unwrap();
+        assert_ne!(first.process, second.process);
+        assert_eq!(fx.fake.launches(), 2);
+        assert_answers_as(&second);
+        instance.start().expect("nobody asked the new machine to shut down");
+        assert_eq!(fx.fake.launches(), 2);
+        instance.remove().unwrap();
+    }
 }
 
 #[skuld::test]
