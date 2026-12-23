@@ -2,7 +2,7 @@
 # Edits a freshly installed macOS 26 or older, plugged in over USB, so that it boots past Setup Assistant with Remote
 # Login on and the account $2 (uid 501, an administrator allowed to log in over SSH) whose password is the first line of
 # $1/password. Run as root in a macOS 27 guest, which makes the password data: macOS 26 and older take no provisioning.
-# The disk is ejected when the edit is done.
+# The shutdown of that guest, which the build does next, unmounts the disk.
 set -eu
 
 d=$1
@@ -89,10 +89,13 @@ chown 501:20 "$root/Users/$user"
 chmod 750 "$root/Users/$user"
 touch "$root/private/var/db/.AppleSetupDone"
 
-overrides=$root/private/var/db/com.apple.xpc.launchd
-mkdir -p "$overrides"
-defaults write "$overrides/disabled" com.openssh.sshd -bool false
-chown root:wheel "$overrides/disabled.plist"
-chmod 644 "$overrides/disabled.plist"
-
-diskutil eject "${dev%s*}" > /dev/null
+mkdir -p "$root/private/var/db/com.apple.xpc.launchd"
+overrides=$root/private/var/db/com.apple.xpc.launchd/disabled.plist
+if [ ! -e "$overrides" ]; then
+    plutil -create xml1 "$overrides"
+fi
+# The dots are escaped: plutil reads a plain one as a step into a nested dictionary.
+plutil -replace 'com\.openssh\.sshd' -bool false "$overrides"
+chown root:wheel "$overrides"
+chmod 644 "$overrides"
+plutil -lint "$overrides" > /dev/null
