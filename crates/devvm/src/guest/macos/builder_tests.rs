@@ -17,6 +17,7 @@ use crate::copy::heap_tests::sha256_of;
 use crate::engine::engine_tests::running_machine;
 use crate::exit::{ExitStatus, Output};
 use crate::guest::BaseBuilder;
+use crate::guest::macos::restore_image::FirstBoot;
 use crate::guest::macos::restore_image::restore_image_tests::{image, system_version};
 use crate::progress::NullProgress;
 use crate::recipe::{Pin, Source, embedded};
@@ -28,7 +29,7 @@ use crate::test_support::host::RecordingHost;
 use crate::test_support::sshd::{ProbeReply, Rig};
 use crate::test_support::transport::RefusingTransport;
 use crate::test_support::vz::backend_over;
-use crate::{Arch, ContentHash, Dirs, Error, ErrorKind, host};
+use crate::{Arch, ContentHash, Dirs, Error, ErrorKind};
 
 /// A builder on a host of macOS `major`, whose downloads are refused, and the transport that refuses them.
 fn builder(home: &Path, major: u32) -> (MacosBuilder, Arc<RefusingTransport>) {
@@ -202,6 +203,34 @@ fn an_editor_guest_that_drops_the_connection_while_it_boots_is_connected_to_agai
     assert_eq!(rig.sshd.connections(), 2);
 }
 
+/// The wait for the first login goes on over a new connection.
+#[skuld::test]
+fn a_provisioned_guest_that_drops_the_connection_before_its_first_login_is_connected_to_again(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let rig = Rig::with(home, |options| {
+        options.password = Some(PASSWORD.to_owned());
+        options.exec_replies = vec![ProbeReply::new(0, "", "")];
+    });
+    rig.sshd.drop_on_channel_opens(1);
+    let (builder, _) = builder(home, 27);
+    let ctx = build_ctx(home, Arch::Arm64);
+    let build = Build::new(&builder, &ctx).unwrap();
+
+    build
+        .account_session(
+            &running_machine(home, rig.sshd.addr()),
+            &SecretString::from(PASSWORD),
+            FirstBoot::Provisioned,
+        )
+        .unwrap();
+
+    assert_eq!(rig.sshd.connections(), 2);
+    let commands = rig.sshd.commands();
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert!(commands[0].contains("Finder"), "{commands:?}");
+}
+
 /// The person asked for another release than the one of the guest that fails.
 #[skuld::test]
 fn an_edit_that_fails_says_that_the_editor_guest_failed(#[fixture(unicode_home)] home: &Path) {
@@ -317,32 +346,6 @@ fn editing_the_disk_sends_the_password_only_in_a_file_and_runs_the_script_on_it(
         std::fs::read_to_string(rig.sshd.root().join(".devvm-edit/edit")).unwrap(),
         EDIT
     );
-}
-
-/// The boot bound covers the first boot, which has ended once the build has connected: provisioning past it is not
-/// cut off.
-#[skuld::test]
-fn installing_the_build_files_is_not_ended_by_a_boot_bound_that_has_passed(#[fixture(unicode_home)] home: &Path) {
-    let rig = Rig::new(home);
-    let session = rig
-        .connect_with(
-            VmExit::never(),
-            Some(Deadline::start(Duration::from_secs(3600)).unwrap()),
-        )
-        .expect("connects within the bound");
-    arm_boot_bound(&session, Duration::ZERO);
-
-    let error = install_files(
-        &session,
-        host::current(),
-        &NullProgress,
-        &home.join("provision"),
-        &SecretString::from(PASSWORD),
-    )
-    .expect_err("the test server runs no shell");
-
-    assert_ne!(error.kind(), ErrorKind::ConnectionLost, "{error}");
-    assert_eq!(rig.sshd.commands().len(), 1, "{error}");
 }
 
 /// The boot bound covers the first console login of a provisioned guest, which ends after sshd first answers.

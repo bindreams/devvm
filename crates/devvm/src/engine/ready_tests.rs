@@ -7,13 +7,14 @@ use secrecy::ExposeSecret;
 
 use crate::access::keys::InstanceKeys;
 use crate::access::session::RETRY_PAUSE;
-use crate::access::{Deadline, SshTarget};
+use crate::access::session::session_tests::{deadline_on_demand, wait_until_passed};
+use crate::access::{Deadline, SshTarget, VmExit};
 use crate::backend::MachineRecord;
 use crate::engine::engine_tests::{EngineFixture, engine_fixture, gone_process, memory, running_machine};
-use crate::engine::ready::{boot_id_unchanged, connect_failed, connect_ready, reconnect_after_reset};
+use crate::engine::ready::{await_boot, boot_id_unchanged, connect_failed, connect_ready, reconnect_after_reset};
 use crate::guest::GuestOs;
 use crate::instance::name::InstanceName;
-use crate::progress::{Event, Outcome};
+use crate::progress::{Event, NullProgress, Outcome};
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::{Error, ErrorKind, GuestKind};
 
@@ -82,6 +83,28 @@ fn a_connection_lost_while_waiting_for_readiness_is_reconnected_and_the_wait_goe
 
     assert_eq!(waits.load(Ordering::SeqCst), 3);
     // The session that is returned is the third connection, past its boot phase.
+    assert_eq!(session.exec_collect("echo up").unwrap().stdout, b"up\n");
+}
+
+/// The boot bound covers the boot alone: the long commands of a build or an instance come after it.
+#[skuld::test]
+fn a_session_past_the_boot_wait_is_not_ended_by_the_boot_bound(#[fixture(unicode_home)] home: &Path) {
+    let fx = engine_fixture(home, memory());
+    let target = target_at(&fx, home);
+    let (bound, lets_pass) = deadline_on_demand();
+
+    let session = await_boot(
+        &NullProgress,
+        &*linux(&fx),
+        "the guest",
+        &target,
+        &VmExit::never(),
+        &bound,
+    )
+    .unwrap();
+    lets_pass.now();
+    wait_until_passed(bound);
+
     assert_eq!(session.exec_collect("echo up").unwrap().stdout, b"up\n");
 }
 

@@ -75,10 +75,7 @@ fn connect(progress: &dyn Progress, target: &SshTarget, vm: &VmExit, bound: &Dea
     SshSession::connect(target, Keepalive::STANDARD, vm.clone(), Some(bound.clone()), progress)
 }
 
-/// Waits for the guest's readiness on `session`, past its boot phase. A guest that restarts during its boot ends the
-/// connection: that is not an end of the wait while the VM lives and the boot bound has not passed, so the wait goes
-/// on over a new connection, which reaches the new boot, after the connection retry's pause: a guest that answers and
-/// drops the connection at once would otherwise be asked in a tight loop. Any other failure ends it.
+/// [`await_boot`] on `session`, already connected.
 fn ready_session(
     progress: &dyn Progress,
     guest: &dyn GuestOs,
@@ -86,17 +83,38 @@ fn ready_session(
     target: &SshTarget,
     vm: &VmExit,
     bound: &Deadline,
+    session: SshSession,
+) -> Result<SshSession> {
+    past_boot(
+        session,
+        vm,
+        bound,
+        || connect(progress, target, vm, bound),
+        |session| wait_ready(progress, guest, who, session),
+    )
+}
+
+/// Runs `wait`, the wait for a guest's boot, on `session`, whose deadline is `bound`, and returns the session past its
+/// boot phase. A guest that restarts during its boot ends the connection: that is not an end of the wait while `vm`
+/// lives and `bound` has not passed, so `wait` runs again over a new connection of `reconnect`, which reaches the new
+/// boot, after the connection retry's pause: a guest that answers and drops the connection at once would otherwise be
+/// asked in a tight loop. Any other failure ends it.
+pub(crate) fn past_boot(
     mut session: SshSession,
+    vm: &VmExit,
+    bound: &Deadline,
+    reconnect: impl Fn() -> Result<SshSession>,
+    wait: impl Fn(&SshSession) -> Result<()>,
 ) -> Result<SshSession> {
     loop {
-        match wait_ready(progress, guest, who, &session) {
+        match wait(&session) {
             Ok(()) => {
                 session.lift_deadline();
                 return Ok(session);
             }
             Err(e) if e.kind() == ErrorKind::ConnectionLost && !bound.has_passed() && !vm.has_ended() => {
                 std::thread::sleep(RETRY_PAUSE);
-                session = connect(progress, target, vm, bound)?;
+                session = reconnect()?;
             }
             Err(e) => return Err(e),
         }

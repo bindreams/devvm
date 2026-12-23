@@ -25,7 +25,7 @@ use crate::backend::{Backend, Endpoint, KillOutcome, Machine, MachineRecord, Mac
 use crate::contain::Lifetime;
 use crate::engine::build_dir::record_machine;
 use crate::engine::keys::{SSH_USER, ssh_address, target_for};
-use crate::engine::ready::await_boot;
+use crate::engine::ready::{await_boot, past_boot};
 use crate::engine::watch_vm;
 use crate::exit::{ExitStatus, Output};
 use crate::guest::{BaseBuilder, BuildCtx, GuestOs, SeedKeys, SeedSpec};
@@ -419,21 +419,14 @@ impl<'a> Build<'a> {
 
     /// Boots `machine`, the installed disk, whose build-only account has `password`; installs the seed daemon,
     /// passwordless `sudo` and devvm's sshd configuration over SSH as that account, and returns once the guest has shut
-    /// itself down. A [`FirstBoot::Provisioned`] account is waited for until it is [`LOGGED_IN`] and has its Trash.
+    /// itself down.
     fn set_up(&self, mut machine: Box<dyn Machine>, password: SecretString, first_boot: FirstBoot) -> Result<()> {
         let record = machine.record();
         let provisioned = self
             .record(&record)
             .and_then(|()| machine.resume())
-            .and_then(|()| self.connect(&machine.record(), password.clone()))
+            .and_then(|()| self.account_session(&machine.record(), &password, first_boot))
             .and_then(|session| {
-                match first_boot {
-                    FirstBoot::Provisioned => {
-                        self.task.status("waiting for the first login");
-                        await_first_login(&session)?;
-                    }
-                    FirstBoot::EditedOffline => {}
-                }
                 self.task.status("installing the seed daemon");
                 install_files(
                     &session,
@@ -456,20 +449,38 @@ impl<'a> Build<'a> {
         self.ctx.keep_serial_log(log, after_kill(error, killed, log))
     }
 
-    /// A session as the build-only account to the guest of `machine`, once it answers.
-    fn connect(&self, machine: &MachineRecord, password: SecretString) -> Result<SshSession> {
-        SshSession::connect_with_password(
-            &PasswordTarget {
-                addr: ssh_address("the macOS base", machine)?,
-                user: SSH_USER.to_owned(),
-                password,
-                serial_log: machine.serial_log.clone(),
-            },
-            Keepalive::STANDARD,
-            watch_vm(machine)?,
-            Some(Deadline::start(self.ctx.boot_bound)?),
-            &*self.ctx.progress,
-        )
+    /// A session as the build-only account, which has `password`, to the guest of `machine`, once it answers. A
+    /// [`FirstBoot::Provisioned`] account is waited for until it is [`LOGGED_IN`] and has its Trash.
+    fn account_session(
+        &self,
+        machine: &MachineRecord,
+        password: &SecretString,
+        first_boot: FirstBoot,
+    ) -> Result<SshSession> {
+        let target = PasswordTarget {
+            addr: ssh_address("the macOS base", machine)?,
+            user: SSH_USER.to_owned(),
+            password: password.clone(),
+            serial_log: machine.serial_log.clone(),
+        };
+        let vm = watch_vm(machine)?;
+        let bound = Deadline::start(self.ctx.boot_bound)?;
+        let connect = || {
+            SshSession::connect_with_password(
+                &target,
+                Keepalive::STANDARD,
+                vm.clone(),
+                Some(bound.clone()),
+                &*self.ctx.progress,
+            )
+        };
+        past_boot(connect()?, &vm, &bound, connect, |session| match first_boot {
+            FirstBoot::Provisioned => {
+                self.task.status("waiting for the first login");
+                await_first_login(session)
+            }
+            FirstBoot::EditedOffline => Ok(()),
+        })
     }
 
     fn record(&self, machine: &MachineRecord) -> Result<()> {
@@ -496,7 +507,7 @@ fn create_disk(disk: &Path, size: u64) -> Result<()> {
 
 /// Installs [`files`] as root through `sudo`, which reads `password`. The files and `password` are copied to
 /// [`GUEST_STAGING`] ([`copy_to_guest`]): the command, which errors quote and the guest's `ps` shows, names only paths and
-/// modes. The guest has booted, so `session`'s deadline ends nothing from here on.
+/// modes.
 fn install_files(
     session: &SshSession,
     host: &dyn Host,
@@ -504,7 +515,6 @@ fn install_files(
     staging: &Path,
     password: &SecretString,
 ) -> Result<()> {
-    session.lift_deadline();
     let password = format!("{}\n", password.expose_secret());
     let files = files();
     let mut copied: Vec<(String, &[u8], bool)> = vec![
