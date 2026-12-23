@@ -137,20 +137,10 @@ fn take(left: &AtomicUsize) -> bool {
         .is_ok()
 }
 
-/// How a command that is answered with a [`ProbeReply`] ends.
-#[derive(Clone, Copy, Debug)]
-pub enum ReplyEnd {
-    Status(u32),
-    /// A signal of this name, without a core dump.
-    Signal(&'static str),
-    /// The channel closes with neither.
-    NoStatus,
-}
-
 /// What the server answers a command.
 #[derive(Clone)]
 pub struct ProbeReply {
-    pub end: ReplyEnd,
+    pub status: u32,
     pub stdout: String,
     pub stderr: String,
 }
@@ -158,18 +148,9 @@ pub struct ProbeReply {
 impl ProbeReply {
     pub fn new(status: u32, stdout: &str, stderr: &str) -> ProbeReply {
         ProbeReply {
+            status,
             stdout: stdout.to_owned(),
             stderr: stderr.to_owned(),
-            ..ProbeReply::ending(ReplyEnd::Status(status))
-        }
-    }
-
-    /// A command that prints nothing.
-    pub fn ending(end: ReplyEnd) -> ProbeReply {
-        ProbeReply {
-            end,
-            stdout: String::new(),
-            stderr: String::new(),
         }
     }
 }
@@ -1008,25 +989,7 @@ async fn answer(handle: &russh::server::Handle, channel: ChannelId, reply: &Prob
     let _ = handle
         .extended_data(channel, 1, reply.stderr.clone().into_bytes())
         .await;
-    match reply.end {
-        ReplyEnd::Status(status) => finish(handle, channel, status).await,
-        ReplyEnd::Signal(name) => end_by_signal(handle, channel, name, false).await,
-        ReplyEnd::NoStatus => {
-            let _ = handle.close(channel).await;
-        }
-    }
-}
-
-async fn end_by_signal(handle: &russh::server::Handle, channel: ChannelId, name: &str, core: bool) {
-    let sig = match name {
-        "SEGV" => Sig::SEGV,
-        "KILL" => Sig::KILL,
-        other => Sig::Custom(other.to_owned()),
-    };
-    let _ = handle
-        .exit_signal_request(channel, sig, core, String::new(), String::new())
-        .await;
-    let _ = handle.close(channel).await;
+    finish(handle, channel, reply.status).await;
 }
 
 async fn script(state: Arc<State>, handle: russh::server::Handle, key: ChannelKey, command: String) {
@@ -1061,7 +1024,16 @@ async fn script(state: Arc<State>, handle: russh::server::Handle, key: ChannelKe
             finish(&handle, channel, 125).await;
         }
         ["signal", name, rest @ ..] => {
-            end_by_signal(&handle, channel, name, rest.first() == Some(&"core")).await;
+            let sig = match *name {
+                "SEGV" => Sig::SEGV,
+                "KILL" => Sig::KILL,
+                other => Sig::Custom(other.to_owned()),
+            };
+            let core = rest.first() == Some(&"core");
+            let _ = handle
+                .exit_signal_request(channel, sig, core, String::new(), String::new())
+                .await;
+            let _ = handle.close(channel).await;
         }
         ["close-no-status"] => {
             let _ = handle.close(channel).await;

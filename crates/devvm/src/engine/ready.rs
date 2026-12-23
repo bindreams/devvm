@@ -105,9 +105,9 @@ fn ready_session(
 }
 
 /// Asks `ready`, which returns once a guest's boot has finished, over `session`, whose wait is `wait`, and returns the
-/// session past its boot phase. A guest that restarts during its boot ends the connection: `ready` is then asked again
-/// over a new connection of `reconnect`, which reaches the new boot, after the connection retry's pause: a guest that
-/// answers and drops the connection at once would otherwise be asked in a tight loop. Any other failure ends it.
+/// session past its boot phase. When the guest drops the connection, `ready` is asked again over a new connection of
+/// `reconnect`, after the connection retry's pause: a guest that answers and drops the connection at once would
+/// otherwise be asked in a tight loop. Any other failure ends it.
 pub(crate) fn past_boot(
     mut session: SshSession,
     vm: &VmExit,

@@ -27,7 +27,7 @@ use crate::store::layers::Built;
 use crate::store::layers::layers_tests::{self, env, key, request};
 use crate::test_support::fixtures::{build_ctx, unicode_home};
 use crate::test_support::host::RecordingHost;
-use crate::test_support::sshd::{ProbeReply, ReplyEnd, Rig};
+use crate::test_support::sshd::{ProbeReply, Rig};
 use crate::test_support::transport::RefusingTransport;
 use crate::test_support::vz::backend_over;
 use crate::{Arch, ContentHash, Dirs, Error, ErrorKind};
@@ -182,7 +182,6 @@ fn only_a_release_before_macos_27_needs_the_macos_27_base_and_before_its_disk_is
     }
 }
 
-/// A guest that restarts during its boot, or drops the connection, is reached again.
 #[skuld::test]
 fn an_editor_guest_that_drops_the_connection_while_it_boots_is_connected_to_again(
     #[fixture(unicode_home)] home: &Path,
@@ -237,41 +236,16 @@ fn a_provisioned_guest_that_drops_the_connection_before_its_first_login_is_conne
     assert!(commands[0].contains("Finder"), "{commands:?}");
 }
 
-/// A guest that goes down ends its processes before its connections.
 #[skuld::test]
-fn a_provisioned_guest_that_goes_down_during_the_wait_for_its_first_login_is_connected_to_again(
-    #[fixture(unicode_home)] home: &Path,
-) {
-    for end in [ReplyEnd::Signal("TERM"), ReplyEnd::Signal("HUP"), ReplyEnd::NoStatus] {
-        let home = home.join(format!("{end:?}").replace('"', ""));
-        std::fs::create_dir(&home).unwrap();
+fn a_wait_for_the_first_login_that_fails_fails_the_build(#[fixture(unicode_home)] home: &Path) {
+    let replies = vec![ProbeReply::new(3, "", ""), ProbeReply::new(0, "", "")];
 
-        let (rig, session) = first_login(&home, vec![ProbeReply::ending(end), ProbeReply::new(0, "", "")], |_| {});
+    let (rig, session) = first_login(home, replies, |_| {});
 
-        assert!(session.is_ok(), "{end:?}: {:?}", session.err());
-        assert_eq!(rig.sshd.connections(), 2, "{end:?}");
-        assert_eq!(rig.sshd.commands().len(), 2, "{end:?}");
-    }
-}
-
-#[skuld::test]
-fn a_wait_for_the_first_login_that_fails_in_a_guest_that_stays_up_fails_the_build(
-    #[fixture(unicode_home)] home: &Path,
-) {
-    for (end, says) in [
-        (ReplyEnd::Status(3), "exit code 3"),
-        (ReplyEnd::Signal("KILL"), "signal KILL"),
-    ] {
-        let home = home.join(says);
-        std::fs::create_dir(&home).unwrap();
-
-        let (rig, session) = first_login(&home, vec![ProbeReply::ending(end), ProbeReply::new(0, "", "")], |_| {});
-
-        let error = session.err().expect(says);
-        assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
-        assert!(error.message().contains(says), "{error}");
-        assert_eq!(rig.sshd.commands().len(), 1, "{says}: it was asked again");
-    }
+    let error = session.err().expect("the wait's failure");
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+    assert!(error.message().contains("exit code 3"), "{error}");
+    assert_eq!(rig.sshd.commands().len(), 1, "it was asked again");
 }
 
 /// The serial log of a guest that did not boot is named once: the copy that outlives the build.

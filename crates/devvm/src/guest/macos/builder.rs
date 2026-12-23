@@ -580,22 +580,10 @@ fn run_edit(
 }
 
 /// Returns once the account that provisioning made is [`LOGGED_IN`] and has its Trash ([`first_login`]), both of which
-/// happen after sshd first answers. `session` is still booting: its boot bound ends the wait. A guest that goes down
-/// may end the command, or its channel, before the connection: that is `connection-lost` too.
+/// happen after sshd first answers. `session` is still booting: its boot bound ends the wait.
 fn await_first_login(session: &SshSession) -> Result<()> {
-    let command = MacosGuest.command_line(&first_login_command(SSH_USER))?;
-    let (waited, went_down) = match session.exec_collect(command) {
-        Ok(output) => (
-            checked(&output, "the wait for it failed"),
-            output.status.is_going_down(),
-        ),
-        Err(e) => {
-            let no_status = e.kind() == ErrorKind::NoExitStatus;
-            (Err(e), no_status)
-        }
-    };
-    waited.map_err(|e| {
-        let kind = if went_down { ErrorKind::ConnectionLost } else { e.kind() };
+    run_checked(session, &first_login_command(SSH_USER), "the wait for it failed").map_err(|e| {
+        let kind = e.kind();
         e.with_context(kind, "the account's first login did not finish")
     })
 }
