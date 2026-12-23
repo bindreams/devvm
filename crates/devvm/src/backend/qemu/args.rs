@@ -79,6 +79,11 @@ impl ArchFiles {
     }
 }
 
+/// The ROM of `virtio-net-pci`, in the share directory: besides the firmware ([`ArchFiles`]) the one file there without
+/// which QEMU starts no guest of devvm's. Measured with QEMU 11.1.2. `VGA`, which an amd64 Windows guest has, needs
+/// `vgabios-stdvga.bin` too, and `e1000`, which none has, `efi-e1000.rom`.
+pub(crate) const EVERY_GUESTS_ROMS: &[&str] = &["efi-virtio.rom"];
+
 /// The guest port a forward reaches. `Elevated` has none until the Windows guest exists.
 pub(crate) fn guest_port(endpoint: Endpoint) -> Result<u16> {
     match endpoint {

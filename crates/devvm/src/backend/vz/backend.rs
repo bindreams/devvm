@@ -74,7 +74,7 @@ impl VzBackend {
             clear_env: false,
             env: Vec::new(),
             cwd: Some(spec.dir.clone()),
-            hold: Some(hold),
+            holds: vec![Arc::<dyn Hold>::from(hold)],
         };
         // Every launch in a directory appends to its log: this one's output begins where the file ends now.
         let log = helper_log(&spec.dir);

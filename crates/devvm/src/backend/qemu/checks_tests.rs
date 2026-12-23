@@ -8,7 +8,7 @@ use crate::Sha256;
 use crate::backend::Detail;
 use crate::backend::qemu::args::ArchFiles;
 use crate::backend::qemu::sidecar::sidecar_tests::{make_firmware, make_tools};
-use crate::backend::qemu::sidecar::{LazyInstall, ManifestEntry, Source, manifest_entry};
+use crate::backend::qemu::sidecar::{Download, LazyInstall, ManifestEntry, Source, manifest_entry};
 use crate::config::Config;
 use crate::config::ConfigFile;
 use crate::store::fetch::Fetcher;
@@ -39,8 +39,11 @@ fn install_over(dirs: &Dirs, entry: crate::Result<ManifestEntry>) -> (LazyInstal
         Arc::new(ConfigFile::new(dirs)),
         fetcher,
         progress,
-        entry,
-        verify,
+        Download {
+            entry,
+            verify,
+            client: Ok(std::env::current_exe().unwrap()),
+        },
     );
     (LazyInstall::from_source(source), transport)
 }

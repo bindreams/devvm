@@ -7,20 +7,31 @@ use sha2::{Digest, Sha256 as Sha2};
 use zip::System;
 use zip::write::SimpleFileOptions;
 
-use super::{LazyInstall, ManifestEntry, QemuInstall, Source, Verify, configured, manifest_entry, run_version};
+use super::{
+    Download, LazyInstall, ManifestEntry, QemuInstall, Source, Verify, client_at, configured, manifest_entry,
+    run_version,
+};
 use crate::backend::qemu::args::ArchFiles;
 use crate::config::{Config, ConfigFile};
 use crate::host::{self, SystemDirs};
 use crate::progress::{Event, Outcome as TaskOutcome};
 use crate::store::fetch::{Fetcher, Response, Resume, Transport};
+use crate::test_groups::{Group, symlinks};
 use crate::test_support::fixtures::{MemoryProgress, UNICODE_DIR, unicode_home};
 use crate::test_support::qemu::write_config;
-use crate::{Arch, Dirs, ErrorKind, Result, Sha256};
+use crate::test_support::symlink::symlink;
+use crate::{Arch, Dirs, Error, ErrorKind, Result, Sha256};
 
 const VERSION: &str = "11.1.2";
 const URL: &str = "https://example.test/qemu.zip";
 
-/// Every file a sidecar zip must hold, with a marker as content.
+/// Libraries as the builds hold them: beside the tools on Windows, in `lib` on macOS.
+const LIBRARIES: [&str; 2] = ["bin/libglib-2.0-0.dll", "lib/libglib-2.0.0.dylib"];
+
+/// The ROMs of every device that devvm knows: no guest has an `e1000`, and only a Windows guest has a `VGA`.
+const ROMS: [&str; 3] = ["efi-virtio.rom", "efi-e1000.rom", "vgabios-stdvga.bin"];
+
+/// The files of a sidecar zip that devvm looks for, with a marker as content.
 fn files() -> Vec<(String, Vec<u8>)> {
     let suffix = std::env::consts::EXE_SUFFIX;
     let mut files: Vec<(String, Vec<u8>)> = ["qemu-img", "qemu-system-x86_64", "qemu-system-aarch64"]
@@ -35,8 +46,10 @@ fn files() -> Vec<(String, Vec<u8>)> {
             "edk2-arm-vars.fd",
         ]
         .iter()
+        .chain(&ROMS)
         .map(|name| (format!("share/{name}"), b"firmware".to_vec())),
     );
+    files.extend(LIBRARIES.map(|name| (name.to_owned(), b"library".to_vec())));
     files
 }
 
@@ -105,6 +118,52 @@ fn prints(version: &'static str) -> Verify {
     Arc::new(move |_, _| Ok(format!("QEMU emulator version {version}")))
 }
 
+/// How a source downloads `entry`, for this test executable.
+fn pinning(entry: Result<ManifestEntry>, verify: Verify) -> Download {
+    Download {
+        entry,
+        verify,
+        client: Ok(std::env::current_exe().unwrap()),
+    }
+}
+
+/// A QEMU cache from which one program resolves builds in turn, each of its own version.
+pub(crate) struct Cached {
+    dirs: Dirs,
+}
+
+impl Cached {
+    pub(crate) fn new(home: &Path) -> Cached {
+        Cached {
+            dirs: Dirs::under(home),
+        }
+    }
+
+    /// The build of QEMU `version`, resolved as a devvm that pins it resolves it.
+    pub(crate) fn resolve(&self, version: &'static str) -> QemuInstall {
+        let mut files = files();
+        files.push(("version".to_owned(), version.as_bytes().to_vec()));
+        let zip = zip_of(&files);
+        let progress = Arc::new(MemoryProgress::default());
+        let fetcher = Fetcher::new(self.dirs.downloads(), Counting::serving(zip.clone()), progress.clone());
+        let entry = ManifestEntry {
+            qemu_version: version.to_owned(),
+            url: URL.to_owned(),
+            sha256: sha_of(&zip),
+        };
+        Source::new(
+            host::current(),
+            self.dirs.clone(),
+            Arc::new(ConfigFile::new(&self.dirs)),
+            Arc::new(fetcher),
+            progress,
+            pinning(Ok(entry), prints(version)),
+        )
+        .resolve()
+        .unwrap()
+    }
+}
+
 struct World {
     dirs: Dirs,
     transport: Arc<Counting>,
@@ -138,8 +197,7 @@ fn world_with(home: &Path, served: Vec<u8>, pinned: Sha256, asked: Arc<Mutex<Vec
         Arc::new(ConfigFile::new(&dirs)),
         fetcher.clone(),
         progress.clone(),
-        Ok(entry.clone()),
-        verify,
+        pinning(Ok(entry.clone()), verify),
     );
     World {
         dirs,
@@ -162,8 +220,7 @@ impl World {
             Arc::new(ConfigFile::new(&self.dirs)),
             self.fetcher.clone(),
             self.progress.clone(),
-            Ok(self.entry.clone()),
-            verify,
+            pinning(Ok(self.entry.clone()), verify),
         )
     }
 
@@ -193,9 +250,12 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
-/// What is published under the QEMU cache: everything that is not an extraction directory or the lock.
+/// What is published under the QEMU cache: everything that is not an extraction directory or a lock.
 fn visible(dir: &Path) -> Vec<String> {
-    entries(dir).into_iter().filter(|name| !name.starts_with('.')).collect()
+    entries(dir)
+        .into_iter()
+        .filter(|name| !name.starts_with('.') && !name.ends_with(".lock"))
+        .collect()
 }
 
 #[skuld::test]
@@ -221,8 +281,7 @@ fn a_manifest_entry_that_failed_is_told_whole_each_time(#[fixture(unicode_home)]
         Arc::new(ConfigFile::new(&world.dirs)),
         world.fetcher.clone(),
         world.progress.clone(),
-        Err(failed),
-        verified(&world.asked),
+        pinning(Err(failed), verified(&world.asked)),
     );
 
     let error = source.entry().unwrap_err();
@@ -265,6 +324,157 @@ fn resolve_downloads_extracts_and_publishes_once(#[fixture(unicode_home)] home: 
         2,
         "the archive was extracted and checked once"
     );
+}
+
+/// The build is in use for as long as the install lasts.
+#[skuld::test]
+fn a_downloaded_build_that_an_install_names_is_not_removed_until_the_install_is_gone(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let cached = Cached::new(home);
+    let old = cached.resolve("1.0");
+    drop(cached.resolve("2.0"));
+    assert!(old.tool("qemu-img").is_file(), "a build in use stays");
+
+    let bin = old.bin.clone();
+    drop(old);
+    let new = cached.resolve("3.0");
+
+    assert!(!bin.exists());
+    assert!(new.tool("qemu-img").is_file());
+}
+
+#[skuld::test]
+fn a_build_that_lost_a_tool_gets_it_back(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home, zip_of(&files()));
+    let install = world.source.resolve().unwrap();
+    std::fs::remove_file(install.tool("qemu-system-aarch64")).unwrap();
+
+    let again = world.source.resolve().unwrap();
+
+    assert_eq!(again.bin, install.bin);
+    assert!(install.tool("qemu-system-aarch64").is_file());
+}
+
+/// The architecture whose guests this PC does not run.
+fn other_arch() -> Arch {
+    match Arch::host() {
+        Arch::Amd64 => Arch::Arm64,
+        Arch::Arm64 => Arch::Amd64,
+    }
+}
+
+/// `tool` in a build.
+fn in_bin(tool: &str) -> String {
+    format!("bin/{tool}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Resolves, with `verify`, a published build that lost the file `lost`, which every extraction loses too: an antivirus
+/// takes it each time it appears.
+fn resolve_without(home: &Path, lost: &str, verify: Verify) -> (World, PathBuf, Result<QemuInstall>) {
+    let mut world = world(home, zip_of(&files()));
+    let bin = world.source.resolve().unwrap().bin;
+    std::fs::remove_file(bin.parent().unwrap().join(lost)).unwrap();
+    let lost = lost.to_owned();
+    let verify: Verify = Arc::new(move |install, name| {
+        let _ = std::fs::remove_file(install.bin.parent().unwrap().join(&lost));
+        verify(install, name)
+    });
+    world.source = world.source_with(Config::default(), verify);
+    let resolved = world.source.resolve();
+    (world, bin, resolved)
+}
+
+/// The warnings that a build is used as it is.
+fn used_as_it_is(world: &World) -> Vec<String> {
+    let mut warnings = world.progress.warnings();
+    warnings.retain(|warning| warning.contains("is used as it is"));
+    warnings
+}
+
+#[skuld::test]
+fn a_build_that_cannot_be_repaired_is_used_when_not_every_guest_here_needs_the_file(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let files = ArchFiles::of(other_arch());
+    let lost = [
+        in_bin(&files.system),
+        format!("share/{}", files.code),
+        format!("share/{}", files.vars),
+        "share/efi-e1000.rom".to_owned(),
+        "share/vgabios-stdvga.bin".to_owned(),
+    ];
+    for (index, lost) in lost.iter().enumerate() {
+        let (world, bin, resolved) = resolve_without(&home.join(index.to_string()), lost, prints(VERSION));
+
+        let install = resolved.unwrap();
+        assert_eq!(install.bin, bin);
+        assert!(install.hold.is_some());
+        let name = lost.rsplit('/').next().unwrap();
+        let warnings = used_as_it_is(&world);
+        assert!(
+            matches!(warnings.as_slice(), [warning] if warning.contains(name) && !warning.contains(".extract-")),
+            "{warnings:?}"
+        );
+    }
+}
+
+/// What a build that is refused lacks, as `error` says it.
+fn lacks(error: &Error) -> &str {
+    let (_, lacks) = error
+        .message()
+        .split_once("cannot be used as it is (")
+        .unwrap_or_else(|| panic!("{error}"));
+    lacks
+}
+
+#[skuld::test]
+fn a_build_that_cannot_be_repaired_is_an_error_naming_the_file_when_a_launch_here_needs_it(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let files = ArchFiles::of(Arch::host());
+    let mut needed = vec![in_bin("qemu-img"), in_bin(&files.system)];
+    needed.extend(LIBRARIES.map(str::to_owned));
+    let share = [files.code.as_str(), files.vars];
+    needed.extend(
+        share
+            .iter()
+            .chain([&"efi-virtio.rom"])
+            .map(|name| format!("share/{name}")),
+    );
+    for (index, lost) in needed.iter().enumerate() {
+        let (world, _, resolved) = resolve_without(&home.join(index.to_string()), lost, prints(VERSION));
+
+        let error = resolved.expect_err(lost);
+        assert!(
+            lacks(&error).contains(lost.rsplit('/').next().unwrap()),
+            "{lost}: {error}"
+        );
+        assert!(!error.message().contains(".extract-"), "{error}");
+        assert!(used_as_it_is(&world).is_empty(), "{:?}", used_as_it_is(&world));
+    }
+}
+
+#[skuld::test]
+fn a_program_launched_by_two_spellings_of_its_path_is_one_client(#[fixture(unicode_home)] home: &Path) {
+    let program = home.join("program");
+    std::fs::write(&program, b"a program").unwrap();
+    std::fs::create_dir(home.join("sub")).unwrap();
+    let spelled = home.join("sub").join("..").join("program");
+    assert_ne!(spelled.as_os_str(), program.as_os_str());
+
+    let client = client_at(Ok(program)).unwrap();
+
+    assert_eq!(client_at(Ok(spelled)).unwrap().as_os_str(), client.as_os_str());
+}
+
+#[skuld::test]
+fn a_program_whose_path_cannot_be_resolved_is_known_by_the_path_as_launched(#[fixture(unicode_home)] home: &Path) {
+    let gone = home.join("sub").join("..").join("gone");
+
+    assert_eq!(client_at(Ok(gone.clone())).unwrap().as_os_str(), gone.as_os_str());
+    let error = client_at(Err(std::io::Error::other("the cause"))).unwrap_err();
+    assert!(error.message().contains("the cause"), "{error}");
 }
 
 #[skuld::test]
@@ -356,15 +566,69 @@ fn a_refused_extraction_ends_its_task_abandoned(#[fixture(unicode_home)] home: &
 
 #[skuld::test]
 fn an_archive_missing_a_file_is_refused_naming_it(#[fixture(unicode_home)] home: &Path) {
-    let mut files = files();
-    files.retain(|(name, _)| !name.ends_with("edk2-i386-vars.fd"));
-    let world = world(home, zip_of(&files));
+    for lost in ["edk2-i386-vars.fd", "efi-virtio.rom"] {
+        let mut files = files();
+        files.retain(|(name, _)| !name.ends_with(lost));
+        let world = world(&home.join(lost), zip_of(&files));
 
-    let error = world.source.resolve().unwrap_err();
+        let error = world.source.resolve().expect_err(lost);
 
-    assert_eq!(error.kind(), ErrorKind::Store, "{error}");
-    assert!(error.message().contains("edk2-i386-vars.fd"), "{error}");
-    assert!(visible(&world.dirs.qemu()).is_empty());
+        assert_eq!(error.kind(), ErrorKind::Store, "{error}");
+        assert!(error.message().contains(&format!("{lost} is missing")), "{error}");
+        assert!(!error.message().contains(".extract-"), "{error}");
+        assert!(visible(&world.dirs.qemu()).is_empty());
+    }
+}
+
+/// Puts a link that leads to itself at `file`: a look at it fails on every host.
+fn make_unseen(file: &Path) {
+    std::fs::remove_file(file).unwrap();
+    symlink(file, file);
+}
+
+#[skuld::test]
+fn a_file_of_a_downloaded_build_that_cannot_be_looked_at_is_not_said_to_be_missing(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let arch_files = ArchFiles::of(Arch::host());
+    let needed = [
+        in_bin("qemu-img"),
+        format!("share/{}", arch_files.code),
+        "share/efi-virtio.rom".to_owned(),
+        LIBRARIES[0].to_owned(),
+    ];
+    for (index, unseen) in needed.iter().enumerate() {
+        let world = world(&home.join(index.to_string()), zip_of(&files()));
+        let install = world.source.resolve().unwrap();
+        make_unseen(&install.bin.parent().unwrap().join(unseen));
+
+        let error = world.source.resolve().expect_err(unseen);
+
+        assert!(lacks(&error).contains("cannot look at"), "{unseen}: {error}");
+        assert!(!lacks(&error).contains("is missing"), "{unseen}: {error}");
+    }
+}
+
+#[skuld::test]
+fn a_file_of_a_configured_qemu_that_cannot_be_looked_at_is_not_said_to_be_missing(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let tool = format!("qemu-img{}", std::env::consts::EXE_SUFFIX);
+    let firmware = format!("share/{}", ArchFiles::of(Arch::host()).code);
+    for (index, unseen) in [tool, firmware].iter().enumerate() {
+        let bin = home.join(index.to_string()).join("bin");
+        make_tools(&bin);
+        make_firmware(&bin.join("share"));
+        make_unseen(&bin.join(unseen));
+
+        let error = configured(&bin, Arch::host()).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+        assert!(error.message().contains("cannot look at"), "{error}");
+        assert!(!error.message().contains("is missing"), "{error}");
+    }
 }
 
 /// Every file called `name` under `dir`, however deep.
@@ -677,8 +941,7 @@ pub(crate) fn extract_and_wait(args: &[String]) {
         Arc::new(ConfigFile::new(&dirs)),
         fetcher,
         progress,
-        Ok(entry),
-        verify,
+        pinning(Ok(entry), verify),
     )
     .resolve()
     .unwrap();
@@ -740,6 +1003,7 @@ fn config_path_with_firmware_beside_or_above_is_accepted_and_without_is_unavaila
     make_tools(&none);
     let error = world.source_configured(none.clone()).resolve().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+    assert!(error.message().contains("the setting qemu.path is"), "{error}");
     assert!(
         error.message().contains(&none.join("share").display().to_string()),
         "{error}"
@@ -775,6 +1039,7 @@ fn a_configured_directory_without_the_tools_is_unavailable_naming_the_tool(#[fix
     let error = world.source_configured(empty).resolve().unwrap_err();
 
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+    assert!(error.message().contains("the setting qemu.path is"), "{error}");
     assert!(error.message().contains("qemu-img"), "{error}");
 }
 
@@ -842,6 +1107,7 @@ fn install_at(bin: &str) -> QemuInstall {
         share: PathBuf::from("share"),
         version: VERSION.to_owned(),
         zip_sha256: None,
+        hold: None,
     }
 }
 
@@ -940,8 +1206,7 @@ fn an_unknown_triple_fails_at_get_naming_it_and_downloads_nothing(#[fixture(unic
         Arc::new(ConfigFile::new(&world.dirs)),
         world.fetcher.clone(),
         world.progress.clone(),
-        manifest_entry("riscv64-unknown-plan9"),
-        verified(&world.asked),
+        pinning(manifest_entry("riscv64-unknown-plan9"), verified(&world.asked)),
     );
     let lazy = LazyInstall::from_source(source);
 
@@ -999,6 +1264,7 @@ fn the_version_check_runs_a_tool_with_exactly_qemus_environment_in_an_empty_dire
         share: home.join("share"),
         version: VERSION.to_owned(),
         zip_sha256: None,
+        hold: None,
     };
     std::fs::copy(std::env::current_exe().unwrap(), install.tool("qemu-img")).unwrap();
 
@@ -1023,6 +1289,20 @@ fn the_version_check_runs_a_tool_with_exactly_qemus_environment_in_an_empty_dire
         std::env::current_dir().unwrap(),
         "the caller's directory"
     );
+}
+
+/// The version check runs in an extraction, whose directory is gone when the error is read.
+#[skuld::test]
+fn a_tool_that_cannot_be_run_for_its_version_is_named_without_its_directory(#[fixture(unicode_home)] home: &Path) {
+    let install = QemuInstall {
+        bin: home.join("bin"),
+        ..install_at("unused")
+    };
+
+    let error = run_version(host::current(), &install, "qemu-img").unwrap_err();
+
+    assert!(error.message().contains("cannot run qemu-img --version"), "{error}");
+    assert!(!error.message().contains(&home.display().to_string()), "{error}");
 }
 
 #[skuld::test]

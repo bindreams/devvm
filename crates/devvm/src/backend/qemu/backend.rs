@@ -15,13 +15,17 @@ use crate::backend::{
     AwaitGoneOutcome, Backend, Check, Detail, FileClaim, Machine, MachineRecord, MachineSpec, Storage, remove_files,
 };
 use crate::contain::{VmCommand, VmProcess};
-use crate::host::{Hold, Host, is_absent, remove_tree};
+use crate::host::{HeldFile, Hold, Host, is_absent, remove_tree};
 use crate::progress::Progress;
 use crate::{Error, ErrorKind, Result};
 
 #[cfg(test)]
 #[path = "backend_tests.rs"]
 mod backend_tests;
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[path = "backend_frozen_tests.rs"]
+mod backend_frozen_tests;
 
 pub(crate) struct QemuBackend {
     install: Arc<LazyInstall>,
@@ -88,7 +92,10 @@ impl QemuBackend {
             clear_env: true,
             env: install.environment(self.host.system_dirs().as_ref())?,
             cwd: Some(cwd),
-            hold: Some(hold),
+            // The build stays in the cache for as long as this QEMU runs, whether or not this devvm does.
+            holds: std::iter::once(Arc::<dyn Hold>::from(hold) as Arc<dyn HeldFile>)
+                .chain(install.hold.clone())
+                .collect(),
         };
         // Every launch in a directory appends to its `qemu.log`: this one's output begins where the file ends now.
         let log = qemu_log(&spec.dir);

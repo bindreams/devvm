@@ -11,8 +11,8 @@ use cosca::identity::ProcessId;
 
 use crate::exit::ExitWidth;
 use crate::host::{
-    self, Accel, ChangeDirModeError, Entry, FileId, Hold, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome,
-    ProcessWatch, SystemDirs, Unavailable, names,
+    self, Accel, ChangeDirModeError, Entry, FileId, HeldFile, Hold, HoldOutcome, Host, MakePrivateError,
+    MakePrivateOutcome, ProcessWatch, SystemDirs, Unavailable, names,
 };
 use crate::{Arch, Result};
 
@@ -187,6 +187,14 @@ impl Host for TestHost {
 
     fn hold_existing(&self, path: &Path) -> std::io::Result<HoldOutcome> {
         host::current().hold_existing(path)
+    }
+
+    fn hold_shared(&self, path: &Path) -> std::io::Result<Option<Box<dyn HeldFile>>> {
+        host::current().hold_shared(path)
+    }
+
+    fn hold_shared_existing(&self, path: &Path) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
+        host::current().hold_shared_existing(path)
     }
 
     fn remove_deleting_name(&self, path: &Path) -> std::io::Result<()> {
@@ -369,6 +377,14 @@ impl Host for NoAccelHost {
 
     fn hold_existing(&self, path: &Path) -> std::io::Result<HoldOutcome> {
         TestHost.hold_existing(path)
+    }
+
+    fn hold_shared(&self, path: &Path) -> std::io::Result<Option<Box<dyn HeldFile>>> {
+        TestHost.hold_shared(path)
+    }
+
+    fn hold_shared_existing(&self, path: &Path) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
+        TestHost.hold_shared_existing(path)
     }
 
     fn remove_deleting_name(&self, path: &Path) -> std::io::Result<()> {
@@ -788,6 +804,14 @@ impl Host for RecordingHost {
         TestHost.hold_existing(path)
     }
 
+    fn hold_shared(&self, path: &Path) -> std::io::Result<Option<Box<dyn HeldFile>>> {
+        TestHost.hold_shared(path)
+    }
+
+    fn hold_shared_existing(&self, path: &Path) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
+        TestHost.hold_shared_existing(path)
+    }
+
     fn remove_deleting_name(&self, path: &Path) -> std::io::Result<()> {
         TestHost.remove_deleting_name(path)
     }
@@ -971,6 +995,14 @@ impl Host for NoGuestReset {
 
     fn hold_existing(&self, path: &Path) -> std::io::Result<HoldOutcome> {
         host::current().hold_existing(path)
+    }
+
+    fn hold_shared(&self, path: &Path) -> std::io::Result<Option<Box<dyn HeldFile>>> {
+        host::current().hold_shared(path)
+    }
+
+    fn hold_shared_existing(&self, path: &Path) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
+        host::current().hold_shared_existing(path)
     }
 
     fn remove_deleting_name(&self, path: &Path) -> std::io::Result<()> {
