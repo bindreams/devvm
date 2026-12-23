@@ -7,6 +7,7 @@ use std::process::Output;
 use crate::backend::MediaKind;
 use crate::guest::GuestOs;
 use crate::guest::macos::MacosGuest;
+use crate::guest::macos::builder::edited_disk_is_mounted_command;
 use crate::media::write_cidata_image;
 use crate::test_groups::{Group, disk_image};
 use crate::test_harness::DISK_IMAGE;
@@ -134,4 +135,31 @@ fn a_flush_whose_df_fails_fails(#[fixture(unicode_home)] dir: &Path) {
     let output = flush(Some(dir));
 
     assert!(!output.status.success(), "{output:?}");
+}
+
+/// [`edited_disk_is_mounted_command`] run here, after an edit in `dir` that named `volume`.
+fn edited_disk_is_mounted(dir: &Path, volume: &str) -> Output {
+    std::fs::write(dir.join("edited"), format!("{volume}\n")).unwrap();
+    let argv = edited_disk_is_mounted_command(dir.to_str().unwrap()).argv;
+    std::process::Command::new(&argv[0]).args(&argv[1..]).output().unwrap()
+}
+
+/// The flush skips a volume that is gone, so an edited disk that is no longer mounted was not flushed by it.
+#[skuld::test]
+fn an_edited_disk_is_mounted_only_while_mount_lists_its_volume_there(#[fixture(unicode_home)] dir: &Path) {
+    let mounts = std::process::Command::new("mount").output().unwrap();
+    let mounts = String::from_utf8(mounts.stdout).unwrap();
+    let root = mounts.lines().find(|line| line.contains(" on / (")).unwrap();
+    let (root, _) = root.split_once(" (").unwrap();
+
+    let output = edited_disk_is_mounted(dir, root);
+    assert!(output.status.success(), "{root}: {output:?}");
+
+    let elsewhere = root.replace(" on /", " on /Volumes/Data");
+    let output = edited_disk_is_mounted(dir, &elsewhere);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!("not mounted any more: {elsewhere}\n")
+    );
 }

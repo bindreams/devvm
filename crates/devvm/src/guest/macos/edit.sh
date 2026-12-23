@@ -2,7 +2,7 @@
 # Edits a freshly installed macOS 26 or older, plugged in over USB, so that it boots past Setup Assistant with Remote
 # Login on and the account $2 (uid 501, an administrator allowed to log in over SSH) whose password is the first line of
 # $1/password. Run as root in a macOS 27 guest, which makes the password data: macOS 26 and older take no provisioning.
-# The shutdown of that guest, which the build does next, unmounts the disk.
+# The edited volume and its mount point go to $1/edited as `mount` lists them, for the build's check after its flush.
 set -eu
 
 d=$1
@@ -97,3 +97,5 @@ plutil -replace 'com\.openssh\.sshd' -bool false "$overrides"
 chown root:wheel "$overrides"
 chmod 644 "$overrides"
 plutil -lint "$overrides" > /dev/null
+
+printf '/dev/%s on %s\n' "$dev" "$root" > "$d/edited"

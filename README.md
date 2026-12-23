@@ -149,7 +149,7 @@ Each step's result is cached as a layer: a rerun rebuilds from the first step th
 What a recipe file takes (an unknown key is an error):
 
 - `from:` (required) is one of:
-  - `ubuntu-24.04` or `macos-27`, the embedded recipes;
+  - `ubuntu-24.04`, `macos-27`, `macos-26` or `macos-15`, the embedded recipes;
   - another recipe file, `../base.devvm.yaml`, relative to this file;
   - `{ iso, edition, product-key }`, a Windows ISO (see [Windows ISOs](#windows-isos));
   - `{ url, sha256 }` or `{ url, sha512 }` (exactly one of the two), a Linux cloud image with cloud-init (qcow2 or

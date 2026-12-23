@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use secrecy::SecretString;
 
-use super::{MacosBuilder, SSHD_CONFIG, base_disk_size, install_files};
+use super::{MacosBuilder, SSHD_CONFIG, await_first_login, base_disk_size, flush_edited_disk, install_files};
 use crate::access::session::session_tests::arm_boot_bound;
 use crate::access::{BootBound, VmExit};
 use crate::guest::BaseBuilder;
@@ -203,4 +203,36 @@ fn installing_the_build_files_is_not_ended_by_a_boot_bound_that_has_passed(#[fix
 
     assert_ne!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert_eq!(rig.sshd.commands().len(), 1, "{error}");
+}
+
+/// The boot bound covers the first console login of a provisioned guest, which ends after sshd first answers.
+#[skuld::test]
+fn a_boot_bound_that_passes_before_the_first_login_says_the_login_did_not_finish(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    let session = rig.connect();
+    arm_boot_bound(&session, Duration::ZERO);
+
+    let error = await_first_login(&session).expect_err("the bound has passed");
+
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    let message = error.message();
+    assert!(
+        message.starts_with("the account's first login did not finish"),
+        "{error}"
+    );
+    assert!(message.contains("within the boot bound"), "{error}");
+}
+
+/// The test server knows no `sudo`, so the flush ends with a failure status: the edit does not count as done.
+#[skuld::test]
+fn an_edited_disk_whose_flush_fails_fails_the_edit(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    let session = rig.connect();
+
+    let error = flush_edited_disk(&session, "/edit").expect_err("the flush failed");
+
+    assert!(
+        error.message().starts_with("the edited disk cannot be flushed"),
+        "{error}"
+    );
 }

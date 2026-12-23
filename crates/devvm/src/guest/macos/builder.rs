@@ -4,7 +4,7 @@
 //! Over SSH as that account the build installs the seed daemon, passwordless `sudo` and an sshd that takes only the
 //! instance's keys, and fills the home of an account that provisioning did not make. The guest then shuts itself down,
 //! and the bundle is the layer. The account keeps its random build password, which macOS 27 needs to log it in at the
-//! console: only root can read it from the base, and sshd takes no password.
+//! console: any program in the guest can read it, since the account's `sudo` asks for none, and sshd takes no password.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,6 +57,22 @@ const EDIT: &str = include_str!("edit.sh");
 
 /// Run as root in a guest whose disk [`EDIT`] edited, given the account: fills its home.
 const HOME: &str = include_str!("home.sh");
+
+/// The shell condition that the account `$1` is logged in at the console: it owns the console and its Finder runs.
+pub(crate) const LOGGED_IN: &str = r#"[ "$(stat -f %Su /dev/console)" = "$1" ] && pgrep -x -u "$1" Finder > /dev/null"#;
+
+/// Returns once the account `$1` is [`LOGGED_IN`]. The boot bound of the session ends it.
+fn first_login() -> String {
+    format!("until {LOGGED_IN}; do sleep 1; done")
+}
+
+/// Exits 0 only while the volume that [`EDIT`] named in `$1/edited` is mounted where it was.
+const EDITED_DISK_IS_MOUNTED: &str = r#"edited=$(cat "$1/edited") || exit 1
+if ! mount | grep -qF "$edited ("; then
+    echo "not mounted any more: $edited" >&2
+    exit 1
+fi
+"#;
 
 /// The guest directory the edit's files and the build password are copied to.
 const GUEST_EDIT: &str = "~/.devvm-edit";
@@ -192,7 +208,12 @@ impl BaseBuilder for MacosBuilder {
             .str("devvm macos base definition 1")
             .u32(MacosGuest.semantics_version())
             .u64(BASE_DISK);
-        framer.str(INSTALL).str(PROVISION).str(EDIT).str(HOME);
+        framer
+            .str(INSTALL)
+            .str(PROVISION)
+            .str(EDIT)
+            .str(HOME)
+            .str(&first_login());
         for (path, mode, text) in files() {
             framer.str(path).str(mode).str(&text);
         }
@@ -382,8 +403,9 @@ impl<'a> Build<'a> {
     }
 
     /// Boots `machine`, the installed disk, whose build-only account has `password`; installs the seed daemon,
-    /// passwordless `sudo` and devvm's sshd configuration over SSH as that account, fills the account's home unless
-    /// `first_boot` made it, and returns once the guest has shut itself down.
+    /// passwordless `sudo` and devvm's sshd configuration over SSH as that account, and returns once the guest has shut
+    /// itself down. An account that `first_boot` made is waited for until it has logged in at the console, so that no
+    /// instance inherits a login cut short; another gets its home filled.
     fn set_up(&self, mut machine: Box<dyn Machine>, password: SecretString, first_boot: FirstBoot) -> Result<()> {
         let record = machine.record();
         let provisioned = self
@@ -391,6 +413,13 @@ impl<'a> Build<'a> {
             .and_then(|()| machine.resume())
             .and_then(|()| self.connect(&*machine, &record, password.clone()))
             .and_then(|session| {
+                match first_boot {
+                    FirstBoot::Provisioned => {
+                        self.task.status("waiting for the first login");
+                        await_first_login(&session)?;
+                    }
+                    FirstBoot::EditedOffline => {}
+                }
                 self.task.status("installing the seed daemon");
                 install_files(
                     &session,
@@ -516,7 +545,8 @@ fn install_files(
 }
 
 /// Runs [`EDIT`] as root in the [`EDITOR_BASE`] guest of `session`, with `password` for the account it makes; the
-/// script and the password are copied to [`GUEST_EDIT`] ([`copy_to_guest`]).
+/// script and the password are copied to [`GUEST_EDIT`] ([`copy_to_guest`]). Returns once the edit is on the disk
+/// ([`flush_edited_disk`]).
 fn run_edit(
     session: &SshSession,
     host: &dyn Host,
@@ -541,20 +571,55 @@ fn run_edit(
         ..Command::new([
             "sh".to_owned(),
             format!("{guest_dir}/edit"),
-            guest_dir,
+            guest_dir.clone(),
             SSH_USER.to_owned(),
         ])
     };
-    run_checked(session, &command, "the installed disk cannot be edited")
+    run_checked(session, &command, "the installed disk cannot be edited")?;
+    flush_edited_disk(session, &guest_dir)
 }
 
 /// Runs [`HOME`] as root in the guest of `session`, whose `sudo` asks for no password any more.
 fn fill_home(session: &SshSession) -> Result<()> {
-    let command = Command {
+    run_checked(session, &home_command(SSH_USER), "the account's home cannot be filled")
+}
+
+/// [`HOME`] for `account`.
+pub(crate) fn home_command(account: &str) -> Command {
+    Command {
         run_as: RunAs::Elevated,
-        ..Command::new(["sh", "-c", HOME, "devvm-home", SSH_USER])
-    };
-    run_checked(session, &command, "the account's home cannot be filled")
+        ..Command::new(["sh", "-c", HOME, "devvm-home", account])
+    }
+}
+
+/// Returns once the account that provisioning made has logged in at the console, which happens after sshd first answers.
+/// `session` is still booting: its boot bound ends the wait.
+fn await_first_login(session: &SshSession) -> Result<()> {
+    let command = Command::new(["sh", "-c", &first_login(), "devvm-login", SSH_USER]);
+    run_checked(session, &command, "the wait for it failed").map_err(|e| {
+        let kind = e.kind();
+        e.with_context(kind, "the account's first login did not finish")
+    })
+}
+
+/// Puts what [`EDIT`] wrote on the edited disk, from the guest of `session` whose directory `guest_dir` it ran in. The
+/// flush skips a volume that is not mounted, so the disk is checked to be mounted still.
+fn flush_edited_disk(session: &SshSession, guest_dir: &str) -> Result<()> {
+    run_checked(
+        session,
+        &MacosGuest.flush_command(),
+        "the edited disk cannot be flushed",
+    )?;
+    run_checked(
+        session,
+        &edited_disk_is_mounted_command(guest_dir),
+        "the edited disk may not be flushed",
+    )
+}
+
+/// [`EDITED_DISK_IS_MOUNTED`] for the edit that ran in `guest_dir`.
+pub(crate) fn edited_disk_is_mounted_command(guest_dir: &str) -> Command {
+    Command::new(["sh", "-c", EDITED_DISK_IS_MOUNTED, "devvm-edited", guest_dir])
 }
 
 /// Copies `files` (name, contents, whether private) to the guest directory `guest_dir`, as the guest's SFTP server

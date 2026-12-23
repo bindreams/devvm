@@ -23,12 +23,26 @@ function run([templates]) {
 JXA
 )
 
+# The account's own programs write to the live home meanwhile, so it is not walked: the tree is made complete in a
+# directory that only root can open, and then copied in.
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+filled=$stage/home
+mkdir "$filled"
 for template in Non_localized "$language.lproj"; do
-    ditto "$templates/$template" "$home"
+    ditto "$templates/$template" "$filled"
 done
+chown -R "$user:staff" "$filled"
+find "$filled" -mindepth 1 -type d -exec chmod 700 {} +
+find "$filled" -type f ! -name .localized -exec chmod 600 {} +
+chmod 755 "$filled/Public"
+chmod 733 "$filled/Public/Drop Box"
+ditto "$filled" "$home"
 
-chown -R "$user:staff" "$home"
-find "$home" -mindepth 1 -type d -exec chmod 700 {} +
-find "$home" -type f ! -name .localized -exec chmod 600 {} +
-chmod 755 "$home/Public"
-chmod 733 "$home/Public/Drop Box"
+# ditto leaves a folder that was there with its owner and mode, so those are set by name, a parent before its children.
+folders=$stage/folders
+(cd "$filled" && find . -mindepth 1 -type d -exec stat -f '%Lp %N' {} +) > "$folders"
+while IFS=' ' read -r mode folder; do
+    chown "$user:staff" "$home/$folder"
+    chmod "$mode" "$home/$folder"
+done < "$folders"

@@ -15,6 +15,8 @@ use crate::backend::{Backends, Endpoint};
 use crate::config::{Config, ConfigFile};
 use crate::contain::VmProcess;
 use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, NoHooks, host_parts};
+use crate::exit::ExitStatus;
+use crate::guest::macos::builder::{LOGGED_IN, home_command};
 use crate::progress::NullProgress;
 use crate::recipe::{Recipe, Source};
 use crate::store::fetch::{Artifact, Fetcher, HttpTransport};
@@ -153,32 +155,44 @@ const HOME: [(&str, &str); 11] = [
     ("Public/Drop Box", "drwx-wx-wx"),
 ];
 
-/// Returns once the guest account's Finder runs in the console session, or fails 300 s after it began: the login is an
-/// event in the guest, and SSH answers before it.
-const AWAIT_CONSOLE_SESSION: &str = r#"
+/// Returns once the account `$1` is [`LOGGED_IN`], or fails 300 s after it began: the login is an event in the guest, and
+/// SSH answers before it.
+fn await_console_session() -> String {
+    format!(
+        r#"
 deadline=$(($(date +%s) + 300))
-until [ "$(stat -f %Su /dev/console)" = user ] && pgrep -x -u user Finder > /dev/null; do
+until {LOGGED_IN}; do
     if [ "$(date +%s)" -ge "$deadline" ]; then
         echo "no console session of the account within 300 s: /dev/console is $(stat -f %Su /dev/console)'s" >&2
         exit 1
     fi
     sleep 1
 done
-"#;
+"#
+    )
+}
 
 /// Guest programs get a logged-in session: the account owns the console and has a GUI domain.
 fn assert_logged_in_at_the_console(up: &Up) {
-    run_ok_as(&**up, RunAs::Elevated, &["sh", "-c", AWAIT_CONSOLE_SESSION]);
+    run_ok_as(
+        &**up,
+        RunAs::Elevated,
+        &["sh", "-c", &await_console_session(), "sh", "user"],
+    );
     let domain = run_ok_as(&**up, RunAs::Elevated, &["launchctl", "print", "gui/501"]);
     assert!(domain.starts_with("gui/501"), "{domain}");
 }
 
-/// The account's home holds [`HOME`], all of it the account's.
-fn assert_home_is_the_users(up: &Up, what: &str) {
+/// The home of `account` holds [`HOME`], all of it the account's.
+fn assert_home_is_whole(up: &Up, account: &str, what: &str) {
     for (path, mode) in HOME {
         assert_eq!(
-            run_ok(&**up, &["stat", "-f", "%Sp %Su:%Sg", &format!("/Users/user/{path}")]),
-            format!("{mode} user:staff\n"),
+            run_ok_as(
+                &**up,
+                RunAs::Elevated,
+                &["stat", "-f", "%Sp %Su:%Sg", &format!("/Users/{account}/{path}")]
+            ),
+            format!("{mode} {account}:staff\n"),
             "{what}: {path}"
         );
     }
@@ -211,6 +225,36 @@ fn vm_macos_27_base_builds_and_an_instance_answers_ssh_as_user_and_root(
         machine.ssh.iter().all(|endpoint| endpoint.addr.ip().is_loopback()),
         "{:?}",
         machine.ssh
+    );
+}
+
+/// An instance's first boot logs the account in at the console, and not for the account's first time: the base was shut
+/// down only after that login had finished, down to the Trash its Finder makes.
+#[skuld::test]
+fn vm_the_first_boot_of_a_macos_27_instance_logs_in_an_account_that_logged_in_before(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(macos_engine)] vm: &MacosEngine,
+) {
+    let image = vm.base();
+    let up = Up::new(&image, "mac-first-boot", &options()).unwrap();
+
+    assert_logged_in_at_the_console(&up);
+    let seconds = |argv: &[&str]| -> u64 {
+        let output = run_ok_as(&*up, RunAs::Elevated, argv);
+        output
+            .trim()
+            .parse()
+            .unwrap_or_else(|e| panic!("{argv:?}: {output:?}: {e}"))
+    };
+    let trash_made = seconds(&["stat", "-f", "%B", "/Users/user/.Trash"]);
+    let booted = seconds(&[
+        "sh",
+        "-c",
+        "sysctl -n kern.boottime | sed 's/^{ sec = \\([0-9]*\\),.*/\\1/'",
+    ]);
+    assert!(
+        trash_made < booted,
+        "the first login was the instance's: the Trash was made at {trash_made}, the instance booted at {booted}"
     );
 }
 
@@ -313,7 +357,7 @@ fn vm_stop_of_a_macos_instance_ends_its_helper_and_vm_and_start_boots_it_again(
     up.start().unwrap();
     assert_eq!(run_ok(&*up, &["whoami"]), "user\n");
     assert_logged_in_at_the_console(&up);
-    assert_home_is_the_users(&up, "macos-27");
+    assert_home_is_whole(&up, "user", "macos-27");
 }
 
 #[skuld::test]
@@ -364,6 +408,57 @@ fn vm_macos_26_and_15_bases_build_and_answer_ssh_after_a_reboot(
         up.start().unwrap();
         assert_eq!(run_ok(&*up, &["whoami"]), "user\n", "{recipe}");
         assert_eq!(run_ok_as(&*up, RunAs::Elevated, &["whoami"]), "root\n", "{recipe}");
-        assert_home_is_the_users(&up, recipe);
+        assert_home_is_whole(&up, "user", recipe);
+    }
+}
+
+/// Folders of a home that something made before the build fills it, with an owner and a mode of its own, end as the
+/// template's; what else is in them stays as it was. The home is another account's: macOS protects the Desktop of `user`
+/// from root by the time an instance answers.
+#[skuld::test]
+fn vm_filling_a_home_corrects_the_folders_that_are_there_and_leaves_their_files_alone(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(macos_engine)] vm: &MacosEngine,
+    #[fixture(older_ipsws)] _ipsws: &OlderIpsws,
+) {
+    for recipe in ["macos-26", "macos-15"] {
+        let image = vm.image(recipe);
+        let up = Up::new(&image, &format!("mac-home-{recipe}"), &options()).unwrap();
+        let root = |script: &str| run_ok_as(&*up, RunAs::Elevated, &["sh", "-c", script]);
+        root(
+            r#"set -e
+dscl . -create /Users/other
+dscl . -create /Users/other UniqueID 601
+dscl . -create /Users/other PrimaryGroupID 20
+mkdir -p /Users/other/Library /Users/other/Desktop
+echo mine > /Users/other/Library/mine
+chown -R 601:20 /Users/other
+chmod 750 /Users/other
+chmod 644 /Users/other/Library/mine
+chown root:wheel /Users/other/Library /Users/other/Desktop
+chmod 755 /Users/other/Library /Users/other/Desktop"#,
+        );
+
+        let filled = up.run(&home_command("other")).unwrap();
+
+        assert_eq!(
+            filled.status,
+            ExitStatus::Code(0),
+            "{recipe}: {}",
+            filled.stderr_lossy()
+        );
+        assert_home_is_whole(&up, "other", recipe);
+        assert_eq!(
+            root("stat -f '%Sp %Su:%Sg' /Users/other /Users/other/Library/mine"),
+            "drwxr-x--- other:staff\n-rw-r--r-- other:staff\n",
+            "{recipe}"
+        );
+        assert_eq!(
+            root(
+                r#"for stage in "$(dirname "$(mktemp -d -u)")"/tmp.*/home; do if [ -e "$stage" ]; then echo "$stage"; fi; done"#
+            ),
+            "",
+            "{recipe}: the stage was left behind"
+        );
     }
 }
