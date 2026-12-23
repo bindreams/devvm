@@ -1,17 +1,21 @@
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use russh::keys::{HashAlg, PrivateKey, PublicKey};
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::access::keys::InstanceKeys;
 use crate::access::session::{
-    BootGate, ClientHandler, Connect, Context, Failure, Proof, Transport, Watch, WatchEnd, connect_tcp, humanly,
+    ClientHandler, Connect, Context, DeadlineGate, Failure, Proof, Transport, Watch, WatchEnd, connect_tcp, humanly,
     is_not_started, is_vm_exited, not_started, vm_exited,
 };
-use crate::access::{BootBound, ExecEnd, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit, runtime};
+use crate::access::{
+    Attempts, Deadline, ExecEnd, Keepalive, PasswordTarget, RequestError, SshSession, SshTarget, VmExit, WaitError,
+    runtime,
+};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::exit::{ExitStatus, ExitWidth};
@@ -293,7 +297,7 @@ fn the_disconnect_hook_keeps_the_reason_that_ended_the_connection_first(#[fixtur
 #[skuld::test]
 fn a_time_bound_that_would_overflow_or_never_fire_is_refused_naming_it() {
     let keepalive = |interval, max_missed| Keepalive { interval, max_missed }.handshake_bound().map(drop);
-    let boot = |limit| BootBound::start(limit).map(drop);
+    let boot = |limit| Deadline::start(limit).map(drop);
     // Every configurable bound: (what is set, the result of setting it, the name the refusal must carry).
     let refused = [
         ("keepalive interval of 0", keepalive(Duration::ZERO, 3), "interval"),
@@ -312,7 +316,7 @@ fn a_time_bound_that_would_overflow_or_never_fire_is_refused_naming_it() {
             keepalive(Duration::from_secs(1), u32::MAX),
             "handshake bound",
         ),
-        ("boot limit of Duration::MAX", boot(Duration::MAX), "boot bound"),
+        ("boot limit of Duration::MAX", boot(Duration::MAX), "time limit"),
     ];
     for (what, result, name) in refused {
         let error = result.err().unwrap_or_else(|| panic!("{what} is accepted"));
@@ -339,7 +343,7 @@ fn connect_retries_while_refused_and_stops_when_the_vm_exits(#[fixture(unicode_h
                 &target,
                 Keepalive::STANDARD,
                 vm,
-                Some(BootBound::start(Duration::from_secs(3600)).unwrap()),
+                Some(Deadline::start(Duration::from_secs(3600)).unwrap()),
                 &*progress,
             )
         });
@@ -387,7 +391,7 @@ fn a_host_key_mismatch_is_retried_while_booting(#[fixture(unicode_home)] home: &
     let session = rig
         .connect_with(
             VmExit::never(),
-            Some(BootBound::start(Duration::from_secs(3600)).unwrap()),
+            Some(Deadline::start(Duration::from_secs(3600)).unwrap()),
         )
         .expect("the key is right from the fourth connection on");
     assert_eq!(finished(&session, "exit 0").0, ExitStatus::Code(0));
@@ -473,7 +477,7 @@ fn a_rejected_client_key_is_retried_while_booting_and_final_otherwise(#[fixture(
     let session = rig
         .connect_with(
             VmExit::never(),
-            Some(BootBound::start(Duration::from_secs(3600)).unwrap()),
+            Some(Deadline::start(Duration::from_secs(3600)).unwrap()),
         )
         .expect("the key is accepted from the fourth connection on");
     assert_eq!(finished(&session, "exit 0").0, ExitStatus::Code(0));
@@ -497,11 +501,11 @@ fn a_boot_bound_that_has_passed_ends_a_connect_naming_the_address_and_the_serial
     // The server would refuse the host key for good, but the bound is over before any attempt has an answer.
     let rig = Rig::with(home, |options| options.wrong_host_key_connections = usize::MAX);
     let error = rig
-        .connect_with(VmExit::never(), Some(BootBound::start(Duration::ZERO).unwrap()))
+        .connect_with(VmExit::never(), Some(Deadline::start(Duration::ZERO).unwrap()))
         .err()
         .expect("the connect fails");
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
-    assert!(error.message().contains("boot bound of 0s"), "{error}");
+    assert!(error.message().contains("it did not happen within 0s"), "{error}");
     assert!(error.message().contains(&rig.sshd.addr().to_string()), "{error}");
     assert_eq!(error.serial_log(), Some(rig.serial_log.as_path()), "{error}");
 }
@@ -510,7 +514,7 @@ fn a_boot_bound_that_has_passed_ends_a_connect_naming_the_address_and_the_serial
 fn the_boot_bound_ends_a_connect_with_the_failure_it_last_saw() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let connect = silent_peer_connect(Keepalive::STANDARD, &listener);
-    let bound = BootBound::start(Duration::from_secs(90)).unwrap();
+    let bound = Deadline::start(Duration::from_secs(90)).unwrap();
     let awaiting = "waiting for SSH";
 
     let presented = "SHA256:presented".to_owned();
@@ -521,8 +525,9 @@ fn the_boot_bound_ends_a_connect_with_the_failure_it_last_saw() {
             pinned: pinned.clone(),
         }),
         awaiting,
-        bound,
+        &bound,
     );
+    let error = passed(error);
     assert_eq!(error.kind(), ErrorKind::HostKey, "{error}");
     assert!(error.message().contains(&presented), "{error}");
     assert!(error.message().contains(&pinned), "{error}");
@@ -531,17 +536,17 @@ fn the_boot_bound_ends_a_connect_with_the_failure_it_last_saw() {
         credential: "the client key",
         remaining: "publickey".to_owned(),
     };
-    let error = connect.out_of_time(Some(rejected), awaiting, bound);
+    let error = passed(connect.out_of_time(Some(rejected), awaiting, &bound));
     assert_eq!(error.kind(), ErrorKind::Io, "{error}");
     assert!(error.message().contains("`user`"), "{error}");
 
     let refused = Failure::Tcp(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
-    let error = connect.out_of_time(Some(refused), awaiting, bound);
+    let error = passed(connect.out_of_time(Some(refused), awaiting, &bound));
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert!(error.message().contains(&connect.ctx.addr.to_string()), "{error}");
     assert_eq!(error.serial_log(), Some(Path::new("serial.log")), "{error}");
     assert!(error.message().contains("within 1m 30s"), "{error}");
-    assert!(!error.message().contains("boot bound of"), "{error}");
+    assert!(!error.message().contains("it did not happen"), "{error}");
 }
 
 #[skuld::test]
@@ -559,10 +564,7 @@ fn a_boot_bound_that_passes_during_a_retry_carries_the_failure_of_the_attempt_be
     let error = runtime
         .block_on(async {
             let limit = Duration::from_secs(3600);
-            let bound = BootBound {
-                limit,
-                deadline: (tokio::time::Instant::now() + limit).into_std(),
-            };
+            let (bound, _still) = deadline_at(limit, (tokio::time::Instant::now() + limit).into_std());
             let (messages, mut told) = tokio::sync::mpsc::unbounded_channel();
             let connecting = tokio::spawn(connect.until_up(bound, messages));
             // `until_up` tells this in the same poll that records the failure, and the runtime has one thread: nothing
@@ -573,8 +575,9 @@ fn a_boot_bound_that_passes_during_a_retry_carries_the_failure_of_the_attempt_be
         })
         .err()
         .expect("the connect fails");
+    let error = passed(error);
     assert!(
-        !error.message().contains("boot bound of"),
+        !error.message().contains("it did not happen"),
         "the bound ended the connect without the failure of the attempt before it: {error}"
     );
 }
@@ -594,12 +597,204 @@ fn the_connection_to_the_guest_sends_small_writes_at_once() {
 
 // The boot bound ======================================================================================================
 
+/// The error of a wait that its deadline ended.
+fn passed(failure: WaitError) -> Error {
+    match failure {
+        WaitError::OutOfTime(error) => error,
+        WaitError::Failed(error) => panic!("ended before its deadline: {error}"),
+    }
+}
+
+/// Moves a [`Deadline`] that waits already follow.
+#[derive(Clone)]
+pub(crate) struct LetsPass(tokio::sync::watch::Sender<Instant>);
+
+impl LetsPass {
+    /// The deadline passes now, for the waits in flight too.
+    pub(crate) fn now(&self) {
+        self.0.send_replace(Instant::now());
+    }
+}
+
+/// A deadline of `limit` that is `at`.
+fn deadline_at(limit: Duration, at: Instant) -> (Deadline, LetsPass) {
+    let (sender, at) = tokio::sync::watch::channel(at);
+    (Deadline { limit, at }, LetsPass(sender))
+}
+
+/// A deadline that passes when the test says so, after the event it waited for.
+pub(crate) fn deadline_on_demand() -> (Deadline, LetsPass) {
+    let hour = Duration::from_secs(3600);
+    deadline_at(hour, Instant::now() + hour)
+}
+
+/// Returns once the sessions' timers have seen `deadline` pass: a wait on it that starts now ends at its first poll,
+/// before anything a peer answers.
+pub(crate) fn wait_until_passed(deadline: Deadline) {
+    crate::access::runtime::run("waiting for the deadline", async move { deadline.passes().await }).unwrap();
+}
+
 /// Starts the boot bound of `session` now, as the engine does when it resumes the VM. The tests start it after the
 /// connect, so how long the connect took cannot matter.
-pub(crate) fn arm_boot_bound(session: &SshSession, limit: Duration) -> BootBound {
-    let bound = BootBound::start(limit).unwrap();
-    session.inner.boot.0.send_replace(Some(bound));
+pub(crate) fn arm_boot_bound(session: &SshSession, limit: Duration) -> Deadline {
+    let bound = Deadline::start(limit).unwrap();
+    session.set_deadline(Some(bound.clone()));
     bound
+}
+
+/// The command is sent once its channel is open, so a bound that passes before says that nothing was run.
+#[skuld::test]
+fn a_command_whose_bound_passes_before_its_channel_is_open_has_not_started(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::with(home, |options| options.hold_channel_opens = true);
+    let session = rig.connect_with(VmExit::never(), None).expect("connects");
+
+    let error = std::thread::scope(|scope| {
+        let running = scope.spawn(|| {
+            session
+                .open_exec("true")
+                .and_then(|channel| channel.collect_answered_by(None))
+        });
+        rig.sshd.wait_for_held_request();
+        arm_boot_bound(&session, Duration::ZERO);
+        running.join().unwrap().unwrap_err()
+    });
+
+    let RequestError::NotSent(WaitError::OutOfTime(error)) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    assert!(rig.sshd.commands().is_empty(), "{:?}", rig.sshd.commands());
+}
+
+/// The time between the two halves of an exec belongs to the bound of sending.
+#[skuld::test]
+fn a_command_whose_bound_passes_once_its_channel_is_open_is_not_sent(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    let session = rig.connect();
+    let (deadline, lets_pass) = deadline_on_demand();
+    session.set_deadline(Some(deadline.clone()));
+    let channel = session.open_exec("exit 0").unwrap();
+    lets_pass.now();
+    wait_until_passed(deadline);
+
+    let error = channel.collect_answered_by(None).unwrap_err();
+
+    assert!(
+        matches!(error, RequestError::NotSent(WaitError::OutOfTime(_))),
+        "{error:?}"
+    );
+    session.lift_deadline();
+    session.exec_collect("exit 1").unwrap();
+    assert_eq!(rig.sshd.commands(), ["exit 1"]);
+}
+
+/// A VM that ends between the two halves of an exec leaves nobody to send the command to again. One that can no longer be
+/// watched may still run.
+#[skuld::test]
+fn a_command_whose_vm_ends_or_is_lost_sight_of_once_its_channel_is_open_is_not_sent(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    for exits in [true, false] {
+        let home = &home.join(exits.to_string());
+        std::fs::create_dir_all(home).unwrap();
+        let rig = Rig::new(home);
+        let (fire, wait) = mpsc::channel::<()>();
+        let vm = VmExit::when(move || {
+            wait.recv().unwrap();
+            if exits {
+                Ok(())
+            } else {
+                Err(Error::new(ErrorKind::Io, "the VM process cannot be waited on"))
+            }
+        })
+        .unwrap();
+        let session = rig.connect_with(vm, None).expect("connects");
+        let channel = session.open_exec("exit 0").unwrap();
+        fire.send(()).unwrap();
+        let inner = session.inner.clone();
+        runtime::run("the end of the watch", async move { inner.vm.gone().await }).unwrap();
+
+        let error = channel.collect_answered_by(None).unwrap_err();
+
+        match (&error, exits) {
+            (RequestError::Unanswered(WaitError::Failed(error)), true) => assert!(is_vm_exited(error), "{error}"),
+            (RequestError::NotSent(WaitError::Failed(error)), false) => {
+                assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+                assert!(!is_vm_exited(error), "{error}");
+            }
+            _ => panic!("exits {exits}: {error:?}"),
+        }
+        drop(session);
+        rig.sshd.channels_closed_by_the_end();
+        assert!(rig.sshd.commands().is_empty(), "{:?}", rig.sshd.commands());
+    }
+}
+
+#[skuld::test]
+fn an_exec_channel_that_is_dropped_unused_is_closed(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    let session = rig.connect();
+
+    drop(session.open_exec("exit 0").unwrap());
+    drop(session);
+
+    assert_eq!(rig.sshd.channels_closed_by_the_end(), 1);
+    assert!(rig.sshd.commands().is_empty(), "{:?}", rig.sshd.commands());
+}
+
+/// What a request is sent under until its sender says otherwise: a session without it could wait for ever on a server
+/// that opens no channel.
+#[skuld::test]
+fn a_session_is_under_the_deadline_of_the_attempts_that_made_it(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    for attempts in [Attempts::Once, Attempts::UntilUp] {
+        let (deadline, _still) = deadline_on_demand();
+        let attempts = attempts(deadline.clone());
+
+        let session = SshSession::connect_by(&rig.target(), FAST, VmExit::never(), attempts.clone(), &NullProgress)
+            .unwrap_or_else(|e| panic!("{attempts:?}: {e:?}"));
+
+        let kept = session.inner.deadline.0.borrow().as_ref().map(Deadline::at);
+        assert_eq!(kept, Some(deadline.at()), "{attempts:?}");
+    }
+    let running = rig.connect();
+    assert!(
+        running.inner.deadline.0.borrow().is_none(),
+        "one attempt at a guest that is up leaves no deadline"
+    );
+}
+
+/// The session's bound covers sending the command, and the answer's covers its status: the command below never ends, and
+/// only the second has passed.
+#[skuld::test]
+fn the_bound_of_the_answer_takes_over_once_the_command_is_sent(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    let session = rig.connect();
+    arm_boot_bound(&session, Duration::from_secs(3600));
+
+    let error = session
+        .open_exec("hold")
+        .unwrap()
+        .collect_answered_by(Some(Deadline::start(Duration::ZERO).unwrap()))
+        .unwrap_err();
+
+    assert!(
+        matches!(error, RequestError::Unanswered(WaitError::OutOfTime(_))),
+        "the command was sent: {error:?}"
+    );
+}
+
+/// A bound that has passed ends nothing once it is replaced.
+#[skuld::test]
+fn the_bound_of_sending_does_not_end_the_wait_for_the_answer(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    let session = rig.connect();
+    arm_boot_bound(&session, Duration::from_secs(3600));
+
+    session.open_exec("exit 0").unwrap().collect_answered_by(None).unwrap();
+
+    let bound = session.inner.deadline.0.borrow().clone();
+    assert!(bound.is_none(), "{bound:?}");
 }
 
 #[skuld::test]
@@ -607,16 +802,19 @@ fn a_booting_session_ends_a_hung_exec_at_the_boot_bound(#[fixture(unicode_home)]
     let rig = Rig::new(home);
     let one_hour = Duration::from_secs(3600);
     let session = rig
-        .connect_with(VmExit::never(), Some(BootBound::start(one_hour).unwrap()))
+        .connect_with(VmExit::never(), Some(Deadline::start(one_hour).unwrap()))
         .expect("connects within the bound");
     // The bound a connect was given is the session's.
-    assert_eq!(session.inner.boot.0.borrow().map(|bound| bound.limit), Some(one_hour));
+    assert_eq!(
+        session.inner.deadline.0.borrow().as_ref().map(|bound| bound.limit),
+        Some(one_hour)
+    );
     arm_boot_bound(&session, Duration::from_millis(200));
     let error = session.exec_collect("hold").unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert!(
         error.message().ends_with(&format!(
-            "boot bound of 200ms (serial log: {})",
+            "it did not happen within 200ms (serial log: {})",
             rig.serial_log.display()
         )),
         "{error}"
@@ -686,9 +884,8 @@ fn connect_to(ka: Keepalive, target: SshTarget) -> Connect {
             key: Arc::new(PrivateKey::from_openssh(target.client_private.expose_secret()).unwrap()),
         },
         ka,
-        handshake_bound: ka.handshake_bound().unwrap(),
         vm: VmExit::never(),
-        boot: None,
+        attempts: Attempts::once(ka).unwrap(),
         ctx: Context {
             addr: target.addr,
             user: target.user.clone(),
@@ -726,9 +923,10 @@ fn the_handshake_bound_is_told_in_units_a_person_reads() {
         .build()
         .unwrap();
     let error = runtime
-        .block_on(silent_peer_connect(ka, &listener).once())
+        .block_on(silent_peer_connect(ka, &listener).once(Deadline::start(ka.handshake_bound().unwrap()).unwrap()))
         .err()
         .expect("the connect fails");
+    let error = passed(error);
     assert!(error.message().contains("handshake bound of 1m 30s"), "{error}");
 }
 
@@ -749,7 +947,7 @@ fn a_command_in_flight_when_the_boot_bound_passes_has_its_channel_closed(#[fixtu
     let session = rig
         .connect_with(
             VmExit::never(),
-            Some(BootBound::start(Duration::from_secs(3600)).unwrap()),
+            Some(Deadline::start(Duration::from_secs(3600)).unwrap()),
         )
         .expect("connects within the bound");
     std::thread::scope(|scope| {
@@ -757,7 +955,7 @@ fn a_command_in_flight_when_the_boot_bound_passes_has_its_channel_closed(#[fixtu
         rig.sshd.wait_for_commands(1);
         arm_boot_bound(&session, Duration::ZERO);
         let error = running.join().unwrap().unwrap_err();
-        assert!(error.message().contains("boot bound"), "{error}");
+        assert!(error.message().contains("it did not happen within 0s"), "{error}");
     });
     rig.sshd.wait_for_close_of("hold");
 }
@@ -774,7 +972,7 @@ fn a_finished_boot_is_no_longer_ended_by_the_boot_bound(#[fixture(unicode_home)]
         .expect("connects");
     // A bound that has already passed: were it still armed, it would end the command at once.
     arm_boot_bound(&session, Duration::ZERO);
-    session.finish_boot();
+    session.lift_deadline();
     std::thread::scope(|scope| {
         let running = scope.spawn(|| session.exec_collect("hold"));
         rig.sshd.wait_for_commands(1);
@@ -785,7 +983,7 @@ fn a_finished_boot_is_no_longer_ended_by_the_boot_bound(#[fixture(unicode_home)]
 }
 
 #[skuld::test]
-fn the_boot_gate_follows_changes_while_a_wait_is_in_flight() {
+fn the_deadline_gate_follows_changes_while_a_wait_is_in_flight() {
     // Virtual time: the deadlines below pass without anyone waiting for them.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -793,7 +991,7 @@ fn the_boot_gate_follows_changes_while_a_wait_is_in_flight() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let gate = BootGate::new(Some(BootBound::start(Duration::from_secs(10)).unwrap()));
+        let gate = DeadlineGate::new(Some(Deadline::start(Duration::from_secs(10)).unwrap()));
         let mut passed = std::pin::pin!(gate.passed());
         let quiet = |seconds| tokio::time::sleep(Duration::from_secs(seconds));
 
@@ -802,19 +1000,17 @@ fn the_boot_gate_follows_changes_while_a_wait_is_in_flight() {
             () = quiet(5) => {}
         }
         // Finishing the boot disarms the wait that is already in flight.
-        gate.finish();
+        gate.set(None);
         tokio::select! {
             _ = &mut passed => panic!("a finished boot was ended by its bound"),
             () = quiet(60) => {}
         }
-        // A bound armed later governs it again, from its own deadline: `BootBound::start` reads the real clock, which
+        // A bound armed later governs it again, from its own deadline: `Deadline::start` reads the real clock, which
         // the paused one has left behind, so the bound is built on the virtual clock.
         let armed = tokio::time::Instant::now();
         let one_second = Duration::from_secs(1);
-        gate.0.send_replace(Some(BootBound {
-            limit: one_second,
-            deadline: (armed + one_second).into_std(),
-        }));
+        let (second, _still) = deadline_at(one_second, (armed + one_second).into_std());
+        gate.set(Some(second));
         tokio::select! {
             _ = &mut passed => panic!("the new bound passed before its deadline"),
             () = tokio::time::sleep(Duration::from_millis(500)) => {}
@@ -827,6 +1023,51 @@ fn the_boot_gate_follows_changes_while_a_wait_is_in_flight() {
             armed.elapsed()
         );
     });
+}
+
+#[skuld::test]
+fn a_deadline_that_was_replaced_ends_nothing_though_it_has_passed_since() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let after = |seconds| {
+        let limit = Duration::from_secs(seconds);
+        deadline_at(limit, (tokio::time::Instant::now() + limit).into_std()).0
+    };
+    runtime.block_on(async {
+        // A `select!` with no order picks at random among what is ready: each round is a chance to pick wrong.
+        for round in 0..64 {
+            let gate = DeadlineGate::new(Some(after(10)));
+            let mut passed = std::pin::pin!(gate.passed());
+            assert!(passed.as_mut().now_or_never().is_none(), "round {round}: early");
+
+            gate.set(Some(after(3600)));
+            tokio::time::advance(Duration::from_secs(20)).await;
+
+            let ended = passed.as_mut().now_or_never().map(|deadline| deadline.limit);
+            assert_eq!(ended, None, "round {round}: ended by the deadline that was replaced");
+        }
+    });
+}
+
+#[skuld::test]
+fn a_refused_connect_keeps_the_error_of_the_connection_as_its_source() {
+    let refused = Failure::Tcp(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+    let ctx = Context {
+        addr: refused_addr(),
+        user: "user".to_owned(),
+        serial_log: std::path::PathBuf::from("serial.log"),
+    };
+
+    let error = Error::from(RequestError::not_sent(refused.into_error(&ctx, None)));
+
+    let source = std::error::Error::source(&error).expect("a source");
+    let source = source
+        .downcast_ref::<std::io::Error>()
+        .expect("the error of the connection");
+    assert_eq!(source.kind(), std::io::ErrorKind::ConnectionRefused);
 }
 
 #[skuld::test]
@@ -898,14 +1139,16 @@ fn a_channel_open_that_fails_by_the_session_task_ending_is_a_lost_connection_bef
     assert!(session.is_alive(), "no end is recorded yet");
 
     for cause in [russh::Error::SendError, russh::Error::Disconnect] {
-        let error = session.inner.channel_not_opened("opening a channel", &cause);
+        let text = cause.to_string();
+        let error = session.inner.channel_not_opened("opening a channel", cause);
 
-        assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{cause}: {error}");
-        assert!(is_not_started(&error), "{cause}: {error}");
+        assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{text}: {error}");
         assert!(
             !error.message().contains("while the connection is up"),
-            "{cause}: {error}"
+            "{text}: {error}"
         );
+        let source = std::error::Error::source(&error).expect("the cause is kept");
+        assert_eq!(source.to_string(), text);
     }
 }
 
@@ -1132,7 +1375,7 @@ fn an_exit_status_that_arrived_is_the_result_and_the_boot_bound_after_it_is_the_
     let session = rig
         .connect_with(
             VmExit::never(),
-            Some(BootBound::start(Duration::from_secs(3600)).unwrap()),
+            Some(Deadline::start(Duration::from_secs(3600)).unwrap()),
         )
         .unwrap();
     let mut stderr = Vec::new();
@@ -1149,7 +1392,7 @@ fn an_exit_status_that_arrived_is_the_result_and_the_boot_bound_after_it_is_the_
         ExecEnd::FinishedWithLoss { status, lost } => {
             assert_eq!(status, ExitStatus::Code(7));
             assert_eq!(lost.kind(), ErrorKind::ConnectionLost, "{lost}");
-            assert!(lost.message().contains("boot"), "{lost}");
+            assert!(lost.message().contains("it did not happen within"), "{lost}");
         }
         other => panic!("{other:?}"),
     }

@@ -29,5 +29,5 @@ fn vm_qemu_spawned_through_the_backend_has_no_console_and_no_window(
         children.join("\n")
     );
     assert_eq!(os::windows_of(pid), 0, "QEMU has a window");
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 }

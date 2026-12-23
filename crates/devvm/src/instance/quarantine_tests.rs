@@ -19,7 +19,7 @@ fn a_stale_verdict_without_an_id_never_moves_a_valid_instance_that_took_the_name
     // new `foo`, whose owner holds its lock.
     let owned = create(&fx, Some("foo"));
     let path = fx.env.dirs.instances().join("foo");
-    let mut report = ReapReport::default();
+    let mut report = ReapReport::start();
 
     fx.registry.quarantine("foo", &path, None, "stale", &mut report);
 
@@ -41,7 +41,7 @@ fn a_stale_verdict_with_another_id_never_moves_the_instance_at_the_path(#[fixtur
     old.destroy(op).unwrap();
     let new = create(&fx, Some("foo")).make_ownerless(&mut || Ok(())).unwrap();
     let path = fx.env.dirs.instances().join("foo");
-    let mut report = ReapReport::default();
+    let mut report = ReapReport::start();
 
     fx.registry.quarantine("foo", &path, Some(old_id), "stale", &mut report);
 
@@ -58,7 +58,7 @@ fn a_stale_verdict_for_a_directory_that_is_now_valid_moves_nothing(#[fixture(uni
     let fx = fixture(home);
     let dir = create(&fx, Some("foo")).make_ownerless(&mut || Ok(())).unwrap();
     let path = fx.env.dirs.instances().join("foo");
-    let mut report = ReapReport::default();
+    let mut report = ReapReport::start();
 
     fx.registry
         .quarantine("foo", &path, Some(*dir.id()), "stale", &mut report);
@@ -80,7 +80,7 @@ fn a_vanished_path_is_success_with_no_warning(#[fixture(unicode_home)] home: &Pa
     dir.destroy(op).unwrap();
 
     for id in [None, Some(id)] {
-        let mut report = ReapReport::default();
+        let mut report = ReapReport::start();
         fx.registry.quarantine("foo", &path, id, "stale", &mut report);
         assert!(
             report.quarantined.is_empty() && report.warnings.is_empty(),
@@ -96,7 +96,7 @@ fn a_file_at_the_path_is_a_vanished_instance_directory(#[fixture(unicode_home)] 
     let path = fx.env.dirs.instances().join("foo");
     std::fs::create_dir_all(fx.env.dirs.instances()).unwrap();
     std::fs::write(&path, "x").unwrap();
-    let mut report = ReapReport::default();
+    let mut report = ReapReport::start();
 
     fx.registry.quarantine("foo", &path, None, "stale", &mut report);
 
@@ -112,7 +112,7 @@ fn a_path_that_cannot_be_looked_at_is_a_warning_not_a_vanished_path(#[fixture(un
     let fx = fixture(home);
     // std refuses a path with a NUL in it before any file-system call: the look fails, and says nothing about the path.
     let path = fx.env.dirs.instances().join("foo\0");
-    let mut report = ReapReport::default();
+    let mut report = ReapReport::start();
 
     fx.registry.quarantine("foo", &path, None, "stale", &mut report);
 
@@ -134,7 +134,7 @@ fn a_quarantine_move_that_fails_is_a_warning_and_leaves_the_directory(#[fixture(
     // The directory of quarantined instances cannot be made: a file is where it belongs.
     std::fs::create_dir_all(fx.registry.quarantine_root()).unwrap();
     std::fs::write(fx.registry.quarantine_root().join("instances"), "x").unwrap();
-    let mut report = ReapReport::default();
+    let mut report = ReapReport::start();
 
     fx.registry.quarantine("foo", &path, None, "stale", &mut report);
 

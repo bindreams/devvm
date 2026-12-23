@@ -92,10 +92,10 @@ windows-sys = { version = "0.61", features = [
 ] }
 uds_windows = "1.2"
 
-# The longest AF_UNIX path of a Unix host (`host/unix.rs`), and an atomic rename that does not replace.
+# The longest AF_UNIX path of a Unix host (`host/unix.rs`), an atomic rename that does not replace, and `poll`.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["event", "fs"] }
 
 # The fake VM reports its own job and console to the tests (`test_support/fake_vm`).
 [target.'cfg(windows)'.dev-dependencies]

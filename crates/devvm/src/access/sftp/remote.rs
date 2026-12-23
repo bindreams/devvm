@@ -72,7 +72,7 @@ impl Remote {
                     .handle
                     .channel_open_session()
                     .await
-                    .map_err(|e| inner.channel_not_opened("opening the SFTP subsystem", &e))?;
+                    .map_err(|e| not_started(inner.channel_not_opened("opening the SFTP subsystem", e)))?;
                 channel
                     .request_subsystem(true, "sftp")
                     .await

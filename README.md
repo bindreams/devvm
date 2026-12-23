@@ -101,6 +101,29 @@ devvm rm dev
   directory and the umask also removes the write or execute bit, or the source directory lacks one of them.
 - `ls` lists the instances created from the current directory; `ls --all` lists every one.
 - `stop` keeps the disk; `start` boots it again. The guest's `/tmp` is empty after a restart: keep files under `~`.
+- `stop` asks the guest to shut down and waits up to 30 seconds for it to power off. `--timeout 2m30s` (or a number of
+  seconds, `--timeout 1.5`) sets another limit and `--no-timeout` none; a request that cannot be sent is then still given
+  up on after 10 minutes. The time starts once other devvm commands on the instance (a `run`, a `cp`) are done; waiting
+  for them has no limit. Finding the VM and asking the guest, over SSH for a macOS guest, are part of it. A guest that is not off in
+  time makes `stop` exit 124 and leaves the VM running: a guest that is only slow still powers off, and a second `stop`
+  waits for it again.
+- After a `stop` that did not see the guest power off (exit 124, `--timeout 0`, or a `stop` that was interrupted), the
+  next `start` waits for the guest to power off, then boots it. If the guest is still up after 10 minutes, `start` exits
+  125 and leaves the VM running; `stop --kill` ends it. It exits 125 at once when it can ask QEMU and QEMU has stopped
+  the VM, as it does when the host's disk is full. `start` does not notice a shutdown begun inside the guest: until the
+  guest has powered off, the instance counts as running and `start` does nothing.
+- `stop --kill` kills the VM when the time runs out, and still exits 124. It also kills a VM whose guest cannot be asked
+  to shut down; when that is for another reason than the time, `stop` exits 125. A guest that was sent the request but
+  whose answer was lost, or that an earlier `stop` asked, may be shutting down: `stop`, with or without `--kill`, gives
+  it the rest of the time, whether or not it can be asked again. With `--no-timeout` that has no limit.
+- `stop --timeout 0` sends the request and exits 0 without waiting for the guest; with `--kill` it sends the request,
+  kills the VM at once and exits 124. Sending the request and getting its answer may take up to 20 seconds; a request
+  that cannot be sent by then, or whose answer is lost while the guest is still up, exits 125, or 124 with `--kill`.
+- macOS runs a macOS guest in a process of its own, which can outlive the VM and still holds the instance's serial log.
+  When only that process is left as the time runs out, `stop` exits 124, says so and kills nothing. `stop --timeout 0`
+  does that only for a VM that had ended before: when the guest powers off after this `stop` asked it, it exits 0. After a kill, macOS
+  gets up to 30 seconds to end it; `stop` then names it in its error, with the exit code it had. In both cases the next
+  `start` waits for that process.
 - A command that waits for another process on the same instance says
   `waiting for <program> (PID <pid>) on instance <name>`, where `<program>` is the name of the holder's executable.
   Only a holder of the exclusive lock is named (`start`, `stop`, `reboot`, `rm`, and devvm's own cleanup of abandoned

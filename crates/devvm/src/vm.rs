@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::access::SshSession;
-use crate::backend::MachineRecord;
+use crate::backend::{EndError, FindOrAwaitGoneOutcome, MachineRecord};
 use crate::contain::Lifetime;
 use crate::engine::Engine;
 use crate::engine::keys::{read_record, read_target};
@@ -16,7 +16,8 @@ use crate::instance::dir::{EndMachineError, InstanceDir, OpExclusive, OpShared};
 use crate::instance::name::InstanceName;
 use crate::instance::registry::Owned;
 use crate::store::fetch::LazyHttp;
-use crate::{Command, Result};
+use crate::vm::ops::{StopBounds, StopOutcome};
+use crate::{Command, Result, StopOptions};
 
 mod image;
 mod launch;
@@ -53,6 +54,8 @@ mod vm_linux_tests;
 /// dies while a method works can fail it with `connection-lost` instead.
 pub trait Guest {
     fn run(&self, cmd: &Command) -> Result<Output>;
+    /// Resets the guest and waits until it has booted again. `unavailable` when an [`Instance::stop`] asked the guest to
+    /// shut down: [`Instance::start`] boots it once it has powered off.
     fn reboot(&self) -> Result<()>;
     /// Copies the host file, symlink or directory `src` to the guest path `dest`.
     ///
@@ -131,6 +134,10 @@ impl Instance {
     /// Starts the VM and leaves it running after this process exits. Does nothing if it already runs. Waits for other
     /// commands working on the instance; `not-found` if one of them removed it.
     ///
+    /// A VM that still runs after an [`Instance::stop`] asked its guest to shut down is waited for, up to 10 minutes, and
+    /// then booted again; a guest that is still up by then is `unavailable`, and the VM is left running. A shutdown that
+    /// was begun inside the guest is not noticed: the VM counts as running until it has powered off.
+    ///
     /// Returns once the guest has finished booting and answers over SSH, the instance record names the machine and the
     /// machine has been released from this process. A guest that does not answer fails the start and is killed.
     /// VMs start on Windows and macOS hosts; on Linux this is `not-supported`.
@@ -151,29 +158,87 @@ impl Instance {
         launch::launch(&self.engine, self.dir(), op, lifetime, &mut |_| Ok(()))
     }
 
-    /// Shuts the VM down and returns once its process has exited. Does nothing to an instance that is not running.
-    /// A shutdown that fails is an error: `remove` is the forceful way.
-    pub fn stop(&self) -> Result<()> {
+    /// Asks the guest to shut down and waits for its VM to end, as long as `options` say. Does nothing to an instance
+    /// that is not running. With [`StopWait::NoWait`](crate::StopWait::NoWait), `Ok` also means that the guest was asked
+    /// and still runs.
+    ///
+    /// A guest that is not down in time is `timed-out`, and a guest that cannot be asked, and that no earlier `stop`
+    /// asked, is the error of that. The VM
+    /// is then left running, and a guest that is only slow still powers off; the next [`Instance::start`] waits for a
+    /// guest that was asked, or that an interrupted `stop` may have asked, and boots it. With [`StopOptions::kill`] it
+    /// has been killed instead, and the error says so. A guest that was sent the request and whose answer was lost, or
+    /// that an earlier `stop` asked, may be shutting down, and gets the same time, whether or not it can be asked
+    /// again; with [`StopWait::NoWait`](crate::StopWait::NoWait) the error is what became of the request, unless the
+    /// guest is down already. A VM that has ended in time while macOS's process for it has not
+    /// is `timed-out` too: nothing is killed, and the next [`Instance::start`] waits for that process. With
+    /// [`StopWait::NoWait`](crate::StopWait::NoWait) that holds for a VM that had ended before this stop; one that ends
+    /// after this stop asked its guest is `Ok`, whatever its process does.
+    pub fn stop(&self, options: &StopOptions) -> Result<()> {
+        if let StopOutcome::Requested = self.stop_machine(options)? {
+            self.engine
+                .progress()
+                .message(&format!("instance {}: shutdown requested", self.dir().name()));
+            return Ok(());
+        }
+        self.engine
+            .progress()
+            .message(&format!("instance {} is stopped", self.dir().name()));
+        Ok(())
+    }
+
+    /// `Ended` for an instance that is not running, too. A machine that has ended or was killed is no longer recorded.
+    fn stop_machine(&self, options: &StopOptions) -> Result<StopOutcome> {
         let dir = self.dir();
         let op = dir.op_exclusive()?;
         let record = dir.record()?;
         let Some(recorded) = &record.machine else {
-            return Ok(());
+            return Ok(StopOutcome::Ended);
         };
         let backend = self.engine.backends().for_guest(record.guest)?;
         let warn = &mut warn_for(&self.engine, dir);
+        let bounds = StopBounds::start(&self.engine, options.wait)?;
         let Some(machine) = recorded.launched() else {
             // The mark is cleared only under this lock, so its launcher died: the machine was never handed over.
-            return dir
-                .end_machine(&op, &**backend, &recorded.machine, self.engine.host(), warn)
-                .map_err(EndMachineError::into_error);
+            let host = self.engine.host();
+            return match dir.end_machine(&op, &**backend, &recorded.machine, host, bounds.find(), warn) {
+                Ok(()) => Ok(StopOutcome::Ended),
+                Err(EndMachineError::End(EndError::Remains(_))) => {
+                    Err(ops::process_remains_in_time(&recorded.machine.serial_log))
+                }
+                Err(e) => Err(e.into_error()),
+            };
         };
-        // A machine the backend does not find is not running: the record is stale.
-        if let Some(mut running) = dir.find_or_await_gone(&op, &**backend, machine)? {
-            let guest = self.engine.guests().os(record.guest)?;
-            ops::shut_down(&self.engine, dir, &op, &*guest, &mut *running)?;
+        let outcome = match dir.find_or_await_gone(&op, &**backend, machine, bounds.find())? {
+            FindOrAwaitGoneOutcome::Running(mut running) => {
+                let guest = self.engine.guests().os(record.guest)?;
+                ops::stop(
+                    &self.engine,
+                    dir,
+                    &op,
+                    &*guest,
+                    &mut *running,
+                    &bounds,
+                    recorded.shutdown_requested,
+                    options.kill,
+                )?
+            }
+            // The record is stale.
+            FindOrAwaitGoneOutcome::Gone => StopOutcome::Ended,
+            FindOrAwaitGoneOutcome::ProcessRemains => {
+                return Err(ops::process_remains_in_time(&machine.serial_log));
+            }
+        };
+        if let StopOutcome::Requested = outcome {
+            return Ok(outcome);
         }
-        dir.retire_machine(&op, machine, self.engine.host(), warn)
+        let retired = dir.retire_machine(&op, machine, self.engine.host(), warn);
+        match outcome {
+            StopOutcome::Killed(error) => Err(match retired {
+                Ok(()) => error,
+                Err(e) => error.with_step_naming(&e, |e| format!("the machine is still recorded ({e})")),
+            }),
+            StopOutcome::Ended | StopOutcome::Requested => retired.map(|()| outcome),
+        }
     }
 
     /// Kills the VM by its recorded identity and deletes the instance. Waits for other commands working on it; if
@@ -190,6 +255,7 @@ impl Instance {
                 &**backend,
                 &recorded.machine,
                 self.engine.host(),
+                None,
                 &mut warn_for(&self.engine, dir),
             )
             .map_err(EndMachineError::into_error)?;

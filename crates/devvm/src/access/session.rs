@@ -1,13 +1,13 @@
 //! The embedded SSH client: connect (with a pinned host key and the instance's client key, or the macOS builder's
-//! password), the keepalive, the VM-exit watcher and the boot bound. `exec` is in `exec.rs`, SFTP in `sftp.rs`.
+//! password), the keepalive, the VM-exit watcher and the deadline. `exec` is in `exec.rs`, SFTP in `sftp.rs`.
 //!
 //! Every blocking method is a facade: the work runs on the runtime of `runtime.rs`, and the calling thread waits on a
 //! channel.
 //!
 //! **What ends a wait.** Nothing here is synchronised by a bare delay. A wait ends when its real condition holds or on
-//! one of these: the VM process is gone ([`VmExit`]); the keepalive finds the peer dead; the **boot bound**, the
-//! failure bound of a guest that is still booting; the **handshake bound**, the failure bound of one connection attempt
-//! to a guest that is supposed to be up. Each failure names what was awaited and the serial log.
+//! one of these: the VM process is gone ([`VmExit`]); the keepalive finds the peer dead; the session's [`Deadline`]
+//! passes, the failure bound of a guest that is booting or shutting down; the **handshake bound**, the failure bound of
+//! one connection attempt to a guest that is supposed to be up. Each failure names what was awaited and the serial log.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicK
 use secrecy::{ExposeSecret, SecretString};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
-use tokio::time::{sleep, sleep_until, timeout};
+use tokio::time::{sleep, sleep_until};
 
 use self::watched::Watched;
 use crate::access::runtime;
@@ -29,7 +29,8 @@ use crate::progress::Progress;
 use crate::{Error, ErrorKind, Result};
 
 pub(crate) use crate::access::exec::ExecEnd;
-use crate::access::exec::{Arrived, EVENT_BUFFER, relay, run_exec};
+use crate::access::exec::{ExecChannel, OnceSent};
+use crate::access::failure::{RequestError, WaitError};
 use crate::access::sftp::Sftp;
 
 pub(super) mod watched;
@@ -53,7 +54,7 @@ pub(crate) struct SshTarget {
     pub client_private: SecretString,
     /// The OpenSSH text of the host key the guest must present; any other is refused.
     pub host_public: String,
-    /// Named in every VM-exit and boot-bound error.
+    /// Named in every VM-exit and deadline error.
     pub serial_log: PathBuf,
 }
 
@@ -65,7 +66,7 @@ pub(crate) struct PasswordTarget {
     pub user: String,
     /// Never stored or logged.
     pub password: SecretString,
-    /// Named in every VM-exit and boot-bound error.
+    /// Named in every VM-exit and deadline error.
     pub serial_log: PathBuf,
 }
 
@@ -207,57 +208,81 @@ pub(crate) fn humanly(duration: Duration) -> String {
     jiff::SignedDuration::try_from(duration).map_or_else(|_| format!("{duration:?}"), |signed| format!("{signed:#}"))
 }
 
-/// The failure bound on a booting guest: one deadline, started when the VM is resumed.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct BootBound {
+/// The failure bound of a wait, or of several waits in a row: a moment, and the time that led to it, which errors name.
+#[derive(Clone, Debug)]
+pub(crate) struct Deadline {
     limit: Duration,
-    deadline: Instant,
+    /// Waits in flight follow it, so whoever holds the sender can move it. [`Deadline::start`] keeps none.
+    at: watch::Receiver<Instant>,
 }
 
-impl BootBound {
-    /// Starts the clock. Refuses (kind `internal`) a `limit` too long for the clock to represent.
-    pub(crate) fn start(limit: Duration) -> Result<BootBound> {
-        let deadline = Instant::now().checked_add(limit).ok_or_else(|| {
+impl Deadline {
+    /// The moment `limit` from now. Refuses (kind `internal`) a `limit` too long for the clock to represent.
+    pub(crate) fn start(limit: Duration) -> Result<Deadline> {
+        let at = Instant::now().checked_add(limit).ok_or_else(|| {
             Error::new(
                 ErrorKind::Internal,
-                format!("a boot bound of {} is too long to represent; lower it", humanly(limit)),
+                format!("a time limit of {} is too long to represent; lower it", humanly(limit)),
             )
         })?;
-        Ok(BootBound { limit, deadline })
+        Ok(Deadline {
+            limit,
+            at: watch::channel(at).1,
+        })
+    }
+
+    pub(crate) fn at(&self) -> Instant {
+        *self.at.borrow()
     }
 
     pub(crate) fn has_passed(&self) -> bool {
-        Instant::now() >= self.deadline
+        Instant::now() >= self.at()
     }
 
     pub(crate) fn limit(&self) -> Duration {
         self.limit
     }
+
+    /// Resolves when the deadline passes.
+    async fn passes(&self) {
+        let mut at = self.at.clone();
+        loop {
+            let moment = *at.borrow_and_update();
+            tokio::select! {
+                biased;
+                // An error is that nobody can move it any more.
+                Ok(()) = at.changed() => {}
+                () = sleep_until(moment.into()) => return,
+            }
+        }
+    }
 }
 
-/// The boot bound of a session while the guest is booting. Waits in flight follow changes to it.
-struct BootGate(watch::Sender<Option<BootBound>>);
+/// The deadline of a session, while it has one. Waits in flight follow changes to it.
+struct DeadlineGate(watch::Sender<Option<Deadline>>);
 
-impl BootGate {
-    fn new(bound: Option<BootBound>) -> BootGate {
-        BootGate(watch::channel(bound).0)
+impl DeadlineGate {
+    fn new(deadline: Option<Deadline>) -> DeadlineGate {
+        DeadlineGate(watch::channel(deadline).0)
     }
 
-    /// From now on no wait is ended by the bound, the ones in flight included.
-    fn finish(&self) {
-        self.0.send_replace(None);
+    /// From now on `deadline` is what ends a wait, the ones in flight included.
+    fn set(&self, deadline: Option<Deadline>) {
+        self.0.send_replace(deadline);
     }
 
-    /// Resolves with the bound once its deadline passes; never while there is none.
-    async fn passed(&self) -> BootBound {
+    /// Resolves with the deadline once it passes; never while there is none.
+    async fn passed(&self) -> Deadline {
         let mut receiver = self.0.subscribe();
         loop {
-            let bound = *receiver.borrow_and_update();
-            match bound {
-                Some(bound) => {
+            let deadline = receiver.borrow_and_update().clone();
+            match deadline {
+                Some(deadline) => {
                     tokio::select! {
-                        () = sleep_until(bound.deadline.into()) => return bound,
+                        // A deadline that was replaced ends nothing, though it has passed since.
+                        biased;
                         _ = receiver.changed() => {}
+                        () = deadline.passes() => return deadline,
                     }
                 }
                 None => {
@@ -384,16 +409,14 @@ impl Context {
         }
     }
 
-    fn bound_passed(&self, awaiting: &str, limit: Duration) -> Error {
-        self.lost(
-            awaiting,
-            &format!("it did not happen within the boot bound of {}", humanly(limit)),
-        )
+    fn out_of_time(&self, awaiting: &str, deadline: &Deadline) -> Error {
+        let limit = humanly(deadline.limit);
+        self.lost(awaiting, &format!("it did not happen within {limit}"))
     }
 }
 
-/// The source of an error for an operation that failed before anything of it reached the guest: its channel could not
-/// be opened. Running it again, on another connection, repeats nothing.
+/// The source of an error for an operation that failed before anything of it reached the guest. Running it again, on
+/// another connection, repeats nothing.
 #[derive(Debug)]
 struct NotStarted;
 
@@ -406,7 +429,7 @@ impl std::fmt::Display for NotStarted {
 impl std::error::Error for NotStarted {}
 
 /// `error`, marked as one of an operation that had not started (see [`is_not_started`]).
-pub(super) fn not_started(error: Error) -> Error {
+pub(crate) fn not_started(error: Error) -> Error {
     error.with_source(NotStarted)
 }
 
@@ -438,13 +461,13 @@ pub(crate) fn is_vm_exited(error: &Error) -> bool {
     std::error::Error::source(error).is_some_and(|source| source.is::<VmExited>())
 }
 
-/// What ends a [`Inner::guarded`] operation besides the VM exiting and the boot bound passing, neither of which marks
-/// its error as one of an operation that had not started.
+/// What ends a [`Inner::guarded`] operation besides the VM exiting and the deadline passing, neither of which marks its
+/// error as one of an operation that had not started.
 #[derive(Clone, Copy)]
 pub(super) enum Watch {
     /// Nothing else: the operation sees the end of the connection itself (a channel that closes), as a race here could
     /// report a lost connection for a command that has finished.
-    VmAndBoot,
+    VmAndDeadline,
     /// The connection ending.
     Transport,
     /// The connection ending, before anything of the operation reached the guest: its error is marked with
@@ -473,8 +496,12 @@ impl Failure {
         let awaiting = format!("waiting for SSH on {} to answer", ctx.addr);
         let within = bound.map_or(String::new(), |b| format!(" within {}", humanly(b)));
         match self {
-            Failure::Tcp(e) => ctx.lost(&awaiting, &format!("no answer{within}; the connection failed: {e}")),
-            Failure::Transport(e) => ctx.lost(&awaiting, &format!("no answer{within}; the handshake failed: {e}")),
+            Failure::Tcp(e) => ctx
+                .lost(&awaiting, &format!("no answer{within}; the connection failed: {e}"))
+                .with_source(e),
+            Failure::Transport(e) => ctx
+                .lost(&awaiting, &format!("no answer{within}; the handshake failed: {e}"))
+                .with_source(e),
             Failure::HostKey { presented, pinned } => Error::new(
                 ErrorKind::HostKey,
                 format!(
@@ -500,7 +527,7 @@ pub(super) struct Inner {
     pub(super) ctx: Context,
     transport: Arc<Transport>,
     vm: VmExit,
-    boot: BootGate,
+    deadline: DeadlineGate,
 }
 
 /// A connection to a guest's SSH server.
@@ -510,28 +537,41 @@ pub(crate) struct SshSession {
 }
 
 impl Inner {
-    /// Runs `operation`, ending it early when the VM process exits, when a booting guest passes its boot bound and, as
-    /// `watch` says, when the connection ends. `awaiting` names the operation in those errors.
+    /// [`SshSession::set_deadline`].
+    pub(super) fn set_deadline(&self, deadline: Option<Deadline>) {
+        self.deadline.set(deadline);
+    }
+
+    /// Runs `operation`, ending it early as [`Inner::interrupted`] says.
     pub(super) async fn guarded<T>(
         &self,
         awaiting: &str,
         watch: Watch,
         operation: impl Future<Output = Result<T>>,
     ) -> Result<T> {
+        tokio::select! {
+            biased;
+            result = operation => result,
+            why = self.interrupted(awaiting, watch) => Err(why.into()),
+        }
+    }
+
+    /// Resolves with why an operation must end early: the VM process exits, the session's deadline passes or, as `watch`
+    /// says, the connection ends. `awaiting` names the operation in the errors.
+    pub(super) async fn interrupted(&self, awaiting: &str, watch: Watch) -> WaitError {
         let transport_ended = async {
             match watch {
-                Watch::VmAndBoot => std::future::pending().await,
+                Watch::VmAndDeadline => std::future::pending().await,
                 Watch::Transport | Watch::TransportBeforeStart => self.transport.ended().await,
             }
         };
         tokio::select! {
             biased;
-            result = operation => result,
-            end = self.vm.gone() => Err(self.ctx.vm_ended(awaiting, &end)),
-            bound = self.boot.passed() => Err(self.ctx.bound_passed(awaiting, bound.limit)),
+            end = self.vm.gone() => WaitError::Failed(self.ctx.vm_ended(awaiting, &end)),
+            deadline = self.deadline.passed() => WaitError::OutOfTime(self.ctx.out_of_time(awaiting, &deadline)),
             reason = transport_ended => {
                 let lost = self.ctx.lost(awaiting, &reason);
-                Err(match watch {
+                WaitError::Failed(match watch {
                     Watch::TransportBeforeStart => not_started(lost),
                     _ => lost,
                 })
@@ -554,22 +594,23 @@ impl Inner {
 
     /// The error for a channel that `cause` kept from opening: the server's refusal on a connection that lives, which
     /// the caller can tell apart, or a lost connection. Nothing of the operation `awaiting` has reached the guest in
-    /// either case ([`is_not_started`]).
+    /// either case.
     ///
     /// Decided by `cause`, not by [`Self::transport_end`]: in russh 0.65.1 the session task closes the handle's
     /// receiver (`client/mod.rs:1359-1366`) before `handler.disconnected` records the end, so a send fails with
     /// `SendError` (`client/mod.rs:844-855`) or a dropped reply with `Disconnect` (`client/mod.rs:768-771`) while
     /// `transport_end` is still `None`. Only the server's answer, `ChannelOpenFailure` (`client/mod.rs:765-767`),
     /// leaves the task running.
-    pub(super) fn channel_not_opened(&self, awaiting: &str, cause: &russh::Error) -> Error {
-        not_started(match cause {
+    pub(super) fn channel_not_opened(&self, awaiting: &str, cause: russh::Error) -> Error {
+        let error = match &cause {
             russh::Error::ChannelOpenFailure(_) => Error::new(
                 ErrorKind::Io,
                 format!("{awaiting}: the channel could not be opened while the connection is up ({cause})"),
             )
             .with_serial_log(&self.ctx.serial_log),
             _ => self.connection_ended(&format!("{awaiting}: the channel could not be opened")),
-        })
+        };
+        error.with_source(cause)
     }
 }
 
@@ -587,14 +628,40 @@ enum Proof {
     Password(SecretString),
 }
 
+/// How often a connect is attempted, and until when.
+#[derive(Clone, Debug)]
+pub(crate) enum Attempts {
+    /// Once: the guest should be up, so a failure is final.
+    Once(Deadline),
+    /// Until one succeeds, as for a booting guest.
+    UntilUp(Deadline),
+}
+
+impl Attempts {
+    /// One attempt within [`Keepalive::handshake_bound`] of `ka`, from now.
+    pub(crate) fn once(ka: Keepalive) -> Result<Attempts> {
+        Ok(Attempts::Once(Deadline::start(ka.handshake_bound()?)?))
+    }
+
+    /// `boot` for a guest that is still booting, `None` for one that should be up.
+    fn of(boot: Option<Deadline>, ka: Keepalive) -> Result<Attempts> {
+        boot.map_or_else(|| Attempts::once(ka), |deadline| Ok(Attempts::UntilUp(deadline)))
+    }
+
+    pub(crate) fn deadline(&self) -> &Deadline {
+        match self {
+            Attempts::Once(deadline) | Attempts::UntilUp(deadline) => deadline,
+        }
+    }
+}
+
 /// Everything one connect needs, owned so it can move into the runtime.
 struct Connect {
     proof: Proof,
+    /// Checked by [`Keepalive::handshake_bound`].
     ka: Keepalive,
-    /// [`Keepalive::handshake_bound`] of `ka`, which `SshSession::connect` has checked.
-    handshake_bound: Duration,
     vm: VmExit,
-    boot: Option<BootBound>,
+    attempts: Attempts,
     ctx: Context,
 }
 
@@ -670,40 +737,43 @@ impl Connect {
                 ctx: self.ctx,
                 transport,
                 vm: self.vm,
-                boot: BootGate::new(self.boot),
+                deadline: DeadlineGate::new(Some(self.attempts.deadline().clone())),
             }),
         }
     }
 
-    /// A single attempt that is final, bounded by the handshake bound and the VM's end.
-    async fn once(self) -> Result<SshSession> {
+    /// A single attempt that is final, ended by `deadline`, the handshake bound, and the VM's end.
+    async fn once(self, deadline: Deadline) -> std::result::Result<SshSession, WaitError> {
         let awaiting = format!("waiting for SSH on {} to answer", self.ctx.addr);
         let config = self.config();
-        let bound = self.handshake_bound;
-        let outcome = tokio::select! {
-            outcome = timeout(bound, self.attempt(&config)) => outcome,
-            end = self.vm.gone() => return Err(self.ctx.vm_ended(&awaiting, &end)),
-        };
-        match outcome {
-            Ok(Ok(parts)) => Ok(self.session(parts)),
-            Ok(Err(failure)) => Err(failure.into_error(&self.ctx, None)),
-            Err(_) => Err(self.ctx.lost(
+        tokio::select! {
+            biased;
+            outcome = self.attempt(&config) => match outcome {
+                Ok(parts) => Ok(self.session(parts)),
+                Err(failure) => Err(failure.into_error(&self.ctx, None).into()),
+            },
+            end = self.vm.gone() => Err(self.ctx.vm_ended(&awaiting, &end).into()),
+            () = deadline.passes() => Err(WaitError::OutOfTime(self.ctx.lost(
                 &awaiting,
-                &format!("no answer within the handshake bound of {}", humanly(bound)),
-            )),
+                &format!("no answer within the handshake bound of {}", humanly(deadline.limit)),
+            ))),
         }
     }
 
-    /// Attempts until one succeeds, the VM exits or the boot bound passes.
-    async fn until_up(self, bound: BootBound, messages: mpsc::UnboundedSender<String>) -> Result<SshSession> {
+    /// Attempts until one succeeds, the VM exits or the deadline passes. None starts once it has passed.
+    async fn until_up(
+        self,
+        deadline: Deadline,
+        messages: mpsc::UnboundedSender<String>,
+    ) -> std::result::Result<SshSession, WaitError> {
         let awaiting = format!("waiting for SSH on {} to answer", self.ctx.addr);
         let config = self.config();
         let mut last: Option<Failure> = None;
         loop {
             tokio::select! {
                 biased;
-                end = self.vm.gone() => return Err(self.ctx.vm_ended(&awaiting, &end)),
-                outcome = self.attempt(&config) => match outcome {
+                end = self.vm.gone() => return Err(self.ctx.vm_ended(&awaiting, &end).into()),
+                outcome = self.attempt(&config), if !deadline.has_passed() => match outcome {
                     Ok(parts) => return Ok(self.session(parts)),
                     Err(failure) => {
                         if last.is_none() {
@@ -712,22 +782,30 @@ impl Connect {
                         last = Some(failure);
                     }
                 },
-                () = sleep_until(bound.deadline.into()) => return Err(self.out_of_time(last, &awaiting, bound)),
+                () = deadline.passes() => return Err(self.out_of_time(last, &awaiting, &deadline)),
             }
             tokio::select! {
                 biased;
-                end = self.vm.gone() => return Err(self.ctx.vm_ended(&awaiting, &end)),
+                end = self.vm.gone() => return Err(self.ctx.vm_ended(&awaiting, &end).into()),
                 () = sleep(RETRY_PAUSE) => {}
-                () = sleep_until(bound.deadline.into()) => return Err(self.out_of_time(last, &awaiting, bound)),
+                () = deadline.passes() => return Err(self.out_of_time(last, &awaiting, &deadline)),
             }
         }
     }
 
-    fn out_of_time(&self, last: Option<Failure>, awaiting: &str, bound: BootBound) -> Error {
-        match last {
-            Some(failure) => failure.into_error(&self.ctx, Some(bound.limit)),
-            None => self.ctx.bound_passed(awaiting, bound.limit),
-        }
+    fn out_of_time(&self, last: Option<Failure>, awaiting: &str, deadline: &Deadline) -> WaitError {
+        WaitError::OutOfTime(match last {
+            Some(failure) => failure.into_error(&self.ctx, Some(deadline.limit)),
+            None => self.ctx.out_of_time(awaiting, deadline),
+        })
+    }
+}
+
+/// `failure` as the error of an operation, marked [`not_started`] when nothing was sent.
+fn of_operation(failure: RequestError) -> Error {
+    match failure {
+        RequestError::NotSent(e) => not_started(e.into()),
+        sent => sent.into(),
     }
 }
 
@@ -739,7 +817,7 @@ impl SshSession {
     /// Connects to the guest and authenticates. `boot` is `Some` for a guest that is still booting: the connect then
     /// retries refusals, resets, a host key that does not match yet and a client key that is not accepted yet
     /// (cloud-init publishes the host key and the authorized key in separate steps) until it succeeds, the VM exits or
-    /// the boot bound passes, and the session stays "booting" until [`SshSession::finish_boot`].
+    /// `boot` passes, and that stays the session's deadline until [`SshSession::lift_deadline`].
     ///
     /// With `boot: None` it makes exactly one attempt and every failure is final: a running guest's keys are in place,
     /// so a mismatch there is a changed key. The attempt is bounded by [`Keepalive::handshake_bound`], so a peer that
@@ -750,10 +828,23 @@ impl SshSession {
         target: &SshTarget,
         ka: Keepalive,
         vm: VmExit,
-        boot: Option<BootBound>,
+        boot: Option<Deadline>,
         progress: &dyn Progress,
     ) -> Result<SshSession> {
-        let handshake_bound = ka.handshake_bound()?;
+        let is_booting = boot.is_some();
+        let session = SshSession::connect_by(target, ka, vm, Attempts::of(boot, ka)?, progress)?;
+        Ok(session.free_unless(is_booting))
+    }
+
+    /// [`SshSession::connect`] with the attempts said. Their deadline, of either kind, stays the session's until
+    /// [`SshSession::lift_deadline`].
+    pub(crate) fn connect_by(
+        target: &SshTarget,
+        ka: Keepalive,
+        vm: VmExit,
+        attempts: Attempts,
+        progress: &dyn Progress,
+    ) -> std::result::Result<SshSession, WaitError> {
         let proof = Proof::Key {
             pinned: PublicKey::from_openssh(&target.host_public)
                 .map_err(|e| key_error("the pinned host key is not an OpenSSH public key", e))?,
@@ -767,7 +858,7 @@ impl SshSession {
             user: target.user.clone(),
             serial_log: target.serial_log.clone(),
         };
-        SshSession::start(proof, ctx, ka, handshake_bound, vm, boot, progress)
+        SshSession::start(proof, ctx, ka, vm, attempts, progress)
     }
 
     /// [`SshSession::connect`] with a password, accepting any host key. A refused password is `io`, naming neither it
@@ -776,40 +867,50 @@ impl SshSession {
         target: &PasswordTarget,
         ka: Keepalive,
         vm: VmExit,
-        boot: Option<BootBound>,
+        boot: Option<Deadline>,
         progress: &dyn Progress,
     ) -> Result<SshSession> {
-        let handshake_bound = ka.handshake_bound()?;
+        let is_booting = boot.is_some();
+        let attempts = Attempts::of(boot, ka)?;
         let ctx = Context {
             addr: target.addr,
             user: target.user.clone(),
             serial_log: target.serial_log.clone(),
         };
         let proof = Proof::Password(target.password.clone());
-        SshSession::start(proof, ctx, ka, handshake_bound, vm, boot, progress)
+        let session = SshSession::start(proof, ctx, ka, vm, attempts, progress)?;
+        Ok(session.free_unless(is_booting))
+    }
+
+    /// This session, under the deadline of its connect only if the guest `is_booting`.
+    fn free_unless(self, is_booting: bool) -> SshSession {
+        if !is_booting {
+            self.lift_deadline();
+        }
+        self
     }
 
     fn start(
         proof: Proof,
         ctx: Context,
         ka: Keepalive,
-        handshake_bound: Duration,
         vm: VmExit,
-        boot: Option<BootBound>,
+        attempts: Attempts,
         progress: &dyn Progress,
-    ) -> Result<SshSession> {
+    ) -> std::result::Result<SshSession, WaitError> {
+        // An SSH client that never gives up on a silent peer is refused, whatever bounds the connect.
+        ka.handshake_bound()?;
         let connect = Connect {
-            handshake_bound,
             ctx,
             proof,
             ka,
             vm,
-            boot,
+            attempts,
         };
         runtime::run_reporting("connecting over SSH", progress, move |messages| async move {
-            match connect.boot {
-                Some(bound) => connect.until_up(bound, messages).await,
-                None => connect.once().await,
+            match connect.attempts.clone() {
+                Attempts::UntilUp(deadline) => connect.until_up(deadline, messages).await,
+                Attempts::Once(deadline) => connect.once(deadline).await,
             }
         })?
     }
@@ -819,61 +920,50 @@ impl SshSession {
         self.inner.transport_end().is_none() && self.inner.vm.verdict().is_none()
     }
 
-    /// Ends the boot phase: from now on the boot bound no longer ends a wait, one already in flight included.
-    pub(crate) fn finish_boot(&self) {
-        self.inner.boot.finish();
+    /// From now on no deadline ends a wait, one already in flight included.
+    pub(crate) fn lift_deadline(&self) {
+        self.set_deadline(None);
+    }
+
+    /// From now on `deadline` is what ends a wait, one already in flight included.
+    pub(crate) fn set_deadline(&self, deadline: Option<Deadline>) {
+        self.inner.set_deadline(deadline);
     }
 
     /// Runs `command` through the guest's SSH `exec`, copying guest stdout and stderr to `out` and `err` as they
     /// arrive, and flushing both when the command ends. A guest that outpaces the writers is slowed down, not buffered.
     /// See [`ExecEnd`] for the three ways it ends.
     ///
-    /// Failures: `connection-lost` (keepalive expiry, a dropped connection, the VM exiting, the boot bound),
-    /// `no-exit-status` (the channel closed without a status while the connection lives), `io`.
+    /// Failures: `connection-lost` (keepalive expiry, a dropped connection, the VM exiting, the deadline),
+    /// `no-exit-status` (the channel closed without a status while the connection lives), `io`. One from before the
+    /// command was sent [`is_not_started`], unless the VM ended.
     pub(crate) fn exec(
         &self,
         command: &str,
         out: &mut dyn std::io::Write,
         err: &mut dyn std::io::Write,
     ) -> Result<ExecEnd> {
-        let (sender, receiver) = mpsc::channel(EVENT_BUFFER);
-        let arrived = Arc::new(Arrived::default());
-        runtime::spawn(run_exec(
-            self.inner.clone(),
-            command.to_owned(),
-            sender,
-            arrived.clone(),
-        ))?;
-        relay(receiver, &arrived, out, err)
+        self.open_exec(command)
+            .and_then(|channel| channel.run(OnceSent::Keep, out, err))
+            .map_err(of_operation)
     }
 
     /// [`SshSession::exec`] into memory: the sinks are `Vec`s, so the host output never closes. What is lost after the
     /// status is in [`Output::loss`].
     pub(crate) fn exec_collect(&self, command: &str) -> Result<Output> {
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        match self.exec(command, &mut stdout, &mut stderr)? {
-            ExecEnd::Finished(status) => Ok(Output {
-                status,
-                stdout,
-                stderr,
-                loss: None,
-            }),
-            ExecEnd::FinishedWithLoss { status, lost } => Ok(Output {
-                status,
-                stdout,
-                stderr,
-                loss: Some(lost),
-            }),
-            ExecEnd::HostOutputClosed { error, lost, .. } => {
-                let error = Error::io(ErrorKind::Internal, "a memory sink refused output", error);
-                Err(match lost {
-                    Some(lost) => {
-                        error.with_step_naming(&lost, |lost| format!("the command's output was lost as well ({lost})"))
-                    }
-                    None => error,
-                })
-            }
-        }
+        self.open_exec(command)
+            .and_then(|channel| channel.collect(OnceSent::Keep))
+            .map_err(of_operation)
+    }
+
+    /// The first half of [`SshSession::exec`]: a channel that the server has confirmed, over which `command` can be
+    /// sent. The session's deadline covers it. Nothing was sent when it fails.
+    pub(crate) fn open_exec(&self, command: &str) -> std::result::Result<ExecChannel, RequestError> {
+        runtime::run(
+            "opening a channel",
+            ExecChannel::open(self.inner.clone(), command.to_owned()),
+        )
+        .map_err(RequestError::not_sent)?
     }
 
     /// Opens the SFTP subsystem.

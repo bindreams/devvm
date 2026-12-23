@@ -11,12 +11,12 @@ use secrecy::{ExposeSecret, SecretString};
 
 use super::MacosGuest;
 use super::seed::{APPLY_SCRIPT, APPLY_SCRIPT_PATH, DAEMON, DAEMON_PATH, SSHD_CONFIG, SSHD_CONFIG_PATH};
-use crate::access::{BootBound, Keepalive, PasswordTarget, SshSession, VmExit};
+use crate::access::{Deadline, Keepalive, PasswordTarget, SshSession, VmExit};
 use crate::backend::vz::backend::{VzBackend, check_vz_spec};
 use crate::backend::vz::checks::macos_27;
 use crate::backend::vz::control::Provision;
 use crate::backend::vz::storage::DISK;
-use crate::backend::{Backend, Endpoint, Machine, MachineRecord, MachineSpec};
+use crate::backend::{Backend, Endpoint, KillOutcome, Machine, MachineRecord, MachineSpec, process_remains_text};
 use crate::contain::{Lifetime, VmProcess};
 use crate::engine::build_dir::record_machine;
 use crate::engine::keys::SSH_USER;
@@ -264,7 +264,7 @@ impl<'a> Build<'a> {
         });
         match ran {
             Ok(()) => Ok(()),
-            Err(error) => Err(self.failed(error, install.kill(), &spec.serial_log)),
+            Err(error) => Err(self.failed(error, install.kill(None), &spec.serial_log)),
         }
     }
 
@@ -299,13 +299,13 @@ impl<'a> Build<'a> {
             });
         match provisioned {
             Ok(()) => Ok(()),
-            Err(error) => Err(self.failed(error, machine.kill(), &spec.serial_log)),
+            Err(error) => Err(self.failed(error, machine.kill(None), &spec.serial_log)),
         }
     }
 
     /// `error` of a machine that was then killed with `killed` ([`after_kill`]), with a copy of its serial log `log` kept.
-    fn failed(&self, error: Error, killed: Result<()>, log: &Path) -> Error {
-        self.ctx.keep_serial_log(log, after_kill(error, killed))
+    fn failed(&self, error: Error, killed: Result<KillOutcome>, log: &Path) -> Error {
+        self.ctx.keep_serial_log(log, after_kill(error, killed, log))
     }
 
     /// A session as the build-only account to the guest of `machine`, once it answers.
@@ -336,7 +336,7 @@ impl<'a> Build<'a> {
             },
             Keepalive::STANDARD,
             VmExit::watch(process)?,
-            Some(BootBound::start(self.ctx.boot_bound)?),
+            Some(Deadline::start(self.ctx.boot_bound)?),
             &*self.ctx.progress,
         )
     }
@@ -361,7 +361,7 @@ fn create_disk(disk: &Path, size: u64) -> Result<()> {
 
 /// Installs [`files`] as root through `sudo`, which reads `password`. The files and `password` are written to the new
 /// host directory `staging` and copied over SFTP to [`GUEST_STAGING`]: the command, which errors quote and the guest's
-/// `ps` shows, names only paths and modes. The guest has booted, so `session`'s boot bound ends nothing from here on.
+/// `ps` shows, names only paths and modes. The guest has booted, so `session`'s deadline ends nothing from here on.
 fn install_files(
     session: &SshSession,
     host: &dyn Host,
@@ -369,7 +369,7 @@ fn install_files(
     staging: &Path,
     password: &SecretString,
 ) -> Result<()> {
-    session.finish_boot();
+    session.lift_deadline();
     let write = |name: &str, bytes: &[u8], private: bool| {
         let path = staging.join(name);
         let written = if private {
@@ -433,10 +433,15 @@ fn install_files(
     ))
 }
 
-/// `error`, naming a kill that failed after it: the VM may still run.
-fn after_kill(error: Error, killed: Result<()>) -> Error {
+/// `error`, naming a kill that failed after it, as the VM may still run, or macOS's process that a kill left holding
+/// `serial_log`.
+fn after_kill(error: Error, killed: Result<KillOutcome>, serial_log: &Path) -> Error {
     match killed {
-        Ok(()) => error,
+        Ok(KillOutcome::Ended) => error,
+        Ok(KillOutcome::ProcessRemains) => {
+            let remains = process_remains_text(serial_log, error.serial_log());
+            error.with_step(remains)
+        }
         Err(kill) => error.with_step_naming(&kill, |kill| {
             format!("cleaning up failed as well, so a VM process that may still run remains ({kill})")
         }),

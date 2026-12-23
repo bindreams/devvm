@@ -3,6 +3,7 @@
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::backend::qemu::uds::UnixStream;
+use crate::host::unix::link::PollLink;
 use crate::host::watch::RETRY;
 use crate::host::{Link, ProcessWatch};
 
@@ -27,7 +28,7 @@ impl ProcessWatch for Flag {
     }
 
     fn link(&self, stream: UnixStream) -> std::io::Result<Box<dyn Link>> {
-        Ok(Box::new(stream))
+        Ok(Box::new(PollLink::new(stream)?))
     }
 }
 

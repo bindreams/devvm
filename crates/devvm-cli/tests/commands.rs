@@ -172,6 +172,7 @@ fn seed_a_running_machine(home: &Home, name: &str) {
         "claim": { "path": dir.join("claim"), "id": "0:0" },
         "no_reboot": false,
         "launch_unfinished": false,
+        "shutdown_requested": false,
     });
     let path = dir.join("record.json");
     let mut record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -259,7 +260,7 @@ fn commands_that_name_no_instance_exit_125_not_found() {
 }
 
 #[skuld::test]
-fn stop_of_a_stopped_instance_does_nothing() {
+fn stop_of_a_stopped_instance_reports_it_stopped() {
     let home = home();
     let cwd = home.project("a");
     home.seed("box", &id(1), &cwd, "none");
@@ -273,7 +274,11 @@ fn stop_of_a_stopped_instance_does_nothing() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "");
-    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("instance box is stopped"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 // Output ==============================================================================================================

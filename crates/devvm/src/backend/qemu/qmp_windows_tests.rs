@@ -117,7 +117,7 @@ fn a_process_that_exits_while_a_read_is_blocked_ends_the_read() {
         let client = scope.spawn(move || qmp.query_status());
         assert_eq!(asked_rx.recv().unwrap(), "query-status");
         process.exit();
-        client.join().unwrap().unwrap_err()
+        crate::Error::from(client.join().unwrap().unwrap_err())
     });
 
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
@@ -146,7 +146,7 @@ fn a_read_that_starts_after_the_process_exited_ends_at_once() {
     process.exit();
     assert_eq!(qmp.wait_for_end().unwrap(), VmEnd::Exited);
     assert_eq!(qmp.wait_for_end().unwrap(), VmEnd::Exited, "a second read");
-    let error = qmp.query_status().unwrap_err();
+    let error = crate::Error::from(qmp.query_status().unwrap_err());
 
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     finished.send(()).unwrap();

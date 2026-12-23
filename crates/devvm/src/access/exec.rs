@@ -6,10 +6,11 @@ use russh::client::Msg;
 use russh::{Channel, ChannelMsg, Sig};
 use tokio::sync::mpsc;
 
+use crate::access::failure::{RequestError, WaitError};
 use crate::access::runtime;
-use crate::access::session::{Inner, Watch};
-use crate::exit::ExitStatus;
-use crate::{Error, ErrorKind, Result};
+use crate::access::session::{Deadline, Inner, Watch, is_vm_exited};
+use crate::exit::{ExitStatus, Output};
+use crate::{Error, ErrorKind};
 
 #[cfg(test)]
 #[path = "exec_tests.rs"]
@@ -21,7 +22,7 @@ pub(crate) enum ExecEnd {
     /// The command ended with this status.
     Finished(ExitStatus),
     /// The command ended with `status`, but then came what devvm cannot carry (output on a stream it does not read, a
-    /// refusal to run the command) or what ended the wait (the VM exited, the boot bound passed); `lost` says what.
+    /// refusal to run the command) or what ended the wait (the VM exited, the deadline passed); `lost` says what.
     /// The status stands: the error that follows an exit status does not take it back.
     FinishedWithLoss { status: ExitStatus, lost: Error },
     /// The host side of the output closed. `exec` returns at once without waiting for a status; the task closes the
@@ -44,7 +45,14 @@ pub(super) const EVENT_BUFFER: usize = 16;
 pub(super) enum Event {
     Out(Vec<u8>),
     Err(Vec<u8>),
-    End(Result<ExitStatus>),
+    End(Result<ExitStatus, RequestError>),
+}
+
+/// What becomes of the session's deadline once a command is sent.
+pub(super) enum OnceSent {
+    Keep,
+    /// This takes its place; `None` is no limit.
+    Replace(Option<Deadline>),
 }
 
 /// What the task running the command has seen arrive, published as soon as it did and whatever the buffer holds. `exec`
@@ -96,7 +104,7 @@ pub(super) fn relay(
     arrived: &Arrived,
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
-) -> Result<ExecEnd> {
+) -> Result<ExecEnd, RequestError> {
     loop {
         let (to_stderr, chunk) = match runtime::wait(events.recv()) {
             Some(Event::Out(chunk)) => (false, chunk),
@@ -114,16 +122,16 @@ pub(super) fn relay(
                         lost,
                     }),
                     (Err(e), Err(error), _) => {
-                        Err(e.together_with(format!("flushing the host output failed ({error})")))
+                        Err(e.map(|e| e.together_with(format!("flushing the host output failed ({error})"))))
                     }
                     (Err(e), Ok(()), _) => Err(e),
                 };
             }
             None => {
-                return Err(Error::new(
+                return Err(RequestError::unanswered(Error::new(
                     ErrorKind::Internal,
                     "the SSH task for the command ended without a result",
-                ));
+                )));
             }
         };
         let sink: &mut dyn std::io::Write = if to_stderr { &mut *err } else { &mut *out };
@@ -159,39 +167,182 @@ fn signal_name(signal: &Sig) -> String {
     }
 }
 
-/// Runs `command`; sends output and then the end to `events`, and publishes the status and the losses in `arrived`. A
-/// receiver that has gone away means the host output closed: the channel is closed and nothing more is sent.
-pub(super) async fn run_exec(inner: Arc<Inner>, command: String, events: mpsc::Sender<Event>, arrived: Arc<Arrived>) {
-    let awaiting = format!("the command `{command}`");
-    // Kept here for the same reason, and for one more: `run` empties it when the channel has ended, so what is left
-    // when the guard drops `run` is a channel with a command still running on it.
-    let mut channel = None;
-    // The channel's end is the authority on whether the connection died, so the guard does not watch the transport.
-    let outcome = inner
-        .guarded(
-            &awaiting,
-            Watch::VmAndBoot,
-            run(&inner, &command, &awaiting, &events, &arrived, &mut channel),
-        )
-        .await;
-    if let Some(channel) = channel {
-        // russh's `Channel` sends no close when dropped: the guest command would keep an output pipe that nobody reads.
-        // The close joins the session's bounded queue of outgoing messages, which nothing drains while the peer holds
-        // back a window or a socket write (a frozen guest, another channel's upload in flight): the guard that ended
-        // `run` bounds this wait too, so the close is sent if there is room and given up if there is none.
-        let _ = inner
-            .guarded(&awaiting, Watch::VmAndBoot, async { Ok(channel.close().await.is_ok()) })
-            .await;
+/// An open channel for one command that was not sent yet ([`SshSession::open_exec`]). Dropped unused, it is closed.
+///
+/// [`SshSession::open_exec`]: crate::access::SshSession::open_exec
+pub(crate) struct ExecChannel {
+    inner: Arc<Inner>,
+    /// `None` once the command's task has it.
+    channel: Option<Channel<Msg>>,
+    command: String,
+}
+
+impl ExecChannel {
+    /// Opens a channel for `command`, until the VM ends or the session's deadline passes.
+    pub(super) async fn open(inner: Arc<Inner>, command: String) -> Result<ExecChannel, RequestError> {
+        let awaiting = awaiting(&command);
+        let channel = tokio::select! {
+            biased;
+            opened = inner.handle.channel_open_session() => {
+                opened.map_err(|e| RequestError::not_sent(inner.channel_not_opened(&awaiting, e)))?
+            }
+            why = inner.interrupted(&awaiting, Watch::VmAndDeadline) => return Err(before_sent(why)),
+        };
+        Ok(ExecChannel {
+            inner,
+            channel: Some(channel),
+            command,
+        })
     }
-    // Read after `run`, which the guard may have dropped: a status that had arrived is still the command's result.
+
+    /// Sends the command and copies its output to `out` and `err` until it ends: the second half of
+    /// [`SshSession::exec`](crate::access::SshSession::exec).
+    pub(super) fn run(
+        mut self,
+        once_sent: OnceSent,
+        out: &mut dyn std::io::Write,
+        err: &mut dyn std::io::Write,
+    ) -> Result<ExecEnd, RequestError> {
+        let (sender, receiver) = mpsc::channel(EVENT_BUFFER);
+        let arrived = Arc::new(Arrived::default());
+        let channel = self
+            .channel
+            .take()
+            .expect("only `run` takes the channel, and it consumes `self`");
+        runtime::spawn(run_exec(
+            self.inner.clone(),
+            channel,
+            std::mem::take(&mut self.command),
+            once_sent,
+            sender,
+            arrived.clone(),
+        ))
+        .map_err(RequestError::not_sent)?;
+        relay(receiver, &arrived, out, err)
+    }
+
+    /// Runs the command as a request, its output into memory: the session's deadline covers sending it, and `answer`
+    /// (`None` is no limit) takes its place from then on.
+    pub(crate) fn collect_answered_by(self, answer: Option<Deadline>) -> Result<Output, RequestError> {
+        self.collect(OnceSent::Replace(answer))
+    }
+
+    /// [`ExecChannel::run`] into memory.
+    pub(super) fn collect(self, once_sent: OnceSent) -> Result<Output, RequestError> {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        match self.run(once_sent, &mut stdout, &mut stderr)? {
+            ExecEnd::Finished(status) => Ok(Output {
+                status,
+                stdout,
+                stderr,
+                loss: None,
+            }),
+            ExecEnd::FinishedWithLoss { status, lost } => Ok(Output {
+                status,
+                stdout,
+                stderr,
+                loss: Some(lost),
+            }),
+            ExecEnd::HostOutputClosed { error, lost, .. } => {
+                let error = Error::io(ErrorKind::Internal, "a memory sink refused output", error);
+                Err(RequestError::unanswered(match lost {
+                    Some(lost) => {
+                        error.with_step_naming(&lost, |lost| format!("the command's output was lost as well ({lost})"))
+                    }
+                    None => error,
+                }))
+            }
+        }
+    }
+}
+
+impl Drop for ExecChannel {
+    fn drop(&mut self) {
+        if let Some(channel) = self.channel.take() {
+            let (inner, awaiting) = (self.inner.clone(), awaiting(&self.command));
+            // Without the runtime the connection is gone too, and the channel with it.
+            let _ = runtime::spawn(async move { close(&inner, &channel, &awaiting).await });
+        }
+    }
+}
+
+/// `command` as the errors name it.
+fn awaiting(command: &str) -> String {
+    format!("the command `{command}`")
+}
+
+/// The failure of a command that `why` ended before it was sent. A VM that has exited is not `NotSent`: there is nobody
+/// left to send it to again. One that can no longer be watched may still run.
+fn before_sent(why: WaitError) -> RequestError {
+    match &why {
+        WaitError::Failed(e) if is_vm_exited(e) => RequestError::Unanswered(why),
+        WaitError::Failed(_) | WaitError::OutOfTime(_) => RequestError::NotSent(why),
+    }
+}
+
+/// Closes `channel`: russh's `Channel` sends no close when dropped, and the guest command would keep an output pipe that
+/// nobody reads.
+///
+/// The close joins the session's bounded queue of outgoing messages, which nothing drains while the peer holds back a
+/// window or a socket write (a frozen guest, another channel's upload in flight): the VM's end and the deadline bound
+/// this wait too, so the close is sent if there is room and given up if there is none.
+async fn close(inner: &Inner, channel: &Channel<Msg>, awaiting: &str) {
+    let _ = inner
+        .guarded(awaiting, Watch::VmAndDeadline, async {
+            Ok(channel.close().await.is_ok())
+        })
+        .await;
+}
+
+/// Sends `command` over the open `channel` and runs it; sends output and then the end to `events`, and publishes the
+/// status and the losses in `arrived`. A receiver that has gone away means the host output closed: the channel is closed
+/// and nothing more is sent.
+pub(super) async fn run_exec(
+    inner: Arc<Inner>,
+    mut channel: Channel<Msg>,
+    command: String,
+    once_sent: OnceSent,
+    events: mpsc::Sender<Event>,
+    arrived: Arc<Arrived>,
+) {
+    let awaiting = awaiting(&command);
+    // The interruption is looked at first: a deadline that passed, or a VM that ended, since the channel was opened
+    // means that nothing is sent.
+    let sent = tokio::select! {
+        biased;
+        why = inner.interrupted(&awaiting, Watch::VmAndDeadline) => Err(before_sent(why)),
+        // It fails only when the connection's task is gone and did not take the command.
+        sent = channel.exec(true, command.as_bytes()) => {
+            sent.map_err(|e| RequestError::not_sent(inner.connection_ended(&awaiting).with_source(e)))
+        }
+    };
+    let (outcome, left_open) = match sent {
+        Err(e) => (Err(e), true),
+        Ok(()) => {
+            if let OnceSent::Replace(deadline) = once_sent {
+                inner.set_deadline(deadline);
+            }
+            // The channel's end is the authority on whether the connection died, so the guard does not watch the
+            // transport.
+            tokio::select! {
+                biased;
+                outcome = pump(&inner, &mut channel, &awaiting, &events, &arrived) => (outcome, false),
+                why = inner.interrupted(&awaiting, Watch::VmAndDeadline) => (Err(RequestError::Unanswered(why)), true),
+            }
+        }
+    };
+    if left_open {
+        close(&inner, &channel, &awaiting).await;
+    }
+    // Read after `pump`, which the guard may have dropped: a status that had arrived is still the command's result.
     match (outcome, arrived.status()) {
         (Ok(None), _) => {} // The host side went away; there is nobody to tell.
         (Ok(Some(status)), _) => {
             let _ = events.send(Event::End(Ok(status))).await;
         }
-        // The VM exited or the boot bound passed after the status arrived: the status stands, and the end is said.
+        // The VM exited or the deadline passed after the status arrived: the status stands, and the end is said.
         (Err(e), Some(status)) => {
-            arrived.lose(e);
+            arrived.lose(e.into());
             let _ = events.send(Event::End(Ok(status))).await;
         }
         (Err(e), None) => {
@@ -200,42 +351,16 @@ pub(super) async fn run_exec(inner: Arc<Inner>, command: String, events: mpsc::S
     }
 }
 
-/// `Ok(None)` when the host output closed. `arrived` has the command's status as soon as it arrives. `slot` holds the
-/// channel from the moment it is open until `run` returns, so the caller can close it when this future is dropped
-/// instead; every other way out has ended the channel already.
-async fn run(
-    inner: &Inner,
-    command: &str,
-    awaiting: &str,
-    events: &mpsc::Sender<Event>,
-    arrived: &Arrived,
-    slot: &mut Option<Channel<Msg>>,
-) -> Result<Option<ExitStatus>> {
-    let opened = inner
-        .handle
-        .channel_open_session()
-        .await
-        .map_err(|e| inner.channel_not_opened(awaiting, &e))?;
-    let channel = slot.insert(opened);
-    let result = pump(inner, channel, command, awaiting, events, arrived).await;
-    *slot = None;
-    result
-}
-
-/// The part of [`run`] on the open `channel`: it closes the channel itself on the ways out that leave the guest command
-/// running.
+/// Carries the command that was sent over `channel` to its end; `Ok(None)` when the host output closed. `arrived` has the
+/// command's status as soon as it arrives. On every way out the channel has ended or is closed here, unless this future
+/// is dropped.
 async fn pump(
     inner: &Inner,
     channel: &mut Channel<Msg>,
-    command: &str,
     awaiting: &str,
     events: &mpsc::Sender<Event>,
     arrived: &Arrived,
-) -> Result<Option<ExitStatus>> {
-    channel
-        .exec(true, command.as_bytes())
-        .await
-        .map_err(|_| inner.connection_ended(awaiting))?;
+) -> Result<Option<ExitStatus>, RequestError> {
     // The command has no stdin, as with `ssh host cmd </dev/null`: one that reads it would wait forever. A send that
     // fails means the connection is gone, which the wait below reports.
     let _ = channel.eof().await;
@@ -254,7 +379,7 @@ async fn pump(
             return arrived
                 .status()
                 .map(Some)
-                .ok_or_else(|| inner.connection_ended(awaiting));
+                .ok_or_else(|| RequestError::unanswered(inner.connection_ended(awaiting)));
         };
         let event = match message {
             ChannelMsg::Data { data } => Event::Out(data.to_vec()),
@@ -269,7 +394,7 @@ async fn pump(
                 );
                 if arrived.status().is_none() {
                     let _ = channel.close().await;
-                    return Err(lost);
+                    return Err(RequestError::unanswered(lost));
                 }
                 arrived.lose(lost);
                 continue;
@@ -299,18 +424,18 @@ async fn pump(
                 );
                 if arrived.status().is_none() {
                     let _ = channel.close().await;
-                    return Err(lost);
+                    return Err(RequestError::Refused(lost));
                 }
                 arrived.lose(lost);
                 continue;
             }
             ChannelMsg::Close => {
                 return arrived.status().map(Some).ok_or_else(|| {
-                    Error::new(
+                    let error = Error::new(
                         ErrorKind::NoExitStatus,
                         format!("the channel for {awaiting} closed without an exit status"),
-                    )
-                    .with_serial_log(&inner.ctx.serial_log)
+                    );
+                    RequestError::unanswered(error.with_serial_log(&inner.ctx.serial_log))
                 });
             }
             // Success, Eof and the requests only a client sends.

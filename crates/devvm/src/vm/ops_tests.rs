@@ -9,21 +9,23 @@ use std::time::Duration;
 use cosca::identity::{ProcessId, ProcessIdRecord};
 use secrecy::ExposeSecret;
 
+use super::{StopBounds, StopOutcome};
 use crate::access::VmExit;
-use crate::backend::MachineRecord;
+use crate::access::session::session_tests::deadline_on_demand;
 use crate::backend::table::table_tests::as_qemu;
+use crate::backend::{Backend, MachineRecord, NOT_ASKED};
 use crate::engine::engine_tests::{
     EngineFixture, engine_fixture, engine_with_bound, gone_process, instance_in, is_there, memory, record_machine,
     running_machine, stub_fixture, watch_with, watched, write_conf,
 };
 use crate::engine::keys::{ensure_keys, keys_dir};
 use crate::exit::ExitStatus;
-use crate::test_support::fixtures::unicode_home;
+use crate::test_support::fixtures::{MemoryProgress, TO_THE_END, unicode_home};
 use crate::test_support::host::TestHost;
 use crate::test_support::sshd::{TestSshd, refused_addr};
-use crate::test_support::stub_backend::{Attach, StubBackend};
+use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
 use crate::vm::Guest;
-use crate::{Command, ErrorKind, Instance};
+use crate::{Command, Error, ErrorKind, Instance, StopOptions, StopWait};
 
 /// The instance `foo` with its keys, recorded as running as this process with its SSH endpoint at the fixture's server,
 /// which trusts the instance's keys.
@@ -277,10 +279,30 @@ fn exec_ends_with_connection_lost_when_the_vm_process_exits(#[fixture(unicode_ho
 // Stop ================================================================================================================
 
 /// `running_instance` on the stub's machine, whose guest shuts down by running `command`, a script of the test server.
-fn shut_down_by(home: &Path, command: &str) -> (EngineFixture, Arc<StubBackend>, Instance) {
+pub(super) fn shut_down_by(home: &Path, command: &str) -> (EngineFixture, Arc<StubBackend>, Instance) {
     let (fx, stub, _) = stub_fixture(home, Attach::Running);
     fx.guests.shuts_down_by(command);
     let instance = running_instance(&fx, home);
+    (fx, stub, instance)
+}
+
+/// [`shut_down_by`] with the instance opened through an engine that reports to `progress`.
+pub(super) fn shut_down_by_telling(
+    home: &Path,
+    command: &str,
+    progress: Arc<MemoryProgress>,
+) -> (EngineFixture, Arc<StubBackend>, Instance) {
+    let (mut fx, stub, _) = shut_down_by(home, command);
+    fx.engine = engine_with_bound(
+        fx.env.dirs.clone(),
+        &TestHost,
+        as_qemu(stub.clone()),
+        fx.guests.clone(),
+        progress,
+        crate::engine::DEFAULT_BOOT_BOUND,
+        Arc::new(crate::engine::NoHooks),
+    );
+    let instance = Instance::open_in(&fx.engine, "foo").unwrap();
     (fx, stub, instance)
 }
 
@@ -290,7 +312,7 @@ fn stop_of_a_guest_shut_down_from_inside_runs_its_command_then_waits_for_the_mac
 ) {
     let (fx, stub, instance) = shut_down_by(home, "exit 0");
 
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
 
     assert_eq!(fx.server.commands(), ["exit 0"]);
     assert_eq!(
@@ -312,7 +334,7 @@ fn stop_takes_a_connection_lost_under_the_shutdown_command_as_the_shutdown_under
 ) {
     let (fx, stub, instance) = shut_down_by(home, "drop-connection");
 
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
 
     assert_eq!(fx.server.commands(), ["drop-connection"]);
     assert_eq!(
@@ -327,7 +349,7 @@ fn stop_takes_a_connection_lost_under_the_shutdown_command_as_the_shutdown_under
 fn stop_takes_a_shutdown_command_ended_by_a_signal_as_the_shutdown_under_way(#[fixture(unicode_home)] home: &Path) {
     let (fx, stub, instance) = shut_down_by(home, "signal TERM");
 
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
 
     assert_eq!(fx.server.commands(), ["signal TERM"]);
     assert_eq!(
@@ -346,7 +368,7 @@ fn stop_takes_a_shutdown_command_ended_by_a_signal_as_the_shutdown_under_way(#[f
 fn stop_takes_a_shutdown_command_hung_up_on_as_the_shutdown_under_way(#[fixture(unicode_home)] home: &Path) {
     let (fx, stub, instance) = shut_down_by(home, "signal HUP");
 
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
 
     assert_eq!(fx.server.commands(), ["signal HUP"]);
     assert_eq!(
@@ -360,12 +382,13 @@ fn stop_takes_a_shutdown_command_hung_up_on_as_the_shutdown_under_way(#[fixture(
 /// A crash is not the guest going down: the command failed, and the machine still runs.
 fn assert_stop_fails_naming(home: &Path, command: &str, named: &str) {
     let (_fx, stub, instance) = shut_down_by(home, command);
+    stub.never_end();
 
-    let error = instance.stop().expect_err("the shutdown command crashed");
+    let error = instance.stop(&TO_THE_END).expect_err("the shutdown command crashed");
 
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert!(error.message().contains(named), "{error}");
-    assert!(!stub.calls().contains(&"await_end".to_owned()), "{:?}", stub.calls());
+    assert_eq!(stub.calls(), ["attach", "await_end"], "nothing is killed");
     assert!(recorded(&instance).is_some(), "the machine is still recorded");
 }
 
@@ -386,30 +409,33 @@ fn stop_fails_naming_the_status_of_a_failed_shutdown_command_and_leaves_the_mach
     #[fixture(unicode_home)] home: &Path,
 ) {
     let (_fx, stub, instance) = shut_down_by(home, "exit 3");
+    stub.never_end();
 
-    let error = instance.stop().expect_err("the guest refused to shut down");
+    let error = instance.stop(&TO_THE_END).expect_err("the guest refused to shut down");
 
     assert_eq!(error.serial_log(), Some(home.join("serial.log").as_path()), "{error}");
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert!(error.message().contains("exit code 3"), "{error}");
     assert!(error.message().contains("exit 3"), "names the command: {error}");
-    assert!(!stub.calls().contains(&"await_end".to_owned()), "{:?}", stub.calls());
+    assert_eq!(stub.calls(), ["attach", "await_end"], "nothing is killed");
     assert!(recorded(&instance).is_some(), "the machine is still recorded");
 }
 
 /// [`answering_at`] an address where nothing listens.
-fn unreachable_by(home: &Path, process: ProcessIdRecord) -> (EngineFixture, Arc<StubBackend>, Instance) {
+pub(super) fn unreachable_by(home: &Path, process: ProcessIdRecord) -> (EngineFixture, Arc<StubBackend>, Instance) {
     answering_at(home, refused_addr(), process)
 }
 
-/// `shut_down_by` with the machine's SSH endpoint at `addr` and its process `process`, under a boot bound of 300 ms:
-/// `fx.engine` is the engine the instance is opened through, over the same stub.
+/// `shut_down_by` with the machine's SSH endpoint at `addr` and its process `process`, under a boot bound of 300 ms,
+/// which is not a stop's: `fx.engine` is the engine the instance is opened through, over the same stub. The machine
+/// stays up.
 fn answering_at(
     home: &Path,
     addr: std::net::SocketAddr,
     process: ProcessIdRecord,
 ) -> (EngineFixture, Arc<StubBackend>, Instance) {
     let (mut fx, stub, instance) = shut_down_by(home, "exit 0");
+    stub.never_end();
     let mut machine = running_machine(home, addr);
     machine.process = process;
     record_machine(instance.dir(), &machine);
@@ -426,19 +452,486 @@ fn answering_at(
     (fx, stub, instance)
 }
 
+/// A stop that gives its guest `millis`, then kills the VM if `kill`.
+pub(super) fn within(millis: u64, kill: bool) -> StopOptions {
+    StopOptions {
+        wait: StopWait::Within(Duration::from_millis(millis)),
+        kill,
+    }
+}
+
+/// The last of the stub's calls that ends or awaits its machine.
+pub(super) fn without_waiting(kill: bool) -> StopOptions {
+    StopOptions {
+        wait: StopWait::NoWait,
+        kill,
+    }
+}
+
+fn last_call(stub: &StubBackend) -> String {
+    stub.calls().last().cloned().unwrap_or_default()
+}
+
 #[skuld::test]
-fn stop_of_a_running_guest_whose_ssh_cannot_be_reached_fails_at_the_boot_bound_and_leaves_the_machine(
+fn stop_that_cannot_reach_its_guest_in_time_says_it_was_never_asked_and_leaves_the_machine(
     #[fixture(unicode_home)] home: &Path,
 ) {
     let (fx, stub, instance) = unreachable_by(home, ProcessId::current().to_record().unwrap());
 
-    let error = instance.stop().expect_err("the guest was never told to shut down");
+    let error = instance
+        .stop(&within(400, false))
+        .expect_err("the guest cannot be reached");
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(error.message().contains("400ms"), "names the timeout: {error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
+    assert!(error.message().contains("--kill"), "{error}");
+    assert!(!error.message().contains("boot bound"), "{error}");
+    assert_eq!(error.serial_log(), Some(home.join("serial.log").as_path()), "{error}");
+    assert!(fx.server.commands().is_empty(), "{:?}", fx.server.commands());
+    assert_eq!(stub.calls(), ["attach", "await_end"], "nothing is killed");
+    assert!(recorded(&instance).is_some(), "the machine is still recorded");
+}
+
+#[skuld::test]
+fn stop_with_kill_that_cannot_reach_its_guest_in_time_kills_the_machine(#[fixture(unicode_home)] home: &Path) {
+    let (_fx, stub, instance) = unreachable_by(home, ProcessId::current().to_record().unwrap());
+
+    let error = instance
+        .stop(&within(300, true))
+        .expect_err("the guest cannot be reached");
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
+    assert!(error.message().contains("the VM was killed"), "{error}");
+    assert_eq!(last_call(&stub), "kill");
+    assert!(
+        recorded(&instance).is_none(),
+        "the killed machine is no longer recorded"
+    );
+}
+
+#[skuld::test]
+fn stop_of_a_guest_that_takes_the_command_and_stays_up_names_the_timeout_and_kill(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (fx, stub, instance) = shut_down_by(home, "exit 0");
+    stub.never_end();
+
+    let error = instance
+        .stop(&StopOptions::default())
+        .expect_err("the guest does not power off");
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(error.message().contains("did not power off within 30s"), "{error}");
+    assert!(error.message().contains("--kill"), "{error}");
+    assert!(!error.message().contains(NOT_ASKED), "{error}");
+    assert_eq!(fx.server.commands(), ["exit 0"]);
+    assert_eq!(last_call(&stub), "await_end");
+    assert!(recorded(&instance).is_some(), "the machine is still recorded");
+}
+
+#[skuld::test]
+fn stop_with_kill_of_a_guest_that_takes_the_command_and_stays_up_kills_the_machine(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (fx, stub, instance) = shut_down_by(home, "exit 0");
+    stub.never_end();
+
+    let error = instance
+        .stop(&StopOptions {
+            kill: true,
+            ..StopOptions::default()
+        })
+        .expect_err("the guest does not power off");
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(error.message().contains("did not power off within 30s"), "{error}");
+    assert!(error.message().contains("the VM was killed"), "{error}");
+    assert_eq!(fx.server.commands(), ["exit 0"]);
+    assert_eq!(last_call(&stub), "kill");
+    assert!(
+        recorded(&instance).is_none(),
+        "the killed machine is no longer recorded"
+    );
+}
+
+/// Stops the machine of `instance`, found as `stub` finds it, within `bounds`.
+pub(super) fn stop_within(
+    fx: &EngineFixture,
+    stub: &StubBackend,
+    instance: &Instance,
+    bounds: &StopBounds,
+    kill: bool,
+) -> crate::Result<StopOutcome> {
+    let dir = instance.dir();
+    let op = dir.op_exclusive().unwrap();
+    let record = dir.record().unwrap();
+    let guest = fx.engine.guests().os(record.guest).unwrap();
+    let mut machine = stub.attach(&record.machine.unwrap().machine).unwrap();
+    super::stop(&fx.engine, dir, &op, &*guest, &mut *machine, bounds, false, kill)
+}
+
+/// The command reached the guest, so a timeout that passes under it is a guest that stayed up.
+#[skuld::test]
+fn stop_whose_command_hangs_ends_at_the_timeout_and_does_not_say_the_guest_was_never_asked(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (fx, stub, instance) = shut_down_by(home, "hold");
+    stub.never_end();
+    let (deadline, lets_pass) = deadline_on_demand();
+
+    let stopped = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            fx.server.wait_for_commands(1);
+            lets_pass.now();
+        });
+        stop_within(&fx, &stub, &instance, &StopBounds::Within(deadline), false)
+    });
+
+    let error = stopped.err().expect("the command hangs");
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(error.message().contains("did not power off within 1h"), "{error}");
+    assert!(!error.message().contains(NOT_ASKED), "{error}");
+    assert_eq!(fx.server.commands(), ["hold"]);
+    assert_eq!(stub.calls(), ["attach", "await_end"]);
+}
+
+/// A guest that goes down accepts connections and drops them: there is time left, so a kill would come too early.
+#[skuld::test]
+fn stop_asks_again_after_a_session_that_ended_before_the_command_was_sent(#[fixture(unicode_home)] home: &Path) {
+    type Misbehave = fn(&TestSshd, usize);
+    let cases: [(&str, Misbehave); 2] = [
+        ("dropped", TestSshd::drop_on_channel_opens),
+        ("refused", TestSshd::refuse_channel_opens),
+    ];
+    for (name, misbehave) in cases {
+        let home = &home.join(name);
+        std::fs::create_dir_all(home).unwrap();
+        let (fx, stub, instance) = shut_down_by(home, "exit 0");
+        misbehave(&fx.server, 2);
+
+        let stopped = instance.stop(&StopOptions {
+            wait: StopWait::Unbounded,
+            kill: true,
+        });
+
+        stopped.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(fx.server.commands(), ["exit 0"], "{name}");
+        assert_eq!(fx.server.connections(), 3, "{name}");
+        assert_eq!(stub.calls(), ["attach", "await_end"], "{name}");
+    }
+}
+
+/// Neither a session that is lost nor a channel that is refused while the connection is up has sent anything.
+#[skuld::test]
+fn stop_whose_sessions_all_fail_before_the_command_is_sent_fails_at_the_timeout(#[fixture(unicode_home)] home: &Path) {
+    type Misbehave = fn(&TestSshd, usize);
+    let cases: [(&str, Misbehave); 2] = [
+        ("dropped", TestSshd::drop_on_channel_opens),
+        ("refused", TestSshd::refuse_channel_opens),
+    ];
+    for (name, misbehave) in cases {
+        let home = &home.join(name);
+        std::fs::create_dir_all(home).unwrap();
+        let (fx, stub, instance) = shut_down_by(home, "exit 0");
+        stub.never_end();
+        misbehave(&fx.server, usize::MAX);
+        let (deadline, lets_pass) = deadline_on_demand();
+        let mut logins = 0;
+        fx.server.on_login(move || {
+            logins += 1;
+            if logins == 2 {
+                lets_pass.now();
+            }
+        });
+
+        let error = stop_within(&fx, &stub, &instance, &StopBounds::Within(deadline), false)
+            .err()
+            .expect("the command cannot be sent");
+
+        assert_eq!(error.kind(), ErrorKind::TimedOut, "{name}: {error}");
+        assert!(error.message().contains(NOT_ASKED), "{name}: {error}");
+        for said in [
+            "the last session could not send the request (",
+            "the channel could not be opened",
+        ] {
+            assert!(error.message().contains(said), "{name}: {said}: {error}");
+        }
+        assert_eq!(fx.server.connections(), 2, "{name}");
+        assert_eq!(stub.calls(), ["attach", "await_end"], "{name}: nothing is killed");
+    }
+}
+
+/// The session fails while its deadline has already passed: the watch of the VM is looked at before the deadline is.
+#[skuld::test]
+fn stop_whose_session_fails_once_the_time_has_passed_does_not_connect_again(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, instance) = shut_down_by(home, "exit 0");
+    stub.never_end();
+    let (fails, failure) = mpsc::channel::<()>();
+    let watch = VmExit::when(move || {
+        let _ = failure.recv();
+        Err(Error::new(ErrorKind::Io, "the VM process cannot be waited on"))
+    })
+    .unwrap();
+    watch_with(&fx.engine, recorded(&instance).unwrap().process, watch.clone());
+    let (deadline, lets_pass) = deadline_on_demand();
+    fx.guests.on_wrap(move || {
+        let _ = fails.send(());
+        crate::access::runtime::wait(watch.gone());
+        lets_pass.now();
+    });
+
+    let error = stop_within(&fx, &stub, &instance, &StopBounds::Within(deadline), false)
+        .err()
+        .expect("the command cannot be sent");
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
+    assert!(
+        error.message().contains("the VM process cannot be waited on"),
+        "names how the last session ended: {error}"
+    );
+    // The server counts connections in the order they arrive, so once the run is served, one that the stop made before
+    // it and that arrived is counted. One that was given up on before it arrived is not.
+    instance.run(&Command::new(["exit", "0"])).unwrap();
+    assert_eq!(fx.server.connections(), 2, "one of the stop and one of the run");
+}
+
+#[skuld::test]
+fn stop_whose_sessions_end_before_the_command_is_sent_ends_with_the_machine(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, instance) = shut_down_by(home, "exit 0");
+    fx.server.drop_on_channel_opens(usize::MAX);
+    let server = fx.server.clone();
+    let exit = VmExit::when(move || {
+        server.wait_for_held_request();
+        Ok(())
+    });
+    watch_with(&fx.engine, recorded(&instance).unwrap().process, exit.unwrap());
+
+    instance.stop(&TO_THE_END).unwrap();
+
+    assert_eq!(last_call(&stub), "await_end");
+    assert!(recorded(&instance).is_none(), "the ended machine is no longer recorded");
+}
+
+#[skuld::test]
+fn stop_with_a_timeout_of_zero_tries_one_session(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, instance) = shut_down_by(home, "exit 0");
+    stub.never_end();
+    fx.server.drop_on_channel_opens(1);
+
+    let error = instance.stop(&without_waiting(false)).expect_err("nothing was sent");
 
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
-    assert!(error.message().contains("300ms"), "names the boot bound: {error}");
-    assert!(fx.server.commands().is_empty(), "{:?}", fx.server.commands());
-    assert!(!stub.calls().contains(&"await_end".to_owned()), "{:?}", stub.calls());
+    assert!(error.message().contains(NOT_ASKED), "{error}");
+    assert_eq!(fx.server.connections(), 1);
+    assert_eq!(stub.calls(), ["attach", "await_end"]);
+}
+
+#[skuld::test]
+fn stop_with_a_timeout_of_zero_runs_the_command_and_leaves_the_guest_to_end(#[fixture(unicode_home)] home: &Path) {
+    let progress = memory();
+    let (fx, stub, instance) = shut_down_by_telling(home, "exit 0", progress.clone());
+    stub.never_end();
+
+    instance.stop(&without_waiting(false)).expect("the request was sent");
+
+    assert_eq!(fx.server.commands(), ["exit 0"]);
+    assert!(!stub.calls().contains(&"kill".to_owned()), "{:?}", stub.calls());
+    assert!(recorded(&instance).is_some(), "the machine still runs");
+    assert_eq!(progress.messages().last().unwrap(), "instance foo: shutdown requested");
+}
+
+#[skuld::test]
+fn stop_with_a_timeout_of_zero_and_kill_runs_the_command_then_kills(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, instance) = shut_down_by(home, "exit 0");
+    stub.never_end();
+
+    let error = instance
+        .stop(&without_waiting(true))
+        .expect_err("the machine was killed");
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(error.message().contains("the VM was killed"), "{error}");
+    assert_eq!(fx.server.commands(), ["exit 0"]);
+    assert_eq!(last_call(&stub), "kill");
+    assert!(
+        recorded(&instance).is_none(),
+        "the killed machine is no longer recorded"
+    );
+}
+
+/// One attempt, not a wait for a guest that may come up: nothing was sent, which is no success.
+#[skuld::test]
+fn stop_with_a_timeout_of_zero_fails_when_the_guest_cannot_be_reached(#[fixture(unicode_home)] home: &Path) {
+    let (_fx, stub, instance) = unreachable_by(home, ProcessId::current().to_record().unwrap());
+
+    let error = instance.stop(&without_waiting(false)).expect_err("nothing was sent");
+
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
+    assert_eq!(stub.calls(), ["attach", "await_end"]);
     assert!(recorded(&instance).is_some(), "the machine is still recorded");
+}
+
+#[skuld::test]
+fn stop_with_a_timeout_of_zero_and_kill_kills_a_guest_that_cannot_be_reached(#[fixture(unicode_home)] home: &Path) {
+    let (_fx, stub, instance) = unreachable_by(home, ProcessId::current().to_record().unwrap());
+
+    let error = instance
+        .stop(&without_waiting(true))
+        .expect_err("the machine was killed");
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
+    assert!(error.message().contains("the VM was killed"), "{error}");
+    assert_eq!(last_call(&stub), "kill");
+    assert!(
+        recorded(&instance).is_none(),
+        "the killed machine is no longer recorded"
+    );
+}
+
+#[skuld::test]
+fn stop_with_kill_kills_a_machine_whose_shutdown_command_failed_and_keeps_that_error(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (_fx, stub, instance) = shut_down_by(home, "exit 3");
+    stub.never_end();
+
+    let error = instance
+        .stop(&StopOptions {
+            wait: StopWait::Unbounded,
+            kill: true,
+        })
+        .expect_err("the guest refused to shut down");
+
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+    assert!(error.message().contains("exit code 3"), "{error}");
+    assert!(error.message().contains("the VM was killed"), "{error}");
+    assert_eq!(last_call(&stub), "kill");
+    assert!(
+        recorded(&instance).is_none(),
+        "the killed machine is no longer recorded"
+    );
+}
+
+#[skuld::test]
+fn stop_without_a_timeout_awaits_the_end_without_a_deadline(#[fixture(unicode_home)] home: &Path) {
+    let (_fx, stub, instance) = shut_down_by(home, "exit 0");
+
+    instance.stop(&TO_THE_END).unwrap();
+
+    assert_eq!(stub.deadlines(), [(WaitKind::End, None)]);
+}
+
+/// `unreachable_by`, with an SSH server that ends every connection, as one that is switched off or refuses the key for
+/// good does. A connect with no bound ends too, as another outcome: the VM counts as exited at the fiftieth attempt.
+fn refusing_for_good(home: &Path) -> (EngineFixture, Arc<StubBackend>, Instance) {
+    let process = ProcessId::current().to_record().unwrap();
+    let (fx, stub, instance) = unreachable_by(home, process.clone());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    record_machine(instance.dir(), &running_machine(home, listener.local_addr().unwrap()));
+    let exit = VmExit::when(move || {
+        for _ in 0..50 {
+            drop(listener.accept());
+        }
+        Ok(())
+    });
+    watch_with(&fx.engine, process, exit.unwrap());
+    (fx, stub, instance)
+}
+
+/// No timeout is how long the guest may take to power off, not how long SSH may take to answer.
+#[skuld::test]
+fn stop_without_a_timeout_stops_connecting_at_the_boot_bound(#[fixture(unicode_home)] home: &Path) {
+    let (_fx, stub, instance) = refusing_for_good(home);
+
+    let error = instance.stop(&TO_THE_END).expect_err("the guest cannot be reached");
+
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
+    assert_eq!(stub.calls(), ["attach", "await_end"], "nothing is killed");
+    assert!(recorded(&instance).is_some(), "the machine is still recorded");
+}
+
+#[skuld::test]
+fn stop_with_kill_and_without_a_timeout_kills_a_guest_that_cannot_be_reached(#[fixture(unicode_home)] home: &Path) {
+    let (_fx, stub, instance) = refusing_for_good(home);
+
+    let error = instance
+        .stop(&StopOptions {
+            wait: StopWait::Unbounded,
+            kill: true,
+        })
+        .expect_err("the guest cannot be reached");
+
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
+    assert!(error.message().contains("the VM was killed"), "{error}");
+    assert_eq!(last_call(&stub), "kill");
+    assert!(
+        recorded(&instance).is_none(),
+        "the killed machine is no longer recorded"
+    );
+}
+
+/// The first `stop` asked the guest, so the second may only speak of itself.
+#[skuld::test]
+fn a_second_stop_that_cannot_reach_the_guest_speaks_only_of_itself(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, instance) = shut_down_by(home, "exit 0");
+    stub.never_end();
+    instance
+        .stop(&StopOptions {
+            wait: StopWait::Within(Duration::from_secs(3600)),
+            kill: false,
+        })
+        .expect_err("the guest stays up");
+    assert_eq!(fx.server.commands(), ["exit 0"]);
+    // Its sshd has gone with the shutdown under way.
+    record_machine(instance.dir(), &running_machine(home, refused_addr()));
+
+    let error = instance
+        .stop(&within(400, false))
+        .expect_err("the guest cannot be reached");
+
+    assert!(
+        error
+            .message()
+            .contains("this command did not ask the guest to shut down"),
+        "{error}"
+    );
+}
+
+#[skuld::test]
+fn stop_takes_a_timeout_too_long_for_the_clock_as_none(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, instance) = shut_down_by(home, "exit 0");
+
+    instance
+        .stop(&StopOptions {
+            wait: StopWait::Within(Duration::MAX),
+            kill: false,
+        })
+        .unwrap();
+
+    assert_eq!(fx.server.commands(), ["exit 0"]);
+    assert_eq!(stub.deadlines(), [(WaitKind::End, None)]);
+}
+
+#[skuld::test]
+fn stop_of_a_guest_shut_down_by_a_command_shows_that_it_waits_for_ssh(#[fixture(unicode_home)] home: &Path) {
+    let progress = memory();
+    let (_fx, _stub, instance) = shut_down_by_telling(home, "exit 0", progress.clone());
+
+    instance.stop(&TO_THE_END).unwrap();
+
+    assert_eq!(progress.tasks_begun("stopping foo"), 1);
+    assert_eq!(
+        progress.statuses(),
+        ["waiting for SSH", "waiting for the guest to power off"]
+    );
+    assert_eq!(progress.messages().last().unwrap(), "instance foo is stopped");
 }
 
 #[skuld::test]
@@ -449,7 +942,9 @@ fn stop_of_a_guest_with_another_host_key_until_the_boot_bound_names_the_serial_l
     let other = TestSshd::awaiting_keys();
     let (_fx, _stub, instance) = answering_at(home, other.addr(), ProcessId::current().to_record().unwrap());
 
-    let error = instance.stop().expect_err("the guest was never told to shut down");
+    let error = instance
+        .stop(&TO_THE_END)
+        .expect_err("the guest was never told to shut down");
 
     assert_eq!(error.serial_log(), Some(home.join("serial.log").as_path()), "{error}");
 }
@@ -458,7 +953,7 @@ fn stop_of_a_guest_with_another_host_key_until_the_boot_bound_names_the_serial_l
 fn stop_of_a_guest_whose_ssh_cannot_be_reached_after_its_process_exited_ends_it(#[fixture(unicode_home)] home: &Path) {
     let (_fx, stub, instance) = unreachable_by(home, gone_process());
 
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
 
     assert_eq!(
         stub.calls().last().map(String::as_str),
@@ -474,7 +969,7 @@ fn stop_of_a_guest_whose_target_cannot_be_read_after_its_process_exited_ends_it(
     let (_fx, stub, instance) = unreachable_by(home, gone_process());
     std::fs::remove_dir_all(keys_dir(instance.dir())).unwrap();
 
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
 
     assert_eq!(
         stub.calls().last().map(String::as_str),
@@ -491,7 +986,7 @@ fn stop_of_a_guest_whose_ssh_cannot_be_reached_while_its_process_exits_ends_it(#
     let exit = exit_on_demand(&fx, &instance);
     exit.send(()).unwrap();
 
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
 
     assert_eq!(
         stub.calls().last().map(String::as_str),
@@ -503,24 +998,11 @@ fn stop_of_a_guest_whose_ssh_cannot_be_reached_while_its_process_exits_ends_it(#
 }
 
 #[skuld::test]
-fn stop_fails_with_the_error_of_a_shutdown_command_that_ended_without_a_status_and_leaves_the_machine(
-    #[fixture(unicode_home)] home: &Path,
-) {
-    let (_fx, stub, instance) = shut_down_by(home, "close-no-status");
-
-    let error = instance.stop().expect_err("the command did not say it ran");
-
-    assert_eq!(error.kind(), ErrorKind::NoExitStatus, "{error}");
-    assert!(!stub.calls().contains(&"await_end".to_owned()), "{:?}", stub.calls());
-    assert!(recorded(&instance).is_some(), "the machine is still recorded");
-}
-
-#[skuld::test]
 fn stop_of_a_machine_that_ends_right_after_it_was_found_shuts_it_down(#[fixture(unicode_home)] home: &Path) {
     let (fx, stub, instance) = shut_down_by(home, "exit 0");
     stub.answer(Attach::RunningOnce);
 
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
 
     assert_eq!(fx.server.commands(), ["exit 0"]);
     assert!(
@@ -721,7 +1203,7 @@ fn a_reboot_whose_boot_id_reads_keep_failing_ends_at_the_boot_bound_naming_the_s
     let error = instance.reboot().expect_err("the boot id cannot be read");
 
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
-    assert!(error.message().contains("boot bound of 300ms"), "{error}");
+    assert!(error.message().contains("it did not happen within 300ms"), "{error}");
     assert!(
         error.message().contains(&home.join("serial.log").display().to_string()),
         "{error}"
@@ -808,7 +1290,7 @@ fn a_reboot_whose_guest_never_comes_back_ends_at_the_boot_bound_naming_the_seria
 
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     // Whichever step the bound passes in (a connection, the command, the loop between), it is named with the log.
-    assert!(error.message().contains("boot bound of 300ms"), "{error}");
+    assert!(error.message().contains("it did not happen within 300ms"), "{error}");
     assert!(
         error.message().contains(&home.join("serial.log").display().to_string()),
         "{error}"

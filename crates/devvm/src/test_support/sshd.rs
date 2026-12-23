@@ -9,6 +9,7 @@
 //! | `signal NAME [core]` | ends with `exit-signal NAME` |
 //! | `close-no-status` | closes the channel with no status |
 //! | `drop-connection` | writes a line, then drops the TCP connection |
+//! | `refuse-exec` | refuses to run the command (`channel_failure`) |
 //! | `freeze` | stops reading and writing altogether (a frozen peer) |
 //! | `pattern MiB` | writes MiB MiB of the 256-byte-value pattern to stdout, the same reversed to stderr, then exits 0 |
 //! | `stdout-mib MiB` | writes MiB MiB of the pattern to stdout, then exits 0 |
@@ -51,7 +52,7 @@ use tokio::sync::Notify;
 use crate::Error;
 use crate::access::keys::InstanceKeys;
 use crate::access::runtime;
-use crate::access::{BootBound, Keepalive, SshSession, SshTarget, VmExit};
+use crate::access::{Deadline, Keepalive, SshSession, SshTarget, VmExit};
 use crate::progress::NullProgress;
 use crate::test_groups::openssh_sftp;
 
@@ -84,6 +85,8 @@ pub struct SshdOptions {
     /// An SFTP `realpath` is never answered: a request in flight on the server, for tests that end the connection
     /// under it.
     pub hold_realpath: bool,
+    /// A channel open is never answered: the client's operation is in flight and nothing of it has been sent.
+    pub hold_channel_opens: bool,
     /// Say that nothing exists, not even `/`, and refuse every `mkdir`: a guest whose file system cannot be asked.
     pub hollow: bool,
     /// What `realpath .` answers, the guest user's home; `None` answers `/`.
@@ -115,6 +118,16 @@ pub struct SshdOptions {
     /// What the probe of a Windows guest's `wait_ready` (a command that holds [`READY_PROBE`]) answers, one reply for
     /// each probe in turn and the last one for every probe after it. Empty leaves the command unknown.
     pub ready_probes: Vec<ProbeReply>,
+}
+
+/// Takes one of the `left`; whether there was one.
+#[allow(
+    deprecated,
+    reason = "the new name, `try_update`, needs a newer Rust than the workspace's minimum"
+)]
+fn take(left: &AtomicUsize) -> bool {
+    left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+        .is_ok()
 }
 
 /// What the server answers a probe of a Windows guest.
@@ -155,6 +168,8 @@ pub(crate) struct State {
     connections: AtomicUsize,
     /// The channels a client has closed. A channel number is a connection's own, so it is kept with the connection.
     closed: Mutex<HashSet<ChannelKey>>,
+    /// Whether a connection has ended.
+    ended: AtomicBool,
     /// Fired when a channel closes and when an `exec` arrives: what [`TestSshd::wait_for_close_of`] re-checks.
     closed_notify: Notify,
     /// How many `exec` commands the server has received.
@@ -200,11 +215,18 @@ pub(crate) struct State {
     pub(crate) kill: Notify,
     /// How many more channel opens the server refuses.
     refuse_channels: AtomicUsize,
+    /// How many more channel opens end their connection.
+    drop_on_channels: AtomicUsize,
+    /// What [`TestSshd::on_login`] set.
+    on_login: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// What [`TestSshd::on_exec`] set.
+    on_exec: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// How many more commands the server refuses to run.
     refuse_execs: AtomicUsize,
     /// Fired to end every connection with a reset (`RST`) instead of an orderly close.
     reset: Notify,
-    /// How many requests are held (see [`SshdOptions::hold_realpath`] and the `stall-on-data` script).
+    /// How many requests are held (see [`SshdOptions::hold_realpath`], [`SshdOptions::hold_channel_opens`] and the
+    /// `stall-on-data` script).
     pub(crate) held: AtomicUsize,
     pub(crate) held_notify: Notify,
     _temp: Option<tempfile::TempDir>,
@@ -251,6 +273,7 @@ impl TestSshd {
             options,
             connections: AtomicUsize::new(0),
             closed: Mutex::default(),
+            ended: AtomicBool::new(false),
             closed_notify: Notify::new(),
             started: AtomicUsize::new(0),
             commands: Mutex::default(),
@@ -281,6 +304,9 @@ impl TestSshd {
             unshown_modes: Mutex::default(),
             kill: Notify::new(),
             refuse_channels: AtomicUsize::new(0),
+            drop_on_channels: AtomicUsize::new(0),
+            on_login: Mutex::default(),
+            on_exec: Mutex::default(),
             refuse_execs: AtomicUsize::new(0),
             reset: Notify::new(),
             held: AtomicUsize::new(0),
@@ -342,6 +368,12 @@ impl TestSshd {
         self.state.connections.load(Ordering::SeqCst)
     }
 
+    /// How many channels clients had closed when the first connection ended, which this waits for.
+    pub fn channels_closed_by_the_end(&self) -> usize {
+        wait_until(&self.state.closed_notify, || self.state.ended.load(Ordering::SeqCst));
+        self.state.closed.lock().unwrap().len()
+    }
+
     /// Blocks until a client has closed the channel `command` was run on. `command` is the text the client sent; it may be waited for before the command arrives, and a text
     /// that is never sent makes this wait for ever. Panics when, at one of its checks, the server has received that
     /// text on more than one channel: the channel meant would be ambiguous. A second send that arrives after the wait
@@ -400,7 +432,8 @@ impl TestSshd {
         );
     }
 
-    /// Blocks until the server holds a request (see [`SshdOptions::hold_realpath`]) or has stopped on data it was sent
+    /// Blocks until the server holds a request (see [`SshdOptions::hold_realpath`] and
+    /// [`SshdOptions::hold_channel_opens`]) or has stopped on data it was sent
     /// (the `stall-on-data` script).
     pub fn wait_for_held_request(&self) {
         wait_until(&self.state.held_notify, || self.state.held.load(Ordering::SeqCst) > 0);
@@ -409,6 +442,22 @@ impl TestSshd {
     /// Refuses the next `count` channel opens, on any connection; the connections stay up.
     pub fn refuse_channel_opens(&self, count: usize) {
         self.state.refuse_channels.store(count, Ordering::SeqCst);
+    }
+
+    /// Ends the connection of each of the next `count` channel opens, unanswered: a session that is lost before anything
+    /// is sent over it. Each counts as a held request ([`TestSshd::wait_for_held_request`]).
+    pub fn drop_on_channel_opens(&self, count: usize) {
+        self.state.drop_on_channels.store(count, Ordering::SeqCst);
+    }
+
+    /// Runs `hook` at each public key login, before it is answered: the client's connect is then in flight.
+    pub fn on_login(&self, hook: impl FnMut() + Send + 'static) {
+        *self.state.on_login.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Runs `hook` at each command that arrives, before it is answered or counted.
+    pub fn on_exec(&self, hook: impl FnMut() + Send + 'static) {
+        *self.state.on_exec.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Refuses to run the next `count` commands, on any connection; the connections stay up.
@@ -602,6 +651,7 @@ async fn accept_loop(listener: std::net::TcpListener, state: Arc<State>) {
             index,
             client,
             channels: HashMap::new(),
+            held_opens: Vec::new(),
             drop_now: Arc::new(Notify::new()),
             reading_stdin: HashSet::new(),
             stalling: HashSet::new(),
@@ -640,12 +690,21 @@ struct Connection {
     /// The client key trusted when this connection was accepted (see `accept_loop`).
     client: PublicKey,
     channels: HashMap<ChannelId, Channel<Msg>>,
+    /// The unanswered replies of [`SshdOptions::hold_channel_opens`]: dropping one would answer it.
+    held_opens: Vec<russh::server::ChannelOpenHandle>,
     /// Fired by the `drop-connection` script: the TCP connection is dropped without a word.
     drop_now: Arc<Notify>,
     /// Channels running `read-stdin`: they end when the client sends EOF.
     reading_stdin: HashSet<ChannelId>,
     /// Channels running `stall-on-data`: the first data the client sends on one stops the connection.
     stalling: HashSet<ChannelId>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.state.ended.store(true, Ordering::SeqCst);
+        self.state.closed_notify.notify_waiters();
+    }
 }
 
 impl Handler for Connection {
@@ -657,6 +716,9 @@ impl Handler for Connection {
     }
 
     async fn auth_publickey(&mut self, _user: &str, key: VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+        if let Some(hook) = self.state.on_login.lock().unwrap().as_mut() {
+            hook();
+        }
         let accepted = self.index >= self.state.options.rejected_key_connections
             && key.public_key.key_data() == self.client.key_data();
         Ok(if accepted { Auth::Accept } else { Auth::reject() })
@@ -668,8 +730,20 @@ impl Handler for Connection {
         reply: russh::server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let refused = take_one(&self.state.refuse_channels);
-        if refused {
+        if take(&self.state.drop_on_channels) {
+            self.held_opens.push(reply);
+            self.drop_now.notify_one();
+            self.state.held.fetch_add(1, Ordering::SeqCst);
+            self.state.held_notify.notify_waiters();
+            return Ok(());
+        }
+        if self.state.options.hold_channel_opens {
+            self.held_opens.push(reply);
+            self.state.held.fetch_add(1, Ordering::SeqCst);
+            self.state.held_notify.notify_waiters();
+            return Ok(());
+        }
+        if take(&self.state.refuse_channels) {
             // A reply dropped unanswered sends `AdministrativelyProhibited`.
             return Ok(());
         }
@@ -752,12 +826,19 @@ impl Handler for Connection {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if take_one(&self.state.refuse_execs) {
+        if let Some(hook) = self.state.on_exec.lock().unwrap().as_mut() {
+            hook();
+        }
+        if take(&self.state.refuse_execs) {
             session.channel_failure(channel)?;
             return Ok(());
         }
-        session.channel_success(channel)?;
         let command = String::from_utf8_lossy(data).into_owned();
+        if command == "refuse-exec" {
+            session.channel_failure(channel)?;
+        } else {
+            session.channel_success(channel)?;
+        }
         self.state
             .commands
             .lock()
@@ -772,6 +853,7 @@ impl Handler for Connection {
         match words.as_slice() {
             // Stops this connection's loop: nothing is read or written from now on.
             ["freeze"] => std::future::pending::<()>().await,
+            ["refuse-exec"] => {}
             ["drop-connection"] => {
                 let _ = handle.data(channel, b"about to drop\n".to_vec()).await;
                 self.drop_now.notify_one();
@@ -793,18 +875,6 @@ impl Handler for Connection {
         }
         Ok(())
     }
-}
-
-/// Takes one from `left`; false when nothing is left.
-fn take_one(left: &AtomicUsize) -> bool {
-    let mut now = left.load(Ordering::SeqCst);
-    while now > 0 {
-        match left.compare_exchange(now, now - 1, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return true,
-            Err(other) => now = other,
-        }
-    }
-    false
 }
 
 /// Counts a script as returned when dropped, or records that it panicked, so a waiter fails instead of hanging.
@@ -1109,11 +1179,11 @@ impl Rig {
         }
     }
 
-    pub fn connect_with(&self, vm: VmExit, boot: Option<BootBound>) -> Result<SshSession, Error> {
+    pub fn connect_with(&self, vm: VmExit, boot: Option<Deadline>) -> Result<SshSession, Error> {
         SshSession::connect(&self.target(), Keepalive::STANDARD, vm, boot, &NullProgress)
     }
 
-    /// A session with no boot bound and no VM to watch.
+    /// A session with no deadline and no VM to watch.
     pub fn connect(&self) -> SshSession {
         self.connect_with(VmExit::never(), None)
             .expect("the test server accepts the client")

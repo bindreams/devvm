@@ -3,10 +3,12 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use cosca::identity::ProcessIdRecord;
 use serde::{Deserialize, Serialize};
 
+use crate::access::RequestError;
 use crate::contain::Lifetime;
 use crate::host::{Accel, Comparison, FileId, Hold, HoldOutcome, Host, is_absent, symlink_metadata_if_present};
 use crate::instance::record::InstanceId;
@@ -38,10 +40,12 @@ pub(crate) trait Backend: Send + Sync {
     /// for a machine's end: a lookup holds no lock of the machine's.
     fn attach(&self, rec: &MachineRecord) -> Result<Box<dyn Machine>>;
 
-    /// Returns once the machine `rec` names, which `attach` did not find, has let go of all it held (its disks, its
-    /// place in a host's limit of VMs). A backend whose machine outlives the process `attach` looks for waits for the
-    /// rest, with no time limit. Only the holder of the machine's lock calls it ([`find_or_await_gone`]).
+    /// Waits until the machine `rec` names, which `attach` did not find, has let go of all it held (its disks, its place
+    /// in a host's limit of VMs), however long that takes. Only the holder of the machine's lock calls it.
     fn await_gone(&self, rec: &MachineRecord) -> Result<()>;
+
+    /// [`Backend::await_gone`] given up on at `deadline`; one that has passed already still looks once.
+    fn await_gone_by(&self, rec: &MachineRecord, deadline: Instant) -> Result<AwaitGoneOutcome>;
 
     /// `attach`, with `None` for a machine that is not running.
     fn find(&self, rec: &MachineRecord) -> Result<Option<Box<dyn Machine>>> {
@@ -326,6 +330,72 @@ pub(crate) struct MachineExit {
     pub output: String,
 }
 
+/// How [`Machine::await_end_by`] went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AwaitEndOutcome {
+    Ended,
+    /// The deadline passed first; the guest still runs.
+    StillRunning,
+    /// The deadline passed first. The VM has ended, so there is nothing to kill, but the host's own process for it
+    /// (macOS's, on Virtualization.framework) is not gone and still holds the serial log ([`process_remains`]).
+    ProcessRemains,
+}
+
+/// How [`Backend::await_gone_by`] went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AwaitGoneOutcome {
+    Gone,
+    /// As [`AwaitEndOutcome::ProcessRemains`].
+    ProcessRemains,
+}
+
+/// How [`Machine::kill`] went: the VM has ended either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KillOutcome {
+    Ended,
+    /// As [`AwaitEndOutcome::ProcessRemains`].
+    ProcessRemains,
+}
+
+/// Until when [`Machine::request_shutdown`] may go on; `None` is no limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RequestBounds {
+    /// The request is sent by then, connecting included.
+    pub sent: Option<Instant>,
+    /// Its answer has come by then.
+    pub answered: Option<Instant>,
+}
+
+impl RequestBounds {
+    pub(crate) const NONE: RequestBounds = RequestBounds {
+        sent: None,
+        answered: None,
+    };
+}
+
+/// How long a devvm command waits for macOS to end its process for a VM that has ended, before it leaves that process
+/// ([`process_remains`]). macOS normally takes a few milliseconds.
+pub(crate) const MACOS_PROCESS_END_BOUND: Duration = Duration::from_secs(30);
+
+/// The error for a VM that has ended while macOS's process for it still holds `serial_log`.
+pub(crate) fn process_remains(serial_log: &Path) -> Error {
+    Error::new(ErrorKind::Unavailable, process_remains_text(serial_log, None))
+}
+
+/// The message of [`process_remains`]. `named` is the serial log that the error it goes into names already: the path of
+/// `serial_log` is not repeated.
+pub(crate) fn process_remains_text(serial_log: &Path, named: Option<&Path>) -> String {
+    let held = match named {
+        Some(named) if named == serial_log => "its serial log".to_owned(),
+        _ => serial_log.display().to_string(),
+    };
+    format!("the VM has ended, but macOS's process for it still holds {held}")
+}
+
+/// What an error adds when nothing of the shutdown request reached the guest. It speaks of the failing command only: an
+/// earlier one may have asked.
+pub(crate) const NOT_ASKED: &str = "this command did not ask the guest to shut down";
+
 pub(crate) trait Machine: Send {
     fn record(&self) -> MachineRecord;
     fn ssh_endpoints(&self) -> &[(Endpoint, SocketAddr)];
@@ -358,18 +428,37 @@ pub(crate) trait Machine: Send {
     /// process cannot read, and for one that is not resumed.
     fn try_wait(&self) -> Result<Option<MachineExit>>;
 
-    /// Presses the guest's power button; returns after the process has exited and its `leftovers` are deleted.
-    /// `NotSupported` for a machine that has no power button. A guest that shuts down by a command of its own
-    /// ([`GuestOs::shutdown`](crate::guest::GuestOs::shutdown)) is ended by [`Machine::await_end`] instead.
-    fn shutdown(&mut self) -> Result<()>;
+    /// Presses the guest's power button; [`Machine::await_end`] waits for the end. `Ok` once the press was sent and
+    /// acknowledged, its acknowledgement was lost with the machine's connection or did not come by `bounds.answered`, or
+    /// the machine is gone. A connection lost before the press was sent is waited out: `Ok` once the machine has ended.
+    ///
+    /// `before_send` runs once the machine is connected to, right before the press is sent; not at all when it does not
+    /// come to that.
+    ///
+    /// The error says whether the press was sent, and [`WaitError::OutOfTime`](crate::access::WaitError::OutOfTime) in it
+    /// that `bounds.sent` passed. `NotSupported` for a machine that has no power button: its guest shuts down by a
+    /// command of its own ([`GuestOs::shutdown`](crate::guest::GuestOs::shutdown)).
+    fn request_shutdown(
+        &mut self,
+        bounds: RequestBounds,
+        before_send: &mut dyn FnMut(),
+    ) -> std::result::Result<(), RequestError>;
 
-    /// Waits, with no time limit, for the VM process to exit once the guest was told from inside to shut down; returns
-    /// after its `leftovers` are deleted.
+    /// Waits for the machine's end once the guest was asked to shut down, by [`Machine::request_shutdown`] or from
+    /// inside, however long that takes; returns after its `leftovers` are deleted.
     fn await_end(&mut self) -> Result<()>;
+
+    /// [`Machine::await_end`] given up on at `deadline`; one that has passed already still looks once.
+    fn await_end_by(&mut self, deadline: Instant) -> Result<AwaitEndOutcome>;
 
     /// Kills the machine; returns after the process has exited and its `leftovers` are deleted. A frozen machine never
     /// runs.
-    fn kill(&mut self) -> Result<()>;
+    ///
+    /// The killed process is waited for without a bound: the OS ends it whatever it was doing, and until then it may
+    /// still write the disk, which the next command could open. A process of the host's own that serves the VM is not
+    /// devvm's to kill, so the wait for it ends at `deadline`, with the `leftovers` in place; one that has passed still
+    /// looks once, and `None` is no limit.
+    fn kill(&mut self, deadline: Option<Instant>) -> Result<KillOutcome>;
 }
 
 /// Which guest port a forward reaches.
@@ -426,31 +515,63 @@ impl MachineRecord {
 pub(crate) enum EndError {
     /// The backend cannot tell whether the machine runs, or cannot wait for its end.
     Find(Error),
-    /// The machine runs, and the kill failed.
+    /// The kill failed.
     Kill(Error),
+    /// The VM has ended, by itself or by the kill, and the deadline passed before the host's process for it was gone
+    /// ([`process_remains`]).
+    Remains(Error),
 }
 
-/// `backend.find(record)` for the holder of the machine's lock (an instance's exclusive op lock, a build's directory):
-/// `None` only once the machine has ended ([`Backend::await_gone`]), so the holder may reuse what it held.
-pub(crate) fn find_or_await_gone(backend: &dyn Backend, record: &MachineRecord) -> Result<Option<Box<dyn Machine>>> {
-    let found = backend.find(record)?;
-    if found.is_none() {
-        backend.await_gone(record)?;
+/// How [`find_or_await_gone`] went.
+pub(crate) enum FindOrAwaitGoneOutcome {
+    Running(Box<dyn Machine>),
+    /// The machine has ended, and the caller may reuse what it held.
+    Gone,
+    /// As [`AwaitEndOutcome::ProcessRemains`].
+    ProcessRemains,
+}
+
+/// `backend.find(record)` for the holder of the machine's lock (an instance's exclusive op lock, a build's directory). A
+/// machine that is not found is waited for until `deadline` ([`Backend::await_gone_by`]); `None` is no limit.
+pub(crate) fn find_or_await_gone(
+    backend: &dyn Backend,
+    record: &MachineRecord,
+    deadline: Option<Instant>,
+) -> Result<FindOrAwaitGoneOutcome> {
+    if let Some(machine) = backend.find(record)? {
+        return Ok(FindOrAwaitGoneOutcome::Running(machine));
     }
-    Ok(found)
+    let Some(deadline) = deadline else {
+        backend.await_gone(record)?;
+        return Ok(FindOrAwaitGoneOutcome::Gone);
+    };
+    Ok(match backend.await_gone_by(record, deadline)? {
+        AwaitGoneOutcome::Gone => FindOrAwaitGoneOutcome::Gone,
+        AwaitGoneOutcome::ProcessRemains => FindOrAwaitGoneOutcome::ProcessRemains,
+    })
 }
 
 /// Ends the machine `record` names, whose owner is gone: kills it if `backend` finds it running, then deletes its
 /// `leftovers` (a file that cannot be deleted goes to `warn`). Nothing is deleted while the machine may still run. The
-/// caller holds the machine's lock ([`find_or_await_gone`]).
+/// caller holds the machine's lock. `deadline` bounds the wait for the host's process for a VM that has ended
+/// ([`find_or_await_gone`]), also of one that is killed here ([`Machine::kill`]).
 pub(crate) fn end_machine(
     backend: &dyn Backend,
     record: &MachineRecord,
     host: &dyn Host,
+    deadline: Option<Instant>,
     warn: &mut dyn FnMut(String),
 ) -> std::result::Result<(), EndError> {
-    if let Some(mut running) = find_or_await_gone(backend, record).map_err(EndError::Find)? {
-        running.kill().map_err(EndError::Kill)?;
+    let gone = match find_or_await_gone(backend, record, deadline).map_err(EndError::Find)? {
+        FindOrAwaitGoneOutcome::Running(mut running) => match running.kill(deadline).map_err(EndError::Kill)? {
+            KillOutcome::Ended => true,
+            KillOutcome::ProcessRemains => false,
+        },
+        FindOrAwaitGoneOutcome::Gone => true,
+        FindOrAwaitGoneOutcome::ProcessRemains => false,
+    };
+    if !gone {
+        return Err(EndError::Remains(process_remains(&record.serial_log)));
     }
     record.remove_leftovers(host, warn);
     Ok(())

@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use devvm::exit::ExitStatus;
 use devvm::recipe::Recipe;
-use devvm::{Arch, BuildOptions, Command, Engine, Error, ErrorKind, Guest, Instance, Result, RunAs, StartOptions};
+use devvm::{
+    Arch, BuildOptions, Command, Engine, Error, ErrorKind, Guest, Instance, Result, RunAs, StartOptions, StopOptions,
+};
 
 use crate::args::{CpSide, VmFlags};
 
@@ -131,8 +133,8 @@ pub(crate) fn start(engine: &Arc<Engine>, name: &str) -> Result<ExitStatus> {
     Ok(ExitStatus::Code(0))
 }
 
-pub(crate) fn stop(engine: &Arc<Engine>, name: &str) -> Result<ExitStatus> {
-    engine.instance(name)?.stop()?;
+pub(crate) fn stop(engine: &Arc<Engine>, name: &str, options: &StopOptions) -> Result<ExitStatus> {
+    engine.instance(name)?.stop(options)?;
     Ok(ExitStatus::Code(0))
 }
 

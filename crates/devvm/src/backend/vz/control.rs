@@ -125,7 +125,7 @@ impl Session {
         process: &Arc<dyn ProcessWatch>,
         progress: &dyn Progress,
     ) -> Result<Session> {
-        let (link, lock) = connect_control(host, endpoint, claim, process, progress, PROGRAM)?;
+        let (link, lock) = connect_control(host, endpoint, claim, process, progress, PROGRAM, None)?;
         Ok(Session {
             reader: BufReader::new(link),
             endpoint: endpoint.clone(),

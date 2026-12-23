@@ -1,6 +1,6 @@
 use super::Engine;
 use crate::access::session::RETRY_PAUSE;
-use crate::access::{BootBound, Keepalive, SshSession, SshTarget, VmExit};
+use crate::access::{Deadline, Keepalive, SshSession, SshTarget, VmExit};
 use crate::backend::MachineRecord;
 use crate::exit::ExitStatus;
 use crate::guest::{GuestOs, Readiness};
@@ -26,10 +26,10 @@ pub(crate) fn connect_ready(
 ) -> Result<SshSession> {
     naming_the_serial_log(target, || {
         let task = waiting_for_ssh(engine, "starting", name);
-        let bound = BootBound::start(engine.boot_bound())?;
+        let bound = Deadline::start(engine.boot_bound())?;
         let vm = engine.vm_exit(machine).map_err(|e| awaiting_ssh(e, target))?;
-        let session = connect(engine, target, &vm, bound)?;
-        let session = ready_session(engine, guest, name, target, &vm, bound, session)?;
+        let session = connect(engine, target, &vm, &bound)?;
+        let session = ready_session(engine, guest, name, target, &vm, &bound, session)?;
         task.finish();
         Ok(session)
     })
@@ -41,20 +41,23 @@ fn naming_the_serial_log(target: &SshTarget, wait: impl FnOnce() -> Result<SshSe
     wait().map_err(|error| error.of_guest(&target.serial_log))
 }
 
+/// The status of a wait for the guest to answer.
+pub(crate) const WAITING_FOR_SSH: &str = "waiting for SSH";
+
 /// The task of a wait for the guest of `name` to answer, `verb`-ing it.
 fn waiting_for_ssh<'a>(engine: &'a Engine, verb: &str, name: &InstanceName) -> Task<'a> {
     let task = engine.progress().task(format!("{verb} {name}"), Total::Unknown);
-    task.status("waiting for SSH");
+    task.status(WAITING_FOR_SSH);
     task
 }
 
 /// A connection to the guest at `target` for the boot wait, which `vm` and `bound` end.
-fn connect(engine: &Engine, target: &SshTarget, vm: &VmExit, bound: BootBound) -> Result<SshSession> {
+fn connect(engine: &Engine, target: &SshTarget, vm: &VmExit, bound: &Deadline) -> Result<SshSession> {
     SshSession::connect(
         target,
         Keepalive::STANDARD,
         vm.clone(),
-        Some(bound),
+        Some(bound.clone()),
         engine.progress().as_ref(),
     )
 }
@@ -69,13 +72,13 @@ fn ready_session(
     name: &InstanceName,
     target: &SshTarget,
     vm: &VmExit,
-    bound: BootBound,
+    bound: &Deadline,
     mut session: SshSession,
 ) -> Result<SshSession> {
     loop {
         match wait_ready(engine, guest, name, &session) {
             Ok(()) => {
-                session.finish_boot();
+                session.lift_deadline();
                 return Ok(session);
             }
             Err(e) if e.kind() == ErrorKind::ConnectionLost && !bound.has_passed() && !vm.has_ended() => {
@@ -147,15 +150,15 @@ pub(crate) fn reconnect_after_reset(
 ) -> Result<SshSession> {
     naming_the_serial_log(target, || {
         let task = waiting_for_ssh(engine, "restarting", name);
-        let bound = BootBound::start(engine.boot_bound())?;
+        let bound = Deadline::start(engine.boot_bound())?;
         let vm = engine.vm_exit(machine).map_err(|e| awaiting_ssh(e, target))?;
         let mut last_failed_read: Option<Error> = None;
         loop {
             let session =
-                connect(engine, target, &vm, bound).map_err(|e| connect_failed(e, last_failed_read.as_ref()))?;
+                connect(engine, target, &vm, &bound).map_err(|e| connect_failed(e, last_failed_read.as_ref()))?;
             last_failed_read = match read_boot_id(guest, &session) {
                 Ok(ReadBootIdOutcome::Id(id)) if id != old_id => {
-                    let session = ready_session(engine, guest, name, target, &vm, bound, session)?;
+                    let session = ready_session(engine, guest, name, target, &vm, &bound, session)?;
                     task.finish();
                     return Ok(session);
                 }
@@ -165,7 +168,7 @@ pub(crate) fn reconnect_after_reset(
                 Err(e) => return Err(e),
             };
             if bound.has_passed() {
-                return Err(boot_id_unchanged(target, old_id, bound, last_failed_read.as_ref()));
+                return Err(boot_id_unchanged(target, old_id, &bound, last_failed_read.as_ref()));
             }
             // The read is asked again, paced as a connection retry is: a guest that answers at once with "not yet" (a
             // Windows guest's session 0 does, with 126) would otherwise be asked in a tight loop.
@@ -188,13 +191,13 @@ pub(super) fn connect_failed(error: Error, last_failed_read: Option<&Error>) -> 
 pub(super) fn boot_id_unchanged(
     target: &SshTarget,
     old_id: &str,
-    bound: BootBound,
+    bound: &Deadline,
     last_failed_read: Option<&Error>,
 ) -> Error {
     let error = Error::new(
         ErrorKind::ConnectionLost,
         format!(
-            "waiting for the boot id of {} to differ from {old_id}: it did not happen within the boot bound of {}",
+            "waiting for the boot id of {} to differ from {old_id}: it did not happen within {}",
             target.addr,
             crate::access::session::humanly(bound.limit()),
         ),

@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -76,7 +77,7 @@ impl<'a> BuildDir<'a> {
 impl Drop for BuildDir<'_> {
     fn drop(&mut self) {
         let progress = self.engine.progress();
-        if !end_recorded_machine(self.engine, &self.hex) {
+        if !end_recorded_machine(self.engine, &self.hex, None) {
             return;
         }
         if let Err(e) = remove_tree(&self.path) {
@@ -96,8 +97,9 @@ impl Drop for BuildDir<'_> {
 /// can end names the step by hand instead), and nothing the sweep could not look at is deleted. A directory
 /// with no lock file is removed under `dead.lock`, which it only tries, so another deleter's tree is left to the next
 /// sweep. It makes nothing but that `dead.lock` (and the locks directory), whenever a build it found has no lock file:
-/// a directory with none, or a build that finished and unlinked its lock after the sweep listed it.
-pub(super) fn sweep(engine: &Engine) {
+/// a directory with none, or a build that finished and unlinked its lock after the sweep listed it. `deadline` ends its
+/// waits for macOS's processes for VMs that have ended; after it, each build gets one look.
+pub(super) fn sweep(engine: &Engine, deadline: Instant) {
     let locks = engine.registry().locks();
     let progress = engine.progress();
     let mut builds = BTreeSet::new();
@@ -110,17 +112,38 @@ pub(super) fn sweep(engine: &Engine) {
         match locks.try_build(&hex) {
             Ok(Probe::Held) => {}
             Ok(Probe::Free(_lock)) => {
-                if end_recorded_machine(engine, &hex)
+                if end_recorded_machine(engine, &hex, Some(deadline))
                     && remove_directory(engine, &hex)
                     && let Err(e) = locks.remove_build(&hex)
                 {
                     progress.warn(e.message());
                 }
             }
-            // No lock file to serialize on: two sweeps removing one tree make each other fail on Windows, so the one that
-            // does not hold `dead.lock` leaves it to the next sweep.
+            // No lock file to serialize on. Two sweeps may end one machine: the kill goes by its identity, and the
+            // second finds it gone. Two that remove one tree make each other fail on Windows, so the one that does not get
+            // `dead.lock` leaves it to the next sweep. Its holder must not wait, so the machine is ended before.
             Ok(Probe::Gone) => {
-                match locks.deleting(|| end_recorded_machine(engine, &hex) && remove_directory(engine, &hex)) {
+                let dir = engine.dirs.builds().join(&hex);
+                let recorded = match read_machine(&dir) {
+                    Ok(recorded) => recorded,
+                    // Another sweep may be deleting the file, which only `dead.lock` rules out.
+                    Err(_) => match locks.deleting(|| read_machine(&dir)) {
+                        Ok(Some(Ok(recorded))) => recorded,
+                        Ok(Some(Err(why))) => {
+                            warn_by_hand(engine, &hex, "check", &why);
+                            continue;
+                        }
+                        Ok(None) => continue,
+                        Err(e) => {
+                            progress.warn(&format!("cannot check the VM of build {hex}: {}", e.message()));
+                            continue;
+                        }
+                    },
+                };
+                if !recorded.is_none_or(|recorded| end_build_machine(engine, &hex, &recorded, Some(deadline))) {
+                    continue;
+                }
+                match locks.deleting(|| remove_directory(engine, &hex)) {
                     Ok(_) => {}
                     Err(e) => progress.warn(&format!("cannot delete build {hex}: {}", e.message())),
                 }
@@ -236,41 +259,56 @@ pub(crate) fn read_machine(build: &Path) -> std::result::Result<Option<BuildMach
     }))
 }
 
-/// Ends the machine the build `hex` recorded, if any ([`end_machine`]); whether its directory may go. A machine that
-/// may still run keeps it, with a warning: one that a later devvm command may end is left to it, and one that no devvm
-/// command can end (its record cannot be read or checked, or no backend runs its guest) names the step by hand.
-fn end_recorded_machine(engine: &Engine, hex: &str) -> bool {
-    let dir = engine.dirs.builds().join(hex);
+/// Ends the machine the build `hex` recorded, if any, as [`end_build_machine`] does; whether its directory may go. A
+/// record that cannot be read keeps it, with a warning that names the step by hand. The caller holds the build's lock.
+fn end_recorded_machine(engine: &Engine, hex: &str, deadline: Option<Instant>) -> bool {
+    match read_machine(&engine.dirs.builds().join(hex)) {
+        Ok(None) => true,
+        Ok(Some(recorded)) => end_build_machine(engine, hex, &recorded, deadline),
+        Err(why) => {
+            warn_by_hand(engine, hex, "check", &why);
+            false
+        }
+    }
+}
+
+/// Ends the machine that the build `hex` recorded ([`end_machine`]); whether the build's directory may go. A machine
+/// that may still run keeps it, with a warning: one that a later devvm command may end is left to it, and one that no
+/// devvm command can end (its process record cannot be checked, or no backend runs its guest) names the step by hand.
+/// `deadline` is [`end_machine`]'s; `None` is no limit.
+fn end_build_machine(engine: &Engine, hex: &str, recorded: &BuildMachine, deadline: Option<Instant>) -> bool {
     let progress = engine.progress();
     let left = |what: &str, why: &str| {
         progress.warn(&format!(
             "cannot {what} the VM of build {hex}: {why}; it is left for the next devvm command"
         ));
-        false
-    };
-    let by_hand = |what: &str, why: &str| {
-        progress.warn(&format!(
-            "cannot {what} the VM of build {hex}: {why}; stop the VM by hand if it still runs, then delete {}",
-            dir.display()
-        ));
-        false
-    };
-    let recorded = match read_machine(&dir) {
-        Ok(None) => return true,
-        Ok(Some(recorded)) => recorded,
-        Err(why) => return by_hand("check", &why),
     };
     let backend = match engine.backends().for_guest(recorded.guest) {
         Ok(backend) => backend,
-        Err(e) => return by_hand("stop", e.message()),
+        Err(e) => {
+            warn_by_hand(engine, hex, "stop", e.message());
+            return false;
+        }
     };
-    let ended = end_machine(&**backend, &recorded.machine, engine.host(), &mut |text| {
+    let ended = end_machine(&**backend, &recorded.machine, engine.host(), deadline, &mut |text| {
         progress.warn(&format!("build {hex}: {text}"))
     });
-    match ended {
-        Ok(()) => true,
-        Err(EndError::Find(e)) if e.kind() == ErrorKind::ProcessRecord => by_hand("check", e.message()),
+    match &ended {
+        Ok(()) => {}
+        Err(EndError::Find(e)) if e.kind() == ErrorKind::ProcessRecord => {
+            warn_by_hand(engine, hex, "check", e.message())
+        }
         Err(EndError::Find(e)) => left("check", e.message()),
         Err(EndError::Kill(e)) => left("stop", e.message()),
+        Err(EndError::Remains(e)) => left("clean up after", e.message()),
     }
+    ended.is_ok()
+}
+
+/// Warns that no devvm command can end the machine of the build `hex`, with the step by hand.
+fn warn_by_hand(engine: &Engine, hex: &str, what: &str, why: &str) {
+    engine.progress().warn(&format!(
+        "cannot {what} the VM of build {hex}: {why}; stop the VM by hand if it still runs, then delete {}",
+        engine.dirs.builds().join(hex).display()
+    ));
 }

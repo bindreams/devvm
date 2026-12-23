@@ -12,7 +12,7 @@ use crate::backend::MachineRecord;
 use crate::engine::engine_tests::{engine_fixture_from, engine_fixture_with, instance_in, leaking_backend};
 use crate::engine::{LaunchHooks, LaunchStep};
 use crate::test_support::fake_vm::{STARTED, answer, started_port};
-use crate::test_support::fixtures::{MemoryProgress, unicode_home};
+use crate::test_support::fixtures::{MemoryProgress, TO_THE_END, unicode_home};
 use crate::{ErrorKind, Instance};
 
 /// Holds `record.json` open without sharing from the `step` on, so that no record read or write succeeds.
@@ -113,7 +113,7 @@ fn a_second_record_write_that_fails_kills_the_machine_and_deletes_its_leftovers(
     );
     assert!(dir.try_op_exclusive().unwrap().is_some(), "the op lock is released");
     // The record names a dead machine, which the next command on the instance clears.
-    instance.stop().unwrap();
+    instance.stop(&TO_THE_END).unwrap();
     assert!(recorded(&instance).is_none());
     instance.remove().unwrap();
 }

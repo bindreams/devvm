@@ -133,7 +133,8 @@ pub(crate) fn windows_root(path: &str) -> Result<(String, &str)> {
 /// How a guest is shut down gracefully.
 #[derive(Clone, Debug)]
 pub(crate) enum Shutdown {
-    /// By its VM's power button ([`Machine::shutdown`](crate::backend::Machine::shutdown)).
+    /// By its VM's power button
+    /// ([`Machine::request_shutdown`](crate::backend::Machine::request_shutdown)).
     PowerButton,
     /// By this command, run in the guest; the VM then ends by itself
     /// ([`Machine::await_end`](crate::backend::Machine::await_end)).
@@ -214,7 +215,7 @@ pub(crate) struct BuildCtx {
     pub clock: Arc<dyn Clock>,
     /// The recipe's resources: a base build is as large as the instances of the recipe.
     pub resources: Resources,
-    /// The failure bound on the boot of a guest the build starts ([`crate::access::BootBound`]).
+    /// The failure bound on the boot of a guest the build starts ([`crate::access::Deadline`]).
     pub boot_bound: Duration,
     /// The build's own directory, which is removed when the build ends: what a base build needs only while it runs goes
     /// here, not in its layer.

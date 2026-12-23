@@ -17,6 +17,9 @@ mod exit_tests;
 /// The exit code of devvm's own failures.
 pub const DEVVM_ERROR_EXIT: i32 = 125;
 
+/// The exit code when a wait of `stop` ran out of time, as `timeout(1)` has it, or `stop` killed the VM without waiting.
+pub const TIMED_OUT_EXIT: i32 = 124;
+
 // Guest results =======================================================================================================
 
 /// How a guest command ended.
@@ -209,7 +212,13 @@ pub struct Ending {
 pub fn conclude(status_file: Option<&Path>, outcome: &Result<ExitStatus>, width: ExitWidth) -> Ending {
     let (report, exit) = match outcome {
         Ok(status) => (Report::Guest(status), width.exit_code(status)),
-        Err(error) => (Report::Devvm(error), DEVVM_ERROR_EXIT),
+        Err(error) => (
+            Report::Devvm(error),
+            match error.kind() {
+                ErrorKind::TimedOut => TIMED_OUT_EXIT,
+                _ => DEVVM_ERROR_EXIT,
+            },
+        ),
     };
     let written = match status_file {
         Some(path) => write_status_file(path, &report),

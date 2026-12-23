@@ -18,8 +18,8 @@ use super::pins::VIRTIO_WIN;
 use super::templates::{self, AnswerInputs, TIME_ZONE};
 use crate::access::session::humanly;
 use crate::backend::{
-    Backend, DeviceProfile, LAYER_DISK, Machine, MachineExit, MachineSpec, Media, MediaFormat, MediaKind,
-    PRINTED_NOTHING, Patch,
+    Backend, DeviceProfile, KillOutcome, LAYER_DISK, Machine, MachineExit, MachineSpec, Media, MediaFormat, MediaKind,
+    PRINTED_NOTHING, Patch, process_remains, process_remains_text,
 };
 use crate::contain::Lifetime;
 use crate::engine::build_dir::record_machine;
@@ -514,7 +514,8 @@ impl<'a> Build<'a> {
         // Recorded before it runs, so a sweep after this process died finds it.
         let recorded = record_machine(self.builder.host, &self.ctx.work, GuestKind::Windows, &machine.record());
         if let Err(error) = recorded.and_then(|()| machine.resume()) {
-            return after_kill(Err(error), machine.kill()).map_err(|error| self.ctx.keep_serial_log(log, error));
+            return after_kill(Err(error), machine.kill(None), log)
+                .map_err(|error| self.ctx.keep_serial_log(log, error));
         }
         // The ISO is open in QEMU once `resume` has returned: `Machine::resume` completes a command of QEMU's main
         // loop, which starts after `qemu_init` has opened every drive.
@@ -523,9 +524,9 @@ impl<'a> Build<'a> {
         self.watch.launched(Instant::now());
         let end = self.wait(&mut *machine, &mut reader);
         // The VM is gone, killed or exited: this removes what it left outside its directory.
-        let killed = machine.kill();
+        let killed = machine.kill(None);
         // Every error from here on goes through `fail`.
-        self.conclude(number, end, killed, &mut reader)
+        self.conclude(number, end, killed, &mut reader, log)
             .map_err(|error| self.fail(error, log))
     }
 
@@ -538,8 +539,9 @@ impl<'a> Build<'a> {
         &mut self,
         number: usize,
         mut end: End,
-        killed: Result<()>,
+        killed: Result<KillOutcome>,
         reader: &mut LogReader,
+        log: &Path,
     ) -> Result<Launched> {
         let exited = matches!(end.exit, Some(Exit::Exited(_)));
         end.log_read_again(reader.poll(killed.is_ok() || exited).map(|rest| self.observe(&rest)));
@@ -551,7 +553,7 @@ impl<'a> Build<'a> {
             }
             Ok(launched)
         });
-        after_kill(outcome, killed)
+        after_kill(outcome, killed, log)
     }
 
     /// `error` of a launch whose serial log is `log`: keeps a copy of the log, and adds the log's end and, while no marker
@@ -712,14 +714,19 @@ const EMPTY_LOG: &str = "(no text)";
 
 /// `outcome` of a launch whose VM process was then killed with `killed`. A failed outcome stays the headline and names
 /// a kill that failed after it: the tree kill may have left a descendant running. An outcome that went well is the
-/// kill's error.
-fn after_kill<T>(outcome: Result<T>, killed: Result<()>) -> Result<T> {
+/// kill's error. A kill that left the host's process for the VM holding `serial_log` is no end of the machine either.
+fn after_kill<T>(outcome: Result<T>, killed: Result<KillOutcome>, serial_log: &Path) -> Result<T> {
     match (outcome, killed) {
         (Err(error), Err(kill)) => Err(error.with_step_naming(&kill, |kill| {
             format!("cleaning up failed as well, so a VM process that may still run remains ({kill})")
         })),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(value), killed) => killed.map(|()| value),
+        (outcome, Ok(KillOutcome::Ended)) => outcome,
+        (Err(error), Ok(KillOutcome::ProcessRemains)) => {
+            let remains = process_remains_text(serial_log, error.serial_log());
+            Err(error.with_step(remains))
+        }
+        (Ok(_), Ok(KillOutcome::ProcessRemains)) => Err(process_remains(serial_log)),
+        (Ok(_), Err(kill)) => Err(kill),
     }
 }
 

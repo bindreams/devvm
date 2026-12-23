@@ -850,7 +850,8 @@ fn every_operation_of_a_vm_that_fails_keeps_its_serial_log_before_another_comman
     #[fixture(unicode_home)] home: &Path,
 ) {
     let (fx, probe, vm) = probed_vm(home);
-    fx.guests.shuts_down_by("exit 0");
+    // A shutdown asks again after a refused channel, so this one fails by its command's status.
+    fx.guests.shuts_down_by("exit 1");
     let serial = vm.instance().dir().serial_log();
     let file = home.join("file.txt");
     std::fs::write(&file, "x").unwrap();

@@ -12,9 +12,14 @@ use super::entry;
 use super::platform;
 use super::posix::{UnixOs, claim_then_rename};
 use super::{
-    Accel, ChangeDirModeError, Entry, FileId, MakePrivateError, MakePrivateOutcome, Unavailable, refused_as_link,
+    Accel, ChangeDirModeError, Entry, FileId, Link, MakePrivateError, MakePrivateOutcome, Unavailable, refused_as_link,
 };
 use crate::Arch;
+use crate::backend::qemu::uds::UnixStream;
+
+pub(crate) mod link;
+
+use link::PollLink;
 
 #[cfg(test)]
 #[path = "unix_tests.rs"]
@@ -41,6 +46,10 @@ impl UnixOs for UnixHost {
 
     fn runs_macos_guests(&self) -> bool {
         platform::runs_macos_guests()
+    }
+
+    fn link(stream: UnixStream) -> std::io::Result<Box<dyn Link>> {
+        Ok(Box::new(PollLink::new(stream)?))
     }
 
     fn private_options(&self) -> OpenOptions {
