@@ -443,6 +443,12 @@ pub(crate) fn read_from(path: &Path, from: u64) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// `path` as the system spells it (its case, no links, no `..`), so that two spellings of one path compare equal; `path`
+/// itself when that cannot be told, as for one that is not there.
+pub(crate) fn canonical_or_raw(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Deletes whatever is at `path`, a name devvm owns, and succeeds when nothing is there: a link is deleted as a link and
 /// never followed, a directory goes with everything under it, anything else is removed as a file.
 ///

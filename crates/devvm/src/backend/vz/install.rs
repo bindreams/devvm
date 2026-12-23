@@ -128,9 +128,10 @@ impl LazyHelper {
             root: &self.dirs.vz_helper(),
             superseded: Superseded::Kept,
         };
-        let install = cache.install(&entry.pinned(), &|extracted| {
-            let refused = |why: &str| Err(Error::new(ErrorKind::Store, format!("{} {why}", entry.url)));
-            let metadata = match std::fs::metadata(executable(extracted)) {
+        // Whether `root` holds a helper that runs; an error says that `holder` does not.
+        let check = |root: &Path, holder: &str| {
+            let refused = |why: &str| Err(Error::new(ErrorKind::Store, format!("{holder} {why}")));
+            let metadata = match std::fs::metadata(executable(root)) {
                 Ok(metadata) => metadata,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return refused(&format!("holds no bin/{HELPER}"));
@@ -138,7 +139,7 @@ impl LazyHelper {
                 Err(e) => {
                     return Err(Error::io(
                         ErrorKind::Store,
-                        format!("bin/{HELPER} of {} cannot be read", entry.url),
+                        format!("bin/{HELPER} of {holder} cannot be read"),
                         e,
                     ));
                 }
@@ -150,7 +151,12 @@ impl LazyHelper {
                 (false, _) => refused(&format!("holds no bin/{HELPER}")),
                 (true, false) => refused(&format!("holds a bin/{HELPER} that is not executable")),
             }
-        })?;
+        };
+        let install = cache.install(
+            &entry.pinned(),
+            &|extracted| check(extracted, &entry.url),
+            &|published| check(published, &published.display().to_string()),
+        )?;
         Ok(executable(&install.root))
     }
 }

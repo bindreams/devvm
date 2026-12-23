@@ -15,6 +15,9 @@ mod config_tests;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     /// Use this QEMU instead of devvm's own build.
+    ///
+    /// A `qemu.path` that points into devvm's own cache does not keep that build: another devvm that installs a new QEMU
+    /// may remove it, also while a VM runs from it. Point it at a copy outside the cache, or remove the setting.
     pub qemu_path: Option<PathBuf>,
     /// Use this `devvm-vz-helper` executable instead of devvm's own build.
     pub vz_helper_path: Option<PathBuf>,

@@ -4,7 +4,8 @@
 //! On disk, under the program's cache directory:
 //!
 //! - `<version>-<12 hex of the zip sha256>/`: a published install. It is published whole, by one rename of a finished
-//!   extraction directory, and holds a list of its files; one that has lost a file since is repaired in place ([`files`]);
+//!   extraction directory, and holds a list of its files; one that has lost a file since is repaired in place ([`files`]),
+//!   or, when that fails, used as it is if it holds what a launch needs ([`Cache::install`]);
 //! - `.extract-<random>/`: an extraction in progress, or a build on its way out; what a killed devvm leaves is swept by
 //!   the next extraction;
 //! - `.extract.lock`: one OS lock around extraction, publication, repair and cleanup.
@@ -143,13 +144,28 @@ impl Cache<'_> {
     ///
     /// An install that is there, whole and not being looked at by a cleanup is returned without waiting for anybody
     /// who extracts.
-    pub(crate) fn install(&self, zip: &PinnedZip, check: &dyn Fn(&Path) -> Result<()>) -> Result<Install> {
+    ///
+    /// An install that is there and cannot be made whole, for whatever reason, is asked about with `usable`: it is
+    /// returned with a warning when it holds what a launch needs, and is otherwise an error naming what it lacks. The
+    /// next call tries to make it whole again.
+    pub(crate) fn install(
+        &self,
+        zip: &PinnedZip,
+        check: &dyn Fn(&Path) -> Result<()>,
+        usable: &dyn Fn(&Path) -> Result<()>,
+    ) -> Result<Install> {
         let published = zip.published(self.root);
-        if let Some(install) = self.find(&published)? {
+        self.install_whole(zip, &published, check)
+            .or_else(|reason| self.use_as_it_is(zip, &published, usable, reason))
+    }
+
+    /// The install at `published`, whole. Neither the extraction lock nor a hold outlasts a failure.
+    fn install_whole(&self, zip: &PinnedZip, published: &Path, check: &dyn Fn(&Path) -> Result<()>) -> Result<Install> {
+        if let Some(install) = self.find(published)? {
             return Ok(install);
         }
         // Without this look an install that a cleanup is looking at, and may keep, would be downloaded again.
-        if let (install, true) = self.find_locked(&published, &self.lock(zip)?)? {
+        if let (install, true) = self.find_locked(published, &self.lock(zip)?)? {
             return Ok(install);
         }
         let file = self.fetcher.fetch(&zip.artifact())?;
@@ -160,7 +176,7 @@ impl Cache<'_> {
         for warning in sweep(self.root, &|name| name.starts_with(EXTRACTION_PREFIX), &remove_tree)? {
             self.progress.warn(&warning);
         }
-        let (install, whole) = self.find_locked(&published, &lock)?;
+        let (install, whole) = self.find_locked(published, &lock)?;
         if whole {
             return Ok(install);
         }
@@ -181,23 +197,71 @@ impl Cache<'_> {
         let files = extract(self.host, &file, staging.path())?;
         check(staging.path())?;
         files::write_list(staging.path(), &files)?;
-        if published.is_dir() {
-            files::repair(self.host, staging.path(), &published, &files)?;
-            self.register(&published);
+        if files::is_published(published)? {
+            files::repair(self.host, staging.path(), published, &files)?;
+            self.register(published);
         } else {
-            std::fs::rename(staging.path(), &published).map_err(|e| {
-                Error::io(
-                    ErrorKind::Io,
-                    format!("cannot publish {} as {}", zip.program, published.display()),
-                    e,
-                )
-            })?;
-            self.register(&published);
+            std::fs::rename(staging.path(), published)
+                .map_err(|e| Error::io(ErrorKind::Io, "cannot rename the finished extraction", e))?;
+            self.register(published);
             if let Superseded::Removed { .. } = self.superseded {
-                superseded::remove(self.host, self.progress, self.root, &published);
+                superseded::remove(self.host, self.progress, self.root, published);
             }
         }
         task.finish();
+        Ok(install)
+    }
+
+    /// The install at `published`, which could not be made whole for `reason`, if there is one that `usable` accepts;
+    /// otherwise `reason`. Without its hold an install could be removed in use, so it is then not used.
+    fn use_as_it_is(
+        &self,
+        zip: &PinnedZip,
+        published: &Path,
+        usable: &dyn Fn(&Path) -> Result<()>,
+        reason: Error,
+    ) -> Result<Install> {
+        let failed = |reason: Error| {
+            let kind = reason.kind();
+            let what = format!(
+                "cannot install {} {} as {}",
+                zip.program,
+                zip.version,
+                published.display()
+            );
+            reason.with_context(kind, what)
+        };
+        let held = self.lock(zip).and_then(|lock| {
+            files::is_published(published)?
+                .then(|| self.hold_locked(published, &lock))
+                .transpose()
+        });
+        let install = match held {
+            Ok(Some(install)) => install,
+            Ok(None) => return Err(failed(reason)),
+            Err(e) => {
+                self.progress.debug(&format!(
+                    "{} cannot be used as it is: {}",
+                    published.display(),
+                    e.message()
+                ));
+                return Err(failed(reason));
+            }
+        };
+        // Another devvm may have made it whole meanwhile. A list that cannot be read does not say so.
+        if !matches!(files::is_complete(published), Ok(true)) {
+            if let Err(lacks) = usable(published) {
+                return Err(failed(reason).with_step_naming(&lacks, |lacks| {
+                    format!("the build that is there cannot be used as it is ({lacks})")
+                }));
+            }
+            self.progress.warn(&format!(
+                "{} cannot be made whole and is used as it is: {}",
+                published.display(),
+                reason.message()
+            ));
+        }
+        self.register(published);
         Ok(install)
     }
 
@@ -231,9 +295,19 @@ impl Cache<'_> {
         }))
     }
 
-    /// The install at `published`, held, and whether it is there and whole. Under the extraction lock no cleanup runs, so
-    /// a busy hold is a program that is not devvm.
-    fn find_locked(&self, published: &Path, _lock: &FileLock) -> Result<(Install, bool)> {
+    /// The install at `published`, held, and whether it is there and whole.
+    fn find_locked(&self, published: &Path, lock: &FileLock) -> Result<(Install, bool)> {
+        let install = self.hold_locked(published, lock)?;
+        let whole = files::is_complete(published)?;
+        if whole {
+            self.register(published);
+        }
+        Ok((install, whole))
+    }
+
+    /// The install at `published`, held, whether or not it is there. Under the extraction lock no cleanup runs, so a busy
+    /// hold is a program that is not devvm.
+    fn hold_locked(&self, published: &Path, _lock: &FileLock) -> Result<Install> {
         let hold = match self.superseded {
             Superseded::Kept => None,
             Superseded::Removed { .. } => match self.hold(published, true)? {
@@ -246,12 +320,8 @@ impl Cache<'_> {
                 }
             },
         };
-        let whole = files::is_complete(published)?;
-        if whole {
-            self.register(published);
-        }
         let root = published.to_owned();
-        Ok((Install { root, hold }, whole))
+        Ok(Install { root, hold })
     }
 
     fn hold(&self, published: &Path, create: bool) -> Result<HoldOutcome<dyn HeldFile>> {
@@ -285,12 +355,19 @@ impl Cache<'_> {
 /// Unpacks `zip` into `dest`, each file with the permission bits its entry records (`0644` when it records none) less the
 /// umask, and returns their paths in `dest`. An entry that would land outside `dest`, a symbolic link, and two entries of
 /// one name are refused; an entry landing on a file already extracted (a name differing only in case, on a
-/// case-insensitive volume) fails.
+/// case-insensitive volume) fails. An error names the entry and not `dest`, which is deleted before anybody reads it.
 fn extract(host: &dyn Host, zip: &Path, dest: &Path) -> Result<Vec<PathBuf>> {
     let store = |what: String, source: &dyn std::fmt::Display| {
         Error::new(
             ErrorKind::Store,
             format!("cannot extract {}: {what}: {source}", zip.display()),
+        )
+    };
+    let failed = |action: &str, name: &str, source: std::io::Error| {
+        Error::io(
+            ErrorKind::Io,
+            format!("cannot {action} {name:?} of {}", zip.display()),
+            source,
         )
     };
     let file =
@@ -327,25 +404,17 @@ fn extract(host: &dyn Host, zip: &Path, dest: &Path) -> Result<Vec<PathBuf>> {
         }
         let target = dest.join(&relative);
         if entry.is_dir() {
-            std::fs::create_dir_all(&target)
-                .map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", target.display()), e))?;
+            std::fs::create_dir_all(&target).map_err(|e| failed("create", &name, e))?;
             continue;
         }
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", parent.display()), e))?;
+            std::fs::create_dir_all(parent).map_err(|e| failed("create the directory of", &name, e))?;
         }
         let mode = entry.unix_mode().map_or(0o644, |mode| mode & 0o777);
         let mut out = host
             .create_new_with_mode(&target, mode)
-            .map_err(|e| Error::io(ErrorKind::Io, format!("cannot create {}", target.display()), e))?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| {
-            Error::io(
-                ErrorKind::Io,
-                format!("cannot extract {name:?} to {}", target.display()),
-                e,
-            )
-        })?;
+            .map_err(|e| failed("create", &name, e))?;
+        std::io::copy(&mut entry, &mut out).map_err(|e| failed("extract", &name, e))?;
         files.push(relative);
     }
     Ok(files)

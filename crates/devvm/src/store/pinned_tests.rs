@@ -8,18 +8,27 @@ use super::{Cache, PinnedZip, Superseded};
 use crate::backend::qemu::sidecar::sidecar_tests::{Counting, sha_of, zip_of};
 use crate::store::fetch::Fetcher;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
-use crate::{ErrorKind, Result, host};
+use crate::test_support::transport::RefusingTransport;
+use crate::{Error, ErrorKind, Result, host};
 
 const URL: &str = "https://example.test/program.zip";
 
+/// The one file of the zip that a launch needs.
+const NEEDED: &str = "bin/tool";
+
+/// What becomes of an extraction before it is published.
+type Check = Box<dyn Fn(&Path) -> Result<()> + Send + Sync>;
+
 /// A program's zip, its cache directory, and how often it was extracted.
 struct World {
+    downloads: PathBuf,
     root: PathBuf,
     zip: Vec<u8>,
     transport: Arc<Counting>,
     progress: Arc<MemoryProgress>,
     fetcher: Fetcher,
     extractions: AtomicUsize,
+    check: Check,
 }
 
 fn world(home: &Path) -> World {
@@ -31,11 +40,13 @@ fn world(home: &Path) -> World {
     let progress = Arc::new(MemoryProgress::default());
     World {
         root: home.join("cache"),
+        downloads: home.join("downloads"),
         fetcher: Fetcher::new(home.join("downloads"), transport.clone(), progress.clone()),
         zip,
         transport,
         progress,
         extractions: AtomicUsize::new(0),
+        check: Box::new(|_| Ok(())),
     }
 }
 
@@ -55,17 +66,55 @@ impl World {
                 url: URL,
                 sha256: sha_of(&self.zip),
             },
-            &|_| {
+            &|extracted| {
                 self.extractions.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                (self.check)(extracted)
+            },
+            &|published| match published.join(NEEDED).is_file() {
+                true => Ok(()),
+                false => Err(Error::new(ErrorKind::Store, format!("a launch needs {NEEDED}"))),
             },
         )?;
         Ok(install.root)
     }
 
+    /// From here on every extraction loses `name`, as to an antivirus that takes the file each time it appears.
+    fn lose_from_extractions(&mut self, name: &'static str) {
+        self.check = Box::new(move |extracted| {
+            std::fs::remove_file(extracted.join(name)).unwrap();
+            Ok(())
+        });
+    }
+
+    /// From here on the zip is neither in the downloads cache nor to be downloaded.
+    fn go_offline(&mut self) {
+        std::fs::remove_dir_all(&self.downloads).unwrap();
+        self.fetcher = Fetcher::new(
+            self.downloads.clone(),
+            Arc::new(RefusingTransport::default()),
+            self.progress.clone(),
+        );
+    }
+
+    /// The one warning there is, which names the build and no extraction directory.
+    fn warning(&self, published: &Path) -> String {
+        let warnings = self.progress.warnings();
+        let [warning] = warnings.as_slice() else {
+            panic!("not one warning: {warnings:?}");
+        };
+        assert_names_the_build(warning, published);
+        warning.clone()
+    }
+
     fn extractions(&self) -> usize {
         self.extractions.load(Ordering::SeqCst)
     }
+}
+
+/// Asserts that `message` names the published build, and no extraction directory: that is gone when it is read.
+fn assert_names_the_build(message: &str, published: &Path) {
+    assert!(message.contains(&published.display().to_string()), "{message}");
+    assert!(!message.contains(super::EXTRACTION_PREFIX), "{message}");
 }
 
 /// Asserts that `install` holds each file of the zip, with the zip's contents but for `changed`, whose are `mine`.
@@ -173,4 +222,156 @@ fn a_zip_that_brings_a_file_of_the_lists_name_is_refused_and_nothing_is_publishe
         .filter(|name| !name.starts_with('.'))
         .collect();
     assert!(published.is_empty(), "{published:?}");
+}
+
+// A build that cannot be made whole ===================================================================================
+
+#[skuld::test]
+fn a_build_whose_repair_fails_is_used_with_a_warning_when_a_launch_does_not_need_the_file(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let mut world = world(home);
+    let published = world.install().unwrap();
+    std::fs::remove_file(published.join("share/b.fd")).unwrap();
+    world.lose_from_extractions("share/b.fd");
+
+    assert_eq!(world.install().unwrap(), published);
+
+    let warning = world.warning(&published);
+    assert!(warning.contains("b.fd is missing and cannot be put back"), "{warning}");
+
+    // The next launch tries again, and here nothing takes the file any more.
+    world.check = Box::new(|_| Ok(()));
+    world.install().unwrap();
+    assert_whole(&published, None);
+    assert_eq!(world.progress.warnings().len(), 1);
+}
+
+#[skuld::test]
+fn a_file_that_cannot_be_put_back_does_not_keep_the_others_from_it(#[fixture(unicode_home)] home: &Path) {
+    let mut world = world(home);
+    let published = world.install().unwrap();
+    std::fs::remove_file(published.join("share/deep/a.fd")).unwrap();
+    std::fs::remove_file(published.join("share/b.fd")).unwrap();
+    world.lose_from_extractions("share/deep/a.fd");
+
+    world.install().unwrap();
+
+    assert!(published.join("share/b.fd").is_file());
+    let warning = world.warning(&published);
+    assert!(warning.contains("a.fd is missing and cannot be put back"), "{warning}");
+}
+
+#[skuld::test]
+fn a_build_whose_repair_fails_is_an_error_naming_the_file_when_a_launch_needs_it(#[fixture(unicode_home)] home: &Path) {
+    let mut world = world(home);
+    let published = world.install().unwrap();
+    std::fs::remove_file(published.join(NEEDED)).unwrap();
+    world.lose_from_extractions(NEEDED);
+
+    let error = world.install().unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    assert!(
+        error.message().contains("tool is missing and cannot be put back"),
+        "{error}"
+    );
+    assert_names_the_build(error.message(), &published);
+    assert!(world.progress.warnings().is_empty(), "{:?}", world.progress.warnings());
+}
+
+#[skuld::test]
+fn a_published_build_is_used_with_a_warning_when_the_extraction_is_refused(#[fixture(unicode_home)] home: &Path) {
+    let mut world = world(home);
+    let published = world.install().unwrap();
+    std::fs::remove_file(published.join("share/b.fd")).unwrap();
+    world.check = Box::new(|_| Err(Error::new(ErrorKind::Store, "a tool is missing from it")));
+
+    assert_eq!(world.install().unwrap(), published);
+
+    let warning = world.warning(&published);
+    assert!(warning.contains("a tool is missing from it"), "{warning}");
+}
+
+/// A build of a devvm before the list, on a PC that cannot have the zip again.
+#[skuld::test]
+fn a_build_with_no_list_is_used_with_a_warning_when_its_zip_cannot_be_had(#[fixture(unicode_home)] home: &Path) {
+    let mut world = world(home);
+    let published = world.install().unwrap();
+    std::fs::remove_file(published.join(super::files::LIST)).unwrap();
+    world.go_offline();
+
+    assert_eq!(world.install().unwrap(), published);
+
+    let warning = world.warning(&published);
+    assert!(warning.contains("no network in this test"), "{warning}");
+}
+
+#[skuld::test]
+fn a_build_that_lacks_what_a_launch_needs_is_an_error_naming_it_when_its_zip_cannot_be_had(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let mut world = world(home);
+    let published = world.install().unwrap();
+    std::fs::remove_file(published.join(NEEDED)).unwrap();
+    world.go_offline();
+
+    let error = world.install().unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Download, "{error}");
+    assert!(error.message().contains("no network in this test"), "{error}");
+    assert!(error.message().contains(NEEDED), "{error}");
+    assert_names_the_build(error.message(), &published);
+}
+
+/// A list that is there and cannot be read leaves open what is missing; here a directory has its name.
+#[skuld::test]
+fn a_build_whose_list_cannot_be_read_is_used_with_a_warning(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let published = world.install().unwrap();
+    let list = published.join(super::files::LIST);
+    std::fs::remove_file(&list).unwrap();
+    std::fs::create_dir(&list).unwrap();
+
+    assert_eq!(world.install().unwrap(), published);
+
+    let warning = world.warning(&published);
+    assert!(warning.contains(super::files::LIST), "{warning}");
+}
+
+#[skuld::test]
+fn a_build_that_is_not_published_is_refused_whatever_its_extraction_lost(#[fixture(unicode_home)] home: &Path) {
+    let mut world = world(home);
+    world.check = Box::new(|_| Err(Error::new(ErrorKind::Store, "b.fd is missing from it")));
+
+    let error = world.install().unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Store, "{error}");
+    assert!(error.message().contains("b.fd is missing from it"), "{error}");
+    assert!(!error.message().contains(super::EXTRACTION_PREFIX), "{error}");
+    assert!(world.progress.warnings().is_empty(), "{:?}", world.progress.warnings());
+}
+
+#[skuld::test]
+fn an_entry_that_cannot_be_extracted_is_named_and_the_extraction_directory_is_not(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    // A file has the name of a directory of the entry.
+    for (entries, name) in [
+        (["bin", "bin/tool"], "bin/tool"),
+        (["bin/tool", "bin/tool/deep"], "bin/tool/deep"),
+    ] {
+        let mut world = world(&home.join(name.replace('/', "-")));
+        world.zip = zip_of(&entries.map(|name| (name.to_owned(), b"x".to_vec())));
+        world.fetcher = Fetcher::new(
+            world.downloads.clone(),
+            Counting::serving(world.zip.clone()),
+            world.progress.clone(),
+        );
+
+        let error = world.install().unwrap_err();
+
+        assert!(error.message().contains(name), "{error}");
+        assert!(!error.message().contains(super::EXTRACTION_PREFIX), "{error}");
+    }
 }

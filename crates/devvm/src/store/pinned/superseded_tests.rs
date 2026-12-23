@@ -74,6 +74,7 @@ impl Devvm {
                 self.extractions.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             },
+            &|_| Ok(()),
         )
     }
 
@@ -350,4 +351,42 @@ fn a_program_that_found_its_build_in_the_cache_keeps_it_too(#[fixture(unicode_ho
     devvm(home, "first", "2.0").run();
 
     second.assert_whole(&first);
+}
+
+/// Leaves `build` without its list, and `devvm` without a way to have its zip again.
+fn make_unrepairable(devvm: &mut Devvm, build: &Path) {
+    std::fs::remove_file(build.join(".files.json")).unwrap();
+    std::fs::remove_dir_all(devvm.home.join("downloads")).unwrap();
+    // What is served is not the zip that is pinned.
+    devvm.transport = Counting::serving(Vec::new());
+}
+
+#[skuld::test]
+fn a_build_that_is_used_as_it_is_stays_while_it_is_in_use(#[fixture(unicode_home)] home: &Path) {
+    let mut first = devvm(home, "devvm", "1.0");
+    // No client file names the build, so the hold alone keeps it.
+    first.client = Err(Error::new(ErrorKind::Io, "no such program"));
+    let build = first.run();
+    make_unrepairable(&mut first, &build);
+    let in_use = first.install();
+    assert_eq!(first.extractions(), 1, "the build was not repaired");
+
+    devvm(home, "other", "2.0").run();
+    first.assert_whole(&build);
+
+    drop(in_use);
+    devvm(home, "other", "3.0").run();
+    assert!(!build.exists());
+}
+
+#[skuld::test]
+fn a_build_that_is_used_as_it_is_is_kept_for_its_program(#[fixture(unicode_home)] home: &Path) {
+    let build = devvm(home, "first", "1.0").run();
+    let mut second = devvm(home, "second", "1.0");
+    make_unrepairable(&mut second, &build);
+    second.run();
+
+    devvm(home, "first", "2.0").run();
+
+    second.assert_whole(&build);
 }

@@ -1,5 +1,8 @@
 //! What makes a published install complete: a list of every file of its zip, kept in the install, and all of them there.
 //! What can take a file away is somebody else (an antivirus, a disk cleaner, a person): an install is published whole.
+//!
+//! Complete means that every listed file is there. Contents are not checked: a file that is there but damaged is not
+//! noticed.
 
 use std::path::{Path, PathBuf};
 
@@ -12,7 +15,7 @@ pub(super) const LIST: &str = ".files.json";
 /// Writes the list of `files` into the finished extraction `dir`. A zip that brings a file of the list's name is refused.
 pub(super) fn write_list(dir: &Path, files: &[PathBuf]) -> Result<()> {
     let path = dir.join(LIST);
-    let failed = |e| Error::io(ErrorKind::Io, format!("cannot write {}", path.display()), e);
+    let failed = |e| Error::io(ErrorKind::Io, format!("cannot write {LIST}"), e);
     let file = std::fs::File::create_new(&path).map_err(failed)?;
     serde_json::to_writer(&file, files).map_err(|e| failed(e.into()))
 }
@@ -36,6 +39,20 @@ pub(super) fn is_complete(dir: &Path) -> Result<bool> {
     }
 }
 
+/// Whether an install is at `dir`, complete or not. A failed look is an error, never "no".
+pub(super) fn is_published(dir: &Path) -> Result<bool> {
+    match std::fs::metadata(dir) {
+        Ok(found) => Ok(found.is_dir()),
+        Err(e) if is_absent(&e) => Ok(false),
+        Err(e) => Err(failed_look(dir, e)),
+    }
+}
+
+fn failed_look(path: &Path, e: std::io::Error) -> Error {
+    let look = look_failed(path, e);
+    Error::new(ErrorKind::Io, look.to_string()).with_source(look)
+}
+
 /// Those of `files` that are not files in `dir`. A failed look is an error, never "missing".
 fn missing<'a>(dir: &Path, files: &'a [PathBuf]) -> Result<Vec<&'a Path>> {
     let mut missing = Vec::new();
@@ -45,10 +62,7 @@ fn missing<'a>(dir: &Path, files: &'a [PathBuf]) -> Result<Vec<&'a Path>> {
             Ok(found) if found.is_file() => {}
             Ok(_) => missing.push(file.as_path()),
             Err(e) if is_absent(&e) => missing.push(file.as_path()),
-            Err(e) => {
-                let look = look_failed(&path, e);
-                return Err(Error::new(ErrorKind::Io, look.to_string()).with_source(look));
-            }
+            Err(e) => return Err(failed_look(&path, e)),
         }
     }
     Ok(missing)
@@ -57,27 +71,35 @@ fn missing<'a>(dir: &Path, files: &'a [PathBuf]) -> Result<Vec<&'a Path>> {
 /// Makes the install `published` complete from `staging`, a checked extraction of the same zip with its list, whose
 /// files are `files`: the missing ones are moved in, and those that are there are not touched, so a program that runs
 /// from the install keeps running. The list goes last: an install whose repair was cut short is not complete.
+/// A file that cannot be moved in does not keep the others from it; the error is the first one's.
 ///
-/// The caller holds the extraction lock.
+/// The caller holds the extraction lock and says in which install a file that an error names is.
 pub(super) fn repair(host: &dyn Host, staging: &Path, published: &Path, files: &[PathBuf]) -> Result<()> {
-    for file in missing(published, files)? {
+    let put_back = |file: &Path| {
         let target = published.join(file);
-        let put_back = || {
-            std::fs::create_dir_all(target.parent().expect("a file of an install is in it"))?;
-            std::fs::rename(staging.join(file), &target)
-        };
-        put_back().map_err(|e| {
-            Error::io(
-                ErrorKind::Io,
-                format!("{} is missing and cannot be put back", target.display()),
-                e,
-            )
-        })?;
+        std::fs::create_dir_all(target.parent().expect("a file of an install is in it"))
+            .and_then(|()| std::fs::rename(staging.join(file), &target))
+            .map_err(|e| {
+                Error::io(
+                    ErrorKind::Io,
+                    format!("{} is missing and cannot be put back", file.display()),
+                    e,
+                )
+            })
+    };
+    let mut failed = None;
+    for file in missing(published, files)? {
+        if let Err(e) = put_back(file) {
+            failed.get_or_insert(e);
+        }
+    }
+    if let Some(e) = failed {
+        return Err(e);
     }
     if read_list(published)?.is_none() {
         let list = published.join(LIST);
         host.replace_file(&staging.join(LIST), &list)
-            .map_err(|e| Error::io(ErrorKind::Io, format!("cannot write {}", list.display()), e))?;
+            .map_err(|e| Error::io(ErrorKind::Io, format!("cannot write {LIST}"), e))?;
     }
     match missing(published, files)?.first() {
         None => Ok(()),
@@ -85,7 +107,7 @@ pub(super) fn repair(host: &dyn Host, staging: &Path, published: &Path, files: &
             ErrorKind::Store,
             format!(
                 "{} was missing, and is gone again after it was put back: another program removes it",
-                published.join(file).display()
+                file.display()
             ),
         )),
     }

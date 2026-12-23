@@ -1,7 +1,7 @@
 //! The engine: the collaborators every devvm operation needs (directories, host, backends, layer store, instance
 //! registry), created once per process.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use crate::backend::{Backends, MachineRecord};
 use crate::config::ConfigFile;
 use crate::contain::VmProcess;
 use crate::guest::Guests;
-use crate::host::{self, Host};
+use crate::host::{self, Host, canonical_or_raw};
 use crate::instance::dir::InstanceDir;
 use crate::instance::expiry::warn_if_expired;
 use crate::instance::info::{InstanceInfo, InstanceState};
@@ -395,8 +395,4 @@ impl Engine {
         self.store
             .get(|| LayerStore::open(&self.dirs, self.clock.clone(), self.progress.clone()))
     }
-}
-
-fn canonical_or_raw(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }

@@ -8,7 +8,8 @@ use zip::System;
 use zip::write::SimpleFileOptions;
 
 use super::{
-    Download, LazyInstall, ManifestEntry, QemuInstall, Source, Verify, configured, manifest_entry, run_version,
+    Download, LazyInstall, ManifestEntry, QemuInstall, Source, Verify, client_at, configured, manifest_entry,
+    run_version,
 };
 use crate::backend::qemu::args::ArchFiles;
 use crate::config::{Config, ConfigFile};
@@ -345,6 +346,112 @@ fn a_build_that_lost_a_tool_gets_it_back(#[fixture(unicode_home)] home: &Path) {
     assert!(install.tool("qemu-system-aarch64").is_file());
 }
 
+/// The architecture whose guests this PC does not run.
+fn other_arch() -> Arch {
+    match Arch::host() {
+        Arch::Amd64 => Arch::Arm64,
+        Arch::Arm64 => Arch::Amd64,
+    }
+}
+
+/// Resolves a published build that lost the emulator `lost`, which every extraction loses too: an antivirus takes it each
+/// time it appears.
+fn resolve_without(home: &Path, lost: &str) -> (World, PathBuf, Result<QemuInstall>) {
+    let mut world = world(home, zip_of(&files()));
+    let bin = world.source.resolve().unwrap().bin;
+    std::fs::remove_file(bin.join(format!("{lost}{}", std::env::consts::EXE_SUFFIX))).unwrap();
+    let lost = lost.to_owned();
+    let verify: Verify = Arc::new(move |install, _| {
+        let _ = std::fs::remove_file(install.tool(&lost));
+        Ok(format!("QEMU emulator version {VERSION}"))
+    });
+    world.source = world.source_with(Config::default(), verify);
+    let resolved = world.source.resolve();
+    (world, bin, resolved)
+}
+
+#[skuld::test]
+fn a_build_without_the_other_architectures_emulator_is_used_with_a_warning(#[fixture(unicode_home)] home: &Path) {
+    let lost = ArchFiles::of(other_arch()).system;
+
+    let (world, bin, resolved) = resolve_without(home, &lost);
+
+    let install = resolved.unwrap();
+    assert_eq!(install.bin, bin);
+    assert!(install.hold.is_some());
+    let warnings = world.progress.warnings();
+    assert!(
+        matches!(warnings.as_slice(), [warning] if warning.contains(&lost) && !warning.contains(".extract-")),
+        "{warnings:?}"
+    );
+}
+
+#[skuld::test]
+fn a_build_without_this_pcs_emulator_is_an_error_naming_it(#[fixture(unicode_home)] home: &Path) {
+    let lost = ArchFiles::of(Arch::host()).system;
+
+    let (world, _, resolved) = resolve_without(home, &lost);
+
+    let error = resolved.unwrap_err();
+    assert!(error.message().contains(&lost), "{error}");
+    assert!(!error.message().contains(".extract-"), "{error}");
+    assert!(world.progress.warnings().is_empty(), "{:?}", world.progress.warnings());
+}
+
+/// Every extraction is refused here, so each build is used as it is or not at all.
+#[skuld::test]
+fn a_build_that_cannot_be_repaired_needs_the_tools_and_the_firmware_of_this_pc(#[fixture(unicode_home)] home: &Path) {
+    let files_of = |arch| {
+        let files = ArchFiles::of(arch);
+        [
+            format!("bin/{}{}", files.system, std::env::consts::EXE_SUFFIX),
+            format!("share/{}", files.code),
+            format!("share/{}", files.vars),
+        ]
+    };
+    let image_tool = format!("bin/qemu-img{}", std::env::consts::EXE_SUFFIX);
+    let needed = files_of(Arch::host()).into_iter().chain([image_tool]);
+    let cases = needed
+        .map(|name| (name, false))
+        .chain(files_of(other_arch()).map(|name| (name, true)));
+    for (index, (name, used)) in cases.enumerate() {
+        let world = world(&home.join(index.to_string()), zip_of(&files()));
+        let bin = world.source.resolve().unwrap().bin;
+        std::fs::remove_file(bin.parent().unwrap().join(&name)).unwrap();
+
+        let resolved = world.source_with(Config::default(), prints("9.0.0")).resolve();
+
+        assert_eq!(resolved.is_ok(), used, "{name}");
+        if let Err(error) = resolved {
+            let file = name.rsplit('/').next().unwrap();
+            assert!(error.message().contains("9.0.0"), "{error}");
+            assert!(error.message().contains(file), "{name}: {error}");
+        }
+    }
+}
+
+#[skuld::test]
+fn a_program_launched_by_two_spellings_of_its_path_is_one_client(#[fixture(unicode_home)] home: &Path) {
+    let program = home.join("program");
+    std::fs::write(&program, b"a program").unwrap();
+    std::fs::create_dir(home.join("sub")).unwrap();
+    let spelled = home.join("sub").join("..").join("program");
+    assert_ne!(spelled.as_os_str(), program.as_os_str());
+
+    let client = client_at(Ok(program)).unwrap();
+
+    assert_eq!(client_at(Ok(spelled)).unwrap().as_os_str(), client.as_os_str());
+}
+
+#[skuld::test]
+fn a_program_whose_path_cannot_be_resolved_is_known_by_the_path_as_launched(#[fixture(unicode_home)] home: &Path) {
+    let gone = home.join("sub").join("..").join("gone");
+
+    assert_eq!(client_at(Ok(gone.clone())).unwrap().as_os_str(), gone.as_os_str());
+    let error = client_at(Err(std::io::Error::other("the cause"))).unwrap_err();
+    assert!(error.message().contains("the cause"), "{error}");
+}
+
 #[skuld::test]
 fn a_second_resolve_does_not_fetch(#[fixture(unicode_home)] home: &Path) {
     let world = world(home, zip_of(&files()));
@@ -442,6 +549,7 @@ fn an_archive_missing_a_file_is_refused_naming_it(#[fixture(unicode_home)] home:
 
     assert_eq!(error.kind(), ErrorKind::Store, "{error}");
     assert!(error.message().contains("edk2-i386-vars.fd"), "{error}");
+    assert!(!error.message().contains(".extract-"), "{error}");
     assert!(visible(&world.dirs.qemu()).is_empty());
 }
 
@@ -817,6 +925,7 @@ fn config_path_with_firmware_beside_or_above_is_accepted_and_without_is_unavaila
     make_tools(&none);
     let error = world.source_configured(none.clone()).resolve().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+    assert!(error.message().contains("the setting qemu.path is"), "{error}");
     assert!(
         error.message().contains(&none.join("share").display().to_string()),
         "{error}"
@@ -852,6 +961,7 @@ fn a_configured_directory_without_the_tools_is_unavailable_naming_the_tool(#[fix
     let error = world.source_configured(empty).resolve().unwrap_err();
 
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+    assert!(error.message().contains("the setting qemu.path is"), "{error}");
     assert!(error.message().contains("qemu-img"), "{error}");
 }
 
@@ -1101,6 +1211,20 @@ fn the_version_check_runs_a_tool_with_exactly_qemus_environment_in_an_empty_dire
         std::env::current_dir().unwrap(),
         "the caller's directory"
     );
+}
+
+/// The version check runs in an extraction, whose directory is gone when the error is read.
+#[skuld::test]
+fn a_tool_that_cannot_be_run_for_its_version_is_named_without_its_directory(#[fixture(unicode_home)] home: &Path) {
+    let install = QemuInstall {
+        bin: home.join("bin"),
+        ..install_at("unused")
+    };
+
+    let error = run_version(host::current(), &install, "qemu-img").unwrap_err();
+
+    assert!(error.message().contains("cannot run qemu-img --version"), "{error}");
+    assert!(!error.message().contains(&home.display().to_string()), "{error}");
 }
 
 #[skuld::test]

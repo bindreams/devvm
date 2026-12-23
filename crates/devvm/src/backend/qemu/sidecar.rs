@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use super::args::ArchFiles;
 use crate::config::{Config, ConfigFile};
-use crate::host::{HeldFile, Host, SystemDirs};
+use crate::host::{HeldFile, Host, SystemDirs, canonical_or_raw};
 use crate::lazy::Lazy;
 use crate::progress::Progress;
 use crate::store::fetch::{Artifact, Fetcher};
@@ -22,9 +22,8 @@ pub(crate) mod sidecar_tests;
 
 const MANIFEST: &str = include_str!("../../../qemu-manifest.toml");
 
-/// Tools and firmware a downloaded build must hold, for every architecture. A configured QEMU needs the host
-/// architecture's ([`ArchFiles`]): the one rule for what a configured `qemu.path` is accepted for, by a launch and by
-/// `devvm doctor` alike.
+/// Tools and firmware a downloaded build must hold to be published, for every architecture. What a launch needs of a
+/// QEMU is less: [`require_for_launch`].
 const ARCHIVE_TOOLS: &[&str] = &["qemu-img", "qemu-system-x86_64", "qemu-system-aarch64"];
 const ARCHIVE_FIRMWARE: &[&str] = &[
     "edk2-x86_64-code.fd",
@@ -84,14 +83,14 @@ pub(crate) struct QemuInstall {
     /// The sha256 of the downloaded archive; `None` for a configured QEMU.
     pub zip_sha256: Option<Sha256>,
     /// Keeps a downloaded build in the cache while it is used: by this process while this lasts, and by a QEMU that a
-    /// launch gave it to until that exits. `None` for a configured QEMU, which devvm never removes.
+    /// launch gave it to until that exits. `None` for a configured QEMU, which devvm does not track.
     pub hold: Option<Arc<dyn HeldFile>>,
 }
 
 impl QemuInstall {
     /// The executable `name` (`qemu-img`, `qemu-system-<arch>`).
     pub(crate) fn tool(&self, name: &str) -> PathBuf {
-        self.bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+        self.bin.join(executable(name))
     }
 
     /// A command for the tool `name` that runs it as QEMU itself is run: nothing in its environment but
@@ -131,12 +130,12 @@ impl QemuInstall {
 pub(crate) type Verify = Arc<dyn Fn(&QemuInstall, &str) -> Result<String> + Send + Sync>;
 
 /// Runs the tool as QEMU runs it: its environment, and an empty working directory that nothing else can add a library to.
+/// An error names the tool and not its directory: an extraction, which is deleted before anybody reads it.
 fn run_version(host: &dyn Host, install: &QemuInstall, name: &str) -> Result<String> {
-    let tool = install.tool(name);
     let cwd = tempfile::tempdir().map_err(|e| {
         Error::io(
             ErrorKind::Io,
-            format!("cannot create a working directory for {} --version", tool.display()),
+            format!("cannot create a working directory for {name} --version"),
             e,
         )
     })?;
@@ -145,13 +144,12 @@ fn run_version(host: &dyn Host, install: &QemuInstall, name: &str) -> Result<Str
         .arg("--version")
         .current_dir(cwd.path())
         .output()
-        .map_err(|e| Error::io(ErrorKind::Store, format!("cannot run {} --version", tool.display()), e))?;
+        .map_err(|e| Error::io(ErrorKind::Store, format!("cannot run {name} --version"), e))?;
     if !output.status.success() {
         return Err(Error::new(
             ErrorKind::Store,
             format!(
-                "{} --version failed ({}): {}",
-                tool.display(),
+                "{name} --version failed ({}): {}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
             ),
@@ -236,10 +234,18 @@ impl Source {
                 client: &self.download.client,
             },
         };
-        let found = cache.install(&entry.pinned(), &|extracted| {
+        let check = |extracted: &Path| {
+            let tools: Vec<String> = ARCHIVE_TOOLS.iter().map(|tool| executable(tool)).collect();
+            let missing = first_missing(&extracted.join("bin"), &tools)
+                .or_else(|| first_missing(&extracted.join("share"), ARCHIVE_FIRMWARE));
+            if let Some(path) = missing {
+                let file = path.strip_prefix(extracted).unwrap_or(&path);
+                return Err(Error::new(
+                    ErrorKind::Store,
+                    format!("QEMU is incomplete: {} is missing from its extraction", file.display()),
+                ));
+            }
             let install = self.install_at(extracted, entry, None);
-            require_tools(&install.bin, ARCHIVE_TOOLS, ErrorKind::Store)?;
-            require_firmware(&install.share, ARCHIVE_FIRMWARE, ErrorKind::Store)?;
             for tool in VERSIONED_TOOLS {
                 let printed = (self.download.verify)(&install, tool)?;
                 if !printed.contains(&entry.qemu_version) {
@@ -255,7 +261,11 @@ impl Source {
                 }
             }
             Ok(())
-        })?;
+        };
+        let usable = |published: &Path| {
+            require_for_launch(&published.join("bin"), &[published.join("share")], Arch::host()).map(drop)
+        };
+        let found = cache.install(&entry.pinned(), &check, &usable)?;
         Ok(self.install_at(&found.root, entry, found.hold))
     }
 }
@@ -273,68 +283,63 @@ pub(super) fn configured(dir: &Path, arch: Arch) -> Result<QemuInstall> {
             ),
         ));
     }
-    let install = |share: PathBuf| QemuInstall {
+    let shares: Vec<PathBuf> = std::iter::once(dir)
+        .chain(dir.parent())
+        .map(|dir| dir.join("share"))
+        .collect();
+    let share = require_for_launch(dir, &shares, arch).map_err(|e| {
+        e.with_context(
+            ErrorKind::Unavailable,
+            format!("the setting qemu.path is {}", dir.display()),
+        )
+    })?;
+    Ok(QemuInstall {
         bin: dir.to_path_buf(),
         share,
         version: "configured".to_owned(),
         zip_sha256: None,
         hold: None,
-    };
-    let beside = install(dir.join("share"));
+    })
+}
+
+/// The one of `shares` with the firmware that a guest of `arch` needs, for a QEMU whose tools are in `bin`;
+/// `Unavailable` naming what is missing when it cannot run such a guest. The one rule ([`ArchFiles`]) for what a
+/// configured `qemu.path` is accepted for, by a launch and by `devvm doctor` alike, and for using a downloaded build that
+/// cannot be made whole.
+fn require_for_launch(bin: &Path, shares: &[PathBuf], arch: Arch) -> Result<PathBuf> {
     let files = ArchFiles::of(arch);
-    require_tools(dir, &["qemu-img", &files.system], ErrorKind::Unavailable)?;
+    let incomplete = |what: String| Error::new(ErrorKind::Unavailable, format!("QEMU is incomplete: {what}"));
+    if let Some(tool) = first_missing(bin, &[executable("qemu-img"), executable(&files.system)]) {
+        return Err(incomplete(format!("{} is missing", tool.display())));
+    }
     let firmware = [files.code.as_str(), files.vars];
-    let above = dir.parent().map(|parent| parent.join("share"));
-    for share in std::iter::once(beside.share.clone()).chain(above.clone()) {
-        if firmware_present(&share, &firmware) {
-            return Ok(install(share));
-        }
-    }
-    Err(Error::new(
-        ErrorKind::Unavailable,
-        format!(
-            "the configured QEMU in {} has no firmware ({}) in {} or {}",
-            dir.display(),
+    let share = shares.iter().find(|share| first_missing(share, &firmware).is_none());
+    share.cloned().ok_or_else(|| {
+        let shares: Vec<String> = shares.iter().map(|share| share.display().to_string()).collect();
+        incomplete(format!(
+            "its firmware ({}) is not in {}",
             firmware.join(", "),
-            beside.share.display(),
-            above.map_or_else(
-                || "its parent directory".to_owned(),
-                |share| share.display().to_string()
-            )
-        ),
-    ))
+            shares.join(" or ")
+        ))
+    })
 }
 
-fn firmware_present(share: &Path, firmware: &[&str]) -> bool {
-    firmware.iter().all(|name| share.join(name).is_file())
+/// The file name of the tool `name` on this platform.
+fn executable(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
-/// Every tool in `tools` is a file in `bin`, else `kind` naming the first missing one.
-fn require_tools(bin: &Path, tools: &[&str], kind: ErrorKind) -> Result<()> {
-    for tool in tools {
-        let path = bin.join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
-        if !path.is_file() {
-            return Err(Error::new(
-                kind,
-                format!("QEMU is incomplete: {} is missing", path.display()),
-            ));
-        }
-    }
-    Ok(())
+/// The path in `dir` of the first of `names` that is not a file there.
+fn first_missing(dir: &Path, names: &[impl AsRef<Path>]) -> Option<PathBuf> {
+    names.iter().map(|name| dir.join(name)).find(|path| !path.is_file())
 }
 
-/// Every name in `firmware` is a file in `share`, else `kind` naming the first missing one.
-fn require_firmware(share: &Path, firmware: &[&str], kind: ErrorKind) -> Result<()> {
-    for name in firmware {
-        let path = share.join(name);
-        if !path.is_file() {
-            return Err(Error::new(
-                kind,
-                format!("QEMU is incomplete: {} is missing", path.display()),
-            ));
-        }
-    }
-    Ok(())
+/// The path a program that was launched as `launched` is known by: one for every spelling, or a build that it no longer
+/// needs stays for a spelling that is not used again.
+fn client_at(launched: std::io::Result<PathBuf>) -> Result<PathBuf> {
+    launched
+        .map(|path| canonical_or_raw(&path))
+        .map_err(|e| Error::io(ErrorKind::Io, "cannot tell which program this process runs", e))
 }
 
 // Lazy install ========================================================================================================
@@ -362,8 +367,7 @@ impl LazyInstall {
             Download {
                 entry: manifest_entry(crate::TARGET),
                 verify: Arc::new(move |install, name| run_version(host, install, name)),
-                client: std::env::current_exe()
-                    .map_err(|e| Error::io(ErrorKind::Io, "cannot tell which program this process runs", e)),
+                client: client_at(std::env::current_exe()),
             },
         ))
     }

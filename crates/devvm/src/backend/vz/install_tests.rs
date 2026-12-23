@@ -95,6 +95,29 @@ fn a_helper_that_is_gone_from_its_install_is_put_back(#[fixture(unicode_home)] h
     assert_eq!(transport.gets(), 1);
 }
 
+/// With no list in the install and the zip not to be had, nothing can be repaired: a helper that is there is run.
+#[skuld::test]
+fn a_helper_whose_install_cannot_be_repaired_is_run_if_it_is_there(#[fixture(unicode_home)] home: &Path) {
+    let dirs = Dirs::under(home);
+    let zip = helper_zip(b"the helper", 0o755);
+    let path = helper(&dirs, Some(pinning(&zip)), Counting::serving(zip.clone()))
+        .get()
+        .unwrap();
+    let install = path.parent().unwrap().parent().unwrap();
+    std::fs::remove_file(install.join(".files.json")).unwrap();
+    std::fs::remove_dir_all(dirs.downloads()).unwrap();
+    // What is served is not the zip that is pinned.
+    let offline = || helper(&dirs, Some(pinning(&zip)), Counting::serving(Vec::new()));
+
+    assert_eq!(offline().get().unwrap(), path);
+
+    std::fs::remove_file(&path).unwrap();
+    let error = offline().get().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Checksum, "{error}");
+    let named = format!("{} holds no bin/{HELPER}", install.display());
+    assert!(error.message().contains(&named), "{error}");
+}
+
 /// Nothing tells whether a helper is in use, so none is removed, and a cache of helpers has none of the files that say it.
 #[skuld::test]
 fn a_new_helper_removes_no_older_one(#[fixture(unicode_home)] home: &Path) {
