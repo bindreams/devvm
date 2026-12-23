@@ -10,7 +10,7 @@ use crate::backend::qemu::sidecar::sidecar_tests::zip_with;
 use crate::test_support::fixtures::unicode_home;
 
 /// The `SystemVersion.plist` of a restore image of macOS `version`, as Apple writes it.
-fn system_version(version: &str) -> String {
+pub(crate) fn system_version(version: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -29,7 +29,7 @@ fn system_version(version: &str) -> String {
 }
 
 /// A restore image at `home/<name>` holding `files`, deflated as Apple's are.
-fn image(home: &Path, name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+pub(crate) fn image(home: &Path, name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
     let files: Vec<(String, Vec<u8>)> = files
         .iter()
         .map(|(name, text)| ((*name).to_owned(), text.as_bytes().to_vec()))
@@ -77,10 +77,38 @@ fn the_product_version_is_the_top_level_dictionarys() {
             "<plist><dict><key>ProductVersion</key><integer>26</integer></dict></plist>".to_owned(),
             None,
         ),
-        ("not xml <<<".to_owned(), None),
+        (
+            "<plist><dict><key>ProductVersion</key><string/></dict></plist>".to_owned(),
+            Some(""),
+        ),
+        (
+            "<plist><dict><key>ProductVersion</key><true/><key>Other</key><string>26.6</string></dict></plist>"
+                .to_owned(),
+            None,
+        ),
+        (
+            "<plist><dict><key>Product&#86;ersion</key><string>26&#46;6</string></dict></plist>".to_owned(),
+            Some("26.6"),
+        ),
     ];
     for (text, expected) in cases {
-        assert_eq!(product_version(&text).as_deref(), expected, "{text}");
+        let version = product_version(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(version.as_deref(), expected, "{text}");
+    }
+}
+
+/// Text that cannot be read as far as the version does not count as naming none.
+#[skuld::test]
+fn a_property_list_that_is_cut_short_or_malformed_is_a_parse_error() {
+    for text in [
+        "<plist><dict><key>ProductName</key>",
+        "<plist><dict><key>ProductVersion</key><string>26.6",
+        "<plist><dict><key>ProductVersion</key><string>26&nothing;6</string></dict></plist>",
+        "<plist><dict></plist>",
+        "<plist <<<",
+    ] {
+        let parsed = product_version(text);
+        assert!(parsed.is_err(), "{text}: {parsed:?}");
     }
 }
 
@@ -115,7 +143,11 @@ fn a_restore_image_whose_version_cannot_be_read_is_a_recipe_error_naming_the_ima
                 "no-version.ipsw",
                 &[("SystemVersion.plist", "<plist><dict></dict></plist>")],
             ),
-            "ProductVersion",
+            "names no ProductVersion",
+        ),
+        (
+            image(home, "cut-short.ipsw", &[("SystemVersion.plist", "<plist><dict>")]),
+            "cannot be parsed (ill-formed document",
         ),
         (
             image(

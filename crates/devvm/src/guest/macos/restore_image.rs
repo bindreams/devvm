@@ -4,6 +4,7 @@ use std::io::Read;
 use std::path::Path;
 
 use quick_xml::Reader;
+use quick_xml::errors::IllFormedError;
 use quick_xml::events::Event;
 
 use crate::host::major_minor;
@@ -11,7 +12,7 @@ use crate::{Error, ErrorKind, Result};
 
 #[cfg(test)]
 #[path = "restore_image_tests.rs"]
-mod restore_image_tests;
+pub(crate) mod restore_image_tests;
 
 /// The file of a restore image that names the release it installs.
 const SYSTEM_VERSION: &str = "SystemVersion.plist";
@@ -56,35 +57,43 @@ pub(super) fn restore_image_version(ipsw: &Path) -> Result<(u32, u32)> {
         .map_err(|e| unreadable(format!("it has no readable {SYSTEM_VERSION} ({e})")))?
         .read_to_string(&mut text)
         .map_err(|e| unreadable(format!("its {SYSTEM_VERSION} cannot be read ({e})")))?;
-    let version =
-        product_version(&text).ok_or_else(|| unreadable(format!("its {SYSTEM_VERSION} names no ProductVersion")))?;
+    let version = product_version(&text)
+        .map_err(|e| unreadable(format!("its {SYSTEM_VERSION} cannot be parsed ({e})")))?
+        .ok_or_else(|| unreadable(format!("its {SYSTEM_VERSION} names no ProductVersion")))?;
     major_minor(&version).ok_or_else(|| unreadable(format!("its ProductVersion {version:?} is no version")))
 }
 
 /// The string the top-level dictionary of the property list `plist` holds under `ProductVersion`; `None` when it holds
-/// none, holds another type there, or `plist` is not XML.
-fn product_version(plist: &str) -> Option<String> {
+/// none or holds another type there. Text that is not XML up to that value, or that ends inside an element, is an error.
+fn product_version(plist: &str) -> quick_xml::Result<Option<String>> {
     let mut reader = Reader::from_str(plist);
-    // Elements open around the next event: `plist`, then its `dict`, whose children are at depth 2.
-    let mut depth = 0usize;
+    // The elements open around the next event: `plist`, then its `dict`, whose children have both open.
+    let mut open: Vec<String> = Vec::new();
     let mut wanted = false;
     loop {
-        match reader.read_event().ok()? {
-            Event::Start(start) if depth == 2 => {
+        match reader.read_event()? {
+            Event::Start(start) if open.len() == 2 => {
                 let name = start.name();
-                let text = reader.read_text(name).ok()?;
-                let text = quick_xml::escape::unescape(&text.xml10_content()).ok()?.into_owned();
+                let text = reader.read_text(name)?;
+                let text = quick_xml::escape::unescape(&text.xml10_content())?.into_owned();
                 if wanted {
-                    return (name.as_ref() == "string").then_some(text);
+                    return Ok((name.as_ref() == "string").then_some(text));
                 }
                 wanted = name.as_ref() == "key" && text == "ProductVersion";
             }
-            Event::Empty(empty) if depth == 2 && wanted => {
-                return (empty.name().as_ref() == "string").then(String::new);
+            Event::Empty(empty) if open.len() == 2 && wanted => {
+                return Ok((empty.name().as_ref() == "string").then(String::new));
             }
-            Event::Start(_) => depth += 1,
-            Event::End(_) => depth = depth.checked_sub(1)?,
-            Event::Eof => return None,
+            Event::Start(start) => open.push(start.name().as_ref().to_owned()),
+            Event::End(_) => {
+                open.pop();
+            }
+            Event::Eof => {
+                return match open.pop() {
+                    Some(element) => Err(IllFormedError::MissingEndTag(element).into()),
+                    None => Ok(None),
+                };
+            }
             _ => {}
         }
     }
