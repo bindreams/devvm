@@ -1,8 +1,8 @@
 //! The log file: every event of one run, for reading afterwards.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -15,7 +15,9 @@ use crate::progress::{Event, Level, Outcome, Progress, TaskId, Total, escape_con
 use crate::random;
 use crate::store::layers::Clock;
 
+mod serial;
 mod tail;
+pub(crate) use serial::{KeepLog, copy_serial_log, keep_serial_log};
 #[cfg(test)]
 pub(crate) use tail::log_tail;
 
@@ -167,26 +169,30 @@ impl FileLog {
 
 /// Copies `source` to a new `devvm-<UTC time>-<pid>-<4 hex>.serial.log` in `dir` (made if missing), pruning old logs
 /// first as [`FileLog::create`] does. Prune problems go to `warn`. The copy is the user's alone and streamed. An
-/// unreadable `source` makes no file; a copy that fails half way is removed. Returns the copy's path.
-#[allow(dead_code, reason = "no caller yet")]
-pub(crate) fn keep_copy(
+/// unreadable `source` makes no file; a copy that fails half way is removed. Returns the copy's path; `None` when
+/// `source` is not there ([`is_absent`]). An error does not name `source`, which may go before the error is read.
+fn keep_copy(
     dir: &Path,
     clock: &dyn Clock,
     source: &Path,
     warn: &mut dyn FnMut(&str),
-) -> std::io::Result<PathBuf> {
+) -> std::io::Result<Option<PathBuf>> {
     keep_copy_with(dir, clock, source, warn, &process_is_alive)
 }
 
 /// [`keep_copy`], with `alive` telling whether the process of a pid is running.
-pub(crate) fn keep_copy_with(
+fn keep_copy_with(
     dir: &Path,
     clock: &dyn Clock,
     source: &Path,
     warn: &mut dyn FnMut(&str),
     alive: &dyn Fn(u32) -> bool,
-) -> std::io::Result<PathBuf> {
-    let mut from = File::open(source).map_err(|e| failed(format_args!("cannot read {}", source.display()), e))?;
+) -> std::io::Result<Option<PathBuf>> {
+    let mut from = match File::open(source) {
+        Ok(from) => from,
+        Err(e) if is_absent(&e) => return Ok(None),
+        Err(e) => return Err(failed(format_args!("cannot read it"), e)),
+    };
     std::fs::create_dir_all(dir).map_err(|e| failed(format_args!("cannot create {}", dir.display()), e))?;
     for warning in prune(dir, clock.now(), alive) {
         warn(&warning);
@@ -200,12 +206,64 @@ pub(crate) fn keep_copy_with(
         if let Err(removed) = remove_if_present(&path) {
             warn(&format!("cannot remove the partial copy {}: {removed}", path.display()));
         }
-        return Err(failed(
-            format_args!("cannot copy {} to {}", source.display(), path.display()),
-            e,
-        ));
+        return Err(failed(format_args!("cannot copy it to {}", path.display()), e));
     }
-    Ok(path)
+    Ok(Some(path))
+}
+
+/// Brings `copy`, which [`keep_copy`] made, up to date with `source`: when `source` begins with all that `copy` holds,
+/// the rest is appended and the answer is true. False, with nothing changed, when it does not (`source` is another log
+/// by now) or when either file is not there. An append that fails leaves `copy` a beginning of `source`.
+fn extend_copy(copy: &Path, source: &Path) -> std::io::Result<bool> {
+    let open = |path: &Path, options: &OpenOptions| match options.open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if is_absent(&e) => Ok(None),
+        Err(e) => Err(failed(format_args!("cannot open {}", path.display()), e)),
+    };
+    let (Some(to), Some(from)) = (
+        open(copy, File::options().read(true).append(true))?,
+        open(source, File::options().read(true))?,
+    ) else {
+        return Ok(false);
+    };
+    let mut from = BufReader::new(from);
+    let extended = begins_with(&mut from, &mut BufReader::new(&to)).and_then(|same| {
+        if same {
+            std::io::copy(&mut from, &mut &to)?;
+            // An error the file system reports only at flush is a failed copy too.
+            to.sync_all()?;
+        }
+        Ok(same)
+    });
+    extended.map_err(|e| {
+        failed(
+            format_args!("cannot bring {} up to date with {}", copy.display(), source.display()),
+            e,
+        )
+    })
+}
+
+/// Whether `whole` begins with all of `beginning`; `whole` is then read up to there.
+fn begins_with(whole: &mut impl Read, beginning: &mut impl BufRead) -> std::io::Result<bool> {
+    let mut read = Vec::new();
+    loop {
+        let expected = match beginning.fill_buf() {
+            Ok(expected) => expected,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if expected.is_empty() {
+            return Ok(true);
+        }
+        read.resize(expected.len(), 0);
+        match whole.read_exact(&mut read) {
+            Ok(()) if read == expected => {}
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        beginning.consume(read.len());
+    }
 }
 
 /// Makes a uniquely named file ending in `suffix` in `dir`, the user's alone, holding `first`; returns it open. The name
@@ -258,7 +316,7 @@ fn owner_of(name: &str) -> Option<u32> {
     rest.rsplit('-').nth(1)?.parse().ok()
 }
 
-/// Removes the logs in `dir` that are older than [`KEEP`] by `now`, except the run logs of a process that `alive` says is
+/// Removes the logs in `dir` that are older than [`KEEP`] by `now`, except those of a process that `alive` says is
 /// running; returns what went wrong. Works from one listing of the directory.
 fn prune(dir: &Path, now: SystemTime, alive: &dyn Fn(u32) -> bool) -> Vec<String> {
     let mut warnings = Vec::new();
@@ -300,8 +358,8 @@ fn prune_one(
 ) {
     match modified {
         Ok(modified) if now.duration_since(modified).is_ok_and(|age| age > KEEP) => {
-            // A kept copy is complete when made; a run log may still be written.
-            if !name.ends_with(SERIAL_COPY) && owner_of(name).is_some_and(alive) {
+            // A live run may still write its log, and extend its copies.
+            if owner_of(name).is_some_and(alive) {
                 return;
             }
             if let Err(e) = remove_if_present(path) {

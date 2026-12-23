@@ -117,7 +117,22 @@ impl Error {
         self
     }
 
-    /// The serial log of the guest this error is about, if any.
+    /// This error of a guest whose serial log is `path`; one that names a serial log already keeps it.
+    pub(crate) fn of_guest(self, path: &Path) -> Error {
+        match self.serial_log {
+            Some(_) => self,
+            None => self.with_serial_log(path),
+        }
+    }
+
+    /// This error without its serial log, for one that was never made.
+    pub(crate) fn without_serial_log(mut self) -> Error {
+        self.serial_log = None;
+        self.render();
+        self
+    }
+
+    /// The serial log of the guest this error is about, if any: the guest's own file, or a copy in the logs directory.
     pub fn serial_log(&self) -> Option<&Path> {
         self.serial_log.as_deref()
     }

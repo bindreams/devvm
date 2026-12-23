@@ -489,18 +489,17 @@ impl<'a> Build<'a> {
         };
         self.report_winpe_log_sizes();
         let Some((read, read_at)) = &self.license else {
-            return Err(Error::new(
+            let error = Error::new(
                 ErrorKind::Unavailable,
                 "the guest finished without a DEVVM-LICENSE line, so when the base expires is not known",
-            )
-            .with_log_tail("the serial log", &log));
+            );
+            return Err(self.ctx.keep_serial_log(&log, error));
         };
         // The serial log may say more than the read does, whatever the kind of the error.
         let expiry = expiry_from(read, evaluation, *read_at).map_err(|error| {
             let kind = error.kind();
-            error
-                .with_context(kind, "the Windows base's license read")
-                .with_log_tail("the serial log", &log)
+            let error = error.with_context(kind, "the Windows base's license read");
+            self.ctx.keep_serial_log(&log, error)
         })?;
         self.task.finish();
         Ok(expiry)
@@ -515,7 +514,7 @@ impl<'a> Build<'a> {
         // Recorded before it runs, so a sweep after this process died finds it.
         let recorded = record_machine(self.builder.host, &self.ctx.work, GuestKind::Windows, &machine.record());
         if let Err(error) = recorded.and_then(|()| machine.resume()) {
-            return after_kill(Err(error), machine.kill());
+            return after_kill(Err(error), machine.kill()).map_err(|error| self.ctx.keep_serial_log(log, error));
         }
         // The ISO is open in QEMU once `resume` has returned: `Machine::resume` completes a command of QEMU's main
         // loop, which starts after `qemu_init` has opened every drive.
@@ -525,7 +524,7 @@ impl<'a> Build<'a> {
         let end = self.wait(&mut *machine, &mut reader);
         // The VM is gone, killed or exited: this removes what it left outside its directory.
         let killed = machine.kill();
-        // Every error from here on goes through `fail`, so each carries the end of this launch's serial log.
+        // Every error from here on goes through `fail`.
         self.conclude(number, end, killed, &mut reader)
             .map_err(|error| self.fail(error, log))
     }
@@ -555,10 +554,10 @@ impl<'a> Build<'a> {
         after_kill(outcome, killed)
     }
 
-    /// `error` of a launch whose serial log is `log`, with the end of that log and, while no marker has been written,
-    /// what WinPE left on the answer disk.
+    /// `error` of a launch whose serial log is `log`: keeps a copy of the log, and adds the log's end and, while no marker
+    /// has been written, what WinPE left on the answer disk.
     fn fail(&self, error: Error, log: &Path) -> Error {
-        self.with_winpe_logs(error.with_log_tail("the serial log", log))
+        self.with_winpe_logs(self.ctx.keep_serial_log(log, error))
     }
 
     /// The spec of launch `number`: the install media only in the first.

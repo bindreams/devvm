@@ -16,6 +16,7 @@ pub use log::FileLog;
 /// For the VM suite's report of a failed test.
 #[cfg(test)]
 pub(crate) use log::log_tail;
+pub(crate) use log::{KeepLog, copy_serial_log, keep_serial_log};
 
 #[cfg(test)]
 #[path = "progress_tests.rs"]

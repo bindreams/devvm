@@ -11,8 +11,9 @@ use std::io::Write;
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use crate::backend::qemu::qemu_parts;
 use crate::backend::qemu::sidecar::QemuInstall;
@@ -104,9 +105,24 @@ impl Launches {
 /// See [`Launches::hold_resumed`].
 pub(super) struct Held<'a> {
     launches: &'a Launches,
-    pub(super) records: Receiver<MachineRecord>,
+    records: Receiver<MachineRecord>,
     /// Its drop releases a resume that waits.
     _release: Sender<()>,
+}
+
+impl Held<'_> {
+    /// The record of the next machine that resumes; `None` when the thread that starts it ended without one (`ended`).
+    pub(super) fn next_record(&self, ended: impl Fn() -> bool) -> Option<MachineRecord> {
+        loop {
+            // Asked before the channel is read, so a record sent before the end is found.
+            let ended = ended();
+            match self.records.try_recv() {
+                Ok(record) => return Some(record),
+                Err(TryRecvError::Empty) if !ended => std::thread::sleep(Duration::from_millis(200)),
+                Err(_) => return None,
+            }
+        }
+    }
 }
 
 impl Drop for Held<'_> {

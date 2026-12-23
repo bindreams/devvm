@@ -25,20 +25,19 @@ pub(super) fn run(guest: &dyn GuestOs, session: &SshSession, cmd: &Command) -> R
 }
 
 /// Runs `cmd`, writing its output to `out` and `err` as it arrives. The command's status is the result: what could not
-/// be carried after it (`FinishedWithLoss`) goes to the progress channel, and a host writer that closed is an `io`
-/// error.
+/// be carried after it (`FinishedWithLoss`) goes to `warn`, and a host writer that closed is an `io` error.
 pub(super) fn run_to(
-    engine: &Engine,
     guest: &dyn GuestOs,
     session: &SshSession,
     cmd: &Command,
     out: &mut dyn Write,
     err: &mut dyn Write,
+    warn: &dyn Fn(Error),
 ) -> Result<ExitStatus> {
     match session.exec(&guest.wrap(cmd)?, out, err)? {
         ExecEnd::Finished(status) => Ok(status),
         ExecEnd::FinishedWithLoss { status, lost } => {
-            engine.progress().warn(lost.message());
+            warn(lost);
             Ok(status)
         }
         ExecEnd::HostOutputClosed { error, status, lost } => {
@@ -90,8 +89,19 @@ pub(super) fn copy_out(
 ///
 /// The connection is made as a booting guest's is: it is retried until it succeeds, the machine's process exits or the
 /// engine's boot bound passes. A connection that cannot be made is the error, and the machine is left running, unless
-/// its process has exited: the machine is then ended as it was.
+/// its process has exited: the machine is then ended as it was. Any failure names the serial log.
 pub(super) fn shut_down(
+    engine: &Engine,
+    dir: &InstanceDir,
+    op: &impl OpHeld,
+    guest: &dyn GuestOs,
+    machine: &mut dyn Machine,
+) -> Result<()> {
+    let serial_log = machine.record().serial_log;
+    end_by_guest(engine, dir, op, guest, machine).map_err(|e| e.of_guest(&serial_log))
+}
+
+fn end_by_guest(
     engine: &Engine,
     dir: &InstanceDir,
     op: &impl OpHeld,
