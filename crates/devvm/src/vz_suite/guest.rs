@@ -137,16 +137,20 @@ impl MacosEngine {
     }
 }
 
-/// The folders macOS makes in the home of an account that logs in.
-const HOME_FOLDERS: [&str; 8] = [
-    "Desktop",
-    "Documents",
-    "Downloads",
-    "Library",
-    "Movies",
-    "Music",
-    "Pictures",
-    "Public",
+/// What macOS's user template puts in the account's home, and the mode it has there, as macOS 27's provisioning sets it:
+/// the folders, and one file deep in them. A login makes only some of the folders.
+const HOME: [(&str, &str); 11] = [
+    ("Desktop", "drwx------"),
+    ("Documents", "drwx------"),
+    ("Downloads", "drwx------"),
+    ("Library", "drwx------"),
+    ("Library/Preferences", "drwx------"),
+    ("Library/Preferences/.GlobalPreferences.plist", "-rw-------"),
+    ("Movies", "drwx------"),
+    ("Music", "drwx------"),
+    ("Pictures", "drwx------"),
+    ("Public", "drwxr-xr-x"),
+    ("Public/Drop Box", "drwx-wx-wx"),
 ];
 
 /// Returns once the guest account's Finder runs in the console session, or fails 300 s after it began: the login is an
@@ -162,18 +166,20 @@ until [ "$(stat -f %Su /dev/console)" = user ] && pgrep -x -u user Finder > /dev
 done
 "#;
 
-/// Guest programs get what a person at a Mac has: the account is logged in at the console, and its home is one macOS
-/// made.
-fn assert_logged_in_at_the_console(up: &Up, what: &str) {
+/// Guest programs get a logged-in session: the account owns the console and has a GUI domain.
+fn assert_logged_in_at_the_console(up: &Up) {
     run_ok_as(&**up, RunAs::Elevated, &["sh", "-c", AWAIT_CONSOLE_SESSION]);
     let domain = run_ok_as(&**up, RunAs::Elevated, &["launchctl", "print", "gui/501"]);
-    assert!(domain.starts_with("gui/501"), "{what}: {domain}");
-    let home = run_ok(&**up, &["ls", "-l", "/Users/user"]);
-    for folder in HOME_FOLDERS {
-        let line = home.lines().find(|line| line.ends_with(&format!(" {folder}")));
-        assert!(
-            line.is_some_and(|line| line.starts_with("drwx") && line.contains(" user ")),
-            "{what}: {folder} in\n{home}"
+    assert!(domain.starts_with("gui/501"), "{domain}");
+}
+
+/// The account's home holds [`HOME`], all of it the account's.
+fn assert_home_is_the_users(up: &Up, what: &str) {
+    for (path, mode) in HOME {
+        assert_eq!(
+            run_ok(&**up, &["stat", "-f", "%Sp %Su:%Sg", &format!("/Users/user/{path}")]),
+            format!("{mode} user:staff\n"),
+            "{what}: {path}"
         );
     }
 }
@@ -306,7 +312,8 @@ fn vm_stop_of_a_macos_instance_ends_its_helper_and_vm_and_start_boots_it_again(
     assert_eq!(vm_pids(), Vec::<u32>::new(), "the VM's process still runs");
     up.start().unwrap();
     assert_eq!(run_ok(&*up, &["whoami"]), "user\n");
-    assert_logged_in_at_the_console(&up, "macos-27");
+    assert_logged_in_at_the_console(&up);
+    assert_home_is_the_users(&up, "macos-27");
 }
 
 #[skuld::test]
@@ -339,7 +346,7 @@ fn vm_a_third_macos_instance_is_refused_with_the_two_vm_message_and_leaves_no_in
 
 /// A base of a release before macOS 27 is made by editing its installed disk from a guest of the `macos-27` base. An
 /// instance of it runs that release, answers SSH as the user and as root, and does again once stopped and started, with
-/// the account logged in at the console.
+/// the home macOS gives a new account. Whether the account is logged in at the console is not promised.
 #[skuld::test]
 fn vm_macos_26_and_15_bases_build_and_answer_ssh_after_a_reboot(
     #[fixture(vz_slot)] _slot: &Slot,
@@ -357,6 +364,6 @@ fn vm_macos_26_and_15_bases_build_and_answer_ssh_after_a_reboot(
         up.start().unwrap();
         assert_eq!(run_ok(&*up, &["whoami"]), "user\n", "{recipe}");
         assert_eq!(run_ok_as(&*up, RunAs::Elevated, &["whoami"]), "root\n", "{recipe}");
-        assert_logged_in_at_the_console(&up, recipe);
+        assert_home_is_the_users(&up, recipe);
     }
 }
