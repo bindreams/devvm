@@ -9,11 +9,11 @@ use serde::Deserialize;
 
 use super::args::ArchFiles;
 use crate::config::{Config, ConfigFile};
-use crate::host::{Host, SystemDirs};
+use crate::host::{HeldFile, Host, SystemDirs};
 use crate::lazy::Lazy;
 use crate::progress::Progress;
 use crate::store::fetch::{Artifact, Fetcher};
-use crate::store::pinned::{self, PinnedZip};
+use crate::store::pinned::{self, Cache, PinnedZip, Superseded};
 use crate::{Arch, Dirs, Error, ErrorKind, Result, Sha256};
 
 #[cfg(test)]
@@ -83,6 +83,9 @@ pub(crate) struct QemuInstall {
     pub version: String,
     /// The sha256 of the downloaded archive; `None` for a configured QEMU.
     pub zip_sha256: Option<Sha256>,
+    /// Keeps a downloaded build in the cache while it is used: by this process while this lasts, and by a QEMU that a
+    /// launch gave it to until that exits. `None` for a configured QEMU, which devvm never removes.
+    pub hold: Option<Arc<dyn HeldFile>>,
 }
 
 impl QemuInstall {
@@ -157,6 +160,15 @@ fn run_version(host: &dyn Host, install: &QemuInstall, name: &str) -> Result<Str
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// How devvm's own build is had.
+pub(crate) struct Download {
+    /// The pinned build for this target, or why devvm publishes none.
+    pub entry: Result<ManifestEntry>,
+    pub verify: Verify,
+    /// The program this process runs, for which the cache keeps the build, or why it is not known.
+    pub client: Result<PathBuf>,
+}
+
 /// Where an install comes from: the configuration, or the manifest's pinned build. The configuration is read by the
 /// first use that needs it.
 pub(crate) struct Source {
@@ -165,8 +177,7 @@ pub(crate) struct Source {
     config: Arc<ConfigFile>,
     fetcher: Arc<Fetcher>,
     progress: Arc<dyn Progress>,
-    entry: Result<ManifestEntry>,
-    verify: Verify,
+    download: Download,
 }
 
 impl Source {
@@ -176,8 +187,7 @@ impl Source {
         config: Arc<ConfigFile>,
         fetcher: Arc<Fetcher>,
         progress: Arc<dyn Progress>,
-        entry: Result<ManifestEntry>,
-        verify: Verify,
+        download: Download,
     ) -> Source {
         Source {
             host,
@@ -185,8 +195,7 @@ impl Source {
             config,
             fetcher,
             progress,
-            entry,
-            verify,
+            download,
         }
     }
 
@@ -195,15 +204,16 @@ impl Source {
     }
 
     fn entry(&self) -> Result<&ManifestEntry> {
-        self.entry.as_ref().map_err(Error::clone)
+        self.download.entry.as_ref().map_err(Error::clone)
     }
 
-    fn install_at(&self, root: &Path, entry: &ManifestEntry) -> QemuInstall {
+    fn install_at(&self, root: &Path, entry: &ManifestEntry, hold: Option<Arc<dyn HeldFile>>) -> QemuInstall {
         QemuInstall {
             bin: root.join("bin"),
             share: root.join("share"),
             version: entry.qemu_version.clone(),
             zip_sha256: Some(entry.sha256),
+            hold,
         }
     }
 
@@ -217,34 +227,36 @@ impl Source {
 
     fn download(&self) -> Result<QemuInstall> {
         let entry = self.entry()?;
-        let root = pinned::install(
-            self.host,
-            &self.fetcher,
-            &*self.progress,
-            &self.dirs.qemu(),
-            &entry.pinned(),
-            &|extracted| {
-                let install = self.install_at(extracted, entry);
-                require_tools(&install.bin, ARCHIVE_TOOLS, ErrorKind::Store)?;
-                require_firmware(&install.share, ARCHIVE_FIRMWARE, ErrorKind::Store)?;
-                for tool in VERSIONED_TOOLS {
-                    let printed = (self.verify)(&install, tool)?;
-                    if !printed.contains(&entry.qemu_version) {
-                        return Err(Error::new(
-                            ErrorKind::Store,
-                            format!(
-                                "{tool} in {} should be QEMU {} but printed {:?}",
-                                entry.url,
-                                entry.qemu_version,
-                                printed.trim()
-                            ),
-                        ));
-                    }
-                }
-                Ok(())
+        let cache = Cache {
+            host: self.host,
+            fetcher: &self.fetcher,
+            progress: &*self.progress,
+            root: &self.dirs.qemu(),
+            superseded: Superseded::Removed {
+                client: &self.download.client,
             },
-        )?;
-        Ok(self.install_at(&root, entry))
+        };
+        let found = cache.install(&entry.pinned(), &|extracted| {
+            let install = self.install_at(extracted, entry, None);
+            require_tools(&install.bin, ARCHIVE_TOOLS, ErrorKind::Store)?;
+            require_firmware(&install.share, ARCHIVE_FIRMWARE, ErrorKind::Store)?;
+            for tool in VERSIONED_TOOLS {
+                let printed = (self.download.verify)(&install, tool)?;
+                if !printed.contains(&entry.qemu_version) {
+                    return Err(Error::new(
+                        ErrorKind::Store,
+                        format!(
+                            "{tool} in {} should be QEMU {} but printed {:?}",
+                            entry.url,
+                            entry.qemu_version,
+                            printed.trim()
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        })?;
+        Ok(self.install_at(&found.root, entry, found.hold))
     }
 }
 
@@ -266,6 +278,7 @@ pub(super) fn configured(dir: &Path, arch: Arch) -> Result<QemuInstall> {
         share,
         version: "configured".to_owned(),
         zip_sha256: None,
+        hold: None,
     };
     let beside = install(dir.join("share"));
     let files = ArchFiles::of(arch);
@@ -346,8 +359,12 @@ impl LazyInstall {
             config,
             fetcher,
             progress,
-            manifest_entry(crate::TARGET),
-            Arc::new(move |install, name| run_version(host, install, name)),
+            Download {
+                entry: manifest_entry(crate::TARGET),
+                verify: Arc::new(move |install, name| run_version(host, install, name)),
+                client: std::env::current_exe()
+                    .map_err(|e| Error::io(ErrorKind::Io, "cannot tell which program this process runs", e)),
+            },
         ))
     }
 

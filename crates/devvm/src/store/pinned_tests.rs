@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{PinnedZip, install};
+use super::{Cache, PinnedZip, Superseded};
 use crate::backend::qemu::sidecar::sidecar_tests::{Counting, sha_of, zip_of};
 use crate::store::fetch::Fetcher;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
@@ -41,11 +41,14 @@ fn world(home: &Path) -> World {
 
 impl World {
     fn install(&self) -> Result<PathBuf> {
-        install(
-            host::current(),
-            &self.fetcher,
-            &*self.progress,
-            &self.root,
+        let cache = Cache {
+            host: host::current(),
+            fetcher: &self.fetcher,
+            progress: &*self.progress,
+            root: &self.root,
+            superseded: Superseded::Kept,
+        };
+        let install = cache.install(
             &PinnedZip {
                 program: "the program",
                 version: "1.0",
@@ -56,7 +59,8 @@ impl World {
                 self.extractions.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             },
-        )
+        )?;
+        Ok(install.root)
     }
 
     fn extractions(&self) -> usize {

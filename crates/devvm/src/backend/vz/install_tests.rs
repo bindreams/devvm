@@ -95,6 +95,23 @@ fn a_helper_that_is_gone_from_its_install_is_put_back(#[fixture(unicode_home)] h
     assert_eq!(transport.gets(), 1);
 }
 
+/// Nothing tells whether a helper is in use, so none is removed, and a cache of helpers has none of the files that say it.
+#[skuld::test]
+fn a_new_helper_removes_no_older_one(#[fixture(unicode_home)] home: &Path) {
+    let dirs = Dirs::under(home);
+    for bytes in [b"the old helper", b"the new helper"] {
+        let zip = helper_zip(bytes, 0o755);
+        helper(&dirs, Some(pinning(&zip)), Counting::serving(zip.clone()))
+            .get()
+            .unwrap();
+    }
+
+    let published = published(&dirs.vz_helper());
+    assert_eq!(published.len(), 2, "{published:?}");
+    assert!(published.iter().all(|path| path.join("bin").join(HELPER).is_file()));
+    assert!(!dirs.vz_helper().join(".clients").exists());
+}
+
 #[skuld::test]
 fn a_zip_without_the_helper_is_refused_naming_it_and_nothing_is_published(#[fixture(unicode_home)] home: &Path) {
     let dirs = Dirs::under(home);

@@ -11,7 +11,7 @@ use crate::host::Host;
 use crate::lazy::Lazy;
 use crate::progress::Progress;
 use crate::store::fetch::Fetcher;
-use crate::store::pinned::{self, PinnedZip};
+use crate::store::pinned::{self, Cache, PinnedZip, Superseded};
 use crate::{Dirs, Error, ErrorKind, Result, Sha256};
 
 #[cfg(test)]
@@ -121,37 +121,37 @@ impl LazyHelper {
             HelperSource::Pinned(entry) => entry,
         };
         let executable = |root: &Path| root.join("bin").join(HELPER);
-        let root = pinned::install(
-            self.host,
-            &self.fetcher,
-            &*self.progress,
-            &self.dirs.vz_helper(),
-            &entry.pinned(),
-            &|extracted| {
-                let refused = |why: &str| Err(Error::new(ErrorKind::Store, format!("{} {why}", entry.url)));
-                let metadata = match std::fs::metadata(executable(extracted)) {
-                    Ok(metadata) => metadata,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return refused(&format!("holds no bin/{HELPER}"));
-                    }
-                    Err(e) => {
-                        return Err(Error::io(
-                            ErrorKind::Store,
-                            format!("bin/{HELPER} of {} cannot be read", entry.url),
-                            e,
-                        ));
-                    }
-                };
-                // Windows files have no permission bits.
-                let runs = self.host.unix_mode(&metadata).is_none_or(|mode| mode & 0o100 != 0);
-                match (metadata.is_file(), runs) {
-                    (true, true) => Ok(()),
-                    (false, _) => refused(&format!("holds no bin/{HELPER}")),
-                    (true, false) => refused(&format!("holds a bin/{HELPER} that is not executable")),
+        let cache = Cache {
+            host: self.host,
+            fetcher: &self.fetcher,
+            progress: &*self.progress,
+            root: &self.dirs.vz_helper(),
+            superseded: Superseded::Kept,
+        };
+        let install = cache.install(&entry.pinned(), &|extracted| {
+            let refused = |why: &str| Err(Error::new(ErrorKind::Store, format!("{} {why}", entry.url)));
+            let metadata = match std::fs::metadata(executable(extracted)) {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return refused(&format!("holds no bin/{HELPER}"));
                 }
-            },
-        )?;
-        Ok(executable(&root))
+                Err(e) => {
+                    return Err(Error::io(
+                        ErrorKind::Store,
+                        format!("bin/{HELPER} of {} cannot be read", entry.url),
+                        e,
+                    ));
+                }
+            };
+            // Windows files have no permission bits.
+            let runs = self.host.unix_mode(&metadata).is_none_or(|mode| mode & 0o100 != 0);
+            match (metadata.is_file(), runs) {
+                (true, true) => Ok(()),
+                (false, _) => refused(&format!("holds no bin/{HELPER}")),
+                (true, false) => refused(&format!("holds a bin/{HELPER} that is not executable")),
+            }
+        })?;
+        Ok(executable(&install.root))
     }
 }
 

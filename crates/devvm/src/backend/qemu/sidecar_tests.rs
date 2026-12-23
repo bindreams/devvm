@@ -7,7 +7,9 @@ use sha2::{Digest, Sha256 as Sha2};
 use zip::System;
 use zip::write::SimpleFileOptions;
 
-use super::{LazyInstall, ManifestEntry, QemuInstall, Source, Verify, configured, manifest_entry, run_version};
+use super::{
+    Download, LazyInstall, ManifestEntry, QemuInstall, Source, Verify, configured, manifest_entry, run_version,
+};
 use crate::backend::qemu::args::ArchFiles;
 use crate::config::{Config, ConfigFile};
 use crate::host::{self, SystemDirs};
@@ -105,6 +107,52 @@ fn prints(version: &'static str) -> Verify {
     Arc::new(move |_, _| Ok(format!("QEMU emulator version {version}")))
 }
 
+/// How a source downloads `entry`, for this test executable.
+fn pinning(entry: Result<ManifestEntry>, verify: Verify) -> Download {
+    Download {
+        entry,
+        verify,
+        client: Ok(std::env::current_exe().unwrap()),
+    }
+}
+
+/// A QEMU cache that one program resolves a build from after another, each at a version of its own.
+pub(crate) struct Cached {
+    dirs: Dirs,
+}
+
+impl Cached {
+    pub(crate) fn new(home: &Path) -> Cached {
+        Cached {
+            dirs: Dirs::under(home),
+        }
+    }
+
+    /// The build of QEMU `version`, resolved as a devvm that pins it resolves it.
+    pub(crate) fn resolve(&self, version: &'static str) -> QemuInstall {
+        let mut files = files();
+        files.push(("version".to_owned(), version.as_bytes().to_vec()));
+        let zip = zip_of(&files);
+        let progress = Arc::new(MemoryProgress::default());
+        let fetcher = Fetcher::new(self.dirs.downloads(), Counting::serving(zip.clone()), progress.clone());
+        let entry = ManifestEntry {
+            qemu_version: version.to_owned(),
+            url: URL.to_owned(),
+            sha256: sha_of(&zip),
+        };
+        Source::new(
+            host::current(),
+            self.dirs.clone(),
+            Arc::new(ConfigFile::new(&self.dirs)),
+            Arc::new(fetcher),
+            progress,
+            pinning(Ok(entry), prints(version)),
+        )
+        .resolve()
+        .unwrap()
+    }
+}
+
 struct World {
     dirs: Dirs,
     transport: Arc<Counting>,
@@ -138,8 +186,7 @@ fn world_with(home: &Path, served: Vec<u8>, pinned: Sha256, asked: Arc<Mutex<Vec
         Arc::new(ConfigFile::new(&dirs)),
         fetcher.clone(),
         progress.clone(),
-        Ok(entry.clone()),
-        verify,
+        pinning(Ok(entry.clone()), verify),
     );
     World {
         dirs,
@@ -162,8 +209,7 @@ impl World {
             Arc::new(ConfigFile::new(&self.dirs)),
             self.fetcher.clone(),
             self.progress.clone(),
-            Ok(self.entry.clone()),
-            verify,
+            pinning(Ok(self.entry.clone()), verify),
         )
     }
 
@@ -193,9 +239,12 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
-/// What is published under the QEMU cache: everything that is not an extraction directory or the lock.
+/// What is published under the QEMU cache: everything that is not an extraction directory or a lock.
 fn visible(dir: &Path) -> Vec<String> {
-    entries(dir).into_iter().filter(|name| !name.starts_with('.')).collect()
+    entries(dir)
+        .into_iter()
+        .filter(|name| !name.starts_with('.') && !name.ends_with(".lock"))
+        .collect()
 }
 
 #[skuld::test]
@@ -221,8 +270,7 @@ fn a_manifest_entry_that_failed_is_told_whole_each_time(#[fixture(unicode_home)]
         Arc::new(ConfigFile::new(&world.dirs)),
         world.fetcher.clone(),
         world.progress.clone(),
-        Err(failed),
-        verified(&world.asked),
+        pinning(Err(failed), verified(&world.asked)),
     );
 
     let error = source.entry().unwrap_err();
@@ -265,6 +313,36 @@ fn resolve_downloads_extracts_and_publishes_once(#[fixture(unicode_home)] home: 
         2,
         "the archive was extracted and checked once"
     );
+}
+
+/// The build is in use for as long as the install lasts, and is kept for this program after that.
+#[skuld::test]
+fn a_downloaded_build_that_an_install_names_is_not_removed_until_the_install_is_gone(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let cached = Cached::new(home);
+    let old = cached.resolve("1.0");
+    drop(cached.resolve("2.0"));
+    assert!(old.tool("qemu-img").is_file(), "a build in use stays");
+
+    let bin = old.bin.clone();
+    drop(old);
+    let new = cached.resolve("3.0");
+
+    assert!(!bin.exists());
+    assert!(new.tool("qemu-img").is_file());
+}
+
+#[skuld::test]
+fn a_build_that_lost_a_tool_gets_it_back(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home, zip_of(&files()));
+    let install = world.source.resolve().unwrap();
+    std::fs::remove_file(install.tool("qemu-system-aarch64")).unwrap();
+
+    let again = world.source.resolve().unwrap();
+
+    assert_eq!(again.bin, install.bin);
+    assert!(install.tool("qemu-system-aarch64").is_file());
 }
 
 #[skuld::test]
@@ -677,8 +755,7 @@ pub(crate) fn extract_and_wait(args: &[String]) {
         Arc::new(ConfigFile::new(&dirs)),
         fetcher,
         progress,
-        Ok(entry),
-        verify,
+        pinning(Ok(entry), verify),
     )
     .resolve()
     .unwrap();
@@ -842,6 +919,7 @@ fn install_at(bin: &str) -> QemuInstall {
         share: PathBuf::from("share"),
         version: VERSION.to_owned(),
         zip_sha256: None,
+        hold: None,
     }
 }
 
@@ -940,8 +1018,7 @@ fn an_unknown_triple_fails_at_get_naming_it_and_downloads_nothing(#[fixture(unic
         Arc::new(ConfigFile::new(&world.dirs)),
         world.fetcher.clone(),
         world.progress.clone(),
-        manifest_entry("riscv64-unknown-plan9"),
-        verified(&world.asked),
+        pinning(manifest_entry("riscv64-unknown-plan9"), verified(&world.asked)),
     );
     let lazy = LazyInstall::from_source(source);
 
@@ -999,6 +1076,7 @@ fn the_version_check_runs_a_tool_with_exactly_qemus_environment_in_an_empty_dire
         share: home.join("share"),
         version: VERSION.to_owned(),
         zip_sha256: None,
+        hold: None,
     };
     std::fs::copy(std::env::current_exe().unwrap(), install.tool("qemu-img")).unwrap();
 
