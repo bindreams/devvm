@@ -1093,7 +1093,7 @@ fn vm_qemu_shutdown_of_a_paused_machine_fails_naming_the_state_and_returns(
 }
 
 #[skuld::test]
-fn vm_qemu_reset_of_a_paused_machine_fails_naming_the_state_and_returns(
+fn vm_qemu_a_paused_machine_runs_after_a_reset(
     #[fixture(qemu_sidecar)] install: &Arc<QemuInstall>,
     #[fixture(unicode_home)] home: &Path,
 ) {
@@ -1103,9 +1103,10 @@ fn vm_qemu_reset_of_a_paused_machine_fails_naming_the_state_and_returns(
     machine.resume().unwrap();
     session_of(&machine.record()).stop().unwrap();
 
-    let error = machine.reset().unwrap_err();
+    machine.reset().unwrap();
 
-    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
-    assert!(error.message().contains("paused"), "{error}");
+    session_of(&machine.record())
+        .require_state(&["running"], "end the test", &spec.serial_log)
+        .unwrap();
     machine.kill().unwrap();
 }

@@ -446,9 +446,8 @@ $log
         &shipped_functions(
             &task,
             &[
-                "Get-DueShutdown",
                 "Restart-Now",
-                "Test-ShutdownDue",
+                "Test-NoShutdownDue",
                 "Send-Failure",
                 "Set-ComputerNameFromSeed",
                 "Test-RemovalPending",
@@ -670,17 +669,18 @@ fn a_failure_with_no_restart_due_is_final_and_the_restart_asked_for_is_taken_bac
     assert_eq!(log, [PROBE, "shutdown:/a", "line:DEVVM-BOOT-FAILED=the disk is gone"]);
 }
 
+/// `&[]`: `shutdown.exe` cannot be started, and throws.
 #[skuld::test]
-fn a_failure_is_final_when_windows_does_not_say_whether_a_restart_is_due(#[fixture(pwsh_wrap)] _group: &Group) {
-    for status in [5, 21, 1722] {
+fn a_failure_is_a_warning_when_windows_does_not_say_whether_a_restart_is_due(#[fixture(pwsh_wrap)] _group: &Group) {
+    for statuses in [&[5][..], &[21], &[1722], &[-1073741502], &[]] {
         let log = boot_task(
             &Rename {
-                statuses: &[status],
+                statuses,
                 ..Rename::default()
             },
             FAIL,
         );
-        assert_eq!(log, [PROBE, "line:DEVVM-BOOT-FAILED=the disk is gone"], "{status}");
+        assert_eq!(log, [PROBE, "line:DEVVM-WARNING=the disk is gone"], "{statuses:?}");
     }
 }
 

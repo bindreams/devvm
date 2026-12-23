@@ -342,7 +342,8 @@ impl Machine for QemuMachine {
     /// Resets the guest inside this QEMU. Nothing is sent to the VM for a refusal: a machine launched with `-no-reboot`
     /// (QEMU exits at a reset instead of resetting the guest) and a host that cannot reset a guest are both refused
     /// first. A machine found with `attach` does not know its architecture, which the host needs, so it is refused for
-    /// `-no-reboot` before it asks QEMU's `query-target`. A VM that is not running (paused, I/O error) is refused by name.
+    /// `-no-reboot` before it asks QEMU's `query-target`. A VM that a failure stopped (an I/O error) is refused by name; a
+    /// paused one runs afterwards, as a devvm that is killed during a reset leaves the guest paused.
     /// A guest that a failure leaves paused is an error that says so.
     fn reset(&mut self) -> Result<Option<u64>> {
         self.require_resumed("reset the VM")?;
@@ -358,7 +359,7 @@ impl Machine for QemuMachine {
             .map_err(|unavailable| Error::new(ErrorKind::Unavailable, unavailable.to_string()))?;
         self.refuse_no_reboot()?;
         let mut qmp = self.connect()?;
-        qmp.require_state(&["running"], "reset the VM", &self.record.serial_log)
+        qmp.require_state(&["running", "paused"], "reset the VM", &self.record.serial_log)
             .map_err(|e| self.explain(e))?;
         self.reset_paused(&mut qmp).map_err(|e| self.explain(e))
     }
