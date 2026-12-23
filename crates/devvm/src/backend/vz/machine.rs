@@ -89,17 +89,22 @@ impl Helper {
         }
     }
 
-    /// Lets the frozen helper run and sends it `start` over a new session, which it returns. A connect that fails is
-    /// explained only once the helper has exited: a live one (another launch's claim) is not waited for.
+    /// Lets the frozen helper run and sends it `start` over a new session, which it returns.
     fn resume_with(&mut self, start: &Request, log_from: u64) -> Result<Session> {
         self.vm.resume()?;
+        self.send(start, log_from)
+    }
+
+    /// Sends `request` over a new session, which it returns. A connect that fails is explained only once the helper has
+    /// exited: a live one (another launch's claim) is not waited for.
+    fn send(&self, request: &Request, log_from: u64) -> Result<Session> {
         let connected = Session::connect(self.host, &self.endpoint, &self.claim, &self.process, &*self.progress);
         let mut session = match connected {
             Ok(session) => session,
             Err(e) if self.process.has_exited()? => return Err(self.explain(e, log_from)),
             Err(e) => return Err(e),
         };
-        session.send(start).map_err(|e| self.explain(e, log_from))?;
+        session.send(request).map_err(|e| self.explain(e, log_from))?;
         Ok(session)
     }
 
@@ -221,20 +226,10 @@ impl VzMachine {
                 format!("the {PROGRAM} takes only UTF-8 paths, not {}", disk.display()),
             ));
         };
-        let helper = &self.helper;
         let log_from = self.launch.as_ref().map_or(0, |launch| launch.log_from);
-        let attached = Session::connect(
-            helper.host,
-            &helper.endpoint,
-            &helper.claim,
-            &helper.process,
-            &*helper.progress,
-        )
-        .and_then(|mut session| {
-            session.send(&Request::AttachUsb { disk: path.to_owned() })?;
-            usb_attached(&mut || session.next())
-        });
-        attached.map_err(|e| helper.explain(e, log_from))
+        let request = Request::AttachUsb { disk: path.to_owned() };
+        let mut session = self.helper.send(&request, log_from)?;
+        usb_attached(&mut || session.next()).map_err(|e| self.helper.explain(e, log_from))
     }
 }
 
