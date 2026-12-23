@@ -307,8 +307,17 @@ def built_zips(tmp_path: Path) -> list[Path]:
     return zips
 
 
-def stanza(zips: list[Path], targets: str, manifest: Path, track: str = "qemu", tag: str = TAG) -> int:
-    args = argparse.Namespace(zip=zips, tag=tag, repo=REPO, targets=targets, manifest=manifest, track=track)
+def stanza(
+    zips: list[Path],
+    targets: str,
+    manifest: Path,
+    track: str = "qemu",
+    tag: str = TAG,
+    min_macos: int | None = 26,
+) -> int:
+    args = argparse.Namespace(
+        zip=zips, tag=tag, repo=REPO, targets=targets, manifest=manifest, track=track, min_macos=min_macos
+    )
     return assets.cmd_stanza(args)
 
 
@@ -323,6 +332,19 @@ def test_the_stanza_holds_only_the_targets_the_release_moves(tmp_path, capsys):
 def test_the_stanza_holds_every_target_the_release_moves(tmp_path, capsys):
     assert stanza(built_zips(tmp_path), "x86_64-pc-windows-msvc,aarch64-apple-darwin", tmp_path / "absent.toml") == 0
     assert sorted(tomllib.loads(capsys.readouterr().out)["targets"]) == sorted(assets.QEMU.triples)
+
+
+def test_only_the_darwin_table_states_the_lowest_macos(tmp_path, capsys):
+    assert stanza(built_zips(tmp_path), f"{WINDOWS},{DARWIN}", tmp_path / "absent.toml") == 0
+    tables = tomllib.loads(capsys.readouterr().out)["targets"]
+    assert tables[DARWIN]["min_macos"] == 26
+    assert "min_macos" not in tables[WINDOWS]
+
+
+def test_a_qemu_stanza_that_moves_darwin_without_the_lowest_macos_fails(tmp_path):
+    manifest = write_manifest(tmp_path / "committed.toml", {WINDOWS: WINDOWS_4})
+    with pytest.raises(SystemExit, match="--min-macos"):
+        stanza(built_zips(tmp_path), DARWIN, manifest, min_macos=None)
 
 
 @pytest.mark.parametrize("targets", ["riscv64-unknown-none", "aarch64-apple-darwin,", ""])
@@ -353,7 +375,7 @@ def test_a_stanza_that_leaves_a_target_without_a_table_fails(tmp_path):
 def test_a_vz_helper_stanza_names_its_zip_with_the_helpers_version(tmp_path, capsys):
     zip_path = tmp_path / f"{VZ_1[0]}-{DARWIN}.zip"
     zip_path.write_bytes(b"helper")
-    assert stanza([zip_path], DARWIN, tmp_path / "absent.toml", track="vz-helper", tag=VZ_1[0]) == 0
+    assert stanza([zip_path], DARWIN, tmp_path / "absent.toml", track="vz-helper", tag=VZ_1[0], min_macos=None) == 0
     assert tomllib.loads(capsys.readouterr().out) == {
         "targets": {
             DARWIN: {

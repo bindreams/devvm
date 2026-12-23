@@ -9,7 +9,7 @@
     assets.py sha256 <file>
     assets.py qapi   --source <extracted qemu source> --out <zip>
     assets.py stanza --zip <zip>... --tag <tag> --repo <owner/repo> --targets <triple>[,<triple>...]
-                     --manifest <committed manifest> --track qemu|vz-helper
+                     --manifest <committed manifest> --track qemu|vz-helper [--min-macos <major version>]
     assets.py notes  --tag <tag> --repo <owner/repo> --min-macos <version>
     assets.py check-urls --zip <zip> --tag <tag> --repo <owner/repo> --assets <name>...
     assets.py check-release <assets dir> --tag <tag> --repo <owner/repo>
@@ -183,9 +183,14 @@ def manifest_targets(manifest: Path) -> dict[str, dict]:
     return tomllib.loads(manifest.read_text(encoding="utf-8")).get("targets", {})
 
 
+def is_macos(triple: str) -> bool:
+    return triple.endswith("-apple-darwin")
+
+
 def cmd_stanza(args: argparse.Namespace) -> int:
     """Print the manifest tables of `args.targets` (comma-separated), the targets this release of `args.track` moves
-    devvm to. Every other target must keep a table of this release's version in the committed `args.manifest`."""
+    devvm to. Every other target must keep a table of this release's version in the committed `args.manifest`. A macOS
+    table states `args.min_macos`, which devvm compares the host with; a qemu release that moves one must give it."""
     track = TRACKS[args.track]
     targets = args.targets.split(",")
     unknown = [t for t in targets if t not in track.triples]
@@ -195,6 +200,8 @@ def cmd_stanza(args: argparse.Namespace) -> int:
     missing = [t for t in targets if t not in zips]
     if missing:
         raise SystemExit(f"FAIL: no zip for {', '.join(missing)}")
+    if track is QEMU and args.min_macos is None and any(is_macos(t) for t in targets):
+        raise SystemExit("FAIL: a macOS table needs --min-macos")
     version = track.version(args.tag)
     kept = manifest_targets(args.manifest)
     for triple in track.triples:
@@ -209,10 +216,13 @@ def cmd_stanza(args: argparse.Namespace) -> int:
             )
     print(track.header)
     for zip_path in sorted({zips[t] for t in targets}, key=lambda z: z.name):
-        print(f"[targets.{zip_triple(zip_path, args.tag)}]")
+        triple = zip_triple(zip_path, args.tag)
+        print(f"[targets.{triple}]")
         print(f'{track.version_key} = "{version}"')
         print(f'url = "{release_url(args.repo, args.tag, zip_path.name)}"')
         print(f'sha256 = "{sha256_of(zip_path)}"')
+        if is_macos(triple) and args.min_macos is not None:
+            print(f"min_macos = {args.min_macos}")
     return 0
 
 
@@ -440,6 +450,7 @@ def main() -> int:
     stanza.add_argument("--targets", required=True, help="comma-separated triples (qemu: pin.env QEMU_MANIFEST_TARGETS)")
     stanza.add_argument("--manifest", type=Path, required=True, help="the committed manifest")
     stanza.add_argument("--track", choices=TRACKS, required=True, help="the release's track: its tag shape, targets and version key")
+    stanza.add_argument("--min-macos", type=int, help="the major version of the lowest macOS the macOS build runs on (pin.env)")
     stanza.set_defaults(func=cmd_stanza)
 
     notes = sub.add_parser("notes", help="print the release notes")

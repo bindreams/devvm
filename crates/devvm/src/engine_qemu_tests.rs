@@ -4,26 +4,32 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::backend::Backends;
-use crate::backend::fake::fake_spec;
-use crate::backend::qemu::sidecar::manifest_entry;
-use crate::backend::qemu::{QemuParts, qemu_parts};
-use crate::config::ConfigFile;
+use crate::backend::fake::{FakeBackend, fake_spec};
+use crate::backend::qemu::backend::QemuBackend;
+use crate::backend::qemu::sidecar::sidecar_tests::{make_firmware, make_tools};
+use crate::backend::qemu::sidecar::{Download, LazyInstall, ManifestEntry, Source as SidecarSource, manifest_entry};
+use crate::backend::qemu::storage::QemuStorage;
+use crate::backend::qemu::{QemuParts, by_guest, qemu_parts};
+use crate::backend::{Backend, Backends};
+use crate::config::{Config, ConfigFile};
 use crate::contain::Lifetime;
 use crate::engine::engine_tests::{EngineFixture, engine_fixture, engine_with, instance_in, memory};
 use crate::engine::{Engine, ListFilter};
 use crate::error::ErrorKind;
-use crate::host::symlink_metadata_if_present;
+use crate::guest::fake::FakeGuests;
+use crate::guest::linux::{LinuxBuilder, QemuGuests};
+use crate::guest::windows::builder::{Bounds, WindowsBuilder};
+use crate::host::{Host, symlink_metadata_if_present};
 use crate::iso::{IsoMemo, key_iso};
 use crate::recipe::{Recipe, Source};
 use crate::store::fetch::Fetcher;
 use crate::store::layers::Built;
 use crate::store::layers::layers_tests::{key, request};
 use crate::test_support::fixtures::{MemoryProgress, build_ctx, iso_fixture, unicode_home};
-use crate::test_support::host::TestHost;
-use crate::test_support::qemu::{scratch_run, socket_dir};
+use crate::test_support::host::{RecordingHost, TestHost};
+use crate::test_support::qemu::{scratch_run, socket_dir, write_config};
 use crate::test_support::transport::RefusingTransport;
-use crate::{Arch, BuildOptions, Dirs, Error, GuestKind, Result};
+use crate::{Arch, BuildOptions, Dirs, Error, GuestKind, Result, Sha256};
 
 const RUN_DIR_ERROR: &str = "no runtime directory on this test host";
 
@@ -41,20 +47,59 @@ impl QemuEngine {
     /// An engine over `dirs`, whose config, data, cache and state directories are below `home`; its runtime directory
     /// can be anywhere.
     fn over(home: &Path, dirs: Dirs) -> QemuEngine {
+        QemuEngine::with_parts(home, dirs, &TestHost, |dirs, fetcher, progress| {
+            qemu_parts(dirs, Arc::new(ConfigFile::new(dirs)), fetcher, &TestHost, progress)
+        })
+    }
+
+    /// An engine on a Mac that runs macOS `version`, for which devvm publishes a QEMU that needs macOS 26.
+    fn on_macos(home: &Path, version: (u32, u32)) -> QemuEngine {
+        let host: &'static RecordingHost = Box::leak(Box::new(RecordingHost::on_macos(version.0, version.1)));
+        QemuEngine::with_parts(home, Dirs::under(home), host, |dirs, fetcher, progress| {
+            let install = Arc::new(LazyInstall::from_source(SidecarSource::new(
+                host,
+                dirs.clone(),
+                Arc::new(ConfigFile::new(dirs)),
+                fetcher.clone(),
+                progress.clone(),
+                Download {
+                    entry: Ok(ManifestEntry {
+                        qemu_version: "11.1.2".to_owned(),
+                        url: "https://example.test/qemu.zip".to_owned(),
+                        sha256: Sha256::from_bytes([1; 32]),
+                        min_macos: Some(26),
+                    }),
+                    verify: Arc::new(|_, _| panic!("the transport gives no QEMU to run")),
+                    client: Ok(std::env::current_exe().unwrap()),
+                },
+            )));
+            let storage = Arc::new(QemuStorage::new(install.clone(), host));
+            let run = dirs.run().map(Path::to_path_buf);
+            let backend = Arc::new(QemuBackend::new(install, storage.clone(), host, run, progress));
+            QemuParts {
+                by_guest: by_guest(backend.clone()),
+                guests: QemuGuests::new(
+                    Arc::new(LinuxBuilder::new(fetcher.clone(), storage)),
+                    Arc::new(WindowsBuilder::new(fetcher, backend, host, Bounds::default())),
+                ),
+            }
+        })
+    }
+
+    fn with_parts(
+        home: &Path,
+        dirs: Dirs,
+        host: &'static dyn Host,
+        parts: impl FnOnce(&Dirs, Arc<Fetcher>, Arc<MemoryProgress>) -> QemuParts,
+    ) -> QemuEngine {
         let state = engine_fixture(home, memory());
         instance_in(&state, "foo", home);
         let (transport, progress) = (Arc::new(RefusingTransport::default()), memory());
         let fetcher = Arc::new(Fetcher::new(dirs.downloads(), transport.clone(), progress.clone()));
-        let QemuParts { by_guest, guests, .. } = qemu_parts(
-            &dirs,
-            Arc::new(ConfigFile::new(&dirs)),
-            fetcher,
-            &TestHost,
-            progress.clone(),
-        );
+        let QemuParts { by_guest, guests } = parts(&dirs, fetcher, progress.clone());
         let engine = engine_with(
             dirs.clone(),
-            &TestHost,
+            host,
             Backends::new(by_guest).unwrap(),
             Arc::new(guests),
             progress.clone(),
@@ -184,14 +229,33 @@ fn a_transport_that_refuses_fails_only_the_command_that_downloads(#[fixture(unic
 #[skuld::test]
 fn an_engine_built_with_a_transport_fetches_the_base_through_it(#[fixture(unicode_home)] home: &Path) {
     let qemu = QemuEngine::new(home);
-    let recipe = Recipe::parse(
-        "from: ubuntu-24.04
-steps:
-  - run: true
-",
-        &home.join("r.devvm.yaml"),
-    )
-    .unwrap();
+    // The manifest has no build for some of the hosts the tests run on, and a build needs one or a configured QEMU.
+    configure_qemu(&qemu);
+
+    assert_the_build_gets_to_the_base_image(&qemu);
+}
+
+/// Puts a QEMU that a launch accepts into the configuration of `qemu`.
+fn configure_qemu(qemu: &QemuEngine) {
+    let bin = qemu.home.join("own qemu").join("bin");
+    make_tools(&bin);
+    make_firmware(&bin.join("share"));
+    write_config(
+        &qemu.dirs,
+        &Config {
+            qemu_path: Some(bin),
+            ..Config::default()
+        },
+    );
+}
+
+fn recipe_from(home: &Path, from: &str) -> Recipe {
+    Recipe::parse(&format!("from: {from}\nsteps: []\n"), &home.join("r.devvm.yaml")).unwrap()
+}
+
+/// A build of a Linux recipe asks the transport for the base image, first and only.
+fn assert_the_build_gets_to_the_base_image(qemu: &QemuEngine) {
+    let recipe = recipe_from(&qemu.home, "ubuntu-24.04");
     let Source::DiskImage(pins) = recipe.flatten().unwrap().root else {
         panic!("the embedded Ubuntu recipe starts from a disk image");
     };
@@ -200,11 +264,65 @@ steps:
     let error = qemu.engine.build(&recipe, &BuildOptions::default()).err().unwrap();
 
     assert_eq!(error.kind(), ErrorKind::Download, "{error}");
-    assert_eq!(
-        qemu.downloads(),
-        [base],
-        "the build fetched nothing else, and nothing needed QEMU"
+    assert_eq!(qemu.downloads(), [base], "the build fetched something else");
+}
+
+/// `up` and `run` build first, so this is their refusal too.
+#[skuld::test]
+fn a_mac_older_than_qemu_needs_is_refused_before_a_build_downloads_anything(#[fixture(unicode_home)] home: &Path) {
+    let qemu = QemuEngine::on_macos(home, (15, 6));
+
+    // The ISO is missing: that would be the error if the host were not looked at first.
+    for from in ["ubuntu-24.04", "{ iso: missing.iso }"] {
+        let error = qemu
+            .engine
+            .build(&recipe_from(home, from), &BuildOptions::default())
+            .err()
+            .unwrap();
+
+        assert_eq!(
+            (error.kind(), error.message()),
+            (
+                ErrorKind::Unavailable,
+                "devvm's QEMU needs macOS 26 or later; this Mac runs macOS 15.6"
+            ),
+            "{from}"
+        );
+        assert!(qemu.downloads().is_empty(), "{from}: {:?}", qemu.downloads());
+    }
+}
+
+#[skuld::test]
+fn a_mac_that_qemu_runs_on_builds(#[fixture(unicode_home)] home: &Path) {
+    for (n, version) in [(26, 0), (27, 3)].into_iter().enumerate() {
+        assert_the_build_gets_to_the_base_image(&QemuEngine::on_macos(&home.join(n.to_string()), version));
+    }
+}
+
+#[skuld::test]
+fn a_mac_older_than_devvms_qemu_needs_builds_with_a_qemu_of_the_users_own(#[fixture(unicode_home)] home: &Path) {
+    let qemu = QemuEngine::on_macos(home, (15, 6));
+    configure_qemu(&qemu);
+
+    assert_the_build_gets_to_the_base_image(&qemu);
+}
+
+#[skuld::test]
+fn a_macos_guest_does_not_need_what_qemu_needs(#[fixture(unicode_home)] home: &Path) {
+    let qemu = QemuEngine::on_macos(home, (15, 6));
+    let linux = qemu.engine.backends().for_guest(GuestKind::Linux).unwrap().clone();
+    let macos: Arc<dyn Backend> = Arc::new(FakeBackend::new(&TestHost));
+    let engine = engine_with(
+        qemu.dirs.clone(),
+        &TestHost,
+        Backends::new(vec![(GuestKind::Linux, linux), (GuestKind::Macos, macos)]).unwrap(),
+        Arc::new(FakeGuests),
+        memory(),
     );
+    let build = |from: &str| engine.build(&recipe_from(home, from), &BuildOptions::default());
+
+    assert_eq!(build("ubuntu-24.04").err().unwrap().kind(), ErrorKind::Unavailable);
+    build("macos-27").unwrap();
 }
 
 #[skuld::test]

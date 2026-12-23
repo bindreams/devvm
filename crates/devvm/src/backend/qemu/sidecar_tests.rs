@@ -9,15 +9,17 @@ use zip::write::SimpleFileOptions;
 
 use super::{
     Download, LazyInstall, ManifestEntry, QemuInstall, Source, Verify, client_at, configured, manifest_entry,
-    run_version,
+    require_macos, run_version,
 };
 use crate::backend::qemu::args::ArchFiles;
 use crate::config::{Config, ConfigFile};
 use crate::host::{self, SystemDirs};
 use crate::progress::{Event, Outcome as TaskOutcome};
 use crate::store::fetch::{Fetcher, Response, Resume, Transport};
+use crate::store::pinned::manifest_table;
 use crate::test_groups::{Group, symlinks};
 use crate::test_support::fixtures::{MemoryProgress, UNICODE_DIR, unicode_home};
+use crate::test_support::host::RecordingHost;
 use crate::test_support::qemu::write_config;
 use crate::test_support::symlink::symlink;
 use crate::{Arch, Dirs, Error, ErrorKind, Result, Sha256};
@@ -150,6 +152,7 @@ impl Cached {
             qemu_version: version.to_owned(),
             url: URL.to_owned(),
             sha256: sha_of(&zip),
+            min_macos: None,
         };
         Source::new(
             host::current(),
@@ -190,6 +193,7 @@ fn world_with(home: &Path, served: Vec<u8>, pinned: Sha256, asked: Arc<Mutex<Vec
         qemu_version: VERSION.to_owned(),
         url: URL.to_owned(),
         sha256: pinned,
+        min_macos: None,
     };
     let source = Source::new(
         host::current(),
@@ -263,10 +267,86 @@ fn manifest_has_the_windows_entry_and_rejects_an_unknown_triple() {
     let entry = manifest_entry("x86_64-pc-windows-msvc").unwrap();
     assert!(entry.url.contains(&entry.qemu_version), "{entry:?}");
     assert!(entry.url.ends_with("x86_64-pc-windows-msvc.zip"), "{entry:?}");
+    assert_eq!(entry.min_macos, None);
 
     let error = manifest_entry("riscv64-unknown-plan9").unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unavailable);
     assert!(error.message().contains("riscv64-unknown-plan9"), "{error}");
+}
+
+#[skuld::test]
+fn a_manifest_table_may_state_the_oldest_macos_or_leave_it_out() {
+    let table = |more: &str| {
+        let sha = sha_of(b"zip");
+        let text = format!("[targets.t]\nqemu_version = \"{VERSION}\"\nurl = \"{URL}\"\nsha256 = \"{sha}\"\n{more}");
+        manifest_table::<ManifestEntry>(&text, "m.toml", "t").unwrap().unwrap()
+    };
+
+    assert_eq!(table("min_macos = 26\n").min_macos, Some(26));
+    assert_eq!(table("").min_macos, None);
+}
+
+#[skuld::test]
+fn a_mac_runs_the_build_from_the_oldest_macos_it_states_on() {
+    type Version = std::io::Result<Option<(u32, u32)>>;
+    let cases: [(Version, Option<&str>); 7] = [
+        (Ok(Some((15, 6))), Some("this Mac runs macOS 15.6")),
+        (Ok(Some((25, 9))), Some("this Mac runs macOS 25.9")),
+        (Ok(Some((26, 0))), None),
+        (Ok(Some((26, 4))), None),
+        (Ok(Some((27, 3))), None),
+        (Ok(None), Some("this host is not macOS")),
+        (
+            Err(std::io::Error::other("sysctl said no")),
+            Some("cannot tell this Mac's version: sysctl said no"),
+        ),
+    ];
+    for (version, refusal) in cases {
+        let told = require_macos(26, &version).err();
+        assert_eq!(
+            told.map(|e| (e.kind(), e.message().to_owned())),
+            refusal.map(|why| (
+                ErrorKind::Unavailable,
+                format!("devvm's QEMU needs macOS 26 or later; {why}")
+            )),
+            "{version:?}"
+        );
+    }
+}
+
+/// A launch of an image that is already built resolves QEMU without a build before it.
+#[skuld::test]
+fn a_mac_older_than_the_build_needs_downloads_nothing_and_uses_no_cached_build(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home, zip_of(&files()));
+    let entry = ManifestEntry {
+        min_macos: Some(26),
+        ..world.entry.clone()
+    };
+    let on = |major, minor| {
+        LazyInstall::from_source(Source::new(
+            Box::leak(Box::new(RecordingHost::on_macos(major, minor))),
+            world.dirs.clone(),
+            Arc::new(ConfigFile::new(&world.dirs)),
+            world.fetcher.clone(),
+            world.progress.clone(),
+            pinning(Ok(entry.clone()), verified(&world.asked)),
+        ))
+    };
+    let refused = || {
+        let error = on(15, 6).get().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+        assert_eq!(
+            error.message(),
+            "devvm's QEMU needs macOS 26 or later; this Mac runs macOS 15.6"
+        );
+    };
+
+    refused();
+    assert_eq!(world.transport.gets(), 0);
+
+    on(26, 0).get().unwrap();
+    assert_eq!(world.transport.gets(), 1);
+    refused();
 }
 
 #[skuld::test]
@@ -928,6 +1008,7 @@ pub(crate) fn extract_and_wait(args: &[String]) {
         qemu_version: VERSION.to_owned(),
         url: args[1].clone(),
         sha256: args[2].parse().unwrap(),
+        min_macos: None,
     };
     let verify: Verify = Arc::new(|_, _| {
         println!("extracted");

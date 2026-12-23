@@ -42,6 +42,8 @@ pub(crate) struct ManifestEntry {
     pub qemu_version: String,
     pub url: String,
     pub sha256: Sha256,
+    /// The major version of the oldest macOS the build runs on; only a macOS target's table has it.
+    pub min_macos: Option<u32>,
 }
 
 impl ManifestEntry {
@@ -70,6 +72,21 @@ pub(crate) fn manifest_entry(triple: &str) -> Result<ManifestEntry> {
             format!("devvm publishes no QEMU build for {triple}; set qemu.path in the configuration to use your own"),
         )
     })
+}
+
+/// `Unavailable` unless a build that needs macOS `min` or later runs on the host whose [`Host::macos_version`] is
+/// `version`.
+fn require_macos(min: u32, version: &std::io::Result<Option<(u32, u32)>>) -> Result<()> {
+    let lacks = match version {
+        Ok(Some((major, _))) if *major >= min => return Ok(()),
+        Ok(Some((major, minor))) => format!("this Mac runs macOS {major}.{minor}"),
+        Ok(None) => "this host is not macOS".to_owned(),
+        Err(e) => format!("cannot tell this Mac's version: {e}"),
+    };
+    Err(Error::new(
+        ErrorKind::Unavailable,
+        format!("devvm's QEMU needs macOS {min} or later; {lacks}"),
+    ))
 }
 
 // Install =============================================================================================================
@@ -201,8 +218,14 @@ impl Source {
         self.config.get()
     }
 
+    /// The pinned build for this host, or why it has none: devvm publishes none for this target, or this Mac's macOS is
+    /// older than the build needs.
     fn entry(&self) -> Result<&ManifestEntry> {
-        self.download.entry.as_ref().map_err(Error::clone)
+        let entry = self.download.entry.as_ref().map_err(Error::clone)?;
+        if let Some(min) = entry.min_macos {
+            require_macos(min, &self.host.macos_version())?;
+        }
+        Ok(entry)
     }
 
     fn install_at(&self, root: &Path, entry: &ManifestEntry, hold: Option<Arc<dyn HeldFile>>) -> QemuInstall {
@@ -422,7 +445,7 @@ impl LazyInstall {
         self.source.config()
     }
 
-    /// The pinned build for this target, or why devvm publishes none.
+    /// The pinned build for this host, or why it has none.
     pub(crate) fn entry(&self) -> Result<&ManifestEntry> {
         self.source.entry()
     }

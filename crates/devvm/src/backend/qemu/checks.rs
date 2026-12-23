@@ -18,10 +18,10 @@ mod checks_unix_tests;
 #[path = "checks_windows_tests.rs"]
 mod checks_windows_tests;
 
-/// Whether QEMU can be had: the line that `doctor` prints and `availability` reports. It passes when the manifest has a
-/// build for this target, which a launch downloads if it is not cached, or when the configured `qemu.path` is accepted
-/// by the check a launch applies (`configured`). Only [`Detail::Full`] hashes the configured QEMU, which reads the
-/// whole executable.
+/// Whether QEMU can be had: the line that `doctor` prints and `availability` reports, and that fails a build. It passes
+/// when the manifest has a build that runs on this host, which a launch downloads if it is not cached, or when the
+/// configured `qemu.path` is accepted by the check a launch applies (`configured`). Only [`Detail::Full`] hashes the
+/// configured QEMU, which reads the whole executable.
 pub(super) fn qemu_check(install: &LazyInstall, detail: Detail) -> Check {
     Check {
         name: "qemu".to_owned(),
