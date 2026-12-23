@@ -170,7 +170,7 @@ impl FileLog {
 /// Copies `source` to a new `devvm-<UTC time>-<pid>-<4 hex>.serial.log` in `dir` (made if missing), pruning old logs
 /// first as [`FileLog::create`] does. Prune problems go to `warn`. The copy is the user's alone and streamed. An
 /// unreadable `source` makes no file; a copy that fails half way is removed. Returns the copy's path; `None` when
-/// `source` is not there ([`is_absent`]).
+/// `source` is not there ([`is_absent`]). An error does not name `source`, which may go before the error is read.
 fn keep_copy(
     dir: &Path,
     clock: &dyn Clock,
@@ -191,7 +191,7 @@ fn keep_copy_with(
     let mut from = match File::open(source) {
         Ok(from) => from,
         Err(e) if is_absent(&e) => return Ok(None),
-        Err(e) => return Err(failed(format_args!("cannot read {}", source.display()), e)),
+        Err(e) => return Err(failed(format_args!("cannot read it"), e)),
     };
     std::fs::create_dir_all(dir).map_err(|e| failed(format_args!("cannot create {}", dir.display()), e))?;
     for warning in prune(dir, clock.now(), alive) {
@@ -206,10 +206,7 @@ fn keep_copy_with(
         if let Err(removed) = remove_if_present(&path) {
             warn(&format!("cannot remove the partial copy {}: {removed}", path.display()));
         }
-        return Err(failed(
-            format_args!("cannot copy {} to {}", source.display(), path.display()),
-            e,
-        ));
+        return Err(failed(format_args!("cannot copy it to {}", path.display()), e));
     }
     Ok(Some(path))
 }

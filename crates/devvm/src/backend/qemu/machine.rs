@@ -148,6 +148,25 @@ impl QemuMachine {
         self.open().map_err(|e| self.explain(e))
     }
 
+    /// Waits for the control socket of a QEMU that runs and reads the ports it chose.
+    fn learn_endpoints(&mut self) -> Result<()> {
+        let mut qmp = self.connect()?;
+        let listed = qmp.forwarded_ports().map_err(|e| self.explain(e))?;
+        let mut ssh = Vec::new();
+        for endpoint in &self.forwards {
+            ssh.push((*endpoint, QemuMachine::address_of(*endpoint, &listed)?));
+        }
+        self.record.ssh = ssh
+            .iter()
+            .map(|(endpoint, addr)| SshEndpoint {
+                endpoint: *endpoint,
+                addr: *addr,
+            })
+            .collect();
+        self.ssh = ssh;
+        Ok(())
+    }
+
     /// `error` with what the process left behind, when the error means QEMU is gone: only a closed control socket
     /// (`ConnectionLost`) is a QEMU on its way out, so this waits for the exit before it reads the log. Any other error
     /// is about the connection and says nothing of the process, which may be alive. A failed wait is named after the
@@ -272,21 +291,7 @@ impl Machine for QemuMachine {
         }
         self.vm.resume()?;
         self.resumed = true;
-        let mut qmp = self.connect()?;
-        let listed = qmp.forwarded_ports().map_err(|e| self.explain(e))?;
-        let mut ssh = Vec::new();
-        for endpoint in &self.forwards {
-            ssh.push((*endpoint, QemuMachine::address_of(*endpoint, &listed)?));
-        }
-        self.record.ssh = ssh
-            .iter()
-            .map(|(endpoint, addr)| SshEndpoint {
-                endpoint: *endpoint,
-                addr: *addr,
-            })
-            .collect();
-        self.ssh = ssh;
-        Ok(())
+        self.learn_endpoints().map_err(|e| e.of_guest(&self.record.serial_log))
     }
 
     fn release(&mut self) -> Result<()> {

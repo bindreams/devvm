@@ -437,7 +437,7 @@ fn booting_fixture(home: &Path) -> EngineFixture {
 }
 
 #[skuld::test]
-fn a_first_start_whose_guest_refuses_the_key_until_the_boot_bound_leaves_its_serial_log(
+fn a_first_start_whose_guest_never_shows_its_host_key_until_the_boot_bound_leaves_its_serial_log(
     #[fixture(unicode_home)] home: &Path,
 ) {
     let fx = booting_fixture(home);

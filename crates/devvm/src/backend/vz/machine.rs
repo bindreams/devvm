@@ -89,10 +89,9 @@ impl Helper {
         }
     }
 
-    /// Lets the frozen helper run and sends it `start` over a new session, which it returns. A connect that fails is
+    /// Sends the helper, which runs, `start` over a new session, which it returns. A connect that fails is
     /// explained only once the helper has exited: a live one (another launch's claim) is not waited for.
-    fn resume_with(&mut self, start: &Request, log_from: u64) -> Result<Session> {
-        self.vm.resume()?;
+    fn start_with(&mut self, start: &Request, log_from: u64) -> Result<Session> {
         let connected = Session::connect(self.host, &self.endpoint, &self.claim, &self.process, &*self.progress);
         let mut session = match connected {
             Ok(session) => session,
@@ -101,6 +100,23 @@ impl Helper {
         };
         session.send(start).map_err(|e| self.explain(e, log_from))?;
         Ok(session)
+    }
+
+    /// Asks the helper, which runs, for the VM of `launch`; returns the endpoints it relays once the VM runs.
+    fn start_vm(&mut self, launch: &Launch) -> Result<Vec<(Endpoint, SocketAddr)>> {
+        let mut session = self.start_with(&launch.start, launch.log_from)?;
+        let relay = started(&mut || session.next()).map_err(|e| self.explain(e, launch.log_from))?;
+        let mut ssh = Vec::new();
+        for endpoint in &launch.forwards {
+            let Some(port) = relay.filter(|_| *endpoint == Endpoint::Normal) else {
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    format!("the {PROGRAM} relays no port for the {endpoint:?} endpoint"),
+                ));
+            };
+            ssh.push((*endpoint, SocketAddr::from((Ipv4Addr::LOCALHOST, port))));
+        }
+        Ok(ssh)
     }
 
     /// `error` with what the helper printed from `log_from` on, when the error means the helper closed the session
@@ -235,7 +251,8 @@ impl VzInstall {
     /// the helper and its VM's process have exited. An install the helper fails is its error; a helper that exits first
     /// fails with its output.
     pub(crate) fn run(&mut self, report: &mut dyn FnMut(f64)) -> Result<()> {
-        let mut session = self.helper.resume_with(&self.start, self.log_from)?;
+        self.helper.vm.resume()?;
+        let mut session = self.helper.start_with(&self.start, self.log_from)?;
         installed(&mut || session.next(), report).map_err(|e| self.helper.explain(e, self.log_from))?;
         drop(session);
         self.helper.await_end()
@@ -270,18 +287,11 @@ impl Machine for VzMachine {
                 "a machine found with attach already runs and cannot be resumed",
             ));
         };
-        let mut session = self.helper.resume_with(&launch.start, launch.log_from)?;
-        let relay = started(&mut || session.next()).map_err(|e| self.helper.explain(e, launch.log_from))?;
-        let mut ssh = Vec::new();
-        for endpoint in &launch.forwards {
-            let Some(port) = relay.filter(|_| *endpoint == Endpoint::Normal) else {
-                return Err(Error::new(
-                    ErrorKind::Internal,
-                    format!("the {PROGRAM} relays no port for the {endpoint:?} endpoint"),
-                ));
-            };
-            ssh.push((*endpoint, SocketAddr::from((Ipv4Addr::LOCALHOST, port))));
-        }
+        self.helper.vm.resume()?;
+        let ssh = self
+            .helper
+            .start_vm(launch)
+            .map_err(|e| e.of_guest(&self.helper.record.serial_log))?;
         self.helper.record.ssh = ssh
             .iter()
             .map(|(endpoint, addr)| SshEndpoint {

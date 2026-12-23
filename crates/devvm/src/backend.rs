@@ -333,7 +333,8 @@ pub(crate) trait Machine: Send {
 
     /// Lets a frozen machine run and returns once its endpoints are known: `ssh_endpoints()` and the `ssh` of
     /// `record()` are valid only from then on. `record()` is valid before, apart from the endpoints. `Internal` on a
-    /// machine from `Backend::attach`.
+    /// machine from `Backend::attach`. A failure once the machine runs names its serial log; an earlier one does not, as
+    /// what is there is another launch's.
     ///
     /// Returning completes a command that the VM's main loop serves, with or without forwards, so every drive of the
     /// spec is open by then: a caller may release what only the opening needed (an ISO held against writes).

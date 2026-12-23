@@ -42,7 +42,8 @@ pub(crate) struct Started {
 ///   launch, whose caller releases the machine later), the machine runs until the next devvm command reaps the
 ///   instance.
 ///
-/// A failure at any step after the resume kills the machine and clears its record.
+/// A failure at any step after the resume kills the machine, clears its record and names its serial log. A machine
+/// that never ran wrote none.
 pub(super) fn launch(
     engine: &Engine,
     dir: &InstanceDir,
@@ -59,23 +60,22 @@ pub(super) fn launch(
     else {
         return Ok(None);
     };
-    let session = match await_ready(engine, dir, &keys, &*guest, &running) {
-        Ok(session) => session,
-        Err(e) => return Err(abandon(engine, dir, op, &mut *machine, e)),
+    let mut finish = || {
+        let session = await_ready(engine, dir, &keys, &*guest, &running)?;
+        engine.hooks().reached(LaunchStep::Answered, &running);
+        hand_over(&mut *machine)?;
+        // A machine may learn its endpoints only by running, so its record is written once more.
+        let launched = RecordedMachine {
+            machine: running.clone(),
+            launch_unfinished: false,
+        };
+        dir.update(op, &mut |record| record.machine = Some(launched.clone()))?;
+        Ok(session)
     };
-    engine.hooks().reached(LaunchStep::Answered, &running);
-    if let Err(e) = hand_over(&mut *machine) {
-        return Err(abandon(engine, dir, op, &mut *machine, e));
+    match finish() {
+        Ok(session) => Ok(Some(Started { machine, session })),
+        Err(e) => Err(abandon(engine, dir, op, &mut *machine, e).of_guest(&running.serial_log)),
     }
-    // A machine may learn its endpoints only by running, so its record is written once more.
-    let launched = RecordedMachine {
-        machine: running,
-        launch_unfinished: false,
-    };
-    if let Err(e) = dir.update(op, &mut |record| record.machine = Some(launched.clone())) {
-        return Err(abandon(engine, dir, op, &mut *machine, e));
-    }
-    Ok(Some(Started { machine, session }))
 }
 
 /// A machine `launch_machine` resumed, with what the wait for its guest needs.
@@ -170,12 +170,11 @@ fn launch_machine(
         return Err(match kill_unrecorded(engine, dir, &mut *machine) {
             Ok(()) => e,
             Err(kill) => survivor(e, kill, "it was never recorded, so nothing can find it"),
-        }
-        .of_guest(&spec.serial_log));
+        });
     }
     engine.hooks().reached(LaunchStep::Recorded, &machine_record);
     if let Err(e) = machine.resume() {
-        return Err(abandon(engine, dir, op, &mut *machine, e).of_guest(&spec.serial_log));
+        return Err(abandon(engine, dir, op, &mut *machine, e));
     }
     let running = machine.record();
     engine.hooks().reached(LaunchStep::Resumed, &running);
@@ -215,7 +214,7 @@ fn await_ready(
     guest: &dyn GuestOs,
     running: &MachineRecord,
 ) -> Result<SshSession> {
-    let target = target_for(dir.name(), running, keys).map_err(|e| e.of_guest(&running.serial_log))?;
+    let target = target_for(dir.name(), running, keys)?;
     if let Err(e) = write_ssh_entry(engine, dir, &target) {
         warn_for(engine, dir)(format!("cannot write the ssh configuration: {}", e.message()));
     }

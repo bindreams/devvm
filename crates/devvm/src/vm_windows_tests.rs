@@ -68,6 +68,7 @@ fn a_record_write_that_fails_after_the_spawn_kills_the_unrecorded_machine(#[fixt
 
     hooks.release();
     assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    assert_eq!(error.serial_log(), None, "the machine never ran: {error}");
     assert_eq!(fx.fake.launches(), 1);
     assert_eq!(kills.load(Ordering::SeqCst), 1, "the unrecorded machine is killed");
     let machine = &fx.fake.launched()[0];
@@ -92,6 +93,7 @@ fn a_second_record_write_that_fails_kills_the_machine_and_deletes_its_leftovers(
 
     hooks.release();
     assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    assert_eq!(error.serial_log(), Some(dir.serial_log().as_path()), "{error}");
     assert_eq!(kills.load(Ordering::SeqCst), 1, "the machine is killed");
     let machine = fx.fake.launched()[0].clone();
     wait_until_dead(&machine);

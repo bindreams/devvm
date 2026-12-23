@@ -111,6 +111,47 @@ fn when_no_copy_can_be_made_the_error_names_the_earlier_one(#[fixture(unicode_ho
     );
 }
 
+#[skuld::test]
+fn when_no_copy_can_be_made_and_the_earlier_one_is_gone_the_error_names_none(#[fixture(unicode_home)] home: &Path) {
+    let serial = serial_in(home, "boot\n");
+    let logs = home.join("logs");
+    std::fs::write(&logs, "not a directory").unwrap();
+    let mut last = Some(home.join("earlier.serial.log"));
+
+    let error = keep_serial_log(
+        &logs,
+        &SystemClock,
+        &serial,
+        &mut last,
+        &mut |_| {},
+        Error::new(ErrorKind::ConnectionLost, "lost").with_serial_log(&serial),
+    );
+
+    assert_eq!(error.serial_log(), None, "{error}");
+    assert_eq!(last, None);
+}
+
+/// Longer than any buffer the comparison reads at once.
+#[skuld::test]
+fn a_copy_of_a_long_serial_log_grows_only_by_what_was_added(#[fixture(unicode_home)] home: &Path) {
+    let long: String = (0..20_000).map(|n| format!("line {n}\n")).collect();
+    let serial = serial_in(home, &long);
+    let logs = home.join("logs");
+    let mut last = None;
+    let mut keep = || {
+        let error = Error::new(ErrorKind::ConnectionLost, "lost").with_serial_log(&serial);
+        keep_serial_log(&logs, &SystemClock, &serial, &mut last, &mut |_| {}, error)
+    };
+    let first = keep();
+    std::fs::write(&serial, format!("{long}one more\n")).unwrap();
+
+    let second = keep();
+
+    assert_eq!(second.serial_log(), first.serial_log(), "one copy");
+    let copy = std::fs::read_to_string(second.serial_log().unwrap()).unwrap();
+    assert!(copy == format!("{long}one more\n"), "{} bytes", copy.len());
+}
+
 /// The guest's directory goes with the failure, so a path in it leads nowhere.
 #[skuld::test]
 fn an_error_names_no_serial_log_that_was_never_made(#[fixture(unicode_home)] home: &Path) {

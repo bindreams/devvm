@@ -612,6 +612,7 @@ fn a_serial_log_that_cannot_be_read_while_the_guest_runs_still_gets_the_tail_and
     assert!(message.contains("the end of the serial log"), "{message}");
     assert!(message.contains("last winpe line"), "{message}");
     assert!(message.contains("the serial log was not kept: "), "{message}");
+    rig.assert_names_no_build_file(&error);
 }
 
 #[skuld::test]
@@ -629,6 +630,7 @@ fn a_serial_log_that_cannot_be_read_after_the_guest_exited_gets_the_same(#[fixtu
     assert!(message.contains("cannot read the serial log"), "{message}");
     assert!(message.contains("last winpe line"), "{message}");
     assert!(message.contains("the serial log was not kept: "), "{message}");
+    rig.assert_names_no_build_file(&error);
 }
 
 #[skuld::test]
