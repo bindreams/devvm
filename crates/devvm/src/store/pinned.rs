@@ -48,6 +48,8 @@ mod clients;
 mod files;
 mod superseded;
 
+pub(crate) use files::{BuildState, Lack, LackedFile, lack};
+
 #[cfg(test)]
 #[path = "pinned_tests.rs"]
 mod pinned_tests;
@@ -76,6 +78,12 @@ fn lock_file(published: &Path) -> PathBuf {
     let mut name = published.as_os_str().to_owned();
     name.push(".lock");
     PathBuf::from(name)
+}
+
+/// What `take` makes of the lock file of the build at `published`.
+fn held<T>(published: &Path, take: impl Fn(&Path) -> std::io::Result<T>) -> Result<T> {
+    let file = lock_file(published);
+    take(&file).map_err(|e| Error::io(ErrorKind::Io, format!("cannot hold {}", file.display()), e))
 }
 
 /// What the name of an extraction directory begins with, before a `-` and random characters. A build is moved to such a
@@ -152,13 +160,13 @@ impl Cache<'_> {
     /// who extracts.
     ///
     /// An install that is there and cannot be made whole, for whatever reason, is asked about with `usable`, which is
-    /// also given the files that are known to be missing: it is returned with a warning when it holds what a launch
+    /// also given its state, never [`BuildState::Whole`]: it is returned with a warning when it holds what a launch
     /// needs, and is otherwise an error naming what it lacks. The next call tries to make it whole again.
     pub(crate) fn install(
         &self,
         zip: &PinnedZip,
         check: &dyn Fn(&Path) -> Result<()>,
-        usable: &dyn Fn(&Path, &[PathBuf]) -> Result<()>,
+        usable: &dyn Fn(&Path, &BuildState) -> Result<()>,
     ) -> Result<Install> {
         let published = zip.published(self.root);
         self.install_whole(zip, &published, check)
@@ -171,7 +179,7 @@ impl Cache<'_> {
             return Ok(install);
         }
         // Without this look an install that a cleanup is looking at, and may keep, would be downloaded again.
-        if let (install, true) = self.find_locked(published, &self.lock(zip)?)? {
+        if let (install, BuildState::Whole) = self.find_locked(published, &self.lock(zip)?)? {
             return Ok(install);
         }
         let file = self.fetcher.fetch(&zip.artifact())?;
@@ -182,8 +190,8 @@ impl Cache<'_> {
         for warning in sweep(self.root, &|name| name.starts_with(EXTRACTION_PREFIX), &remove_tree)? {
             self.progress.warn(&warning);
         }
-        let (install, whole) = self.find_locked(published, &lock)?;
-        if whole {
+        let (install, state) = self.find_locked(published, &lock)?;
+        if let BuildState::Whole = state {
             return Ok(install);
         }
 
@@ -204,7 +212,7 @@ impl Cache<'_> {
         check(staging.path())?;
         files::write_list(staging.path(), &files)?;
         if files::is_published(published)? {
-            files::repair(self.host, staging.path(), published, &files)?;
+            files::repair(self.host, self.progress, staging.path(), published, files, &state)?;
             self.register(published);
         } else {
             std::fs::rename(staging.path(), published)
@@ -224,7 +232,7 @@ impl Cache<'_> {
         &self,
         zip: &PinnedZip,
         published: &Path,
-        usable: &dyn Fn(&Path, &[PathBuf]) -> Result<()>,
+        usable: &dyn Fn(&Path, &BuildState) -> Result<()>,
         reason: Error,
     ) -> Result<Install> {
         let failed = |reason: Error| {
@@ -243,13 +251,15 @@ impl Cache<'_> {
                 return Ok(None);
             }
             let install = self.hold_locked(published, &lock)?;
-            let missing = files::known_missing(published);
-            // Another devvm may have made it whole meanwhile.
-            let whole = missing.as_ref().is_some_and(Vec::is_empty);
-            let lacks = (!whole).then(|| usable(published, missing.as_deref().unwrap_or_default()));
-            Ok(Some((install, lacks, missing)))
+            let state = files::state(published);
+            let accepted = match &state {
+                // Another devvm made it whole meanwhile, or the install failed for a reason that is not the build's.
+                BuildState::Whole => Ok(()),
+                BuildState::Lacks(_) | BuildState::Unlisted(_) => usable(published, &state),
+            };
+            Ok(Some((install, state, accepted)))
         });
-        let (install, lacks, missing) = match found {
+        let (install, state, accepted) = match found {
             Ok(Some(found)) => found,
             Ok(None) => return Err(failed(reason)),
             Err(e) => {
@@ -261,27 +271,22 @@ impl Cache<'_> {
                 return Err(failed(reason));
             }
         };
-        match lacks {
-            None => {}
-            Some(Err(lacks)) => {
-                return Err(failed(reason).with_step_naming(&lacks, |lacks| {
-                    format!("the build that is there cannot be used as it is ({lacks})")
-                }));
-            }
-            Some(Ok(())) => {
-                let without = match &missing {
-                    Some(files) => {
-                        let files: Vec<String> = files.iter().map(|file| file.display().to_string()).collect();
-                        format!(", without {}", files.join(", "))
-                    }
-                    None => ", though it has no list to tell which of its files are missing".to_owned(),
-                };
-                self.progress.warn(&format!(
-                    "{} cannot be made whole and is used as it is{without}: {}",
-                    published.display(),
-                    reason.message()
-                ));
-            }
+        if let Err(lacks) = accepted {
+            return Err(failed(reason).with_step_naming(&lacks, |lacks| {
+                format!("the build that is there cannot be used as it is ({lacks})")
+            }));
+        }
+        match state {
+            BuildState::Whole => self.progress.debug(&format!(
+                "{} is whole, though installing it failed: {}",
+                published.display(),
+                reason.message()
+            )),
+            BuildState::Lacks(_) | BuildState::Unlisted(_) => self.progress.warn(&format!(
+                "{} cannot be made whole and is used as it is ({state}): {}",
+                published.display(),
+                reason.message()
+            )),
         }
         self.register(published);
         Ok(install)
@@ -298,18 +303,18 @@ impl Cache<'_> {
         Ok(lock)
     }
 
-    /// The install at `published`, if it is whole and no cleanup holds it. Never waits for an extraction.
+    /// The install at `published`, if it is known to be whole and no cleanup holds it. Never waits for an extraction.
     fn find(&self, published: &Path) -> Result<Option<Install>> {
         let hold = match self.superseded {
             Superseded::Kept => None,
-            Superseded::Removed { .. } => match self.hold(published, false)? {
+            Superseded::Removed { .. } => match held(published, |file| self.host.hold_shared_existing(file))? {
                 HoldOutcome::Taken(hold) => Some(Arc::from(hold)),
                 HoldOutcome::Busy | HoldOutcome::Absent => return Ok(None),
             },
         };
-        if !files::is_complete(published)? {
+        let BuildState::Whole = files::state(published) else {
             return Ok(None);
-        }
+        };
         self.register(published);
         Ok(Some(Install {
             root: published.to_owned(),
@@ -317,14 +322,14 @@ impl Cache<'_> {
         }))
     }
 
-    /// The install at `published`, held, and whether it is there and whole.
-    fn find_locked(&self, published: &Path, lock: &FileLock) -> Result<(Install, bool)> {
+    /// The install at `published`, held, whether or not it is there, and its state.
+    fn find_locked(&self, published: &Path, lock: &FileLock) -> Result<(Install, BuildState)> {
         let install = self.hold_locked(published, lock)?;
-        let whole = files::is_complete(published)?;
-        if whole {
+        let state = files::state(published);
+        if let BuildState::Whole = state {
             self.register(published);
         }
-        Ok((install, whole))
+        Ok((install, state))
     }
 
     /// The install at `published`, held, whether or not it is there. Under the extraction lock no cleanup runs, so a busy
@@ -335,18 +340,15 @@ impl Cache<'_> {
             Superseded::Kept => None,
             Superseded::Removed { .. } => {
                 let mut told = false;
-                let file = lock_file(published);
                 loop {
-                    match self.hold(published, true)? {
-                        HoldOutcome::Taken(hold) => break Some(Arc::from(hold)),
-                        HoldOutcome::Busy => {}
-                        HoldOutcome::Absent => {
-                            return Err(Error::new(ErrorKind::Io, format!("cannot make {}", file.display())));
-                        }
+                    if let Some(hold) = held(published, |file| self.host.hold_shared(file))? {
+                        break Some(Arc::from(hold));
                     }
                     if !told {
-                        self.progress
-                            .message(&format!("waiting for another program to close {}", file.display()));
+                        self.progress.message(&format!(
+                            "waiting for another program to close {}",
+                            lock_file(published).display()
+                        ));
                         told = true;
                     }
                     std::thread::sleep(HOLD_PAUSE);
@@ -355,13 +357,6 @@ impl Cache<'_> {
         };
         let root = published.to_owned();
         Ok(Install { root, hold })
-    }
-
-    fn hold(&self, published: &Path, create: bool) -> Result<HoldOutcome<dyn HeldFile>> {
-        let path = lock_file(published);
-        self.host
-            .hold_shared(&path, create)
-            .map_err(|e| Error::io(ErrorKind::Io, format!("cannot hold {}", path.display()), e))
     }
 
     /// Records that this program needs the build at `published`, which this process holds. A failure costs at most

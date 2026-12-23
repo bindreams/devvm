@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use super::args::{ArchFiles, EVERY_GUESTS_ROM};
+use super::args::{ArchFiles, EVERY_GUESTS_ROMS};
 use crate::config::{Config, ConfigFile};
 use crate::host::{HeldFile, Host, SystemDirs, canonical_or_raw};
 use crate::lazy::Lazy;
 use crate::progress::Progress;
 use crate::store::fetch::{Artifact, Fetcher};
-use crate::store::pinned::{self, Cache, PinnedZip, Superseded};
+use crate::store::pinned::{self, BuildState, Cache, Lack, LackedFile, PinnedZip, Superseded};
 use crate::{Arch, Dirs, Error, ErrorKind, Result, Sha256};
 
 #[cfg(test)]
@@ -22,8 +22,8 @@ pub(crate) mod sidecar_tests;
 
 const MANIFEST: &str = include_str!("../../../qemu-manifest.toml");
 
-/// Tools and firmware a downloaded build must hold to be published, for every architecture. What a launch needs of a
-/// QEMU is less: [`require_for_launch`].
+/// Tools and firmware a downloaded build must hold to be published, besides [`EVERY_GUESTS_ROMS`]: those of every
+/// architecture. A launch needs those of one ([`require_for_launch`]).
 const ARCHIVE_TOOLS: &[&str] = &["qemu-img", "qemu-system-x86_64", "qemu-system-aarch64"];
 const ARCHIVE_FIRMWARE: &[&str] = &[
     "edk2-x86_64-code.fd",
@@ -82,8 +82,8 @@ pub(crate) struct QemuInstall {
     pub version: String,
     /// The sha256 of the downloaded archive; `None` for a configured QEMU.
     pub zip_sha256: Option<Sha256>,
-    /// Keeps a downloaded build in the cache while it is used: by this process while this lasts, and by a QEMU that a
-    /// launch gave it to until that exits. `None` for a configured QEMU, which devvm does not track.
+    /// Keeps a downloaded build in the cache while this, or a QEMU a launch gave it to, lasts. `None` for a configured
+    /// QEMU, which devvm does not track.
     pub hold: Option<Arc<dyn HeldFile>>,
 }
 
@@ -158,7 +158,7 @@ fn run_version(host: &dyn Host, install: &QemuInstall, name: &str) -> Result<Str
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// How devvm's own build is had.
+/// What it takes to download devvm's own build.
 pub(crate) struct Download {
     /// The pinned build for this target, or why devvm publishes none.
     pub entry: Result<ManifestEntry>,
@@ -236,13 +236,15 @@ impl Source {
         };
         let check = |extracted: &Path| {
             let tools: Vec<String> = ARCHIVE_TOOLS.iter().map(|tool| executable(tool)).collect();
-            let missing = first_missing(&extracted.join("bin"), &tools)
-                .or_else(|| first_missing(&extracted.join("share"), ARCHIVE_FIRMWARE));
-            if let Some(path) = missing {
-                let file = path.strip_prefix(extracted).unwrap_or(&path);
+            let share = extracted.join("share");
+            let lacked = first_lacked(&extracted.join("bin"), &tools)
+                .or_else(|| first_lacked(&share, ARCHIVE_FIRMWARE))
+                .or_else(|| first_lacked(&share, EVERY_GUESTS_ROMS));
+            if let Some(LackedFile { file, lack }) = lacked {
+                let file = file.strip_prefix(extracted).map(Path::to_owned).unwrap_or(file);
                 return Err(Error::new(
                     ErrorKind::Store,
-                    format!("QEMU is incomplete: {} is missing from its extraction", file.display()),
+                    format!("the extracted QEMU is incomplete: {}", LackedFile { file, lack }),
                 ));
             }
             let install = self.install_at(extracted, entry, None);
@@ -262,22 +264,28 @@ impl Source {
             }
             Ok(())
         };
-        let usable = |published: &Path, missing: &[PathBuf]| {
+        let usable = |published: &Path, state: &BuildState| {
             let share = require_for_launch(&published.join("bin"), &[published.join("share")], Arch::host())?;
-            if let Some(rom) = first_missing(&share, &[EVERY_GUESTS_ROM]) {
-                return Err(incomplete(format!("{} is missing", rom.display())));
+            if let Some(rom) = first_lacked(&share, EVERY_GUESTS_ROMS) {
+                return Err(incomplete(rom));
             }
-            // The rest of these directories is the libraries the tools are linked with. The tools are not run to find
+            let lacked = match state {
+                BuildState::Whole => return Ok(()),
+                BuildState::Lacks(files) => files,
+                // Whether a library is missing is not known, and the cache's warning says so.
+                BuildState::Unlisted(_) => return Ok(()),
+            };
+            // Anything else in `bin` or `lib` is a library that the tools are linked with. The tools are not run to find
             // out: Windows shows a dialog for a lost DLL, and the tool then waits for somebody to close it.
             let others: Vec<PathBuf> = ARCHIVE_TOOLS
                 .iter()
                 .map(|tool| Path::new("bin").join(executable(tool)))
                 .collect();
-            let library = missing
-                .iter()
-                .find(|file| (file.starts_with("bin") || file.starts_with("lib")) && !others.contains(file));
+            let library = lacked.iter().find(|LackedFile { file, .. }| {
+                (file.starts_with("bin") || file.starts_with("lib")) && !others.contains(file)
+            });
             match library {
-                Some(library) => Err(incomplete(format!("{} is missing", library.display()))),
+                Some(library) => Err(incomplete(library)),
                 None => Ok(()),
             }
         };
@@ -320,26 +328,34 @@ pub(super) fn configured(dir: &Path, arch: Arch) -> Result<QemuInstall> {
 
 /// The one of `shares` with the firmware that a guest of `arch` needs, for a QEMU whose tools are in `bin`;
 /// `Unavailable` naming what is missing when it cannot run such a guest. The one rule ([`ArchFiles`]) for what a
-/// configured `qemu.path` is accepted for, by a launch and by `devvm doctor` alike, and for using a downloaded build that
-/// cannot be made whole.
+/// configured `qemu.path` is accepted for, by a launch and by `devvm doctor` alike.
 fn require_for_launch(bin: &Path, shares: &[PathBuf], arch: Arch) -> Result<PathBuf> {
     let files = ArchFiles::of(arch);
-    if let Some(tool) = first_missing(bin, &[executable("qemu-img"), executable(&files.system)]) {
-        return Err(incomplete(format!("{} is missing", tool.display())));
+    if let Some(tool) = first_lacked(bin, &[executable("qemu-img"), executable(&files.system)]) {
+        return Err(incomplete(tool));
     }
     let firmware = [files.code.as_str(), files.vars];
-    let share = shares.iter().find(|share| first_missing(share, &firmware).is_none());
-    share.cloned().ok_or_else(|| {
-        let shares: Vec<String> = shares.iter().map(|share| share.display().to_string()).collect();
-        incomplete(format!(
-            "its firmware ({}) is not in {}",
-            firmware.join(", "),
-            shares.join(" or ")
-        ))
-    })
+    let mut unseen = None;
+    for share in shares {
+        match first_lacked(share, &firmware) {
+            None => return Ok(share.clone()),
+            Some(lacked) => match lacked.lack {
+                Lack::Missing => {}
+                Lack::Unseen(_) => unseen = unseen.or(Some(lacked)),
+            },
+        }
+    }
+    Err(unseen.map_or_else(
+        || {
+            let shares: Vec<String> = shares.iter().map(|share| share.display().to_string()).collect();
+            let firmware = firmware.join(", ");
+            incomplete(format!("its firmware ({firmware}) is not in {}", shares.join(" or ")))
+        },
+        incomplete,
+    ))
 }
 
-fn incomplete(what: String) -> Error {
+fn incomplete(what: impl std::fmt::Display) -> Error {
     Error::new(ErrorKind::Unavailable, format!("QEMU is incomplete: {what}"))
 }
 
@@ -348,13 +364,16 @@ fn executable(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
-/// The path in `dir` of the first of `names` that is not a file there.
-fn first_missing(dir: &Path, names: &[impl AsRef<Path>]) -> Option<PathBuf> {
-    names.iter().map(|name| dir.join(name)).find(|path| !path.is_file())
+/// The first of `names` that is not known to be a file in `dir`, with its path there.
+fn first_lacked(dir: &Path, names: &[impl AsRef<Path>]) -> Option<LackedFile> {
+    names.iter().find_map(|name| {
+        let file = dir.join(name);
+        pinned::lack(&file).map(|lack| LackedFile { file, lack })
+    })
 }
 
-/// The path a program that was launched as `launched` is known by: one for every spelling, or a build that it no longer
-/// needs stays for a spelling that is not used again.
+/// The path the cache records for the program launched as `launched`, resolved so that every spelling gives one record.
+/// A record under a spelling not used again would keep its build.
 fn client_at(launched: std::io::Result<PathBuf>) -> Result<PathBuf> {
     launched
         .map(|path| canonical_or_raw(&path))

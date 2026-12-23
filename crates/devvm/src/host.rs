@@ -364,10 +364,13 @@ pub(crate) trait Host: Send + Sync {
     /// `path` is `InvalidInput`, "is a link": it is not opened through.
     fn hold_existing(&self, path: &Path) -> std::io::Result<HoldOutcome>;
 
-    /// Holds the file `path` shared, unless somebody holds it exclusively: any number of shared holds go together, and
-    /// while one lasts [`Host::hold_existing`] is `Busy`. It makes a missing file if `create` (its directory exists),
-    /// and is `Absent` otherwise. It never waits, and a link at `path` is refused as `hold_existing` refuses it.
-    fn hold_shared(&self, path: &Path, create: bool) -> std::io::Result<HoldOutcome<dyn HeldFile>>;
+    /// Holds the file `path` shared, making it if it is missing (its directory exists); `None` while somebody holds it
+    /// exclusively. Any number of shared holds go together, and while one lasts [`Host::hold_existing`] is `Busy`. It
+    /// never waits, and a link at `path` is refused as `hold_existing` refuses it.
+    fn hold_shared(&self, path: &Path) -> std::io::Result<Option<Box<dyn HeldFile>>>;
+
+    /// [`Host::hold_shared`] of a file that is there: a missing one is `Absent` and is not made.
+    fn hold_shared_existing(&self, path: &Path) -> std::io::Result<HoldOutcome<dyn HeldFile>>;
 
     /// Removes `path`, a leftover claim file under its deleting name ([`deleting_name`]): its name may stay until the
     /// last handle to the file closes. `Ok` also when someone is deleting it right now (Windows: it is held, or its

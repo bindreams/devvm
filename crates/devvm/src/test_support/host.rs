@@ -189,8 +189,12 @@ impl Host for TestHost {
         host::current().hold_existing(path)
     }
 
-    fn hold_shared(&self, path: &Path, create: bool) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
-        host::current().hold_shared(path, create)
+    fn hold_shared(&self, path: &Path) -> std::io::Result<Option<Box<dyn HeldFile>>> {
+        host::current().hold_shared(path)
+    }
+
+    fn hold_shared_existing(&self, path: &Path) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
+        host::current().hold_shared_existing(path)
     }
 
     fn remove_deleting_name(&self, path: &Path) -> std::io::Result<()> {
@@ -375,8 +379,12 @@ impl Host for NoAccelHost {
         TestHost.hold_existing(path)
     }
 
-    fn hold_shared(&self, path: &Path, create: bool) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
-        TestHost.hold_shared(path, create)
+    fn hold_shared(&self, path: &Path) -> std::io::Result<Option<Box<dyn HeldFile>>> {
+        TestHost.hold_shared(path)
+    }
+
+    fn hold_shared_existing(&self, path: &Path) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
+        TestHost.hold_shared_existing(path)
     }
 
     fn remove_deleting_name(&self, path: &Path) -> std::io::Result<()> {
@@ -796,8 +804,12 @@ impl Host for RecordingHost {
         TestHost.hold_existing(path)
     }
 
-    fn hold_shared(&self, path: &Path, create: bool) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
-        TestHost.hold_shared(path, create)
+    fn hold_shared(&self, path: &Path) -> std::io::Result<Option<Box<dyn HeldFile>>> {
+        TestHost.hold_shared(path)
+    }
+
+    fn hold_shared_existing(&self, path: &Path) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
+        TestHost.hold_shared_existing(path)
     }
 
     fn remove_deleting_name(&self, path: &Path) -> std::io::Result<()> {
@@ -985,8 +997,12 @@ impl Host for NoGuestReset {
         host::current().hold_existing(path)
     }
 
-    fn hold_shared(&self, path: &Path, create: bool) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
-        host::current().hold_shared(path, create)
+    fn hold_shared(&self, path: &Path) -> std::io::Result<Option<Box<dyn HeldFile>>> {
+        host::current().hold_shared(path)
+    }
+
+    fn hold_shared_existing(&self, path: &Path) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
+        host::current().hold_shared_existing(path)
     }
 
     fn remove_deleting_name(&self, path: &Path) -> std::io::Result<()> {

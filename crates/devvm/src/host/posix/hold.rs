@@ -119,16 +119,25 @@ pub(super) fn existing(host: &dyn UnixOs, path: &Path) -> std::io::Result<HoldOu
     }
 }
 
-/// Holds the file at `path` shared unless somebody holds it exclusively, through [`open_refusing_links`].
-pub(super) fn shared(host: &dyn UnixOs, path: &Path, create: bool) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
-    let file = match open_refusing_links(host, path, create) {
-        Ok(file) => file,
-        Err(e) if !create && is_absent(&e) => return Ok(HoldOutcome::Absent),
-        Err(e) => return Err(e),
-    };
+/// Holds the file at `path` shared, making it if it is missing, through [`open_refusing_links`]; `None` while somebody
+/// holds it exclusively.
+pub(super) fn shared(host: &dyn UnixOs, path: &Path) -> std::io::Result<Option<Box<dyn HeldFile>>> {
+    lock_shared(open_refusing_links(host, path, true)?)
+}
+
+/// Holds the file at `path` shared if it is there, through [`open_refusing_links`].
+pub(super) fn shared_existing(host: &dyn UnixOs, path: &Path) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
+    match open_refusing_links(host, path, false) {
+        Ok(file) => Ok(lock_shared(file)?.map_or(HoldOutcome::Busy, HoldOutcome::Taken)),
+        Err(e) if is_absent(&e) => Ok(HoldOutcome::Absent),
+        Err(e) => Err(e),
+    }
+}
+
+fn lock_shared(file: File) -> std::io::Result<Option<Box<dyn HeldFile>>> {
     match file.try_lock_shared() {
-        Ok(()) => Ok(HoldOutcome::Taken(Box::new(FlockedFile(file)))),
-        Err(TryLockError::WouldBlock) => Ok(HoldOutcome::Busy),
+        Ok(()) => Ok(Some(Box::new(FlockedFile(file)))),
+        Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(e),
     }
 }

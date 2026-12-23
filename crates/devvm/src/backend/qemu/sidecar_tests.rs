@@ -11,13 +11,15 @@ use super::{
     Download, LazyInstall, ManifestEntry, QemuInstall, Source, Verify, client_at, configured, manifest_entry,
     run_version,
 };
-use crate::backend::qemu::args::{ArchFiles, EVERY_GUESTS_ROM};
+use crate::backend::qemu::args::ArchFiles;
 use crate::config::{Config, ConfigFile};
 use crate::host::{self, SystemDirs};
 use crate::progress::{Event, Outcome as TaskOutcome};
 use crate::store::fetch::{Fetcher, Response, Resume, Transport};
+use crate::test_groups::{Group, symlinks};
 use crate::test_support::fixtures::{MemoryProgress, UNICODE_DIR, unicode_home};
 use crate::test_support::qemu::write_config;
+use crate::test_support::symlink::symlink;
 use crate::{Arch, Dirs, Error, ErrorKind, Result, Sha256};
 
 const VERSION: &str = "11.1.2";
@@ -125,7 +127,7 @@ fn pinning(entry: Result<ManifestEntry>, verify: Verify) -> Download {
     }
 }
 
-/// A QEMU cache that one program resolves a build from after another, each at a version of its own.
+/// A QEMU cache from which one program resolves builds in turn, each of its own version.
 pub(crate) struct Cached {
     dirs: Dirs,
 }
@@ -324,7 +326,7 @@ fn resolve_downloads_extracts_and_publishes_once(#[fixture(unicode_home)] home: 
     );
 }
 
-/// The build is in use for as long as the install lasts, and is kept for this program after that.
+/// The build is in use for as long as the install lasts.
 #[skuld::test]
 fn a_downloaded_build_that_an_install_names_is_not_removed_until_the_install_is_gone(
     #[fixture(unicode_home)] home: &Path,
@@ -383,6 +385,13 @@ fn resolve_without(home: &Path, lost: &str, verify: Verify) -> (World, PathBuf, 
     (world, bin, resolved)
 }
 
+/// The warnings that a build is used as it is.
+fn used_as_it_is(world: &World) -> Vec<String> {
+    let mut warnings = world.progress.warnings();
+    warnings.retain(|warning| warning.contains("is used as it is"));
+    warnings
+}
+
 #[skuld::test]
 fn a_build_that_cannot_be_repaired_is_used_when_not_every_guest_here_needs_the_file(
     #[fixture(unicode_home)] home: &Path,
@@ -402,7 +411,7 @@ fn a_build_that_cannot_be_repaired_is_used_when_not_every_guest_here_needs_the_f
         assert_eq!(install.bin, bin);
         assert!(install.hold.is_some());
         let name = lost.rsplit('/').next().unwrap();
-        let warnings = world.progress.warnings();
+        let warnings = used_as_it_is(&world);
         assert!(
             matches!(warnings.as_slice(), [warning] if warning.contains(name) && !warning.contains(".extract-")),
             "{warnings:?}"
@@ -430,7 +439,7 @@ fn a_build_that_cannot_be_repaired_is_an_error_naming_the_file_when_a_launch_her
     needed.extend(
         share
             .iter()
-            .chain([&EVERY_GUESTS_ROM])
+            .chain([&"efi-virtio.rom"])
             .map(|name| format!("share/{name}")),
     );
     for (index, lost) in needed.iter().enumerate() {
@@ -442,7 +451,7 @@ fn a_build_that_cannot_be_repaired_is_an_error_naming_the_file_when_a_launch_her
             "{lost}: {error}"
         );
         assert!(!error.message().contains(".extract-"), "{error}");
-        assert!(world.progress.warnings().is_empty(), "{:?}", world.progress.warnings());
+        assert!(used_as_it_is(&world).is_empty(), "{:?}", used_as_it_is(&world));
     }
 }
 
@@ -557,16 +566,69 @@ fn a_refused_extraction_ends_its_task_abandoned(#[fixture(unicode_home)] home: &
 
 #[skuld::test]
 fn an_archive_missing_a_file_is_refused_naming_it(#[fixture(unicode_home)] home: &Path) {
-    let mut files = files();
-    files.retain(|(name, _)| !name.ends_with("edk2-i386-vars.fd"));
-    let world = world(home, zip_of(&files));
+    for lost in ["edk2-i386-vars.fd", "efi-virtio.rom"] {
+        let mut files = files();
+        files.retain(|(name, _)| !name.ends_with(lost));
+        let world = world(&home.join(lost), zip_of(&files));
 
-    let error = world.source.resolve().unwrap_err();
+        let error = world.source.resolve().expect_err(lost);
 
-    assert_eq!(error.kind(), ErrorKind::Store, "{error}");
-    assert!(error.message().contains("edk2-i386-vars.fd"), "{error}");
-    assert!(!error.message().contains(".extract-"), "{error}");
-    assert!(visible(&world.dirs.qemu()).is_empty());
+        assert_eq!(error.kind(), ErrorKind::Store, "{error}");
+        assert!(error.message().contains(&format!("{lost} is missing")), "{error}");
+        assert!(!error.message().contains(".extract-"), "{error}");
+        assert!(visible(&world.dirs.qemu()).is_empty());
+    }
+}
+
+/// Puts a link that leads to itself at `file`: a look at it fails on every host.
+fn make_unseen(file: &Path) {
+    std::fs::remove_file(file).unwrap();
+    symlink(file, file);
+}
+
+#[skuld::test]
+fn a_file_of_a_downloaded_build_that_cannot_be_looked_at_is_not_said_to_be_missing(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let arch_files = ArchFiles::of(Arch::host());
+    let needed = [
+        in_bin("qemu-img"),
+        format!("share/{}", arch_files.code),
+        "share/efi-virtio.rom".to_owned(),
+        LIBRARIES[0].to_owned(),
+    ];
+    for (index, unseen) in needed.iter().enumerate() {
+        let world = world(&home.join(index.to_string()), zip_of(&files()));
+        let install = world.source.resolve().unwrap();
+        make_unseen(&install.bin.parent().unwrap().join(unseen));
+
+        let error = world.source.resolve().expect_err(unseen);
+
+        assert!(lacks(&error).contains("cannot look at"), "{unseen}: {error}");
+        assert!(!lacks(&error).contains("is missing"), "{unseen}: {error}");
+    }
+}
+
+#[skuld::test]
+fn a_file_of_a_configured_qemu_that_cannot_be_looked_at_is_not_said_to_be_missing(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let tool = format!("qemu-img{}", std::env::consts::EXE_SUFFIX);
+    let firmware = format!("share/{}", ArchFiles::of(Arch::host()).code);
+    for (index, unseen) in [tool, firmware].iter().enumerate() {
+        let bin = home.join(index.to_string()).join("bin");
+        make_tools(&bin);
+        make_firmware(&bin.join("share"));
+        make_unseen(&bin.join(unseen));
+
+        let error = configured(&bin, Arch::host()).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+        assert!(error.message().contains("cannot look at"), "{error}");
+        assert!(!error.message().contains("is missing"), "{error}");
+    }
 }
 
 /// Every file called `name` under `dir`, however deep.

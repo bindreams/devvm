@@ -65,10 +65,7 @@ fn holds_given_to_a_vm_keep_their_files_held_until_the_vm_is_gone(#[fixture(unic
     let (exclusive, shared) = (home.join("x.sock.hold"), home.join("build.lock"));
     let holds: Vec<Arc<dyn HeldFile>> = vec![
         Arc::<dyn Hold>::from(host.hold_new(&exclusive).unwrap()),
-        match host.hold_shared(&shared, true).unwrap() {
-            HoldOutcome::Taken(hold) => Arc::from(hold),
-            other => panic!("nobody else holds the file: {other:?}"),
-        },
+        Arc::from(host.hold_shared(&shared).unwrap().expect("nobody else holds the file")),
     ];
 
     // The spawn takes the only references this process has.
@@ -80,7 +77,7 @@ fn holds_given_to_a_vm_keep_their_files_held_until_the_vm_is_gone(#[fixture(unic
     connect_when_up(&vm, await_port(&vm, home));
     assert!(held(&exclusive) && held(&shared), "the running VM holds the files");
     assert!(
-        matches!(host.hold_shared(&shared, false).unwrap(), HoldOutcome::Taken(_)),
+        matches!(host.hold_shared_existing(&shared).unwrap(), HoldOutcome::Taken(_)),
         "the VM's hold is shared"
     );
     vm.kill().unwrap();

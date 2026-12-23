@@ -277,20 +277,36 @@ pub(super) fn existing(path: &Path) -> std::io::Result<HoldOutcome> {
     }
 }
 
-/// Holds the file at `path` shared, unless somebody holds it exclusively (`ERROR_SHARING_VIOLATION`, `Busy`). The share
-/// mode lets others only read, so while a shared hold lasts nobody deletes the file either: its name keeps leading to
-/// the file the holders hold.
-pub(super) fn shared(path: &Path, create: bool) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
-    let creation = if create { OPEN_ALWAYS } else { OPEN_EXISTING };
-    match open(path, FILE_GENERIC_READ, FILE_SHARE_READ, creation, LINK_OPEN, None) {
-        Ok(file) => {
-            refuse_link(&file, path)?;
-            Ok(HoldOutcome::Taken(Box::new(SharingFile(file))))
-        }
-        Err(failure) if !create && is_absent(&failure.error) => Ok(HoldOutcome::Absent),
+/// Holds the file at `path` shared, making it if it is missing; `None` while somebody holds it exclusively
+/// (`ERROR_SHARING_VIOLATION`).
+pub(super) fn shared(path: &Path) -> std::io::Result<Option<Box<dyn HeldFile>>> {
+    match open_shared(path, OPEN_ALWAYS) {
+        Ok(file) => sharing(file, path).map(Some),
+        Err(failure) if failure.is_sharing_violation() => Ok(None),
+        Err(failure) => Err(failure.into()),
+    }
+}
+
+/// Holds the file at `path` shared if it is there; `Busy` while somebody holds it exclusively.
+pub(super) fn shared_existing(path: &Path) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
+    match open_shared(path, OPEN_EXISTING) {
+        Ok(file) => sharing(file, path).map(HoldOutcome::Taken),
+        Err(failure) if is_absent(&failure.error) => Ok(HoldOutcome::Absent),
         Err(failure) if failure.is_sharing_violation() => Ok(HoldOutcome::Busy),
         Err(failure) => Err(failure.into()),
     }
+}
+
+/// Opens `path` as a shared hold. The share mode lets others only read, so while one lasts nobody deletes the file
+/// either: its name keeps leading to the file the holders hold.
+fn open_shared(path: &Path, creation: u32) -> Result<File, Failure> {
+    open(path, FILE_GENERIC_READ, FILE_SHARE_READ, creation, LINK_OPEN, None)
+}
+
+/// The shared hold that `file`, opened at `path` by [`open_shared`], is, unless it is a link.
+fn sharing(file: File, path: &Path) -> std::io::Result<Box<dyn HeldFile>> {
+    refuse_link(&file, path)?;
+    Ok(Box::new(SharingFile(file)))
 }
 
 impl HeldFile for SharingFile {

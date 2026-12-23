@@ -325,8 +325,12 @@ impl<M: UnixOs> Host for M {
         hold::existing(self, path)
     }
 
-    fn hold_shared(&self, path: &Path, create: bool) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
-        hold::shared(self, path, create)
+    fn hold_shared(&self, path: &Path) -> std::io::Result<Option<Box<dyn HeldFile>>> {
+        hold::shared(self, path)
+    }
+
+    fn hold_shared_existing(&self, path: &Path) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
+        hold::shared_existing(self, path)
     }
 
     /// A delete is one `unlink` here, so nobody is ever half way through one.
