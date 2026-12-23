@@ -337,9 +337,10 @@ Limits:
 - In a macOS 27 guest, the account `user` is logged in at the console. In macOS 26 and 15 guests nobody is, so a program
   that needs a graphical session does not work there.
 - In macOS 26 and 15 guests, macOS's privacy protection stops programs run over SSH, root's included, from listing
-  `~/Desktop`, `~/Documents` and `~/Downloads`: `ls` there fails with `Operation not permitted`, `find ~` reports the
-  same error, and `devvm cp` cannot copy one of these folders out whole. Files in them can be created, read and copied by
-  name. Keep projects elsewhere, such as `~/proj`. macOS 27 guests do not have this limit.
+  `~/Desktop`, `~/Documents`, `~/Downloads` and `~/Library/Autosave Information`: `ls` there fails with
+  `Operation not permitted`, `find ~` reports the same error, and `devvm cp` cannot copy one of these folders out whole.
+  Files in them can be created, read and copied by name. Keep projects elsewhere, such as `~/proj`. macOS 27 guests do
+  not have this limit.
 - All instances built from one `macos-27` base share the password of the account `user`, and any program in such a guest
   can read it. devvm's SSH accepts no passwords. Do not turn on a service that does, such as Screen Sharing or File
   Sharing, where something you do not trust can reach the guest: whoever has the password can log in.
