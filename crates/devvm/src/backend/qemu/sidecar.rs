@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use super::args::ArchFiles;
+use super::args::{ArchFiles, DEVICE_ROMS};
 use crate::config::{Config, ConfigFile};
 use crate::host::{HeldFile, Host, SystemDirs, canonical_or_raw};
 use crate::lazy::Lazy;
@@ -263,7 +263,16 @@ impl Source {
             Ok(())
         };
         let usable = |published: &Path| {
-            require_for_launch(&published.join("bin"), &[published.join("share")], Arch::host()).map(drop)
+            let share = require_for_launch(&published.join("bin"), &[published.join("share")], Arch::host())?;
+            if let Some(rom) = first_missing(&share, DEVICE_ROMS) {
+                return Err(incomplete(format!("{} is missing", rom.display())));
+            }
+            // A tool that lost a library does not start.
+            let install = self.install_at(published, entry, None);
+            for tool in ["qemu-img", &ArchFiles::of(Arch::host()).system] {
+                (self.download.verify)(&install, tool)?;
+            }
+            Ok(())
         };
         let found = cache.install(&entry.pinned(), &check, &usable)?;
         Ok(self.install_at(&found.root, entry, found.hold))
@@ -308,7 +317,6 @@ pub(super) fn configured(dir: &Path, arch: Arch) -> Result<QemuInstall> {
 /// cannot be made whole.
 fn require_for_launch(bin: &Path, shares: &[PathBuf], arch: Arch) -> Result<PathBuf> {
     let files = ArchFiles::of(arch);
-    let incomplete = |what: String| Error::new(ErrorKind::Unavailable, format!("QEMU is incomplete: {what}"));
     if let Some(tool) = first_missing(bin, &[executable("qemu-img"), executable(&files.system)]) {
         return Err(incomplete(format!("{} is missing", tool.display())));
     }
@@ -322,6 +330,10 @@ fn require_for_launch(bin: &Path, shares: &[PathBuf], arch: Arch) -> Result<Path
             shares.join(" or ")
         ))
     })
+}
+
+fn incomplete(what: String) -> Error {
+    Error::new(ErrorKind::Unavailable, format!("QEMU is incomplete: {what}"))
 }
 
 /// The file name of the tool `name` on this platform.

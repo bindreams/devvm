@@ -280,17 +280,23 @@ fn a_build_whose_repair_fails_is_an_error_naming_the_file_when_a_launch_needs_it
     assert!(world.progress.warnings().is_empty(), "{:?}", world.progress.warnings());
 }
 
+/// The refused extraction is of the zip that the build came from, so the files it has are good.
 #[skuld::test]
-fn a_published_build_is_used_with_a_warning_when_the_extraction_is_refused(#[fixture(unicode_home)] home: &Path) {
+fn an_extraction_that_is_refused_still_gives_the_build_the_files_it_has(#[fixture(unicode_home)] home: &Path) {
     let mut world = world(home);
     let published = world.install().unwrap();
+    std::fs::remove_file(published.join(NEEDED)).unwrap();
     std::fs::remove_file(published.join("share/b.fd")).unwrap();
-    world.check = Box::new(|_| Err(Error::new(ErrorKind::Store, "a tool is missing from it")));
+    world.check = Box::new(|extracted| {
+        std::fs::remove_file(extracted.join("share/b.fd")).unwrap();
+        Err(Error::new(ErrorKind::Store, "a file is missing from it"))
+    });
 
     assert_eq!(world.install().unwrap(), published);
 
+    assert!(published.join(NEEDED).is_file());
     let warning = world.warning(&published);
-    assert!(warning.contains("a tool is missing from it"), "{warning}");
+    assert!(warning.contains("b.fd is missing and cannot be put back"), "{warning}");
 }
 
 /// A build of a devvm before the list, on a PC that cannot have the zip again.

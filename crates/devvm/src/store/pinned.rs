@@ -145,8 +145,8 @@ pub(crate) struct Cache<'a> {
 
 impl Cache<'_> {
     /// The install of `zip`: its published directory, downloaded and extracted first when it is not there or lacks a
-    /// file. `check` is handed the finished extraction before anything of it is published; what it refuses is never
-    /// published.
+    /// file. `check` is handed the finished extraction before anything of it is published. What it refuses does not
+    /// become a build; it only gives one of the same zip that is there the files it lacks.
     ///
     /// An install that is there, whole and not being looked at by a cleanup is returned without waiting for anybody
     /// who extracts.
@@ -201,12 +201,14 @@ impl Cache<'_> {
                 )
             })?;
         let files = extract(self.host, &file, staging.path())?;
-        check(staging.path())?;
+        let checked = check(staging.path());
         files::write_list(staging.path(), &files)?;
         if files::is_published(published)? {
-            files::repair(self.host, staging.path(), published, &files)?;
+            // A refused extraction is of the same zip as the build, so the files it has are good.
+            files::repair(self.host, staging.path(), published, &files).and(checked)?;
             self.register(published);
         } else {
+            checked?;
             std::fs::rename(staging.path(), published)
                 .map_err(|e| Error::io(ErrorKind::Io, "cannot rename the finished extraction", e))?;
             self.register(published);

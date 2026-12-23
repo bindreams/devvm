@@ -68,7 +68,7 @@ fn missing<'a>(dir: &Path, files: &'a [PathBuf]) -> Result<Vec<&'a Path>> {
     Ok(missing)
 }
 
-/// Makes the install `published` complete from `staging`, a checked extraction of the same zip with its list, whose
+/// Makes the install `published` complete from `staging`, an extraction of the same zip with its list, whose
 /// files are `files`: the missing ones are moved in, and those that are there are not touched, so a program that runs
 /// from the install keeps running. The list goes last: an install whose repair was cut short is not complete.
 /// A file that cannot be moved in does not keep the others from it; the error is the first one's.

@@ -11,14 +11,14 @@ use super::{
     Download, LazyInstall, ManifestEntry, QemuInstall, Source, Verify, client_at, configured, manifest_entry,
     run_version,
 };
-use crate::backend::qemu::args::ArchFiles;
+use crate::backend::qemu::args::{ArchFiles, DEVICE_ROMS};
 use crate::config::{Config, ConfigFile};
 use crate::host::{self, SystemDirs};
 use crate::progress::{Event, Outcome as TaskOutcome};
 use crate::store::fetch::{Fetcher, Response, Resume, Transport};
 use crate::test_support::fixtures::{MemoryProgress, UNICODE_DIR, unicode_home};
 use crate::test_support::qemu::write_config;
-use crate::{Arch, Dirs, ErrorKind, Result, Sha256};
+use crate::{Arch, Dirs, Error, ErrorKind, Result, Sha256};
 
 const VERSION: &str = "11.1.2";
 const URL: &str = "https://example.test/qemu.zip";
@@ -38,6 +38,7 @@ fn files() -> Vec<(String, Vec<u8>)> {
             "edk2-arm-vars.fd",
         ]
         .iter()
+        .chain(DEVICE_ROMS)
         .map(|name| (format!("share/{name}"), b"firmware".to_vec())),
     );
     files
@@ -354,16 +355,21 @@ fn other_arch() -> Arch {
     }
 }
 
-/// Resolves a published build that lost the emulator `lost`, which every extraction loses too: an antivirus takes it each
-/// time it appears.
-fn resolve_without(home: &Path, lost: &str) -> (World, PathBuf, Result<QemuInstall>) {
+/// `tool` in a build.
+fn in_bin(tool: &str) -> String {
+    format!("bin/{tool}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Resolves, with `verify`, a published build that lost the file `lost`, which every extraction loses too: an antivirus
+/// takes it each time it appears.
+fn resolve_without(home: &Path, lost: &str, verify: Verify) -> (World, PathBuf, Result<QemuInstall>) {
     let mut world = world(home, zip_of(&files()));
     let bin = world.source.resolve().unwrap().bin;
-    std::fs::remove_file(bin.join(format!("{lost}{}", std::env::consts::EXE_SUFFIX))).unwrap();
+    std::fs::remove_file(bin.parent().unwrap().join(lost)).unwrap();
     let lost = lost.to_owned();
-    let verify: Verify = Arc::new(move |install, _| {
-        let _ = std::fs::remove_file(install.tool(&lost));
-        Ok(format!("QEMU emulator version {VERSION}"))
+    let verify: Verify = Arc::new(move |install, name| {
+        let _ = std::fs::remove_file(install.bin.parent().unwrap().join(&lost));
+        verify(install, name)
     });
     world.source = world.source_with(Config::default(), verify);
     let resolved = world.source.resolve();
@@ -371,62 +377,77 @@ fn resolve_without(home: &Path, lost: &str) -> (World, PathBuf, Result<QemuInsta
 }
 
 #[skuld::test]
-fn a_build_without_the_other_architectures_emulator_is_used_with_a_warning(#[fixture(unicode_home)] home: &Path) {
-    let lost = ArchFiles::of(other_arch()).system;
+fn a_build_that_cannot_be_repaired_is_used_when_only_the_other_architecture_needs_the_file(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let files = ArchFiles::of(other_arch());
+    let lost = [
+        in_bin(&files.system),
+        format!("share/{}", files.code),
+        format!("share/{}", files.vars),
+    ];
+    for (index, lost) in lost.iter().enumerate() {
+        let (world, bin, resolved) = resolve_without(&home.join(index.to_string()), lost, prints(VERSION));
 
-    let (world, bin, resolved) = resolve_without(home, &lost);
+        let install = resolved.unwrap();
+        assert_eq!(install.bin, bin);
+        assert!(install.hold.is_some());
+        let name = lost.rsplit('/').next().unwrap();
+        let warnings = world.progress.warnings();
+        assert!(
+            matches!(warnings.as_slice(), [warning] if warning.contains(name) && !warning.contains(".extract-")),
+            "{warnings:?}"
+        );
+    }
+}
 
-    let install = resolved.unwrap();
-    assert_eq!(install.bin, bin);
-    assert!(install.hold.is_some());
-    let warnings = world.progress.warnings();
-    assert!(
-        matches!(warnings.as_slice(), [warning] if warning.contains(&lost) && !warning.contains(".extract-")),
-        "{warnings:?}"
-    );
+/// What a build that is refused lacks, as `error` says it.
+fn lacks(error: &Error) -> &str {
+    let (_, lacks) = error
+        .message()
+        .split_once("cannot be used as it is (")
+        .unwrap_or_else(|| panic!("{error}"));
+    lacks
 }
 
 #[skuld::test]
-fn a_build_without_this_pcs_emulator_is_an_error_naming_it(#[fixture(unicode_home)] home: &Path) {
-    let lost = ArchFiles::of(Arch::host()).system;
+fn a_build_that_cannot_be_repaired_is_an_error_naming_the_file_when_a_launch_here_needs_it(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let files = ArchFiles::of(Arch::host());
+    let mut needed = vec![in_bin("qemu-img"), in_bin(&files.system)];
+    let share = [files.code.as_str(), files.vars];
+    needed.extend(share.iter().chain(DEVICE_ROMS).map(|name| format!("share/{name}")));
+    for (index, lost) in needed.iter().enumerate() {
+        let (world, _, resolved) = resolve_without(&home.join(index.to_string()), lost, prints(VERSION));
 
-    let (world, _, resolved) = resolve_without(home, &lost);
-
-    let error = resolved.unwrap_err();
-    assert!(error.message().contains(&lost), "{error}");
-    assert!(!error.message().contains(".extract-"), "{error}");
-    assert!(world.progress.warnings().is_empty(), "{:?}", world.progress.warnings());
+        let error = resolved.expect_err(lost);
+        assert!(
+            lacks(&error).contains(lost.rsplit('/').next().unwrap()),
+            "{lost}: {error}"
+        );
+        assert!(!error.message().contains(".extract-"), "{error}");
+        assert!(world.progress.warnings().is_empty(), "{:?}", world.progress.warnings());
+    }
 }
 
-/// Every extraction is refused here, so each build is used as it is or not at all.
+/// A tool that lost a library it is linked with does not start.
 #[skuld::test]
-fn a_build_that_cannot_be_repaired_needs_the_tools_and_the_firmware_of_this_pc(#[fixture(unicode_home)] home: &Path) {
-    let files_of = |arch| {
-        let files = ArchFiles::of(arch);
-        [
-            format!("bin/{}{}", files.system, std::env::consts::EXE_SUFFIX),
-            format!("share/{}", files.code),
-            format!("share/{}", files.vars),
-        ]
-    };
-    let image_tool = format!("bin/qemu-img{}", std::env::consts::EXE_SUFFIX);
-    let needed = files_of(Arch::host()).into_iter().chain([image_tool]);
-    let cases = needed
-        .map(|name| (name, false))
-        .chain(files_of(other_arch()).map(|name| (name, true)));
-    for (index, (name, used)) in cases.enumerate() {
-        let world = world(&home.join(index.to_string()), zip_of(&files()));
-        let bin = world.source.resolve().unwrap().bin;
-        std::fs::remove_file(bin.parent().unwrap().join(&name)).unwrap();
+fn a_build_that_cannot_be_repaired_is_an_error_when_a_tool_of_a_launch_here_does_not_start(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let lost = in_bin(&ArchFiles::of(other_arch()).system);
+    for tool in ["qemu-img".to_owned(), ArchFiles::of(Arch::host()).system] {
+        let broken = tool.clone();
+        let verify: Verify = Arc::new(move |_, name| match name == broken {
+            true => Err(Error::new(ErrorKind::Store, format!("{name} --version failed"))),
+            false => Ok(format!("QEMU emulator version {VERSION}")),
+        });
 
-        let resolved = world.source_with(Config::default(), prints("9.0.0")).resolve();
+        let (_, _, resolved) = resolve_without(&home.join(&tool), &lost, verify);
 
-        assert_eq!(resolved.is_ok(), used, "{name}");
-        if let Err(error) = resolved {
-            let file = name.rsplit('/').next().unwrap();
-            assert!(error.message().contains("9.0.0"), "{error}");
-            assert!(error.message().contains(file), "{name}: {error}");
-        }
+        let error = resolved.expect_err(&tool);
+        assert!(lacks(&error).contains(&format!("{tool} --version failed")), "{error}");
     }
 }
 

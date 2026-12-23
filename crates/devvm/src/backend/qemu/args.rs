@@ -79,6 +79,11 @@ impl ArchFiles {
     }
 }
 
+/// The files in the share directory without which QEMU does not start with the devices of [`build_args`], whatever the
+/// architecture: `virtio-net-pci`, `e1000` and `VGA` each fail for want of theirs. Measured with QEMU 11.1.2 by removing
+/// one file at a time: of the rest it needs only the firmware.
+pub(crate) const DEVICE_ROMS: &[&str] = &["efi-virtio.rom", "efi-e1000.rom", "vgabios-stdvga.bin"];
+
 /// The guest port a forward reaches. `Elevated` has none until the Windows guest exists.
 pub(crate) fn guest_port(endpoint: Endpoint) -> Result<u16> {
     match endpoint {
