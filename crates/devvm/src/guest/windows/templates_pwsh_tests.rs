@@ -375,6 +375,8 @@ struct Rename<'a> {
     meta: &'a str,
     marker: Option<&'a str>,
     statuses: &'a [i32],
+    /// The status of `shutdown.exe /a`.
+    abort: i32,
     /// Every replaced function also writes a line to its output stream, as a real command might.
     noisy: bool,
 }
@@ -388,6 +390,7 @@ impl Default for Rename<'_> {
             meta: r#"{"local-hostname": "devvm-0a1b2c3d"}"#,
             marker: None,
             statuses: &[0],
+            abort: 0,
             noisy: false,
         }
     }
@@ -424,7 +427,7 @@ function Start-Sleep { param([int]$Milliseconds) $log.Add('sleep') }
 function shutdown.exe {
     $log.Add("shutdown:$args")
     Stray
-    if ($args[0] -eq '/a') { $global:LASTEXITCODE = 0; return }
+    if ($args[0] -eq '/a') { $global:LASTEXITCODE = @@ABORT@@; return }
     if ($statuses.Count -eq 0) { throw 'the stub ran out of statuses' }
     $global:LASTEXITCODE = $statuses.Dequeue()
 }
@@ -438,6 +441,7 @@ $log
     .replace("@@STATUSES@@", &statuses)
     .replace("@@NOISY@@", if start.noisy { "$true" } else { "$false" })
     .replace("@@COMPUTER@@", &literal(start.computer))
+    .replace("@@ABORT@@", &start.abort.to_string())
     .replace("@@DIR@@", &literal(&dir.path().display().to_string()))
     .replace("@@META@@", &literal(start.meta))
     .replace("@@MARKER@@", &literal(&marker.display().to_string()))
@@ -642,22 +646,28 @@ fn any_other_refusal_of_the_restart_ends_the_boot_naming_the_status(#[fixture(pw
 }
 
 const FAIL: &str = "Send-Failure 'the disk is gone'";
+const WARNING: &str = "line:DEVVM-WARNING=the disk is gone";
+const FINAL: &str = "line:DEVVM-BOOT-FAILED=the disk is gone";
 /// A request for a restart that changes nothing when one is due.
 const PROBE: &str = "shutdown:/r /t 315360000";
 
+/// What `Send-Failure` does when the requests for a restart end with `statuses` and the one to take it back with `abort`.
+fn failure(statuses: &[i32], abort: i32) -> Vec<String> {
+    boot_task(
+        &Rename {
+            statuses,
+            abort,
+            ..Rename::default()
+        },
+        FAIL,
+    )
+}
+
+/// `&[]`: `shutdown.exe` cannot be started, and throws.
 #[skuld::test]
-fn a_failure_while_a_restart_is_scheduled_or_under_way_is_a_warning_and_cancels_nothing(
-    #[fixture(pwsh_wrap)] _group: &Group,
-) {
-    for status in [1190, 1115] {
-        let log = boot_task(
-            &Rename {
-                statuses: &[status],
-                ..Rename::default()
-            },
-            FAIL,
-        );
-        assert_eq!(log, [PROBE, "line:DEVVM-WARNING=the disk is gone"], "{status}");
+fn a_failure_is_only_a_warning_unless_windows_says_that_no_restart_is_due(#[fixture(pwsh_wrap)] _group: &Group) {
+    for statuses in [&[1190][..], &[1115], &[5], &[-1073741502], &[]] {
+        assert_eq!(failure(statuses, 0), [WARNING, PROBE], "{statuses:?}");
     }
 }
 
@@ -665,23 +675,20 @@ fn a_failure_while_a_restart_is_scheduled_or_under_way_is_a_warning_and_cancels_
 fn a_failure_with_no_restart_due_is_final_and_the_restart_asked_for_is_taken_back(
     #[fixture(pwsh_wrap)] _group: &Group,
 ) {
-    let log = boot_task(&Rename::default(), FAIL);
-    assert_eq!(log, [PROBE, "shutdown:/a", "line:DEVVM-BOOT-FAILED=the disk is gone"]);
+    assert_eq!(failure(&[0], 0), [WARNING, PROBE, "shutdown:/a", FINAL]);
 }
 
-/// `&[]`: `shutdown.exe` cannot be started, and throws.
 #[skuld::test]
-fn a_failure_is_a_warning_when_windows_does_not_say_whether_a_restart_is_due(#[fixture(pwsh_wrap)] _group: &Group) {
-    for statuses in [&[5][..], &[21], &[1722], &[-1073741502], &[]] {
-        let log = boot_task(
-            &Rename {
-                statuses,
-                ..Rename::default()
-            },
-            FAIL,
-        );
-        assert_eq!(log, [PROBE, "line:DEVVM-WARNING=the disk is gone"], "{statuses:?}");
-    }
+fn a_failure_is_only_a_warning_when_the_restart_asked_for_cannot_be_taken_back(#[fixture(pwsh_wrap)] _group: &Group) {
+    assert_eq!(failure(&[0], 1115), [WARNING, PROBE, "shutdown:/a"]);
+}
+
+#[skuld::test]
+fn a_failure_asks_again_while_windows_is_not_ready_to_say(#[fixture(pwsh_wrap)] _group: &Group) {
+    assert_eq!(
+        failure(&[21, 1722, 0], 0),
+        [WARNING, PROBE, "sleep", PROBE, "sleep", PROBE, "shutdown:/a", FINAL]
+    );
 }
 
 /// A root under the test's directory with the requests `a` and `b`, each holding `script.ps1`, `stdout`, `caller` and

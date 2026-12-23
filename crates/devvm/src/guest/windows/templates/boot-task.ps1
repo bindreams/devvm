@@ -57,17 +57,22 @@ function Restart-Now {
 function Test-NoShutdownDue {
     try {
         shutdown.exe /r /t 315360000 | Out-Null
+        # Not ready, as in Restart-Now.
+        while ($LASTEXITCODE -in 21, 1722) {
+            Start-Sleep -Milliseconds 200
+            shutdown.exe /r /t 315360000 | Out-Null
+        }
         if ($LASTEXITCODE -ne 0) { return $false }
         shutdown.exe /a | Out-Null
-        return $true
+        return $LASTEXITCODE -eq 0
     } catch { return $false }
 }
 
-# Sends the failure that ended the task. The host gives up on the guest at the marker, so a guest that may be going down
-# sends a warning instead: that can be the cause, and the next boot runs the task again.
+# Sends the failure that ended the task: as a warning, and then, when the guest is not going down, as the final line, at
+# which the host gives up on the guest. A shutdown can be the cause, and then the next boot runs the task again.
 function Send-Failure([string]$Failure) {
-    $marker = if (Test-NoShutdownDue) { '@@!BOOT_TASK_FAILED@@' } else { 'DEVVM-WARNING=' }
-    Send-Line "$marker$Failure"
+    Send-Line "DEVVM-WARNING=$Failure"
+    if (Test-NoShutdownDue) { Send-Line "@@!BOOT_TASK_FAILED@@$Failure" }
 }
 
 # The pending computer name on the disk: Rename-Computer writes it to the registry, which is flushed lazily.

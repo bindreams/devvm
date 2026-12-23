@@ -990,7 +990,7 @@ fn await_the_shell(path: &Path, from: u64) {
 }
 
 #[skuld::test]
-fn vm_qemu_a_reset_guest_boots_again_and_its_console_begins_at_the_byte_the_reset_returned(
+fn vm_qemu_a_reset_guest_boots_again_and_its_console_begins_after_the_old_boots_prompt(
     #[fixture(qemu_sidecar)] install: &Arc<QemuInstall>,
     #[fixture(unicode_home)] home: &Path,
 ) {
@@ -999,13 +999,13 @@ fn vm_qemu_a_reset_guest_boots_again_and_its_console_begins_at_the_byte_the_rese
     let mut machine = target.backend().launch(&spec).unwrap();
     machine.resume().unwrap();
     await_the_shell(&spec.serial_log, 0);
-    // The shell waits for a key and writes nothing more.
     let old_boot = std::fs::metadata(&spec.serial_log).unwrap().len();
 
     let new_boot = machine.reset().unwrap();
 
-    assert_eq!(new_boot, Some(old_boot));
-    await_the_shell(&spec.serial_log, old_boot);
+    let new_boot = new_boot.unwrap();
+    assert!(new_boot >= old_boot, "{new_boot} is before {old_boot}");
+    await_the_shell(&spec.serial_log, new_boot);
     machine.kill().unwrap();
 }
 
@@ -1093,7 +1093,7 @@ fn vm_qemu_shutdown_of_a_paused_machine_fails_naming_the_state_and_returns(
 }
 
 #[skuld::test]
-fn vm_qemu_a_paused_machine_runs_after_a_reset(
+fn vm_qemu_reset_of_a_paused_machine_fails_naming_the_state_and_returns(
     #[fixture(qemu_sidecar)] install: &Arc<QemuInstall>,
     #[fixture(unicode_home)] home: &Path,
 ) {
@@ -1103,10 +1103,9 @@ fn vm_qemu_a_paused_machine_runs_after_a_reset(
     machine.resume().unwrap();
     session_of(&machine.record()).stop().unwrap();
 
-    machine.reset().unwrap();
+    let error = machine.reset().unwrap_err();
 
-    session_of(&machine.record())
-        .require_state(&["running"], "end the test", &spec.serial_log)
-        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+    assert!(error.message().contains("paused"), "{error}");
     machine.kill().unwrap();
 }

@@ -404,26 +404,19 @@ fn reset_against(
     (outcome, commands)
 }
 
-/// The commands of a reset, after the state check.
-const RESET_COMMANDS: [&str; 3] = ["stop", "system_reset", "cont"];
-
 #[skuld::test]
-fn a_reset_returns_where_the_old_boots_output_ends_and_the_new_ones_begins(#[fixture(unicode_home)] home: &Path) {
+fn a_reset_returns_a_byte_after_all_that_the_old_boot_wrote(#[fixture(unicode_home)] home: &Path) {
     let world = world(home);
     let serial_log = world.record.serial_log.clone();
     append(&serial_log, "the old boot\n");
 
-    // The guest writes until it is paused and again as soon as it runs.
-    let (outcome, commands) = reset_against(&world, move |name| {
-        match name {
-            "stop" => append(&serial_log, "its last words\n"),
-            "cont" => append(&serial_log, "the new boot\n"),
-            _ => {}
-        }
+    // The guest writes until the reset happens.
+    let (outcome, commands) = reset_against(&world, move |_| {
+        append(&serial_log, "its last words\n");
         None
     });
 
-    assert_eq!(commands, RESET_COMMANDS);
+    assert_eq!(commands, ["system_reset"]);
     assert_eq!(outcome.unwrap(), Some("the old boot\nits last words\n".len() as u64));
     world.end_qemu();
 }
@@ -436,51 +429,8 @@ fn a_reset_whose_serial_log_cannot_be_read_is_done_and_returns_no_byte(#[fixture
 
     let (outcome, commands) = reset_against(&world, |_| None);
 
-    assert_eq!(commands, RESET_COMMANDS);
+    assert_eq!(commands, ["system_reset"]);
     assert_eq!(outcome.unwrap(), None);
-    world.end_qemu();
-}
-
-#[skuld::test]
-fn a_guest_whose_reset_fails_runs_again(#[fixture(unicode_home)] home: &Path) {
-    let world = world(home);
-
-    let (outcome, commands) = reset_against(&world, |name| (name == "system_reset").then_some("not today"));
-
-    assert_eq!(commands, RESET_COMMANDS);
-    assert_eq!(outcome.unwrap_err().message(), "QEMU refused system_reset: not today");
-    world.end_qemu();
-}
-
-#[skuld::test]
-fn a_guest_that_a_reset_leaves_paused_is_an_error_that_says_so(#[fixture(unicode_home)] home: &Path) {
-    let world = world(home);
-
-    let (outcome, commands) = reset_against(&world, |name| (name == "cont").then_some("not today"));
-
-    assert_eq!(commands, RESET_COMMANDS);
-    let error = outcome.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Internal, "{error}");
-    assert_eq!(
-        error.message(),
-        "the guest was reset and stays paused: QEMU refused cont: not today"
-    );
-    world.end_qemu();
-}
-
-#[skuld::test]
-fn a_guest_that_a_failed_reset_leaves_paused_is_an_error_that_names_both_failures(
-    #[fixture(unicode_home)] home: &Path,
-) {
-    let world = world(home);
-
-    let (outcome, commands) = reset_against(&world, |name| (name != "stop").then_some("not today"));
-
-    assert_eq!(commands, RESET_COMMANDS);
-    assert_eq!(
-        outcome.unwrap_err().message(),
-        "QEMU refused system_reset: not today; letting the paused guest run again failed (internal: QEMU refused cont: not today)"
-    );
     world.end_qemu();
 }
 

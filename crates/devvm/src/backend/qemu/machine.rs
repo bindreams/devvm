@@ -227,37 +227,6 @@ impl QemuMachine {
         qmp.wait_for_end()
     }
 
-    /// Resets the guest while it is paused, when it writes nothing, so that the serial log's length is exactly where the
-    /// new boot begins; then lets it run, after a failed reset too. A lost session has no guest left to let run.
-    fn reset_paused(&self, qmp: &mut Qmp) -> Result<Option<u64>> {
-        let reset = qmp.stop().and_then(|()| {
-            let log_from = log_length(&self.record.serial_log);
-            qmp.system_reset().map(|()| log_from)
-        });
-        let log_from = match reset {
-            Ok(log_from) => log_from,
-            Err(e) if e.kind() == ErrorKind::ConnectionLost => return Err(e),
-            Err(e) => {
-                return Err(match qmp.cont() {
-                    Ok(()) => e,
-                    Err(cont) => e.with_step_naming(&cont, |cont| {
-                        format!("letting the paused guest run again failed ({cont})")
-                    }),
-                });
-            }
-        };
-        qmp.cont().map_err(|e| match e.kind() {
-            ErrorKind::ConnectionLost => e,
-            kind => e.with_context(kind, "the guest was reset and stays paused"),
-        })?;
-        Ok(log_from
-            .inspect_err(|e| {
-                self.progress
-                    .debug(&format!("the serial log cannot end the wait for the new boot: {e}"));
-            })
-            .ok())
-    }
-
     fn remove_leftovers(&self) {
         let mut warn = |text: String| self.progress.warn(&text);
         self.record.remove_leftovers(self.host, &mut warn);
@@ -342,9 +311,7 @@ impl Machine for QemuMachine {
     /// Resets the guest inside this QEMU. Nothing is sent to the VM for a refusal: a machine launched with `-no-reboot`
     /// (QEMU exits at a reset instead of resetting the guest) and a host that cannot reset a guest are both refused
     /// first. A machine found with `attach` does not know its architecture, which the host needs, so it is refused for
-    /// `-no-reboot` before it asks QEMU's `query-target`. A VM that a failure stopped (an I/O error) is refused by name; a
-    /// paused one runs afterwards, as a devvm that is killed during a reset leaves the guest paused.
-    /// A guest that a failure leaves paused is an error that says so.
+    /// `-no-reboot` before it asks QEMU's `query-target`. A VM that is not running (paused, I/O error) is refused by name.
     fn reset(&mut self) -> Result<Option<u64>> {
         self.require_resumed("reset the VM")?;
         let arch = match self.arch {
@@ -359,9 +326,16 @@ impl Machine for QemuMachine {
             .map_err(|unavailable| Error::new(ErrorKind::Unavailable, unavailable.to_string()))?;
         self.refuse_no_reboot()?;
         let mut qmp = self.connect()?;
-        qmp.require_state(&["running", "paused"], "reset the VM", &self.record.serial_log)
+        qmp.require_state(&["running"], "reset the VM", &self.record.serial_log)
             .map_err(|e| self.explain(e))?;
-        self.reset_paused(&mut qmp).map_err(|e| self.explain(e))
+        qmp.system_reset().map_err(|e| self.explain(e))?;
+        // QEMU reports a reset while the guest is stopped for it, so what the old boot wrote is all before this length.
+        Ok(log_length(&self.record.serial_log)
+            .inspect_err(|e| {
+                self.progress
+                    .debug(&format!("the serial log cannot end the wait for the new boot: {e}"));
+            })
+            .ok())
     }
 
     /// Asks the guest to power down and waits for the end of the QEMU process. It never escalates to a kill; a VM that is

@@ -347,8 +347,8 @@ pub(crate) trait Machine: Send {
     /// up again. The process, the disk and the forwarded ports are untouched. `Unavailable` when this host or the VM's
     /// state cannot reset it (nothing is sent then); `NotSupported` for a machine that has no reset.
     ///
-    /// Returns the byte of the serial log at which the new boot begins: all that the old boot wrote is before it, and
-    /// all that the new one writes comes after. `None` when the log's length cannot be read.
+    /// Returns the serial log's length right after the reset: all that the old boot wrote is before it. The new boot may
+    /// have begun to write by then. `None` when the length cannot be read.
     fn reset(&mut self) -> Result<Option<u64>> {
         Err(crate::Error::new(
             ErrorKind::NotSupported,
