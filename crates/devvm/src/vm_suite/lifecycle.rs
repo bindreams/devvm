@@ -3,14 +3,17 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::mpsc::TryRecvError;
+use std::time::Duration;
 
 use super::fixture::{SharedGuest, Up, VmEngine, guest_options, run_ok, shared_guest, small_options, vm_engine};
+use super::waits::{ANSWER_BOUND, awaiting};
 use crate::access::sftp::sftp_tests::tree;
 use crate::host;
 use crate::test_groups::{Group, symlinks};
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::symlink::symlink;
-use crate::{Command, ErrorKind, Guest, ListFilter};
+use crate::{Command, ErrorKind, Guest, GuestKind, ListFilter};
 
 /// The guest's SSH host key, as `<type> <base64>`.
 fn host_key(guest: &dyn Guest) -> String {
@@ -129,4 +132,45 @@ fn vm_stop_then_start_keeps_the_host_key(#[fixture(vm_engine)] vm: &VmEngine) {
     up.start().unwrap();
 
     assert_eq!(host_key(&*up), key);
+}
+
+/// QEMU dies while a first `up` waits for the guest: the instance goes with the failure, and its serial log is kept.
+#[skuld::test]
+fn vm_a_first_up_whose_guest_dies_leaves_a_copy_of_the_serial_log(#[fixture(vm_engine)] vm: &VmEngine) {
+    let image = vm.base();
+    let backend = vm.engine.backends().for_guest(GuestKind::Linux).unwrap();
+    let held = vm.launches.hold_resumed();
+
+    let (killed, up) = std::thread::scope(|scope| {
+        let up = scope.spawn(|| Up::new(&image, "dies-booting", &guest_options()));
+        let watch = awaiting("the machine resuming", ANSWER_BOUND);
+        // An `up` that ended before it was looked at is read after it ended, so a record sent before the end is found.
+        let record = loop {
+            let ended = up.is_finished();
+            match held.records.try_recv() {
+                Ok(record) => break Some(record),
+                Err(TryRecvError::Empty) if !ended => std::thread::sleep(Duration::from_millis(200)),
+                Err(_) => break None,
+            }
+        };
+        let killed = record.map(|record| backend.attach(&record).and_then(|mut machine| machine.kill()));
+        drop(held);
+        drop(watch);
+        (killed, up.join().unwrap())
+    });
+
+    let error = up.err().expect("the guest died before it answered");
+    killed
+        .unwrap_or_else(|| panic!("`up` ended before its machine ran: {error}"))
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    let gone = vm
+        .engine
+        .instance("dies-booting")
+        .err()
+        .expect("the failed `up` removed it");
+    assert_eq!(gone.kind(), ErrorKind::NotFound, "{gone}");
+    let copy = error.serial_log().expect("the error names the serial log");
+    assert_eq!(copy.parent(), Some(vm.roots.dirs.logs().as_path()), "{error}");
+    std::fs::read(copy).unwrap_or_else(|e| panic!("the kept serial log cannot be read: {e}: {error}"));
 }
