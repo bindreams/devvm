@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::access::{
     BootBound, ExecEnd, Keepalive, SshSession, SshTarget, humanly, is_bound_passed, is_not_started, is_vm_exited,
 };
-use crate::backend::{AwaitEndOutcome, Machine, MachineRecord, NEVER_ASKED};
+use crate::backend::{AwaitEndOutcome, Machine, MachineRecord, NOT_ASKED};
 use crate::contain::VmProcess;
 use crate::engine::Engine;
 use crate::engine::keys::{Running, read_record, running_of, target_of};
@@ -89,8 +89,8 @@ pub(super) fn copy_out(
 }
 
 /// Ends `machine`, the machine of `dir`, gracefully, as `guest` is shut down ([`GuestOs::shutdown`]), and returns once
-/// its process has exited, however long the guest takes. A guest shut down by a command is connected to within the
-/// engine's boot bound. A guest that cannot be asked is the error, and the machine is left running.
+/// its process has exited, however long the guest takes. The guest is asked within the engine's boot bound. A guest
+/// that cannot be asked is the error, and the machine is left running.
 pub(super) fn shut_down(
     engine: &Engine,
     dir: &InstanceDir,
@@ -135,7 +135,15 @@ pub(super) fn stop(
         Some(limit) => BootBound::start(limit).unwrap_or(BootBound::UNLIMITED),
     };
     let limit = humanly(bound.limit());
-    let requested = request_shutdown(engine, dir, op, guest, machine, (!no_wait).then_some(bound), bound);
+    let limited = bound.deadline().is_some();
+    // Asking ends even when the wait for the power-off does not: an SSH that never takes a connection is not a guest
+    // that is slow to shut down.
+    let ask_within = if limited {
+        (!no_wait).then_some(bound)
+    } else {
+        Some(BootBound::start(engine.boot_bound())?)
+    };
+    let requested = request_shutdown(engine, dir, op, guest, machine, ask_within, bound);
     let ended = requested.and_then(|()| {
         if no_wait {
             return machine.await_end(Some(Instant::now()));
@@ -160,7 +168,7 @@ pub(super) fn stop(
             };
             Error::new(ErrorKind::TimedOut, text).with_serial_log(machine.record().serial_log)
         }
-        Err(e) if !no_wait && (e.kind() == ErrorKind::TimedOut || is_bound_passed(&e)) => e.with_context(
+        Err(e) if limited && !no_wait && (e.kind() == ErrorKind::TimedOut || is_bound_passed(&e)) => e.with_context(
             ErrorKind::TimedOut,
             format!("the guest did not shut down within {limit}"),
         ),
@@ -190,8 +198,8 @@ pub(super) fn stop(
 /// Asks the guest of `machine`, the machine of `dir`, to shut down, as `guest` is ([`GuestOs::shutdown`]): by the power
 /// button, or by the guest's own command, run over a new connection ([`connect`], with `connect_within`). `request`
 /// bounds the asking, not what the guest then does; a command that is still running when it passes has reached the
-/// guest. A machine whose process has exited needs no asking. An error leaves the machine running, and says so when the
-/// guest was never asked.
+/// guest. A press of the power button is bounded by `connect_within`, where there is one. A machine whose process has
+/// exited needs no asking. An error leaves the machine running, and says so when the guest was not asked.
 fn request_shutdown(
     engine: &Engine,
     dir: &InstanceDir,
@@ -202,7 +210,7 @@ fn request_shutdown(
     request: BootBound,
 ) -> Result<()> {
     let command = match guest.shutdown() {
-        Shutdown::PowerButton => return machine.request_shutdown(request.deadline()),
+        Shutdown::PowerButton => return machine.request_shutdown(connect_within.unwrap_or(request).deadline()),
         Shutdown::Command(command) => command,
     };
     let record = machine.record();
@@ -215,8 +223,8 @@ fn request_shutdown(
         Err(e) => {
             return match VmProcess::attach(&record.process) {
                 Ok(None) => Ok(()),
-                Ok(Some(_)) => Err(e.with_step(NEVER_ASKED)),
-                Err(unknown) => Err(e.with_step(NEVER_ASKED).with_step_naming(&unknown, |unknown| {
+                Ok(Some(_)) => Err(e.with_step(NOT_ASKED)),
+                Err(unknown) => Err(e.with_step(NOT_ASKED).with_step_naming(&unknown, |unknown| {
                     format!("whether the VM process still runs is unknown: {unknown}")
                 })),
             };
@@ -256,7 +264,7 @@ fn run_shutdown_command(guest: &dyn GuestOs, session: &SshSession, command: &Com
                 output.stderr_lossy().trim()
             ),
         )),
-        Err(e) if is_not_started(&e) => Err(e.with_step(NEVER_ASKED)),
+        Err(e) if is_not_started(&e) => Err(e.with_step(NOT_ASKED)),
         Err(e) if e.kind() == ErrorKind::ConnectionLost => Ok(()),
         Err(e) => Err(e),
     }

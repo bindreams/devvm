@@ -18,6 +18,7 @@ use crate::backend::{
     directory_of,
 };
 use crate::contain::VmProcess;
+use crate::host::watch::RETRY;
 use crate::host::{Host, ProcessWatch};
 use crate::progress::Progress;
 use crate::store::lock::{FileLock, Mode};
@@ -35,17 +36,36 @@ pub(super) fn helper_log(dir: &Path) -> PathBuf {
     dir.join("vz-helper.log")
 }
 
-/// Returns once the VM that writes `serial_log` has ended, by the file's lock (see `devvm_vz_helper::protocol`). A file
-/// that is not there was never a VM's.
-pub(super) fn wait_for_vm_end(host: &'static dyn Host, progress: &dyn Progress, serial_log: &Path) -> Result<()> {
-    if let Some(mut lock) = FileLock::open_existing_with_host(host, serial_log)? {
-        lock.lock(
-            Mode::Exclusive,
-            &format!("the VM that writes {} to end", serial_log.display()),
-            &mut |message| progress.message(message),
-        )?;
-    }
-    Ok(())
+/// Waits until the VM that writes `serial_log` has ended, by the file's lock (see `devvm_vz_helper::protocol`), or
+/// `deadline` has passed: whether the VM has ended. A deadline that has passed already still looks once; `None` is no
+/// limit. A file that is not there was never a VM's.
+pub(super) fn wait_for_vm_end(
+    host: &'static dyn Host,
+    progress: &dyn Progress,
+    serial_log: &Path,
+    deadline: Option<Instant>,
+) -> Result<bool> {
+    let Some(mut lock) = FileLock::open_existing_with_host(host, serial_log)? else {
+        return Ok(true);
+    };
+    // The OS has no lock wait with a limit, so one with a deadline looks again after each pause.
+    let mut until_deadline = deadline.map(|deadline| {
+        move || -> Result<bool> {
+            let passed = Instant::now() >= deadline;
+            if !passed {
+                std::thread::sleep(RETRY);
+            }
+            Ok(passed)
+        }
+    });
+    lock.lock_while(
+        Mode::Exclusive,
+        &format!("the VM that writes {} to end", serial_log.display()),
+        &mut |message| progress.message(message),
+        until_deadline
+            .as_mut()
+            .map(|pause| pause as &mut dyn FnMut() -> Result<bool>),
+    )
 }
 
 /// A helper process and its control socket: what a run and an install share.
@@ -134,10 +154,11 @@ impl Helper {
     /// The helper exits once its VM has stopped; this returns once its VM's process has exited too
     /// ([`wait_for_vm_end`]).
     fn await_end(&mut self, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
-        if !self.vm.wait_until(deadline)? {
+        if !self.vm.wait_until(deadline)?
+            || !wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log, deadline)?
+        {
             return Ok(AwaitEndOutcome::StillRunning);
         }
-        wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log)?;
         self.remove_leftovers();
         Ok(AwaitEndOutcome::Ended)
     }
@@ -145,7 +166,7 @@ impl Helper {
     /// Kills the helper, which ends its VM, and returns once its VM's process has exited too ([`wait_for_vm_end`]).
     fn kill(&mut self) -> Result<()> {
         self.vm.kill()?;
-        wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log)?;
+        wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log, None)?;
         self.remove_leftovers();
         Ok(())
     }

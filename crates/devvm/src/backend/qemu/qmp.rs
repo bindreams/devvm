@@ -17,6 +17,7 @@ use qapi::{Command, Execute};
 
 use super::ports::{Forward, parse_usernet};
 use super::uds::UnixStream;
+use crate::access::not_started;
 use crate::backend::FileClaim;
 use crate::host::{Comparison, Hold, Host, Link, ProcessWatch, symlink_metadata_if_present};
 use crate::progress::Progress;
@@ -438,15 +439,16 @@ impl Qmp {
     }
 
     fn execute<C: Command>(&mut self, command: &C) -> Result<C::Ok> {
-        let line = serde_json::to_string(&Execute::<&C>::from(command)).map_err(|e| {
+        let mut line = serde_json::to_string(&Execute::<&C>::from(command)).map_err(|e| {
             Error::new(
                 ErrorKind::Internal,
                 format!("cannot encode the QMP command {}: {e}", C::NAME),
             )
         })?;
+        // One write with the newline: QEMU acts on a whole object without one.
+        line.push('\n');
         let link = self.reader.get_mut();
         link.write_all(line.as_bytes())
-            .and_then(|()| link.write_all(b"\n"))
             .and_then(|()| link.flush())
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::TimedOut && !self.exited() {
@@ -465,7 +467,8 @@ impl Qmp {
                     ),
                     e,
                 )
-            })?;
+            })
+            .map_err(not_started)?;
         let what = format!("the reply to {}", C::NAME);
         let value = loop {
             match self.read_message()? {

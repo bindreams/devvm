@@ -335,8 +335,9 @@ pub(crate) enum AwaitEndOutcome {
     StillRunning,
 }
 
-/// What an error adds when nothing of the shutdown request reached the guest.
-pub(crate) const NEVER_ASKED: &str = "the guest was never asked to shut down";
+/// What an error adds when nothing of the shutdown request reached the guest. It speaks of the failing command only: an
+/// earlier one may have asked.
+pub(crate) const NOT_ASKED: &str = "this command did not ask the guest to shut down";
 
 pub(crate) trait Machine: Send {
     fn record(&self) -> MachineRecord;
@@ -370,10 +371,12 @@ pub(crate) trait Machine: Send {
     /// process cannot read, and for one that is not resumed.
     fn try_wait(&self) -> Result<Option<MachineExit>>;
 
-    /// Presses the guest's power button and returns once the press is acknowledged, or the machine is gone or going;
-    /// [`Machine::await_end`] waits for the end. `NotSupported` for a machine that has no power button: its guest shuts
-    /// down by a command of its own ([`GuestOs::shutdown`](crate::guest::GuestOs::shutdown)). `TimedOut` when `deadline`
-    /// passes first; `None` is no limit.
+    /// Presses the guest's power button and returns once the press is acknowledged, the acknowledgement of a press that
+    /// was sent is lost with the machine's connection, or the machine is gone; [`Machine::await_end`] waits for the end.
+    /// A connection lost before the press was sent is waited out: `Ok` once the machine has ended. `NotSupported` for a
+    /// machine that has no power button: its guest shuts down by a command of its own
+    /// ([`GuestOs::shutdown`](crate::guest::GuestOs::shutdown)). `TimedOut` when `deadline` passes first; `None` is no
+    /// limit.
     fn request_shutdown(&mut self, deadline: Option<Instant>) -> Result<()>;
 
     /// Waits for the VM process to exit once the guest was asked to shut down, by [`Machine::request_shutdown`] or from

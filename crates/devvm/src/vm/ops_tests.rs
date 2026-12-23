@@ -11,7 +11,7 @@ use secrecy::ExposeSecret;
 
 use crate::access::VmExit;
 use crate::backend::table::table_tests::as_qemu;
-use crate::backend::{MachineRecord, NEVER_ASKED};
+use crate::backend::{MachineRecord, NOT_ASKED};
 use crate::engine::engine_tests::{
     EngineFixture, engine_fixture, engine_with_bound, gone_process, instance_in, is_there, memory, record_machine,
     running_machine, stub_fixture, watch_with, watched, write_conf,
@@ -461,7 +461,7 @@ fn stop_that_cannot_reach_its_guest_in_time_says_it_was_never_asked_and_leaves_t
 
     assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
     assert!(error.message().contains("400ms"), "names the timeout: {error}");
-    assert!(error.message().contains(NEVER_ASKED), "{error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
     assert!(error.message().contains("--kill"), "{error}");
     assert!(!error.message().contains("boot bound"), "{error}");
     assert_eq!(error.serial_log(), Some(home.join("serial.log").as_path()), "{error}");
@@ -479,7 +479,7 @@ fn stop_with_kill_that_cannot_reach_its_guest_in_time_kills_the_machine(#[fixtur
         .expect_err("the guest cannot be reached");
 
     assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
-    assert!(error.message().contains(NEVER_ASKED), "{error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
     assert!(error.message().contains("the VM was killed"), "{error}");
     assert_eq!(last_call(&stub), "kill");
     assert!(
@@ -502,7 +502,7 @@ fn stop_of_a_guest_that_takes_the_command_and_stays_up_names_the_timeout_and_kil
     assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
     assert!(error.message().contains("did not power off within 30s"), "{error}");
     assert!(error.message().contains("--kill"), "{error}");
-    assert!(!error.message().contains(NEVER_ASKED), "{error}");
+    assert!(!error.message().contains(NOT_ASKED), "{error}");
     assert_eq!(fx.server.commands(), ["exit 0"]);
     assert_eq!(last_call(&stub), "await_end");
     assert!(recorded(&instance).is_some(), "the machine is still recorded");
@@ -546,7 +546,7 @@ fn stop_whose_command_hangs_ends_at_the_timeout_and_does_not_say_the_guest_was_n
 
     assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
     assert!(error.message().contains("did not power off within 5s"), "{error}");
-    assert!(!error.message().contains(NEVER_ASKED), "{error}");
+    assert!(!error.message().contains(NOT_ASKED), "{error}");
     assert_eq!(fx.server.commands(), ["hold"]);
     assert!(recorded(&instance).is_some(), "the machine is still recorded");
 }
@@ -590,7 +590,7 @@ fn stop_with_a_timeout_of_zero_fails_when_the_guest_cannot_be_reached(#[fixture(
     let error = instance.stop(&within(0, false)).expect_err("nothing was sent");
 
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
-    assert!(error.message().contains(NEVER_ASKED), "{error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
     assert_eq!(stub.calls(), ["attach"]);
     assert!(recorded(&instance).is_some(), "the machine is still recorded");
 }
@@ -602,7 +602,7 @@ fn stop_with_a_timeout_of_zero_and_kill_kills_a_guest_that_cannot_be_reached(#[f
     let error = instance.stop(&within(0, true)).expect_err("the machine was killed");
 
     assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
-    assert!(error.message().contains(NEVER_ASKED), "{error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
     assert!(error.message().contains("the VM was killed"), "{error}");
     assert_eq!(last_call(&stub), "kill");
     assert!(
@@ -641,6 +641,91 @@ fn stop_without_a_timeout_awaits_the_end_without_a_deadline(#[fixture(unicode_ho
     instance.stop(&TO_THE_END).unwrap();
 
     assert_eq!(stub.deadlines(), [None]);
+}
+
+/// `unreachable_by`, with an SSH server that ends every connection, as one that is switched off or refuses the key for
+/// good does. A connect with no bound ends too, as another outcome: the VM counts as exited at the fiftieth attempt.
+fn refusing_for_good(home: &Path) -> (EngineFixture, Arc<StubBackend>, Instance) {
+    let process = ProcessId::current().to_record().unwrap();
+    let (fx, stub, instance) = unreachable_by(home, process.clone());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    record_machine(instance.dir(), &running_machine(home, listener.local_addr().unwrap()));
+    let exit = VmExit::when(move || {
+        for _ in 0..50 {
+            drop(listener.accept());
+        }
+        Ok(())
+    });
+    watch_with(&fx.engine, process, exit.unwrap());
+    (fx, stub, instance)
+}
+
+/// No timeout is how long the guest may take to power off, not how long SSH may take to answer.
+#[skuld::test]
+fn stop_without_a_timeout_stops_connecting_at_the_boot_bound(#[fixture(unicode_home)] home: &Path) {
+    let (_fx, stub, instance) = refusing_for_good(home);
+
+    let error = instance.stop(&TO_THE_END).expect_err("the guest cannot be reached");
+
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
+    assert_eq!(stub.calls(), ["attach"], "nothing is awaited or killed");
+    assert!(recorded(&instance).is_some(), "the machine is still recorded");
+}
+
+#[skuld::test]
+fn stop_with_kill_and_without_a_timeout_kills_a_guest_that_cannot_be_reached(#[fixture(unicode_home)] home: &Path) {
+    let (_fx, stub, instance) = refusing_for_good(home);
+
+    let error = instance
+        .stop(&StopOptions {
+            timeout: None,
+            kill: true,
+        })
+        .expect_err("the guest cannot be reached");
+
+    assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
+    assert!(error.message().contains("the VM was killed"), "{error}");
+    assert_eq!(last_call(&stub), "kill");
+    assert!(
+        recorded(&instance).is_none(),
+        "the killed machine is no longer recorded"
+    );
+}
+
+/// Asking ends where connecting would; the power-off is waited for without end.
+#[skuld::test]
+fn stop_without_a_timeout_bounds_the_power_button_press_and_not_the_power_off(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Running);
+    let instance = running_instance(&fx, home);
+
+    instance.stop(&TO_THE_END).unwrap();
+
+    let deadlines = stub.deadlines();
+    assert!(matches!(deadlines[..], [Some(_), None]), "{deadlines:?}");
+}
+
+/// The first `stop` asked the guest, so the second may only speak of itself.
+#[skuld::test]
+fn a_second_stop_that_cannot_reach_the_guest_speaks_only_of_itself(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, instance) = shut_down_by(home, "exit 0");
+    stub.never_end();
+    instance.stop(&within(5000, false)).expect_err("the guest stays up");
+    assert_eq!(fx.server.commands(), ["exit 0"]);
+    // Its sshd has gone with the shutdown under way.
+    record_machine(instance.dir(), &running_machine(home, refused_addr()));
+
+    let error = instance
+        .stop(&within(400, false))
+        .expect_err("the guest cannot be reached");
+
+    assert!(
+        error
+            .message()
+            .contains("this command did not ask the guest to shut down"),
+        "{error}"
+    );
 }
 
 #[skuld::test]

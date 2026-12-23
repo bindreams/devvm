@@ -426,7 +426,7 @@ impl std::fmt::Display for NotStarted {
 impl std::error::Error for NotStarted {}
 
 /// `error`, marked as one of an operation that had not started (see [`is_not_started`]).
-pub(super) fn not_started(error: Error) -> Error {
+pub(crate) fn not_started(error: Error) -> Error {
     error.with_source(NotStarted)
 }
 

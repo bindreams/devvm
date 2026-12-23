@@ -238,7 +238,7 @@ impl VzBackend {
     fn launch_helper(&self, spec: &MachineSpec, mode: &Mode) -> Result<Launched> {
         check_vz_spec(spec)?;
         macos_27(&self.host.macos_version()).map_err(|missing| Error::new(ErrorKind::Unavailable, missing))?;
-        wait_for_vm_end(self.host, &*self.progress, &spec.serial_log)?;
+        wait_for_vm_end(self.host, &*self.progress, &spec.serial_log, None)?;
         let run = self.run()?;
         QmpEndpoint::prepare_run_dir(self.host, run)?;
         let helper = self.helper.get()?;
@@ -317,7 +317,7 @@ impl Backend for VzBackend {
 
     /// Waits for the VM's process, which outlives the helper ([`wait_for_vm_end`]).
     fn await_gone(&self, record: &MachineRecord) -> Result<()> {
-        wait_for_vm_end(self.host, &*self.progress, &record.serial_log)
+        wait_for_vm_end(self.host, &*self.progress, &record.serial_log, None).map(drop)
     }
 
     fn storage(&self) -> &dyn Storage {

@@ -31,11 +31,13 @@ pub(crate) struct Cli {
 pub struct StopFlags {
     /// How long the guest may take to power off (`10s`, `2m30s`, or seconds as `1.5`) [default: 30s].
     ///
-    /// For a macOS guest, which is shut down over SSH, this covers connecting to it. 0 sends the request and
-    /// does not wait.
+    /// The time starts once other devvm commands on the instance are done. For a macOS guest, which is shut down over
+    /// SSH, it covers connecting to it. 0 sends the request and does not wait.
     #[arg(long, value_name = "DURATION", value_parser = parse_timeout, allow_hyphen_values = true)]
     pub(crate) timeout: Option<Duration>,
     /// Wait until the guest powers off, however long it takes.
+    ///
+    /// Asking it to shut down (over SSH, for a macOS guest) is still given up on after 10 minutes.
     #[arg(long, conflicts_with = "timeout")]
     pub(crate) no_timeout: bool,
     /// Kill the VM when the time runs out or the guest cannot be asked to shut down. The exit code stays 124 when the

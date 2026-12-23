@@ -91,8 +91,9 @@ pub struct StartOptions {
 /// How long [`Instance::stop`](crate::Instance::stop) waits for the guest to power off, and what it does then.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StopOptions {
-    /// Counted from when the machine is found. A guest that is shut down by a command over SSH is connected to within
-    /// it. `None`, or a time too long for the clock, waits until the guest powers off. Zero sends the request and does
+    /// Counted from when the machine is found, which waits for other commands on the instance. A guest that is shut
+    /// down by a command over SSH is connected to within it. `None`, or a time too long for the clock, waits until the
+    /// guest powers off; asking it to shut down is still given up on after 10 minutes. Zero sends the request and does
     /// not wait.
     pub timeout: Option<Duration>,
     /// Kill the VM when the time runs out or the guest cannot be asked to shut down.

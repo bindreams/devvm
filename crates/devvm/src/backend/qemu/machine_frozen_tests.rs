@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -12,7 +12,7 @@ use crate::Arch;
 use crate::backend::contract::shut_down;
 use crate::backend::fake::{ask_to_crash, ask_to_exit};
 use crate::backend::qemu::qmp::qmp_tests::{Log, Server, Session, serve};
-use crate::backend::{AwaitEndOutcome, Machine, MachineRecord, NEVER_ASKED};
+use crate::backend::{AwaitEndOutcome, Machine, MachineRecord, NOT_ASKED};
 use crate::contain::{Lifetime, VmProcess};
 use crate::host::{self, ProcessWatch};
 use crate::test_support::fake_vm;
@@ -219,7 +219,68 @@ fn a_request_that_qemu_does_not_answer_ends_at_the_deadline(#[fixture(unicode_ho
     let error = machine.request_shutdown(Some(Instant::now())).unwrap_err();
 
     assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
-    assert!(error.message().contains(NEVER_ASKED), "{error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
+}
+
+/// Asks a machine whose QEMU stays alive to shut down, against a server that runs `script` with the link's `Refusing`
+/// to lose the session with before the request has been sent: the guest was not asked, and the request says so at its
+/// deadline.
+fn assert_request_fails_while_qemu_lives(home: &Path, script: impl Fn(&mut Session, &Refusing) + Send + 'static) {
+    let world = world(home);
+    let watch = Refusing::new(world.watch());
+    let seen_by_script = watch.clone();
+    let (server, _) = serve(world.sock.listen(), 1, move |session, _| {
+        script(session, &seen_by_script)
+    });
+    let mut machine = world.attached_watched(watch.watch());
+
+    let error = machine
+        .request_shutdown(Some(Instant::now() + Duration::from_secs(5)))
+        .expect_err("nothing was sent");
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
+    drop(machine);
+    server.join().unwrap();
+    world.end_qemu();
+}
+
+#[skuld::test]
+fn a_session_lost_before_the_request_of_a_live_qemu_is_not_a_request(#[fixture(unicode_home)] home: &Path) {
+    assert_request_fails_while_qemu_lives(home, |session, watch| lost_after(session, watch, "query-status"));
+}
+
+#[skuld::test]
+fn a_request_that_cannot_be_written_to_a_live_qemu_is_not_a_request(#[fixture(unicode_home)] home: &Path) {
+    assert_request_fails_while_qemu_lives(home, |session, watch| {
+        session.expect_command("query-status");
+        watch.fail_writes_with(std::io::ErrorKind::BrokenPipe);
+        session.reply(json!({ "status": "running", "running": true }));
+    });
+}
+
+/// The request reached QEMU, so a session lost under its reply is no failure to ask: the wait for the end tells.
+#[skuld::test]
+fn a_session_lost_under_the_reply_to_the_request_is_a_request(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let watch = Refusing::new(world.watch());
+    let seen_by_script = watch.clone();
+    let (server, _) = serve(world.sock.listen(), 1, move |session, _| {
+        answer_running(session);
+        lost_after(session, &seen_by_script, "system_powerdown");
+    });
+    let mut machine = world.attached_watched(watch.watch());
+
+    machine
+        .request_shutdown(Some(Instant::now() + Duration::from_secs(60)))
+        .unwrap();
+
+    assert_eq!(
+        machine.await_end(Some(Instant::now())).unwrap(),
+        AwaitEndOutcome::StillRunning
+    );
+    machine.kill().unwrap();
+    server.join().unwrap();
 }
 
 #[skuld::test]
