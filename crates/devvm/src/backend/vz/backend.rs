@@ -256,7 +256,6 @@ impl VzBackend {
                     claim: Some(claim.clone()),
                     no_reboot: spec.profile.no_reboot,
                 };
-                let log_from = started.log_from;
                 Ok(Launched {
                     helper: Helper::launched(
                         vm.expect("a started launch has its process"),
@@ -267,7 +266,6 @@ impl VzBackend {
                         self.progress.clone(),
                     ),
                     start: mode.start(),
-                    log_from,
                 })
             }
             Err(error) => Err(abandon_launch(
