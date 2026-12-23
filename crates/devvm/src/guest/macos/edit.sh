@@ -11,6 +11,16 @@ d=$1
 trap 'rm -f "$d/password" "$d/shadow.plist"' EXIT
 user=$2
 
+# Prints where the installed disk's volume $1 is mounted.
+mount_point() {
+    point=$(diskutil info "$1" | sed -n 's/^ *Mount Point: *//p')
+    if [ -z "$point" ]; then
+        echo "the installed disk's volume $1 has no mount point" >&2
+        exit 1
+    fi
+    printf '%s\n' "$point"
+}
+
 # The installed system's Data volume appears once Disk Arbitration has probed the plugged-in disk; 300 s bound the wait
 # for that event in the guest.
 deadline=$(($(date +%s) + 300))
@@ -30,11 +40,7 @@ done
 # A volume Disk Arbitration mounts from an external disk ignores ownership; the account's files must keep theirs. The
 # mount is updated in place: an unmount is refused while any system process holds the volume.
 diskutil mount "$dev" > /dev/null
-root=$(diskutil info "$dev" | sed -n 's/^ *Mount Point: *//p')
-if [ -z "$root" ]; then
-    echo "the installed disk's Data volume $dev has no mount point" >&2
-    exit 1
-fi
+root=$(mount_point "$dev")
 mount -u -o owners,nodev,nosuid,nobrowse "/dev/$dev" "$root"
 mounted=$(mount | grep -F "/dev/$dev on $root (" || true)
 case $mounted in
@@ -141,6 +147,38 @@ dscl . -delete "/Users/$temporary"
 if [ -d "$home/Library" ]; then
     chflags hidden "$home/Library"
 fi
+
+# Full Disk Access for programs run over SSH, as macOS 27 gives it when its provisioning turns Remote Login on: without
+# it macOS keeps them, root's too, out of the home's protected folders. The privacy database does not exist before the
+# first boot. Its layout differs by release, so it is made with the statements that the installed system's own tccd has
+# for a new one.
+container=${dev%s*}
+system_dev=$(diskutil apfs list "$container" | awk '$NF == "(System)" {print $(NF - 1)}')
+if [ -z "$system_dev" ]; then
+    echo "the installed disk's container $container has no System volume:" >&2
+    diskutil apfs list "$container" >&2
+    exit 1
+fi
+diskutil mount readOnly "$system_dev" > /dev/null
+system=$(mount_point "$system_dev")
+tccd=$system/System/Library/PrivateFrameworks/TCC.framework/Support/tccd
+# A universal binary has the statements once per architecture. The sets without active_policy upgrade older databases.
+statements=$(LC_ALL=C grep -a -o 'CREATE TABLE IF NOT EXISTS admin [[:print:]]* active_policy [[:print:]]*' "$tccd" \
+    | sort -u)
+if [ "$(printf '%s' "$statements" | grep -c '')" -ne 1 ]; then
+    echo "the installed system's $tccd does not hold exactly one set of statements that make its privacy database" >&2
+    exit 1
+fi
+privacy="$root/Library/Application Support/com.apple.TCC/TCC.db"
+# The values of macOS 27.2.1's own row. The csreq is the compiled requirement `identifier
+# "com.apple.sshd-keygen-wrapper" and anchor apple`.
+csreq=fade0c000000003c0000000100000006000000020000001d
+csreq=${csreq}636f6d2e6170706c652e737368642d6b657967656e2d7772617070657200000000000003
+sqlite3 -bail "$privacy" "$statements" "INSERT INTO access (service, client, client_type, auth_value, auth_reason,
+    auth_version, csreq, indirect_object_identifier_type, flags) VALUES ('kTCCServiceSystemPolicyAllFiles',
+    '/usr/libexec/sshd-keygen-wrapper', 1, 2, 4, 1, X'$csreq', 0, 0)"
+chown root:wheel "$privacy"
+chmod 644 "$privacy"
 
 touch "$root/private/var/db/.AppleSetupDone"
 
