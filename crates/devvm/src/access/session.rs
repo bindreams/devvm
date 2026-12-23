@@ -29,7 +29,7 @@ use crate::progress::Progress;
 use crate::{Error, ErrorKind, Result};
 
 pub(crate) use crate::access::exec::ExecEnd;
-use crate::access::exec::{Arrived, EVENT_BUFFER, relay, run_exec};
+use crate::access::exec::{Arrived, CommandLine, EVENT_BUFFER, relay, run_exec};
 use crate::access::sftp::Sftp;
 
 pub(super) mod watched;
@@ -832,24 +832,19 @@ impl SshSession {
     /// `no-exit-status` (the channel closed without a status while the connection lives), `io`.
     pub(crate) fn exec(
         &self,
-        command: &str,
+        command: impl Into<CommandLine>,
         out: &mut dyn std::io::Write,
         err: &mut dyn std::io::Write,
     ) -> Result<ExecEnd> {
         let (sender, receiver) = mpsc::channel(EVENT_BUFFER);
         let arrived = Arc::new(Arrived::default());
-        runtime::spawn(run_exec(
-            self.inner.clone(),
-            command.to_owned(),
-            sender,
-            arrived.clone(),
-        ))?;
+        runtime::spawn(run_exec(self.inner.clone(), command.into(), sender, arrived.clone()))?;
         relay(receiver, &arrived, out, err)
     }
 
     /// [`SshSession::exec`] into memory: the sinks are `Vec`s, so the host output never closes. What is lost after the
     /// status is in [`Output::loss`].
-    pub(crate) fn exec_collect(&self, command: &str) -> Result<Output> {
+    pub(crate) fn exec_collect(&self, command: impl Into<CommandLine>) -> Result<Output> {
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         match self.exec(command, &mut stdout, &mut stderr)? {
             ExecEnd::Finished(status) => Ok(Output {

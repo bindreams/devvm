@@ -9,11 +9,60 @@ use tokio::sync::mpsc;
 use crate::access::runtime;
 use crate::access::session::{Inner, Watch};
 use crate::exit::ExitStatus;
-use crate::{Error, ErrorKind, Result};
+use crate::{Command, Error, ErrorKind, Result};
 
 #[cfg(test)]
 #[path = "exec_tests.rs"]
 mod exec_tests;
+
+/// The most characters of a command that an error quotes.
+const LONGEST_NAME: usize = 100;
+
+/// A line for the guest's shell, and what an error calls it.
+#[derive(Clone, Debug)]
+pub(crate) struct CommandLine {
+    line: String,
+    name: String,
+}
+
+impl CommandLine {
+    /// `line` is the guest's wrapping of `cmd`, often a long script. An error quotes what was asked for instead.
+    pub(crate) fn wrapping(cmd: &Command, line: String) -> CommandLine {
+        CommandLine {
+            line,
+            name: name_of(&cmd.argv.join(" ")),
+        }
+    }
+}
+
+/// A line that nothing wraps, which an error quotes.
+impl<S: AsRef<str>> From<S> for CommandLine {
+    fn from(line: S) -> CommandLine {
+        let line = line.as_ref();
+        CommandLine {
+            line: line.to_owned(),
+            name: name_of(line),
+        }
+    }
+}
+
+/// The name.
+impl std::fmt::Display for CommandLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+/// The first line of `text`, cut to [`LONGEST_NAME`] characters; `...` stands for what is left out.
+fn name_of(text: &str) -> String {
+    let first = text.lines().next().unwrap_or_default();
+    let name: String = first.chars().take(LONGEST_NAME).collect();
+    if name.len() == text.len() {
+        name
+    } else {
+        format!("{name}...")
+    }
+}
 
 /// How `SshSession::exec` ended.
 #[derive(Debug)]
@@ -161,7 +210,12 @@ fn signal_name(signal: &Sig) -> String {
 
 /// Runs `command`; sends output and then the end to `events`, and publishes the status and the losses in `arrived`. A
 /// receiver that has gone away means the host output closed: the channel is closed and nothing more is sent.
-pub(super) async fn run_exec(inner: Arc<Inner>, command: String, events: mpsc::Sender<Event>, arrived: Arc<Arrived>) {
+pub(super) async fn run_exec(
+    inner: Arc<Inner>,
+    command: CommandLine,
+    events: mpsc::Sender<Event>,
+    arrived: Arc<Arrived>,
+) {
     let awaiting = format!("the command `{command}`");
     // Kept here for the same reason, and for one more: `run` empties it when the channel has ended, so what is left
     // when the guard drops `run` is a channel with a command still running on it.
@@ -171,7 +225,7 @@ pub(super) async fn run_exec(inner: Arc<Inner>, command: String, events: mpsc::S
         .guarded(
             &awaiting,
             Watch::VmAndBoot,
-            run(&inner, &command, &awaiting, &events, &arrived, &mut channel),
+            run(&inner, &command.line, &awaiting, &events, &arrived, &mut channel),
         )
         .await;
     if let Some(channel) = channel {

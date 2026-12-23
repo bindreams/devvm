@@ -11,7 +11,7 @@ pub(crate) mod session;
 pub(crate) mod sftp;
 pub(crate) mod ssh_config;
 
-pub(crate) use exec::ExecEnd;
+pub(crate) use exec::{CommandLine, ExecEnd};
 pub(crate) use session::{
     BootBound, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit, WatchEnd, is_not_started, is_vm_exited,
     vm_exited,

@@ -95,7 +95,7 @@ fn slow_writer() {
         written: 0,
     };
     let end = session
-        .exec(&format!("stdout-mib {MIB}"), &mut sink, &mut Vec::new())
+        .exec(format!("stdout-mib {MIB}"), &mut sink, &mut Vec::new())
         .expect("the stream arrives");
     assert!(matches!(end, ExecEnd::Finished(ExitStatus::Code(0))), "{end:?}");
     assert_eq!(sink.written, MIB << 20);

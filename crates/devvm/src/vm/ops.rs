@@ -21,7 +21,7 @@ use crate::{Command, Error, ErrorKind, Result};
 pub(crate) mod ops_tests;
 
 pub(super) fn run(guest: &dyn GuestOs, session: &SshSession, cmd: &Command) -> Result<Output> {
-    session.exec_collect(&guest.wrap(cmd)?)
+    session.exec_collect(guest.command_line(cmd)?)
 }
 
 /// Runs `cmd`, writing its output to `out` and `err` as it arrives. The command's status is the result: what could not
@@ -34,7 +34,7 @@ pub(super) fn run_to(
     err: &mut dyn Write,
     warn: &dyn Fn(Error),
 ) -> Result<ExitStatus> {
-    match session.exec(&guest.wrap(cmd)?, out, err)? {
+    match session.exec(guest.command_line(cmd)?, out, err)? {
         ExecEnd::Finished(status) => Ok(status),
         ExecEnd::FinishedWithLoss { status, lost } => {
             warn(lost);

@@ -4,13 +4,13 @@ use std::time::Duration;
 
 use futures::FutureExt;
 
-use super::{Arrived, EVENT_BUFFER, Event, ExecEnd, relay, run_exec};
+use super::{Arrived, CommandLine, EVENT_BUFFER, Event, ExecEnd, LONGEST_NAME, relay, run_exec};
 use crate::access::{Keepalive, SshSession, VmExit, runtime};
 use crate::exit::{ExitStatus, ExitWidth, Report, status_json};
 use crate::progress::NullProgress;
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::sshd::Rig;
-use crate::{Error, ErrorKind};
+use crate::{Command, Error, ErrorKind};
 
 /// A keepalive that cannot fire during a test: the stalled server answers nothing, and a connection the keepalive had
 /// ended would fail the close at once instead of leaving it waiting.
@@ -48,13 +48,7 @@ fn a_vm_exit_ends_an_exec_whose_close_has_no_room_in_the_session_queue(#[fixture
     let vm = VmExit::when(move || wait.recv().map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))).unwrap();
     let session = SshSession::connect(&rig.target(), NEVER, vm, None, &NullProgress).unwrap();
     let (events, mut host) = tokio::sync::mpsc::channel(1);
-    let running = runtime::spawn(run_exec(
-        session.inner.clone(),
-        "hold".to_owned(),
-        events,
-        Arc::default(),
-    ))
-    .unwrap();
+    let running = runtime::spawn(run_exec(session.inner.clone(), "hold".into(), events, Arc::default())).unwrap();
     rig.sshd.wait_for_commands(1);
 
     let (_upload, taken) = stall_the_outgoing_queue(&session, &rig);
@@ -93,7 +87,7 @@ fn a_wire_status_above_i32_max_is_the_same_32_bits_as_a_negative_code(#[fixture(
         (0x7FFF_FFFF, i32::MAX),
         (7, 7),
     ] {
-        let output = session.exec_collect(&format!("exit {wire}")).unwrap();
+        let output = session.exec_collect(format!("exit {wire}")).unwrap();
         assert_eq!(output.status, ExitStatus::Code(code), "{wire:#x}");
     }
     // The connection is still good.
@@ -279,5 +273,38 @@ fn a_command_that_ended_with_a_loss_finishes_with_it() {
             assert!(lost.message().contains("VM process exited"), "{lost}");
         }
         other => panic!("{other:?}"),
+    }
+}
+
+#[skuld::test]
+fn an_error_quotes_the_command_that_was_asked_for_and_not_the_line_its_guest_runs(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let rig = Rig::new(home);
+    let command = Command::new(["pwsh", "-c", "Restart-Computer"]);
+
+    let error = rig
+        .connect()
+        .exec_collect(CommandLine::wrapping(&command, "drop-connection".to_owned()))
+        .unwrap_err();
+
+    assert!(
+        error.message().starts_with("the command `pwsh -c Restart-Computer`: "),
+        "{error}"
+    );
+    assert!(!error.message().contains("drop-connection"), "{error}");
+}
+
+#[skuld::test]
+fn an_error_quotes_the_start_of_a_long_command() {
+    let fits = "\u{44F}".repeat(LONGEST_NAME);
+    for (line, name) in [
+        ("", String::new()),
+        ("uname -a", "uname -a".to_owned()),
+        ("set -e\nmake", "set -e...".to_owned()),
+        (&fits, fits.clone()),
+        (&format!("{fits}\u{44F}"), format!("{fits}...")),
+    ] {
+        assert_eq!(CommandLine::from(line).to_string(), name);
     }
 }
