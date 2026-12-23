@@ -118,7 +118,7 @@ fn a_helper_whose_install_cannot_be_repaired_is_run_if_it_is_there(#[fixture(uni
     assert!(error.message().contains(&named), "{error}");
 }
 
-/// Nothing tells whether a helper is in use, so none is removed, and a cache of helpers has none of the files that say it.
+/// Nothing tells whether a helper is in use, so none is removed, and no `.clients` records are written.
 #[skuld::test]
 fn a_new_helper_removes_no_older_one(#[fixture(unicode_home)] home: &Path) {
     let dirs = Dirs::under(home);

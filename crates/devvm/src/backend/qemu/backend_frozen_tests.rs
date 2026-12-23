@@ -1,5 +1,5 @@
 //! The launch step against a downloaded build whose emulator is a copy of the test executable, started frozen and never
-//! resumed. Windows and macOS, like every test that freezes a process.
+//! resumed.
 
 use std::path::Path;
 use std::sync::Arc;

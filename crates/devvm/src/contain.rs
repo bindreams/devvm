@@ -142,8 +142,8 @@ pub(crate) struct VmCommand {
     pub(crate) holds: Vec<Arc<dyn HeldFile>>,
 }
 
-/// The first of the descriptors a VM process has its holds at off Windows, one after another in the order of
-/// [`VmCommand::holds`]: the first after its stdio.
+/// Off Windows a VM process has its holds at consecutive descriptors from this one, the first after stdio, in the order
+/// of [`VmCommand::holds`].
 const FIRST_HOLD_FD: i32 = 3;
 
 impl VmProcess {
