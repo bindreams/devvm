@@ -545,7 +545,8 @@ fn install_files(
 
 /// Runs [`EDIT`] as root in the [`EDITOR_BASE`] guest of `session`, with `password` for the account it makes; the
 /// script and the password are copied to [`GUEST_EDIT`] ([`copy_to_guest`]). Returns once the edit is on the disk
-/// ([`flush_edited_disk`]).
+/// ([`flush_edited_disk`]). An edit that succeeds leaves neither the password nor its hash in the guest; the guest's disk
+/// after a failed one is discarded with the build's directory.
 fn run_edit(
     session: &SshSession,
     host: &dyn Host,
@@ -648,7 +649,7 @@ fn copy_to_guest(
         sftp.copy_in(staging, &guest_dir, host, &guest, progress)?;
         Ok(guest_dir)
     })();
-    // The password leaves the host once copied, whether or not the copy succeeded.
+    // The files staged on the host are not needed past the copy, whether or not it succeeded.
     let removed = std::fs::remove_dir_all(staging).map_err(|e| {
         Error::io(
             ErrorKind::Io,

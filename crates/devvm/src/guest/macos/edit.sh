@@ -3,7 +3,8 @@
 # Login on and the account $2 (uid 501, an administrator allowed to log in over SSH), whose password is the first line
 # of $1/password and whose home is filled. Run as root in a macOS 27 guest, which also makes the account's password data.
 # The edited volume and its mount point go to $1/edited as `mount` lists them, for the build's check after its flush.
-# The password and its hash are removed from $1 however the script ends: the guest's disk outlives it.
+# An edit that succeeds leaves neither the password nor its hash in the guest; a failed one is discarded with its build
+# directory.
 set -eu
 
 d=$1

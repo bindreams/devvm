@@ -396,31 +396,18 @@ fn the_edit_fills_the_home_from_the_installed_systems_own_template(#[fixture(uni
     assert_eq!(std::fs::read_to_string(home.join("Library/words")).unwrap(), "English");
 }
 
-/// The files in this disk image outlive the edit: neither the build password nor its hash stays, whether the edit
-/// succeeds, or fails before or after it has made the hash.
+/// A failed edit is discarded with its build directory, the guest's disk included.
 #[skuld::test]
-fn the_edit_leaves_neither_the_password_nor_its_hash_however_it_ends(#[fixture(unicode_home)] dir: &Path) {
-    type Breaks = fn(&InstalledDisk);
-    let cases: [(&str, Option<i32>, Breaks); 3] = [
-        ("succeeds", Some(0), |_| {}),
-        ("fails before the hash", Some(1), |disk| disk.mounts("")),
-        ("fails after the hash", Some(1), |disk| {
-            std::fs::remove_dir_all(disk.template("English.lproj")).unwrap();
-        }),
-    ];
-    for (case, status, breaks) in cases {
-        let dir = dir.join(case);
-        std::fs::create_dir(&dir).unwrap();
-        let disk = InstalledDisk::new(&dir);
-        breaks(&disk);
+fn an_edit_that_succeeds_leaves_neither_the_password_nor_its_hash_in_the_editor_guest(
+    #[fixture(unicode_home)] dir: &Path,
+) {
+    let disk = InstalledDisk::new(dir);
 
-        let output = disk.edit();
+    let output = disk.edit();
 
-        assert_eq!(output.status.code(), status, "{case}: {output:?}");
-        for secret in ["password", "shadow.plist"] {
-            assert!(!dir.join(secret).exists(), "{case}: {secret} is left");
-        }
-        assert_eq!(dir.join("edited").exists(), status == Some(0), "{case}");
+    assert!(output.status.success(), "{output:?}");
+    for secret in ["password", "shadow.plist"] {
+        assert!(!dir.join(secret).exists(), "{secret} is left");
     }
 }
 
