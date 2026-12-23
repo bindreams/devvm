@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::ops_tests::{running_instance, shut_down_by, shut_down_by_telling, without_waiting};
-use super::stop_tests::{assert_bounded, record_unfinished};
+use super::stop_tests::{assert_bounded, held_channel, record_unfinished};
 use super::{StopBounds, request_shutdown};
 use crate::access::RequestError;
 use crate::access::session::session_tests::deadline_on_demand;
@@ -82,6 +82,33 @@ fn a_stop_marks_the_machine_once_it_is_connected_and_before_the_power_button_is_
     );
 }
 
+/// Nothing has been sent while the server holds back the command's channel, so a stop that is killed then leaves the
+/// mark it found.
+#[skuld::test]
+fn a_stop_whose_channel_is_not_open_has_the_mark_it_found(#[fixture(unicode_home)] home: &Path) {
+    let held = held_channel(home);
+    let op = held.dir.op_exclusive().unwrap();
+    let mut machine = held.stub.attach(&held.record).unwrap();
+    let guest = held.fx.engine.guests().os(held.dir.record().unwrap().guest).unwrap();
+    let (deadline, lets_pass) = deadline_on_demand();
+    let bounds = StopBounds::Within(deadline);
+
+    let (marked, asked) = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            held.sshd.wait_for_held_request();
+            let marked = is_marked(&held.dir);
+            lets_pass.now();
+            marked
+        });
+        let asked = request_shutdown(&held.fx.engine, &held.dir, &op, &*guest, &mut *machine, &bounds, false);
+        (waiting.join().unwrap(), asked)
+    });
+
+    assert!(!marked, "marked while the server held the channel");
+    assert!(matches!(asked, Err(RequestError::NotSent(_))), "{asked:?}");
+    assert!(!is_marked(&held.dir));
+}
+
 /// A stop that is interrupted while it reconnects has sent nothing, and leaves the mark it found.
 #[skuld::test]
 fn a_stop_that_reconnects_after_sending_nothing_has_the_mark_it_found(#[fixture(unicode_home)] home: &Path) {
@@ -105,17 +132,20 @@ fn a_stop_that_reconnects_after_sending_nothing_has_the_mark_it_found(#[fixture(
 
 #[skuld::test]
 fn a_stop_marks_the_machine_before_the_shutdown_command_runs(#[fixture(unicode_home)] home: &Path) {
-    let (fx, _stub, instance) = shut_down_by(home, "hold");
-
-    std::thread::scope(|scope| {
-        let stop = scope.spawn(|| instance.stop(&TO_THE_END));
-        fx.server.wait_for_commands(1);
-        let marked = is_marked(instance.dir());
-        // The guest goes down under its command.
-        fx.server.drop_connections();
-        stop.join().unwrap().unwrap();
-        assert!(marked, "the command ran and the machine was not marked");
+    let (fx, _stub, instance) = shut_down_by(home, "exit 0");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (arrivals, record) = (seen.clone(), instance.dir().path().join("record.json"));
+    fx.server.on_exec(move || {
+        let text = std::fs::read_to_string(&record).unwrap();
+        arrivals
+            .lock()
+            .unwrap()
+            .push(text.contains("\"shutdown_requested\": true"));
     });
+
+    instance.stop(&TO_THE_END).unwrap();
+
+    assert_eq!(*seen.lock().unwrap(), [true], "the record when the command arrives");
 }
 
 /// How the request phase of a stop ends.
@@ -257,7 +287,7 @@ fn left_by(home: &Path, way: Way, end: End, found: bool, first_write: bool, last
     let mut machine = stub.attach(&recorded.machine.unwrap().machine).unwrap();
     let guest = fx.engine.guests().os(recorded.guest).unwrap();
     let (at_command, at_button) = (Record::of(dir), Record::of(dir));
-    fx.guests.on_wrap(move || at_command.set_broken(!last_write));
+    fx.server.on_exec(move || at_command.set_broken(!last_write));
     stub.on_stop(move || at_button.set_broken(!last_write));
     record.set_broken(!first_write);
 
@@ -289,7 +319,8 @@ fn left_by(home: &Path, way: Way, end: End, found: bool, first_write: bool, last
 }
 
 /// The rule: a guest that was not asked, or refused, has the mark it had; any other is marked. A write that fails
-/// changes neither the request nor its error, and says what follows, once however many attempts it fails for.
+/// changes neither the request nor its error, and says what follows. A command whose channel never opened was not
+/// about to be sent, so nothing is written; the power button can still fail when it is about to be.
 #[skuld::test]
 fn a_request_leaves_the_mark_that_its_end_asks_for(#[fixture(unicode_home)] home: &Path) {
     use End::{Answered, ExecRefused, NotSent, Refused, SentThenBound, SentThenIo, SentThenNoStatus};
@@ -323,16 +354,14 @@ fn a_request_leaves_the_mark_that_its_end_asks_for(#[fixture(unicode_home)] home
             let left = left_by(home, way, end, found, first_write, last_write);
 
             let rule = found || !matches!(end, NotSent | Refused | ExecRefused);
-            let before = found || first_write;
+            let about_to_send = end != NotSent || way == Way::PowerButton;
+            let before = found || (about_to_send && first_write);
             let settled = before == rule || last_write;
             let mut warnings = Vec::new();
-            if !before {
+            if about_to_send && !before {
                 warnings.push(Warns::Interrupted);
             }
-            // The mark cannot be put back after the lost session either. That is said even when a later attempt then
-            // asks the guest.
-            let kept = way == Way::CommandAfterRetry && !found && first_write && !last_write;
-            if kept || (!settled && !rule) {
+            if !settled && !rule {
                 warnings.push(Warns::Marked);
             }
             if !settled && rule {

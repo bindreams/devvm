@@ -7,7 +7,8 @@ use std::time::Instant;
 
 use crate::access::session::RETRY_PAUSE;
 use crate::access::{
-    Attempts, Deadline, ExecEnd, Keepalive, RequestError, SshSession, SshTarget, WaitError, humanly, is_vm_exited,
+    Attempts, Deadline, ExecChannel, ExecEnd, Keepalive, RequestError, SshSession, SshTarget, WaitError, humanly,
+    is_vm_exited,
 };
 use crate::backend::{
     AwaitEndOutcome, KillOutcome, MACOS_PROCESS_END_BOUND, Machine, NOT_ASKED, RequestBounds, process_remains_text,
@@ -267,7 +268,10 @@ pub(super) fn stop(
         if !no_wait {
             task.status(POWERING_OFF);
         }
-        Ok((bounds.await_power_off(machine)?, unanswered))
+        match bounds.await_power_off(machine) {
+            Ok(power_off) => Ok((power_off, unanswered)),
+            Err(e) => Err(WaitError::Failed(naming_lost_answer(e, unanswered))),
+        }
     });
     let error = match ended {
         Ok((PowerOff::Ended, _)) => {
@@ -280,15 +284,10 @@ pub(super) fn stop(
             return Ok(StopOutcome::Requested);
         }
         Ok((PowerOff::ProcessRemains, _)) => return Err(process_remains_in_time(&serial_log)),
-        Ok((PowerOff::StillRunning(text), unanswered)) => {
-            let error = Error::new(ErrorKind::TimedOut, text).with_serial_log(&serial_log);
-            match unanswered {
-                Some(e) => {
-                    error.with_step_naming(&e, |e| format!("the answer to the request to shut down was lost ({e})"))
-                }
-                None => error,
-            }
-        }
+        Ok((PowerOff::StillRunning(text), unanswered)) => naming_lost_answer(
+            Error::new(ErrorKind::TimedOut, text).with_serial_log(&serial_log),
+            unanswered,
+        ),
         Err(e) => match (e, bounds) {
             (WaitError::OutOfTime(e), StopBounds::Within(deadline)) => e.with_context(
                 ErrorKind::TimedOut,
@@ -319,6 +318,16 @@ pub(super) fn stop(
         KillOutcome::ProcessRemains => Err(error
             .with_step(process_remains_text(&serial_log))
             .with_step(START_WAITS)),
+    }
+}
+
+/// `error`, met after the guest was sent the request to shut down, naming what its answer was `lost` to.
+fn naming_lost_answer(error: Error, lost: Option<Error>) -> Error {
+    match lost {
+        Some(lost) => error.with_step_naming(&lost, |lost| {
+            format!("the answer to the request to shut down was lost ({lost})")
+        }),
+        None => error,
     }
 }
 
@@ -478,11 +487,14 @@ fn send_request(
             return Ok(());
         };
         session.set_deadline(bounds.send());
-        if let Some(mark) = &mut mark {
-            mark.before_send();
-        }
         let line = guest.wrap(&command).map_err(|e| not_sent(e.into(), lost.as_ref()))?;
-        match run_shutdown_command(&session, &command, &line, bounds.answer()) {
+        let asked = session.open_exec(&line).and_then(|channel| {
+            if let Some(mark) = &mut mark {
+                mark.before_send();
+            }
+            run_shutdown_command(channel, &command, bounds.answer())
+        });
+        match silence_is_going_down(asked) {
             Err(RequestError::NotSent(WaitError::Failed(e))) if !matches!(bounds, StopBounds::NoWait(_)) => {
                 if let Some(mark) = &mut mark {
                     mark.not_asked();
@@ -543,21 +555,23 @@ pub(crate) fn shut_down_by_command(
 ) -> Result<()> {
     // The deadline of the connect must not end the shutdown command.
     session.lift_deadline();
-    run_shutdown_command(session, command, &guest.wrap(command)?, None)?;
+    let asked = session
+        .open_exec(&guest.wrap(command)?)
+        .and_then(|channel| run_shutdown_command(channel, command, None));
+    silence_is_going_down(asked)?;
     machine.await_end()
 }
 
-/// Runs a guest's shutdown `command`, wrapped as `line`, over `session`, whose deadline covers sending it; `answer`
-/// covers its status, and `None` is no limit. A command whose connection or time is lost after it was sent, or that TERM
-/// or HUP ended without a core dump (how a guest going down ends its processes), has started the shutdown. Another
-/// status than 0 is a refusal: `unavailable`, naming the command and the status.
+/// Runs a guest's shutdown `command` over `channel`, opened for it as the guest wraps it. The session's deadline covers
+/// sending it; `answer` covers its status, and `None` is no limit. A command that TERM or HUP ended without a core dump
+/// (how a guest going down ends its processes) has started the shutdown. Another status than 0 is a refusal:
+/// `unavailable`, naming the command and the status.
 fn run_shutdown_command(
-    session: &SshSession,
+    channel: ExecChannel,
     command: &Command,
-    line: &str,
     answer: Option<Deadline>,
 ) -> std::result::Result<(), RequestError> {
-    match session.exec_collect_answered_by(line, answer) {
+    match channel.collect_answered_by(answer) {
         Ok(output) if output.status == ExitStatus::Code(0) || is_going_down(&output.status) => Ok(()),
         Ok(output) => Err(RequestError::Refused(Error::new(
             ErrorKind::Unavailable,
@@ -568,8 +582,16 @@ fn run_shutdown_command(
                 output.stderr_lossy().trim()
             ),
         ))),
-        Err(RequestError::Unanswered(e)) if e.is_silence() => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+/// A shutdown command whose connection or time was lost after it was sent, or whose VM has ended, has started the
+/// shutdown.
+fn silence_is_going_down(asked: std::result::Result<(), RequestError>) -> std::result::Result<(), RequestError> {
+    match asked {
+        Err(RequestError::Unanswered(e)) if e.is_silence() => Ok(()),
+        asked => asked,
     }
 }
 

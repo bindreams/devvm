@@ -457,7 +457,7 @@ impl ServedGuests {
         *self.0.on_base.lock().unwrap() = Some(Box::new(hook));
     }
 
-    /// Runs `hook` each time a guest wraps a command, which is just before the command is sent.
+    /// Runs `hook` each time a guest wraps a command, which is just before the command's channel is asked for.
     pub(crate) fn on_wrap(&self, hook: impl FnMut() + Send + 'static) {
         *self.0.on_wrap.lock().unwrap() = Some(Box::new(hook));
     }

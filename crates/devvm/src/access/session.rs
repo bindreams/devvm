@@ -29,7 +29,7 @@ use crate::progress::Progress;
 use crate::{Error, ErrorKind, Result};
 
 pub(crate) use crate::access::exec::ExecEnd;
-use crate::access::exec::{Arrived, EVENT_BUFFER, OnceSent, relay, run_exec};
+use crate::access::exec::{ExecChannel, OnceSent};
 use crate::access::failure::{RequestError, WaitError};
 use crate::access::sftp::Sftp;
 
@@ -943,71 +943,27 @@ impl SshSession {
         out: &mut dyn std::io::Write,
         err: &mut dyn std::io::Write,
     ) -> Result<ExecEnd> {
-        self.request(command, OnceSent::Keep, out, err).map_err(of_operation)
-    }
-
-    /// [`SshSession::exec`], failing by what became of the command.
-    fn request(
-        &self,
-        command: &str,
-        once_sent: OnceSent,
-        out: &mut dyn std::io::Write,
-        err: &mut dyn std::io::Write,
-    ) -> std::result::Result<ExecEnd, RequestError> {
-        let (sender, receiver) = mpsc::channel(EVENT_BUFFER);
-        let arrived = Arc::new(Arrived::default());
-        runtime::spawn(run_exec(
-            self.inner.clone(),
-            command.to_owned(),
-            once_sent,
-            sender,
-            arrived.clone(),
-        ))
-        .map_err(RequestError::not_sent)?;
-        relay(receiver, &arrived, out, err)
+        self.open_exec(command)
+            .and_then(|channel| channel.run(OnceSent::Keep, out, err))
+            .map_err(of_operation)
     }
 
     /// [`SshSession::exec`] into memory: the sinks are `Vec`s, so the host output never closes. What is lost after the
     /// status is in [`Output::loss`].
     pub(crate) fn exec_collect(&self, command: &str) -> Result<Output> {
-        self.collect(command, OnceSent::Keep).map_err(of_operation)
+        self.open_exec(command)
+            .and_then(|channel| channel.collect(OnceSent::Keep))
+            .map_err(of_operation)
     }
 
-    /// [`SshSession::exec_collect`] as a request: the session's deadline covers opening the channel and sending the
-    /// command, and `answer` (`None` is no limit) takes its place from then on.
-    pub(crate) fn exec_collect_answered_by(
-        &self,
-        command: &str,
-        answer: Option<Deadline>,
-    ) -> std::result::Result<Output, RequestError> {
-        self.collect(command, OnceSent::Replace(answer))
-    }
-
-    fn collect(&self, command: &str, once_sent: OnceSent) -> std::result::Result<Output, RequestError> {
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        match self.request(command, once_sent, &mut stdout, &mut stderr)? {
-            ExecEnd::Finished(status) => Ok(Output {
-                status,
-                stdout,
-                stderr,
-                loss: None,
-            }),
-            ExecEnd::FinishedWithLoss { status, lost } => Ok(Output {
-                status,
-                stdout,
-                stderr,
-                loss: Some(lost),
-            }),
-            ExecEnd::HostOutputClosed { error, lost, .. } => {
-                let error = Error::io(ErrorKind::Internal, "a memory sink refused output", error);
-                Err(RequestError::unanswered(match lost {
-                    Some(lost) => {
-                        error.with_step_naming(&lost, |lost| format!("the command's output was lost as well ({lost})"))
-                    }
-                    None => error,
-                }))
-            }
-        }
+    /// The first half of [`SshSession::exec`]: a channel that the server has confirmed, over which `command` can be
+    /// sent. The session's deadline covers it. Nothing was sent when it fails.
+    pub(crate) fn open_exec(&self, command: &str) -> std::result::Result<ExecChannel, RequestError> {
+        runtime::run(
+            "opening a channel",
+            ExecChannel::open(self.inner.clone(), command.to_owned()),
+        )
+        .map_err(RequestError::not_sent)?
     }
 
     /// Opens the SFTP subsystem.

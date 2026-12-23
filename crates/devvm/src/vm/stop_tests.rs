@@ -218,6 +218,15 @@ enum Lost {
     ControlSocket,
 }
 
+/// What the guest does once its answer was lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Then {
+    PowersOff,
+    StaysUp,
+    /// QEMU stops the VM, so the wait for the power-off fails.
+    VmStops,
+}
+
 /// How a stop ended, by the kind of its error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stopped {
@@ -230,17 +239,19 @@ enum Stopped {
 #[skuld::test]
 fn a_guest_whose_answer_was_lost_is_given_its_time_to_power_off(#[fixture(unicode_home)] home: &Path) {
     let mut wrong = Vec::new();
-    for bits in 0..8 {
-        let [powers_off, kill] = [bits & 2 != 0, bits & 1 != 0];
-        let (lost, cause, why) = if bits & 4 == 0 {
+    let vm_stopped = "the VM stopped (io-error) while it was shutting down";
+    for n in 0..12 {
+        let then = [Then::PowersOff, Then::StaysUp, Then::VmStops][n / 4];
+        let kill = n & 1 != 0;
+        let (lost, cause, why) = if n & 2 == 0 {
             (Lost::NoStatus, ErrorKind::NoExitStatus, "closed without an exit status")
         } else {
             (Lost::ControlSocket, ErrorKind::Io, "the control socket failed")
         };
         for wait in [TIMEOUT, NO_TIMEOUT, ZERO] {
-            let row = format!("{lost:?} {wait:?}, powers off {powers_off}, kill {kill}");
+            let row = format!("{lost:?} {wait:?}, {then:?}, kill {kill}");
             let home = &home.join(format!(
-                "{bits}-{}",
+                "{n}-{}",
                 ["t", "none", "zero"][match wait {
                     StopWait::Within(_) => 0,
                     StopWait::Unbounded => 1,
@@ -253,8 +264,10 @@ fn a_guest_whose_answer_was_lost_is_given_its_time_to_power_off(#[fixture(unicod
                 fx.guests.shuts_down_by_power_button();
                 stub.fail_request(RequestError::unanswered(Error::new(cause, why)));
             }
-            if !powers_off {
-                stub.never_end();
+            match then {
+                Then::PowersOff => {}
+                Then::StaysUp => stub.never_end(),
+                Then::VmStops => stub.fail_with("await_end", Error::new(ErrorKind::Unavailable, vm_stopped)),
             }
             let (deadline, _still) = deadline_on_demand();
             let at = deadline.at();
@@ -277,12 +290,15 @@ fn a_guest_whose_answer_was_lost_is_given_its_time_to_power_off(#[fixture(unicod
                 Ok(StopOutcome::Requested) => panic!("{row}: the lost answer is not reported"),
                 Err(e) => (Stopped::Fails(e.kind()), e.to_string()),
             };
-            let expected = match (powers_off, wait, kill) {
+            let expected = match (then, wait, kill) {
+                (Then::VmStops, _, false) => Stopped::Fails(ErrorKind::Unavailable),
+                (Then::VmStops, StopWait::NoWait, true) => Stopped::Killed(ErrorKind::TimedOut),
+                (Then::VmStops, _, true) => Stopped::Killed(ErrorKind::Unavailable),
                 // A wait without a bound ends when the guest powers off, and the stub's guest then does.
-                (true, _, _) | (_, StopWait::Unbounded, _) => Stopped::Ended,
-                (false, _, true) => Stopped::Killed(ErrorKind::TimedOut),
-                (false, StopWait::Within(_), false) => Stopped::Fails(ErrorKind::TimedOut),
-                (false, StopWait::NoWait, false) => Stopped::Fails(cause),
+                (Then::PowersOff, _, _) | (Then::StaysUp, StopWait::Unbounded, _) => Stopped::Ended,
+                (Then::StaysUp, _, true) => Stopped::Killed(ErrorKind::TimedOut),
+                (Then::StaysUp, StopWait::Within(_), false) => Stopped::Fails(ErrorKind::TimedOut),
+                (Then::StaysUp, StopWait::NoWait, false) => Stopped::Fails(cause),
             };
             let mut ends = stub.deadlines();
             ends.retain(|(wait, _)| *wait == WaitKind::End);
@@ -295,7 +311,8 @@ fn a_guest_whose_answer_was_lost_is_given_its_time_to_power_off(#[fixture(unicod
             let explained = expected == Stopped::Ended
                 || (text.contains(why)
                     && !text.contains(NOT_ASKED)
-                    && text.contains("did not power off within 1h") == (wait == TIMEOUT));
+                    && text.contains(vm_stopped) == (then == Then::VmStops)
+                    && text.contains("did not power off within 1h") == (then == Then::StaysUp && wait == TIMEOUT));
             let killed = stub.calls().contains(&"kill".to_owned());
             let marked = instance.dir().record().unwrap().machine.unwrap().shutdown_requested;
             println!("{row}: {stopped:?} {text}");
@@ -493,15 +510,15 @@ fn a_build_asks_again_after_a_session_that_ended_before_the_command_was_sent(#[f
 }
 
 /// The instance `foo` whose guest is shut down by a command, over an SSH server that never confirms a channel.
-struct HeldChannel {
-    fx: EngineFixture,
-    stub: Arc<StubBackend>,
-    dir: InstanceDir,
-    sshd: Arc<TestSshd>,
-    record: MachineRecord,
+pub(super) struct HeldChannel {
+    pub(super) fx: EngineFixture,
+    pub(super) stub: Arc<StubBackend>,
+    pub(super) dir: InstanceDir,
+    pub(super) sshd: Arc<TestSshd>,
+    pub(super) record: MachineRecord,
 }
 
-fn held_channel(home: &Path) -> HeldChannel {
+pub(super) fn held_channel(home: &Path) -> HeldChannel {
     let (fx, stub, _) = stub_fixture(home, Attach::Running);
     fx.guests.shuts_down_by("exit 0");
     let dir = instance_in(&fx, "foo", home);

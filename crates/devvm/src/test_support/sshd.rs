@@ -168,6 +168,8 @@ pub(crate) struct State {
     connections: AtomicUsize,
     /// The channels a client has closed. A channel number is a connection's own, so it is kept with the connection.
     closed: Mutex<HashSet<ChannelKey>>,
+    /// Whether a connection has ended.
+    ended: AtomicBool,
     /// Fired when a channel closes and when an `exec` arrives: what [`TestSshd::wait_for_close_of`] re-checks.
     closed_notify: Notify,
     /// How many `exec` commands the server has received.
@@ -217,6 +219,8 @@ pub(crate) struct State {
     drop_on_channels: AtomicUsize,
     /// What [`TestSshd::on_login`] set.
     on_login: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// What [`TestSshd::on_exec`] set.
+    on_exec: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// Fired to end every connection with a reset (`RST`) instead of an orderly close.
     reset: Notify,
     /// How many requests are held (see [`SshdOptions::hold_realpath`], [`SshdOptions::hold_channel_opens`] and the
@@ -267,6 +271,7 @@ impl TestSshd {
             options,
             connections: AtomicUsize::new(0),
             closed: Mutex::default(),
+            ended: AtomicBool::new(false),
             closed_notify: Notify::new(),
             started: AtomicUsize::new(0),
             commands: Mutex::default(),
@@ -299,6 +304,7 @@ impl TestSshd {
             refuse_channels: AtomicUsize::new(0),
             drop_on_channels: AtomicUsize::new(0),
             on_login: Mutex::default(),
+            on_exec: Mutex::default(),
             reset: Notify::new(),
             held: AtomicUsize::new(0),
             held_notify: Notify::new(),
@@ -357,6 +363,12 @@ impl TestSshd {
     /// How many connections were accepted.
     pub fn connections(&self) -> usize {
         self.state.connections.load(Ordering::SeqCst)
+    }
+
+    /// How many channels clients had closed when the first connection ended, which this waits for.
+    pub fn channels_closed_by_the_end(&self) -> usize {
+        wait_until(&self.state.closed_notify, || self.state.ended.load(Ordering::SeqCst));
+        self.state.closed.lock().unwrap().len()
     }
 
     /// Blocks until a client has closed the channel `command` was run on. `command` is the text the client sent; it may be waited for before the command arrives, and a text
@@ -438,6 +450,11 @@ impl TestSshd {
     /// Runs `hook` at each public key login, before it is answered: the client's connect is then in flight.
     pub fn on_login(&self, hook: impl FnMut() + Send + 'static) {
         *self.state.on_login.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Runs `hook` at each command that arrives, before it is answered or counted.
+    pub fn on_exec(&self, hook: impl FnMut() + Send + 'static) {
+        *self.state.on_exec.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Drops every open connection without a word.
@@ -675,6 +692,13 @@ struct Connection {
     stalling: HashSet<ChannelId>,
 }
 
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.state.ended.store(true, Ordering::SeqCst);
+        self.state.closed_notify.notify_waiters();
+    }
+}
+
 impl Handler for Connection {
     type Error = russh::Error;
 
@@ -794,6 +818,9 @@ impl Handler for Connection {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if let Some(hook) = self.state.on_exec.lock().unwrap().as_mut() {
+            hook();
+        }
         let command = String::from_utf8_lossy(data).into_owned();
         if command == "refuse-exec" {
             session.channel_failure(channel)?;

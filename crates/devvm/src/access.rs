@@ -12,7 +12,7 @@ pub(crate) mod session;
 pub(crate) mod sftp;
 pub(crate) mod ssh_config;
 
-pub(crate) use exec::ExecEnd;
+pub(crate) use exec::{ExecChannel, ExecEnd};
 pub(crate) use failure::{RequestError, WaitError};
 pub(crate) use session::{
     Attempts, Deadline, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit, WatchEnd, humanly, is_not_started,

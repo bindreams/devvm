@@ -649,7 +649,11 @@ fn a_command_whose_bound_passes_before_its_channel_is_open_has_not_started(#[fix
     let session = rig.connect_with(VmExit::never(), None).expect("connects");
 
     let error = std::thread::scope(|scope| {
-        let running = scope.spawn(|| session.exec_collect_answered_by("true", None));
+        let running = scope.spawn(|| {
+            session
+                .open_exec("true")
+                .and_then(|channel| channel.collect_answered_by(None))
+        });
         rig.sshd.wait_for_held_request();
         arm_boot_bound(&session, Duration::ZERO);
         running.join().unwrap().unwrap_err()
@@ -659,6 +663,63 @@ fn a_command_whose_bound_passes_before_its_channel_is_open_has_not_started(#[fix
         panic!("{error:?}");
     };
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+    assert!(rig.sshd.commands().is_empty(), "{:?}", rig.sshd.commands());
+}
+
+/// The time between the two halves of an exec belongs to the bound of sending.
+#[skuld::test]
+fn a_command_whose_bound_passes_once_its_channel_is_open_is_not_sent(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    let session = rig.connect();
+    let (deadline, lets_pass) = deadline_on_demand();
+    session.set_deadline(Some(deadline.clone()));
+    let channel = session.open_exec("exit 0").unwrap();
+    lets_pass.now();
+    wait_until_passed(deadline);
+
+    let error = channel.collect_answered_by(None).unwrap_err();
+
+    assert!(
+        matches!(error, RequestError::NotSent(WaitError::OutOfTime(_))),
+        "{error:?}"
+    );
+    session.lift_deadline();
+    session.exec_collect("exit 1").unwrap();
+    assert_eq!(rig.sshd.commands(), ["exit 1"]);
+}
+
+/// A VM that ends between the two halves of an exec ends the command as one that ends during either.
+#[skuld::test]
+fn a_command_whose_vm_ends_once_its_channel_is_open_is_not_sent(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    let (fire, wait) = mpsc::channel::<()>();
+    let vm = VmExit::when(move || wait.recv().map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))).unwrap();
+    let session = rig.connect_with(vm, None).expect("connects");
+    let channel = session.open_exec("exit 0").unwrap();
+    fire.send(()).unwrap();
+    let inner = session.inner.clone();
+    runtime::run("the end of the VM", async move { inner.vm.gone().await }).unwrap();
+
+    let error = channel.collect_answered_by(None).unwrap_err();
+
+    let RequestError::Unanswered(WaitError::Failed(error)) = error else {
+        panic!("{error:?}");
+    };
+    assert!(is_vm_exited(&error), "{error}");
+    drop(session);
+    rig.sshd.channels_closed_by_the_end();
+    assert!(rig.sshd.commands().is_empty(), "{:?}", rig.sshd.commands());
+}
+
+#[skuld::test]
+fn an_exec_channel_that_is_dropped_unused_is_closed(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    let session = rig.connect();
+
+    drop(session.open_exec("exit 0").unwrap());
+    drop(session);
+
+    assert_eq!(rig.sshd.channels_closed_by_the_end(), 1);
     assert!(rig.sshd.commands().is_empty(), "{:?}", rig.sshd.commands());
 }
 
@@ -693,7 +754,9 @@ fn the_bound_of_the_answer_takes_over_once_the_command_is_sent(#[fixture(unicode
     arm_boot_bound(&session, Duration::from_secs(3600));
 
     let error = session
-        .exec_collect_answered_by("hold", Some(Deadline::start(Duration::ZERO).unwrap()))
+        .open_exec("hold")
+        .unwrap()
+        .collect_answered_by(Some(Deadline::start(Duration::ZERO).unwrap()))
         .unwrap_err();
 
     assert!(
@@ -709,7 +772,7 @@ fn the_bound_of_sending_does_not_end_the_wait_for_the_answer(#[fixture(unicode_h
     let session = rig.connect();
     arm_boot_bound(&session, Duration::from_secs(3600));
 
-    session.exec_collect_answered_by("exit 0", None).unwrap();
+    session.open_exec("exit 0").unwrap().collect_answered_by(None).unwrap();
 
     let bound = session.inner.deadline.0.borrow().clone();
     assert!(bound.is_none(), "{bound:?}");
