@@ -1,6 +1,6 @@
 //! The macOS guest's commands run on a macOS host, which has the same `sysctl`, `df` and `osascript`.
 
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -225,8 +225,8 @@ printf user > "$HOME/finder""#,
 // The edit of an installed disk =======================================================================================
 
 /// An installed system's Data volume as the directory `volume` below `dir`, with the user template of a release, and the
-/// commands the edit runs on it. `diskutil`, `mount`, `dscl` and `chown` to root are stubs, and so is the read of this
-/// Mac's account database: they need a disk or root. The rest is this Mac's own.
+/// commands the edit runs on it. `diskutil`, `mount`, `dscl` and `chown` are stubs, and so is the read of this Mac's
+/// account database: they need a disk or root. The rest is this Mac's own.
 struct InstalledDisk {
     dir: PathBuf,
     volume: PathBuf,
@@ -236,8 +236,6 @@ impl InstalledDisk {
     fn new(dir: &Path) -> InstalledDisk {
         let volume = dir.join("volume");
         std::fs::create_dir(&volume).unwrap();
-        // What is made in the volume takes its group, `everyone`, until the edit gives the home to `staff`.
-        std::os::unix::fs::chown(&volume, None, Some(12)).unwrap();
         let node = volume.join("private/var/db/dslocal/nodes/Default");
         for made in ["users", "groups"] {
             std::fs::create_dir_all(node.join(made)).unwrap();
@@ -256,7 +254,12 @@ impl InstalledDisk {
         };
         for (file, text) in [
             ("Non_localized/Desktop/.localized", ""),
+            ("Non_localized/Documents/.localized", ""),
+            ("Non_localized/Downloads/.localized", ""),
             ("Non_localized/Library/Preferences/settings.plist", "settings"),
+            ("Non_localized/Movies/.localized", ""),
+            ("Non_localized/Music/.localized", ""),
+            ("Non_localized/Pictures/.localized", ""),
             ("Non_localized/Public/.localized", ""),
             ("Non_localized/Public/Drop Box/.localized", ""),
             ("English.lproj/.CFUserTextEncoding", "0:0"),
@@ -284,7 +287,7 @@ esac"#,
         );
         stub(dir, "mount", r#"[ $# -gt 0 ] || cat "$(dirname "$0")/mounts""#);
         stub(dir, "dscl", "");
-        stub(dir, "chown", r#"[ "$1" = root:wheel ] || exec /usr/sbin/chown "$@""#);
+        stub(dir, "chown", r#"printf '%s\n' "$*" >> "$(dirname "$0")/chowned""#);
         stub(
             dir,
             "plutil",
@@ -314,7 +317,42 @@ exec /usr/bin/plutil "$@""#,
     }
 }
 
-/// The template's folders and files, of the shared part and of English, with the modes of macOS 27's provisioning.
+impl Drop for InstalledDisk {
+    /// An entry that denies its own deletion cannot be removed with the test's directory.
+    fn drop(&mut self) {
+        let cleared = std::process::Command::new("/bin/chmod")
+            .args(["-R", "-N"])
+            .arg(&self.volume)
+            .status();
+        if !std::thread::panicking() {
+            assert!(cleared.unwrap().success());
+        }
+    }
+}
+
+/// The access control list of `path` as `ls` prints it, one entry a line, and whether it is hidden from the Finder.
+fn protection(path: &Path) -> (String, bool) {
+    let run = |program: &str, args: &[&str]| {
+        let output = std::process::Command::new(program)
+            .args(args)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{program} {}: {output:?}", path.display());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let listed = run("/bin/ls", &["-lde"]);
+    let acl = listed
+        .lines()
+        .skip(1)
+        .map(|line| format!("{}\n", line.trim()))
+        .collect();
+    let flags = run("/usr/bin/stat", &["-f", "%Sf"]);
+    (acl, flags.trim().split(',').any(|flag| flag == "hidden"))
+}
+
+/// The template's folders and files, of the shared part and of English, with the owner, the modes, the access control
+/// lists and the flag of macOS 27's provisioning.
 #[skuld::test]
 fn the_edit_fills_the_home_from_the_installed_systems_own_template(#[fixture(unicode_home)] dir: &Path) {
     let disk = InstalledDisk::new(dir);
@@ -323,23 +361,38 @@ fn the_edit_fills_the_home_from_the_installed_systems_own_template(#[fixture(uni
 
     assert!(output.status.success(), "{output:?}");
     let home = disk.volume.join("Users/user");
-    for (path, expected) in [
-        ("", 0o750),
-        (".CFUserTextEncoding", 0o600),
-        ("Desktop", 0o700),
-        ("Desktop/.localized", 0o644),
-        ("Library", 0o700),
-        ("Library/Preferences", 0o700),
-        ("Library/Preferences/settings.plist", 0o600),
-        ("Library/words", 0o600),
-        ("Public", 0o755),
-        ("Public/Drop Box", 0o733),
+    let kept = "0: group:everyone deny delete\n";
+    for (path, expected, acl, hidden) in [
+        ("", 0o750, kept, false),
+        (".CFUserTextEncoding", 0o400, "", false),
+        ("Desktop", 0o700, kept, false),
+        ("Desktop/.localized", 0o644, "", false),
+        ("Documents", 0o700, kept, false),
+        ("Downloads", 0o700, kept, false),
+        ("Library", 0o700, kept, true),
+        ("Library/Preferences", 0o700, "", false),
+        ("Library/Preferences/settings.plist", 0o600, "", false),
+        ("Library/words", 0o600, "", false),
+        ("Movies", 0o700, "", false),
+        ("Music", 0o700, kept, false),
+        ("Pictures", 0o700, kept, false),
+        ("Public", 0o755, kept, false),
+        ("Public/Drop Box", 0o733, "", false),
     ] {
         let path = home.join(path);
         assert_eq!(mode(&path), Some(expected), "{}", path.display());
-        let metadata = std::fs::metadata(&path).unwrap();
-        assert_eq!((metadata.uid(), metadata.gid()), (501, 20), "{}", path.display());
+        assert_eq!(protection(&path), (acl.to_owned(), hidden), "{}", path.display());
     }
+    let private = disk.volume.join("private/var/db");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("chowned")).unwrap(),
+        format!(
+            "root:wheel {}\n-R 501:20 {}\nroot:wheel {}\n",
+            private.join("dslocal/nodes/Default/users/user.plist").display(),
+            home.display(),
+            private.join("com.apple.xpc.launchd/disabled.plist").display(),
+        )
+    );
     assert_eq!(std::fs::read_to_string(home.join("Library/words")).unwrap(), "English");
 }
 

@@ -89,9 +89,9 @@ for group in admin com.apple.access_ssh; do
     plutil -lint "$members" > /dev/null
 done
 
-# The home as macOS makes it for a new account, from the installed system's own user template and with the modes that
-# macOS 27's provisioning sets. That system has not booted yet, so none of its programs writes to the home or protects
-# folders of it from root.
+# The home as macOS makes it for a new account, from the installed system's own user template and with the modes, the
+# access control lists and the flag that macOS 27's provisioning sets and the template lacks. That system has not booted
+# yet, so none of its programs writes to the home or protects folders of it from root.
 home=$root/Users/$user
 templates="$root/Library/User Template"
 mkdir -p "$home"
@@ -108,6 +108,12 @@ find "$home" -mindepth 1 -type d -exec chmod 700 {} +
 find "$home" -type f ! -name .localized -exec chmod 600 {} +
 chmod 755 "$home/Public"
 chmod 733 "$home/Public/Drop Box"
+chmod 400 "$home/.CFUserTextEncoding"
+for kept in "$home" "$home/Desktop" "$home/Documents" "$home/Downloads" "$home/Library" "$home/Music" \
+    "$home/Pictures" "$home/Public"; do
+    chmod +a "group:everyone deny delete" "$kept"
+done
+chflags hidden "$home/Library"
 
 touch "$root/private/var/db/.AppleSetupDone"
 

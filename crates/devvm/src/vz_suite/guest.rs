@@ -137,21 +137,38 @@ impl MacosEngine {
     }
 }
 
-/// What macOS's user template puts in the account's home, and the mode it has there, as macOS 27's provisioning sets it:
-/// the folders, and one file deep in them. A login makes only some of the folders.
-const HOME: [(&str, &str); 11] = [
-    ("Desktop", "drwx------"),
-    ("Documents", "drwx------"),
-    ("Downloads", "drwx------"),
-    ("Library", "drwx------"),
-    ("Library/Preferences", "drwx------"),
-    ("Library/Preferences/.GlobalPreferences.plist", "-rw-------"),
-    ("Movies", "drwx------"),
-    ("Music", "drwx------"),
-    ("Pictures", "drwx------"),
-    ("Public", "drwxr-xr-x"),
-    ("Public/Drop Box", "drwx-wx-wx"),
+/// The account's home and what macOS's user template puts in it, with what [`PROTECTION`] prints for each, as macOS 27's
+/// provisioning sets it: the folders, and a file in the home and one deep in it. A login makes only some of the folders.
+const HOME: [(&str, &str); 13] = [
+    ("", "drwxr-x--- user:staff\n 0: group:everyone deny delete\n"),
+    (".CFUserTextEncoding", "-r-------- user:staff\n"),
+    ("Desktop", "drwx------ user:staff\n 0: group:everyone deny delete\n"),
+    ("Documents", "drwx------ user:staff\n 0: group:everyone deny delete\n"),
+    ("Downloads", "drwx------ user:staff\n 0: group:everyone deny delete\n"),
+    (
+        "Library",
+        "drwx------ user:staff\nhidden\n 0: group:everyone deny delete\n",
+    ),
+    ("Library/Preferences", "drwx------ user:staff\n"),
+    (
+        "Library/Preferences/.GlobalPreferences.plist",
+        "-rw------- user:staff\n",
+    ),
+    ("Movies", "drwx------ user:staff\n"),
+    ("Music", "drwx------ user:staff\n 0: group:everyone deny delete\n"),
+    ("Pictures", "drwx------ user:staff\n 0: group:everyone deny delete\n"),
+    ("Public", "drwxr-xr-x user:staff\n 0: group:everyone deny delete\n"),
+    ("Public/Drop Box", "drwx-wx-wx user:staff\n"),
 ];
+
+/// Prints the mode and the owner of `$1`, `hidden` if it has that flag, and its access control list.
+const PROTECTION: &str = r#"
+stat -f '%Sp %Su:%Sg' "$1"
+case ,$(stat -f %Sf "$1"), in
+*,hidden,*) echo hidden ;;
+esac
+ls -lde "$1" | tail -n +2
+"#;
 
 /// Returns once `user` owns the console and has a Finder, or fails 300 s after it began: the login is an event in the
 /// guest, and SSH answers before it. The condition is written out here, not taken from the build that waits for it too.
@@ -173,16 +190,13 @@ fn assert_logged_in_at_the_console(up: &Up) {
     assert!(domain.starts_with("gui/501"), "{domain}");
 }
 
-/// The home of `user` holds [`HOME`], all of it the account's.
+/// The home of `user` is and holds [`HOME`].
 fn assert_home_is_whole(up: &Up, what: &str) {
-    for (path, mode) in HOME {
+    for (path, expected) in HOME {
+        let path = format!("/Users/user/{path}");
         assert_eq!(
-            run_ok_as(
-                &**up,
-                RunAs::Elevated,
-                &["stat", "-f", "%Sp %Su:%Sg", &format!("/Users/user/{path}")]
-            ),
-            format!("{mode} user:staff\n"),
+            run_ok_as(&**up, RunAs::Elevated, &["sh", "-c", PROTECTION, "sh", &path]),
+            expected,
             "{what}: {path}"
         );
     }
