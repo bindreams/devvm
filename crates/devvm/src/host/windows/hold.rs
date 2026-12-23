@@ -1,4 +1,4 @@
-//! A hold on Windows: the file open with share mode 0.
+//! A hold on Windows: the file open with share mode 0, or, for a shared hold, one that lets others only read.
 //!
 //! A final name is never delete-pending from our deletes (the rename away comes before the mark), so no call here looks
 //! for that.
@@ -24,7 +24,7 @@ use windows_sys::Win32::System::WindowsProgramming::FILE_RENAME_FLAG_POSIX_SEMAN
 use super::create_file::{Failure, open};
 use super::file_id;
 use super::wide;
-use crate::host::{DELETING_DRAW_BYTES, FileId, Hold, HoldOutcome, deleting_name, is_a_link, is_absent};
+use crate::host::{DELETING_DRAW_BYTES, FileId, HeldFile, Hold, HoldOutcome, deleting_name, is_a_link, is_absent};
 use crate::random;
 
 /// Marks `file`, open with `DELETE` access, for deletion: `FileDispositionInfoEx` with `FILE_DISPOSITION_FLAG_DELETE`
@@ -68,9 +68,14 @@ fn mark_deleted(file: &File, flags: u32) -> Result<(), Failure> {
     Ok(())
 }
 
+/// A file open with the share mode of a hold, exclusive or shared.
+#[derive(Debug)]
+struct SharingFile(File);
+
+/// The exclusive hold.
 #[derive(Debug)]
 pub(super) struct WindowsHold {
-    file: File,
+    held: SharingFile,
     /// Where the file was taken, absolute: the directory it is renamed in before it is deleted.
     path: PathBuf,
 }
@@ -78,7 +83,10 @@ pub(super) struct WindowsHold {
 impl WindowsHold {
     /// `path` is absolute.
     fn of(file: File, path: PathBuf) -> WindowsHold {
-        WindowsHold { file, path }
+        WindowsHold {
+            held: SharingFile(file),
+            path,
+        }
     }
 
     /// Renames the file through its handle to its deleting name ([`deleting_name`]) for the digits `draw` gives, with
@@ -124,7 +132,7 @@ impl WindowsHold {
         }
         // SAFETY: the handle is open with `DELETE` access, and the buffer is a `FILE_RENAME_INFO` of the size passed.
         let renamed =
-            unsafe { SetFileInformationByHandle(self.file.as_raw_handle(), FileRenameInfoEx, info.cast(), size) };
+            unsafe { SetFileInformationByHandle(self.held.0.as_raw_handle(), FileRenameInfoEx, info.cast(), size) };
         if renamed != 0 {
             return Ok(());
         }
@@ -135,7 +143,7 @@ impl WindowsHold {
         // SAFETY: as above; the union's `Flags` are cleared, so its `ReplaceIfExists` is false.
         let renamed = unsafe {
             (*info).Anonymous.Flags = 0;
-            SetFileInformationByHandle(self.file.as_raw_handle(), FileRenameInfo, info.cast(), size)
+            SetFileInformationByHandle(self.held.0.as_raw_handle(), FileRenameInfo, info.cast(), size)
         };
         if renamed == 0 {
             return Err(Failure::last());
@@ -146,7 +154,7 @@ impl WindowsHold {
     /// [`Hold::delete`] with the digits of the deleting name drawn by `draw`.
     fn delete_with(self, draw: &mut dyn FnMut() -> [u8; DELETING_DRAW_BYTES]) -> std::io::Result<()> {
         self.rename_away_with(draw)?;
-        Ok(mark_deleted(&self.file, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS)?)
+        Ok(mark_deleted(&self.held.0, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS)?)
     }
 }
 
@@ -269,13 +277,45 @@ pub(super) fn existing(path: &Path) -> std::io::Result<HoldOutcome> {
     }
 }
 
-impl Hold for WindowsHold {
+/// Holds the file at `path` shared, making it if it is missing; `None` while somebody holds it exclusively
+/// (`ERROR_SHARING_VIOLATION`).
+pub(super) fn shared(path: &Path) -> std::io::Result<Option<Box<dyn HeldFile>>> {
+    match open_shared(path, OPEN_ALWAYS) {
+        Ok(file) => sharing(file, path).map(Some),
+        Err(failure) if failure.is_sharing_violation() => Ok(None),
+        Err(failure) => Err(failure.into()),
+    }
+}
+
+/// Holds the file at `path` shared if it is there; `Busy` while somebody holds it exclusively.
+pub(super) fn shared_existing(path: &Path) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
+    match open_shared(path, OPEN_EXISTING) {
+        Ok(file) => sharing(file, path).map(HoldOutcome::Taken),
+        Err(failure) if is_absent(&failure.error) => Ok(HoldOutcome::Absent),
+        Err(failure) if failure.is_sharing_violation() => Ok(HoldOutcome::Busy),
+        Err(failure) => Err(failure.into()),
+    }
+}
+
+/// Opens `path` as a shared hold. The share mode lets others only read, so while one lasts nobody deletes the file
+/// either: its name keeps leading to the file the holders hold.
+fn open_shared(path: &Path, creation: u32) -> Result<File, Failure> {
+    open(path, FILE_GENERIC_READ, FILE_SHARE_READ, creation, LINK_OPEN, None)
+}
+
+/// The shared hold that `file`, opened at `path` by [`open_shared`], is, unless it is a link.
+fn sharing(file: File, path: &Path) -> std::io::Result<Box<dyn HeldFile>> {
+    refuse_link(&file, path)?;
+    Ok(Box::new(SharingFile(file)))
+}
+
+impl HeldFile for SharingFile {
     fn file(&self) -> &File {
-        &self.file
+        &self.0
     }
 
     /// Nothing: `share_with` gives the hold once the process exists.
-    fn pass_to_spawn(&self, _cmd: &mut cosca::Command) -> std::io::Result<()> {
+    fn pass_to_spawn(&self, _cmd: &mut cosca::Command, _descriptor: i32) -> std::io::Result<()> {
         Ok(())
     }
 
@@ -295,7 +335,7 @@ impl Hold for WindowsHold {
         let duplicated = unsafe {
             DuplicateHandle(
                 GetCurrentProcess(),
-                self.file.as_raw_handle() as HANDLE,
+                self.0.as_raw_handle() as HANDLE,
                 target.as_raw_handle() as HANDLE,
                 &mut duplicate,
                 0,
@@ -308,9 +348,25 @@ impl Hold for WindowsHold {
         }
         Ok(())
     }
+}
 
+impl HeldFile for WindowsHold {
+    fn file(&self) -> &File {
+        self.held.file()
+    }
+
+    fn pass_to_spawn(&self, cmd: &mut cosca::Command, descriptor: i32) -> std::io::Result<()> {
+        self.held.pass_to_spawn(cmd, descriptor)
+    }
+
+    fn share_with(&self, process: ProcessId) -> std::io::Result<()> {
+        self.held.share_with(process)
+    }
+}
+
+impl Hold for WindowsHold {
     fn id(&self) -> std::io::Result<FileId> {
-        file_id::of_handle(&self.file)
+        file_id::of_handle(&self.held.0)
     }
 
     /// Renames the file away through the handle, then marks it for deletion; no name is looked up again. The final name

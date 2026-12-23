@@ -29,7 +29,7 @@ use crate::progress::Progress;
 use crate::{Error, ErrorKind, Result};
 
 pub(crate) use crate::access::exec::ExecEnd;
-use crate::access::exec::{ExecChannel, OnceSent};
+use crate::access::exec::{CommandLine, ExecChannel, OnceSent};
 use crate::access::failure::{RequestError, WaitError};
 use crate::access::sftp::Sftp;
 
@@ -939,7 +939,7 @@ impl SshSession {
     /// command was sent [`is_not_started`], unless the VM ended.
     pub(crate) fn exec(
         &self,
-        command: &str,
+        command: impl Into<CommandLine>,
         out: &mut dyn std::io::Write,
         err: &mut dyn std::io::Write,
     ) -> Result<ExecEnd> {
@@ -950,7 +950,7 @@ impl SshSession {
 
     /// [`SshSession::exec`] into memory: the sinks are `Vec`s, so the host output never closes. What is lost after the
     /// status is in [`Output::loss`].
-    pub(crate) fn exec_collect(&self, command: &str) -> Result<Output> {
+    pub(crate) fn exec_collect(&self, command: impl Into<CommandLine>) -> Result<Output> {
         self.open_exec(command)
             .and_then(|channel| channel.collect(OnceSent::Keep))
             .map_err(of_operation)
@@ -958,10 +958,10 @@ impl SshSession {
 
     /// The first half of [`SshSession::exec`]: a channel that the server has confirmed, over which `command` can be
     /// sent. The session's deadline covers it. Nothing was sent when it fails.
-    pub(crate) fn open_exec(&self, command: &str) -> std::result::Result<ExecChannel, RequestError> {
+    pub(crate) fn open_exec(&self, command: impl Into<CommandLine>) -> std::result::Result<ExecChannel, RequestError> {
         runtime::run(
             "opening a channel",
-            ExecChannel::open(self.inner.clone(), command.to_owned()),
+            ExecChannel::open(self.inner.clone(), command.into()),
         )
         .map_err(RequestError::not_sent)?
     }

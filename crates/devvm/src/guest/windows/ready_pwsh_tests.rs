@@ -1,8 +1,10 @@
 //! The readiness probe in a real PowerShell 7 (the `pwsh_wrap` group): the one part of the readiness that runs on the
 //! guest, whose output `assess` reads. The other tests answer it with text written by hand.
 
-use super::{MEDIUM, ProbeOutcome, answer, assess, probe_command};
+use super::{MEDIUM, ProbeOutcome, answer, assess, probe};
 use crate::exit::{ExitStatus, Output};
+use crate::guest::GuestOs;
+use crate::guest::windows::WindowsGuest;
 use crate::guest::windows::wrap::wrap_pwsh_tests::{run, shown};
 use crate::test_groups::{Group, pwsh_wrap};
 
@@ -15,7 +17,7 @@ fn printed(script: &str) -> String {
 
 #[skuld::test]
 fn the_probe_prints_the_session_and_the_integrity_that_assess_reads(#[fixture(pwsh_wrap)] _group: &Group) {
-    let finished = run(&probe_command().unwrap(), "none", None);
+    let finished = run(&WindowsGuest.wrap(&probe()).unwrap(), "none", None);
     assert_eq!(finished.status.code(), Some(0), "{}", shown(&finished));
     let stdout = String::from_utf8_lossy(&finished.stdout).into_owned();
     let (session, integrity) = answer(&stdout).unwrap_or_else(|| panic!("{}", shown(&finished)));

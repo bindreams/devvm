@@ -1,10 +1,13 @@
-//! A hold on a file: the liveness mark of a launch. Whoever holds it exclusively is alive; a process the hold is
-//! shared with (a duplicate of the open file in it) keeps the hold after the holder has closed its own copy, and the OS
-//! ends it when the last holder is gone, killed or not.
+//! A hold on a file: a liveness mark. A process the hold is given to (a duplicate of the open file in it) keeps the hold
+//! after the holder has closed its own copy, and the OS ends it when the last holder is gone, killed or not.
 //!
-//! Windows: the file is open with share mode 0, so no other open of it succeeds. (A `LockFileEx` lock does not do:
-//! it belongs to the handle that took it, not to the file, and a duplicate handle does not carry it. Measured.)
-//! Elsewhere: an exclusive `flock`, which belongs to the open file and so to every duplicate of it.
+//! A hold is exclusive ([`Hold`], the mark of a launch) or shared (a bare [`HeldFile`], the mark of a user of an
+//! installed build): any number of shared holds go together, and none goes with an exclusive one.
+//!
+//! Windows: the file is open with a share mode that refuses the other holds: 0 for an exclusive one, reading alone for a
+//! shared one. (A `LockFileEx` lock does not do: it belongs to the handle that took it, not to the file, and a duplicate
+//! handle does not carry it. Measured.) Elsewhere: a `flock`, which belongs to the open file and so to every duplicate
+//! of it.
 
 use std::fmt;
 use std::fs::File;
@@ -68,24 +71,29 @@ pub(crate) fn claim_of_deleting_name(name: &str) -> Option<&str> {
 
 // The hold ============================================================================================================
 
-/// An exclusive hold on a file, and the open file that carries it.
-pub(crate) trait Hold: Send + fmt::Debug {
+/// A held file, whichever kind of hold is on it: what can be given to a process. Dropping it ends this process's part
+/// of the hold.
+pub(crate) trait HeldFile: Send + Sync + fmt::Debug {
     /// The held file. A duplicate of it keeps the hold, so it goes to another process only through
-    /// [`Hold::pass_to_spawn`] and [`Hold::share_with`].
+    /// [`HeldFile::pass_to_spawn`] and [`HeldFile::share_with`].
     fn file(&self) -> &File;
 
-    /// The first half of giving the hold to a process, before `cmd` spawns it; [`Hold::share_with`] is the second, once
-    /// it exists. The process then keeps the hold after this one is dropped, until it exits, and no other process gets
-    /// it. Off Windows the held file goes to the child as descriptor 3 and stays close-on-exec here. Windows does
-    /// nothing: a handle made inheritable for a child's spawn is inherited by any process spawned meanwhile by a spawn
-    /// outside cosca's lock (std's, as devvm's sidecar tools and ssh are).
-    fn pass_to_spawn(&self, cmd: &mut cosca::Command) -> io::Result<()>;
+    /// The first half of giving the hold to a process, before `cmd` spawns it; [`HeldFile::share_with`] is the second,
+    /// once it exists. The process then keeps the hold after this one is dropped, until it exits, and no other process
+    /// gets it. Off Windows the held file goes to the child as `descriptor`, which the caller picks and nothing else of
+    /// `cmd` has, and stays close-on-exec here. Windows does nothing: a handle made inheritable for a child's spawn is
+    /// inherited by any process spawned meanwhile by a spawn outside cosca's lock (std's, as devvm's sidecar tools and
+    /// ssh are).
+    fn pass_to_spawn(&self, cmd: &mut cosca::Command, descriptor: i32) -> io::Result<()>;
 
-    /// The second half of giving the hold to `process`, which [`Hold::pass_to_spawn`] spawned. Windows puts a
+    /// The second half of giving the hold to `process`, which [`HeldFile::pass_to_spawn`] spawned. Windows puts a
     /// duplicate of the held file in it, not inheritable; elsewhere the process has it already and nothing is done. The
     /// caller holds `process` open, so its identity cannot be taken by another.
     fn share_with(&self, process: ProcessId) -> io::Result<()>;
+}
 
+/// An exclusive hold on a file. Only this kind can delete the file: a shared one would take it from the other holders.
+pub(crate) trait Hold: HeldFile {
     /// The identity of the held file, read from the open file and not from a name: a name can be given to another file
     /// while the hold is kept.
     fn id(&self) -> io::Result<FileId>;
@@ -95,11 +103,11 @@ pub(crate) trait Hold: Send + fmt::Debug {
     fn delete(self: Box<Self>) -> io::Result<()>;
 }
 
-/// How a try to take a hold went. Nothing waits.
+/// How a try to take a hold went: an exclusive one, or with `HoldOutcome<dyn HeldFile>` a shared one. Nothing waits.
 #[derive(Debug)]
-pub(crate) enum HoldOutcome {
-    Taken(Box<dyn Hold>),
-    /// Somebody else holds the file.
+pub(crate) enum HoldOutcome<H: ?Sized = dyn Hold> {
+    Taken(Box<H>),
+    /// Somebody else holds the file in a way that refuses this hold.
     Busy,
     /// There is no such file.
     Absent,

@@ -3,7 +3,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::OtherHost;
 use super::{
-    Comparison, FileId, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome, current, host_exit_width, major_minor,
+    Comparison, FileId, HeldFile, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome, current, host_exit_width,
+    major_minor,
 };
 use crate::Arch;
 use crate::exit::ExitWidth;
@@ -1030,6 +1031,78 @@ fn a_duplicate_of_the_held_file_keeps_the_hold_when_the_holder_is_gone(#[fixture
     drop(taken(current().hold_existing(&path)));
 }
 
+/// The shared hold of the file `path`, which is made if it is missing.
+fn made_shared(host: &dyn Host, path: &Path) -> Box<dyn HeldFile> {
+    host.hold_shared(path)
+        .unwrap()
+        .expect("nobody holds the file exclusively")
+}
+
+/// The shared hold `outcome` took; a refusal fails the test.
+fn taken_shared(outcome: std::io::Result<HoldOutcome<dyn HeldFile>>) -> Box<dyn HeldFile> {
+    match outcome.unwrap() {
+        HoldOutcome::Taken(hold) => hold,
+        other => panic!("expected to take the shared hold, got {other:?}"),
+    }
+}
+
+#[skuld::test]
+fn shared_holds_go_together_and_refuse_an_exclusive_one_until_the_last_is_gone(#[fixture(unicode_home)] home: &Path) {
+    for (name, host) in [("current", current()), ("other", &OtherHost as &dyn Host)] {
+        let path = home.join(name);
+        let first = made_shared(host, &path);
+        let second = taken_shared(host.hold_shared_existing(&path));
+
+        assert!(
+            matches!(host.hold_existing(&path).unwrap(), HoldOutcome::Busy),
+            "{name}"
+        );
+        drop(first);
+        assert!(
+            matches!(host.hold_existing(&path).unwrap(), HoldOutcome::Busy),
+            "{name}"
+        );
+        drop(second);
+        let exclusive = taken(host.hold_existing(&path));
+        assert!(
+            matches!(host.hold_shared_existing(&path).unwrap(), HoldOutcome::Busy),
+            "{name}"
+        );
+        assert!(host.hold_shared(&path).unwrap().is_none(), "{name}");
+        drop(exclusive);
+        drop(taken_shared(host.hold_shared_existing(&path)));
+    }
+}
+
+#[skuld::test]
+fn a_shared_hold_makes_a_missing_file_only_when_asked_to(#[fixture(unicode_home)] home: &Path) {
+    for (name, host) in [("current", current()), ("other", &OtherHost as &dyn Host)] {
+        let path = home.join(name);
+        assert!(
+            matches!(host.hold_shared_existing(&path).unwrap(), HoldOutcome::Absent),
+            "{name}"
+        );
+        assert!(!path.exists(), "{name}");
+
+        drop(made_shared(host, &path));
+
+        assert!(path.exists(), "{name}");
+        assert!(host.hold_shared(&home.join("gone").join("x")).is_err(), "{name}");
+    }
+}
+
+/// What lets a VM keep the hold after its devvm is gone: a lock that ends with the holder's own handle does not do.
+#[skuld::test]
+fn a_duplicate_of_a_file_held_shared_keeps_the_hold_when_the_holder_is_gone(#[fixture(unicode_home)] home: &Path) {
+    let path = home.join("x.lock");
+    let hold = made_shared(current(), &path);
+    let duplicate = hold.file().try_clone().unwrap();
+    drop(hold);
+    assert!(matches!(current().hold_existing(&path).unwrap(), HoldOutcome::Busy));
+    drop(duplicate);
+    drop(taken(current().hold_existing(&path)));
+}
+
 #[skuld::test]
 fn deleting_a_hold_removes_the_file_and_frees_the_name(#[fixture(unicode_home)] home: &Path) {
     let path = home.join("x.hold");
@@ -1144,9 +1217,14 @@ fn holding_an_existing_name_that_is_a_symlink_opens_nothing_through_it_on_every_
     let link = home.join("x.sock.hold");
     symlink(&victim, &link);
     on_both_hosts(|host| {
-        let error = host.hold_existing(&link).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
-        assert!(error.to_string().contains("is a link"), "{error}");
+        for error in [
+            host.hold_existing(&link).unwrap_err(),
+            host.hold_shared_existing(&link).unwrap_err(),
+            host.hold_shared(&link).unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+            assert!(error.to_string().contains("is a link"), "{error}");
+        }
     });
     std::fs::File::open(&victim)
         .unwrap()

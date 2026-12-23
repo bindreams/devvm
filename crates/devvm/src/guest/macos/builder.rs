@@ -646,7 +646,7 @@ fn copy_to_guest(
 
 /// Runs `command` over `session`; it fails as [`checked`] says.
 fn run_checked(session: &SshSession, command: &Command, what: &str) -> Result<()> {
-    checked(&session.exec_collect(&MacosGuest.wrap(command)?)?, what)
+    checked(&session.exec_collect(MacosGuest.command_line(command)?)?, what)
 }
 
 /// Another status than 0 is `unavailable`: `what`, the status, the command's stderr, and any loss of output as a step.

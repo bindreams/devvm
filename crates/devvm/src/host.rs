@@ -59,7 +59,7 @@ pub(crate) use file_id::{Comparison, FileId};
     )
 )]
 pub(crate) use hold::{DELETING_DRAW_BYTES, deleting_name};
-pub(crate) use hold::{Hold, HoldOutcome, claim_of_deleting_name, claim_of_new_name, new_name};
+pub(crate) use hold::{HeldFile, Hold, HoldOutcome, claim_of_deleting_name, claim_of_new_name, new_name};
 pub(crate) use watch::{Link, ProcessWatch};
 
 /// How [`Host::make_private`] found its file.
@@ -364,6 +364,14 @@ pub(crate) trait Host: Send + Sync {
     /// `path` is `InvalidInput`, "is a link": it is not opened through.
     fn hold_existing(&self, path: &Path) -> std::io::Result<HoldOutcome>;
 
+    /// Holds the file `path` shared, making it if it is missing (its directory exists); `None` while somebody holds it
+    /// exclusively. Any number of shared holds go together, and while one lasts [`Host::hold_existing`] is `Busy`. It
+    /// never waits, and a link at `path` is refused as `hold_existing` refuses it.
+    fn hold_shared(&self, path: &Path) -> std::io::Result<Option<Box<dyn HeldFile>>>;
+
+    /// [`Host::hold_shared`] of a file that is there: a missing one is `Absent` and is not made.
+    fn hold_shared_existing(&self, path: &Path) -> std::io::Result<HoldOutcome<dyn HeldFile>>;
+
     /// Removes `path`, a leftover claim file under its deleting name ([`deleting_name`]): its name may stay until the
     /// last handle to the file closes. `Ok` also when someone is deleting it right now (Windows: it is held, or its
     /// deletion is pending), which is theirs to finish. Any other failure, `NotFound` included, is returned.
@@ -436,6 +444,12 @@ pub(crate) fn read_from(path: &Path, from: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// `path` as the system spells it (its case, no links, no `..`), so that two spellings of one path compare equal; `path`
+/// itself when that cannot be told, as for one that is not there.
+pub(crate) fn canonical_or_raw(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Deletes whatever is at `path`, a name devvm owns, and succeeds when nothing is there: a link is deleted as a link and

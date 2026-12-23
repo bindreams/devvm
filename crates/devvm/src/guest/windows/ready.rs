@@ -5,10 +5,11 @@
 //! The probe is an ordinary wrapped command, so a plain session answers it with 126 (the wrapper's own session check)
 //! and nothing runs; one that reaches the user's session reports the session and the integrity level it runs at.
 
-use super::wrap::{NOT_IN_SESSION, wrap};
+use super::WindowsGuest;
+use super::wrap::NOT_IN_SESSION;
 use crate::access::SshSession;
 use crate::exit::{ExitStatus, Output};
-use crate::guest::Readiness;
+use crate::guest::{GuestOs, Readiness};
 use crate::{Command, Error, ErrorKind, Result};
 
 #[cfg(test)]
@@ -47,10 +48,10 @@ enum ProbeOutcome {
 /// `connection-lost`: the engine's wait reconnects, since a guest may restart during its boot. No bound here: the
 /// caller's boot bound ends the wait and names the last answer.
 pub(super) fn wait(ssh: &SshSession) -> Result<Readiness> {
-    let command = probe_command()?;
+    let command = WindowsGuest.command_line(&probe())?;
     let mut last = "nothing yet".to_owned();
     loop {
-        let output = ssh.exec_collect(&command).map_err(|e| {
+        let output = ssh.exec_collect(command.clone()).map_err(|e| {
             let kind = e.kind();
             e.with_context(
                 kind,
@@ -66,15 +67,8 @@ pub(super) fn wait(ssh: &SshSession) -> Result<Readiness> {
     }
 }
 
-/// The probe as the script sshd hands to ssh-broker.
-fn probe_command() -> Result<String> {
-    wrap(&Command::new([
-        "pwsh",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        PROBE,
-    ]))
+fn probe() -> Command {
+    Command::new(["pwsh", "-NoProfile", "-NonInteractive", "-Command", PROBE])
 }
 
 fn assess(output: &Output) -> ProbeOutcome {

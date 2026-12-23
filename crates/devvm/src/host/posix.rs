@@ -11,8 +11,9 @@ use cosca::identity::ProcessId;
 
 use super::names::{posix_problem, unix_run_dir};
 use super::{
-    Accel, ChangeDirModeError, Entry, FileId, Hold, HoldOutcome, Host, Link, MakePrivateError, MakePrivateOutcome,
-    ProcessWatch, SystemDirs, Unavailable, after_failed_write, create_new_with, look_failed, nearest_existing_dir,
+    Accel, ChangeDirModeError, Entry, FileId, HeldFile, Hold, HoldOutcome, Host, Link, MakePrivateError,
+    MakePrivateOutcome, ProcessWatch, SystemDirs, Unavailable, after_failed_write, create_new_with, look_failed,
+    nearest_existing_dir,
 };
 use crate::backend::qemu::uds::UnixStream;
 use crate::exit::ExitWidth;
@@ -329,6 +330,14 @@ impl<M: UnixOs> Host for M {
 
     fn hold_existing(&self, path: &Path) -> std::io::Result<HoldOutcome> {
         hold::existing(self, path)
+    }
+
+    fn hold_shared(&self, path: &Path) -> std::io::Result<Option<Box<dyn HeldFile>>> {
+        hold::shared(self, path)
+    }
+
+    fn hold_shared_existing(&self, path: &Path) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
+        hold::shared_existing(self, path)
     }
 
     /// A delete is one `unlink` here, so nobody is ever half way through one.

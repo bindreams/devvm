@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use crate::access::session::RETRY_PAUSE;
 use crate::access::{
-    Attempts, Deadline, ExecChannel, ExecEnd, Keepalive, RequestError, SshSession, SshTarget, WaitError, humanly,
-    is_vm_exited,
+    Attempts, CommandLine, Deadline, ExecChannel, ExecEnd, Keepalive, RequestError, SshSession, SshTarget, WaitError,
+    humanly, is_vm_exited,
 };
 use crate::backend::{
     AwaitEndOutcome, KillOutcome, MACOS_PROCESS_END_BOUND, Machine, NOT_ASKED, RequestBounds, process_remains_text,
@@ -36,7 +36,7 @@ mod requested_tests;
 mod stop_tests;
 
 pub(super) fn run(guest: &dyn GuestOs, session: &SshSession, cmd: &Command) -> Result<Output> {
-    session.exec_collect(&guest.wrap(cmd)?)
+    session.exec_collect(guest.command_line(cmd)?)
 }
 
 /// Runs `cmd`, writing its output to `out` and `err` as it arrives. The command's status is the result: what could not
@@ -49,7 +49,7 @@ pub(super) fn run_to(
     err: &mut dyn Write,
     warn: &dyn Fn(Error),
 ) -> Result<ExitStatus> {
-    match session.exec(&guest.wrap(cmd)?, out, err)? {
+    match session.exec(guest.command_line(cmd)?, out, err)? {
         ExecEnd::Finished(status) => Ok(status),
         ExecEnd::FinishedWithLoss { status, lost } => {
             warn(lost);
@@ -566,12 +566,14 @@ fn send_request(
             return Ok(());
         };
         session.set_deadline(bounds.send());
-        let line = guest.wrap(&command).map_err(|e| not_sent(e.into(), lost.as_ref()))?;
-        let asked = session.open_exec(&line).and_then(|channel| {
+        let line = guest
+            .command_line(&command)
+            .map_err(|e| not_sent(e.into(), lost.as_ref()))?;
+        let asked = session.open_exec(line.clone()).and_then(|channel| {
             if let Some(mark) = &mut mark {
                 mark.before_send();
             }
-            run_shutdown_command(channel, &command, bounds.answer())
+            run_shutdown_command(channel, &line, bounds.answer())
         });
         match silence_is_going_down(asked) {
             Err(RequestError::NotSent(WaitError::Failed(e))) if !matches!(bounds, StopBounds::NoWait(_)) => {
@@ -639,20 +641,21 @@ pub(crate) fn shut_down_by_command(
 ) -> Result<()> {
     // The deadline of the connect must not end the shutdown command.
     session.lift_deadline();
+    let command = guest.command_line(command)?;
     let asked = session
-        .open_exec(&guest.wrap(command)?)
-        .and_then(|channel| run_shutdown_command(channel, command, None));
+        .open_exec(command.clone())
+        .and_then(|channel| run_shutdown_command(channel, &command, None));
     silence_is_going_down(asked)?;
     machine.await_end()
 }
 
-/// Runs a guest's shutdown `command` over `channel`, opened for it as the guest wraps it. The session's deadline covers
+/// Runs a guest's shutdown `command` over `channel`, opened for it. The session's deadline covers
 /// sending it; `answer` covers its status, and `None` is no limit. A command that TERM or HUP ended without a core dump
 /// (how a guest going down ends its processes) has started the shutdown. Another status than 0 is a refusal:
 /// `unavailable`, naming the command and the status.
 fn run_shutdown_command(
     channel: ExecChannel,
-    command: &Command,
+    command: &CommandLine,
     answer: Option<Deadline>,
 ) -> std::result::Result<(), RequestError> {
     match channel.collect_answered_by(answer) {
@@ -660,8 +663,7 @@ fn run_shutdown_command(
         Ok(output) => Err(RequestError::Refused(Error::new(
             ErrorKind::Unavailable,
             format!(
-                "the guest's shutdown command `{}` ended with {}: {}",
-                command.argv.join(" "),
+                "the guest's shutdown command `{command}` ended with {}: {}",
                 output.status.describe(),
                 output.stderr_lossy().trim()
             ),

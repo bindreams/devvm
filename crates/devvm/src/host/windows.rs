@@ -21,8 +21,8 @@ use super::Hold;
 use super::entry;
 use super::names::{windows_colon_path, windows_problem, windows_run_dir};
 use super::{
-    Accel, ChangeDirModeError, Entry, FileId, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome, ProcessWatch,
-    SystemDirs, Unavailable, fill_new,
+    Accel, ChangeDirModeError, Entry, FileId, HeldFile, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome,
+    ProcessWatch, SystemDirs, Unavailable, fill_new,
 };
 use crate::exit::ExitWidth;
 use crate::{Arch, Error, ErrorKind, Result};
@@ -357,6 +357,14 @@ impl Host for WindowsHost {
 
     fn hold_existing(&self, path: &Path) -> std::io::Result<HoldOutcome> {
         hold::existing(path)
+    }
+
+    fn hold_shared(&self, path: &Path) -> std::io::Result<Option<Box<dyn HeldFile>>> {
+        hold::shared(path)
+    }
+
+    fn hold_shared_existing(&self, path: &Path) -> std::io::Result<HoldOutcome<dyn HeldFile>> {
+        hold::shared_existing(path)
     }
 
     fn remove_deleting_name(&self, path: &Path) -> std::io::Result<()> {
