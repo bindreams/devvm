@@ -370,7 +370,6 @@ impl Backend for FakeBackend {
         Ok(Box::new(FakeMachine {
             vm,
             record,
-            ssh: Vec::new(),
             serial_log: spec.serial_log.clone(),
             state_dir: state_dir.to_path_buf(),
             launched: Some((self.launched.clone(), index)),
@@ -399,7 +398,6 @@ impl Backend for FakeBackend {
         Ok(Box::new(FakeMachine {
             vm,
             record: record.clone(),
-            ssh: record.ssh.iter().map(|e| (e.endpoint, e.addr)).collect(),
             serial_log: record.serial_log.clone(),
             state_dir: PathBuf::new(),
             launched: None,
@@ -453,7 +451,6 @@ impl Backend for FakeBackend {
 struct FakeMachine {
     vm: VmProcess,
     record: MachineRecord,
-    ssh: Vec<(Endpoint, SocketAddr)>,
     serial_log: PathBuf,
     /// Where the VM writes its `started` file.
     state_dir: PathBuf,
@@ -488,10 +485,6 @@ impl Machine for FakeMachine {
         self.record.clone()
     }
 
-    fn ssh_endpoints(&self) -> &[(Endpoint, SocketAddr)] {
-        &self.ssh
-    }
-
     fn serial_log(&self) -> &Path {
         &self.serial_log
     }
@@ -503,7 +496,6 @@ impl Machine for FakeMachine {
         }
         let own = SocketAddr::from((Ipv4Addr::LOCALHOST, fake_vm::await_port(&self.vm, &self.state_dir)));
         let addr = self.ssh_endpoint.unwrap_or(own);
-        self.ssh = vec![(Endpoint::Normal, addr)];
         self.record.ssh = vec![SshEndpoint {
             endpoint: Endpoint::Normal,
             addr,
@@ -552,7 +544,7 @@ impl Machine for FakeMachine {
 
     /// Counts the reset: the fake guest's boot id changes when the code around it reads the count.
     fn reset(&mut self) -> Result<()> {
-        if self.ssh.is_empty() {
+        if self.record.ssh.is_empty() {
             return Err(Error::new(
                 ErrorKind::Internal,
                 "a fake machine that has not run cannot be reset",
@@ -609,9 +601,9 @@ impl FakeMachine {
     /// record was taken before the machine ran, the port the VM reported in its state directory.
     fn endpoint(&self) -> Result<SocketAddr> {
         if self.ssh_endpoint.is_none()
-            && let Some((_, addr)) = self.ssh.first()
+            && let Some(endpoint) = self.record.ssh.first()
         {
-            return Ok(*addr);
+            return Ok(endpoint.addr);
         }
         let started = self
             .serial_log

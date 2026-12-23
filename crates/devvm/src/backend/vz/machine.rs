@@ -231,7 +231,6 @@ impl Helper {
 /// A helper running a bundle's VM.
 pub(crate) struct VzMachine {
     helper: Helper,
-    ssh: Vec<(Endpoint, SocketAddr)>,
     /// `None` for a machine found with `attach`: already running, and not this process's to contain.
     launch: Option<Launch>,
 }
@@ -248,7 +247,6 @@ impl VzMachine {
     pub(super) fn launched(launched: Launched, forwards: Vec<Endpoint>) -> VzMachine {
         VzMachine {
             helper: launched.helper,
-            ssh: Vec::new(),
             launch: Some(Launch {
                 forwards,
                 start: launched.start,
@@ -267,7 +265,6 @@ impl VzMachine {
     ) -> Result<VzMachine> {
         let log = helper_log(directory_of(&record.serial_log, "the machine's serial log")?);
         Ok(VzMachine {
-            ssh: record.ssh.iter().map(|e| (e.endpoint, e.addr)).collect(),
             helper: Helper {
                 endpoint: QmpEndpoint::from_record(&record.control),
                 process,
@@ -341,10 +338,6 @@ impl Machine for VzMachine {
         self.helper.record.clone()
     }
 
-    fn ssh_endpoints(&self) -> &[(Endpoint, SocketAddr)] {
-        &self.ssh
-    }
-
     fn serial_log(&self) -> &Path {
         &self.helper.record.serial_log
     }
@@ -369,16 +362,12 @@ impl Machine for VzMachine {
                     format!("the {PROGRAM} relays no port for the {endpoint:?} endpoint"),
                 ));
             };
-            ssh.push((*endpoint, SocketAddr::from((Ipv4Addr::LOCALHOST, port))));
-        }
-        self.helper.record.ssh = ssh
-            .iter()
-            .map(|(endpoint, addr)| SshEndpoint {
+            ssh.push(SshEndpoint {
                 endpoint: *endpoint,
-                addr: *addr,
-            })
-            .collect();
-        self.ssh = ssh;
+                addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            });
+        }
+        self.helper.record.ssh = ssh;
         Ok(())
     }
 

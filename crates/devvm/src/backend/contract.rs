@@ -110,7 +110,7 @@ pub(crate) fn prepared(target: &dyn ContractTarget, world: &World, root: &Path, 
 }
 
 fn first_endpoint(machine: &dyn Machine) -> SocketAddr {
-    machine.ssh_endpoints().first().expect("a machine has an endpoint").1
+    machine.record().ssh.first().expect("a machine has an endpoint").addr
 }
 
 /// The leftover files that exist now, to tell a machine's own from the ones that were there before it.
@@ -196,12 +196,10 @@ pub(crate) fn launch_reports_a_live_process_and_loopback_endpoints(target: &dyn 
     // The endpoints exist once the machine runs: on some backends the ports are chosen then.
     machine.resume().unwrap();
     let record = machine.record();
-    assert!(!machine.ssh_endpoints().is_empty());
-    for (_, addr) in machine.ssh_endpoints() {
+    assert!(!record.ssh.is_empty(), "the record names the endpoints");
+    for addr in record.ssh.iter().map(|e| e.addr) {
         assert!(addr.ip().is_loopback(), "{addr} is not a loopback address");
     }
-    let recorded: Vec<_> = record.ssh.iter().map(|e| (e.endpoint, e.addr)).collect();
-    assert_eq!(recorded, machine.ssh_endpoints(), "the record names the endpoints");
     assert_eq!(record.serial_log, spec.serial_log, "the record names the serial log");
     machine.kill(None).unwrap();
 }

@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,8 +9,8 @@ use crate::ErrorKind;
 use crate::access::RequestError;
 use crate::backend::contract::{self, ContractTarget};
 use crate::backend::{
-    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, Detail, Endpoint, KillOutcome, Machine, MachineRecord,
-    MachineSpec, RequestBounds, Storage,
+    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, Detail, KillOutcome, Machine, MachineRecord, MachineSpec,
+    RequestBounds, Storage,
 };
 use crate::contain::VmProcess;
 use crate::store::layers::{ChainLease, LayerStore};
@@ -21,15 +20,14 @@ use crate::test_support::fixtures::unicode_home;
 /// The processes of the machines that `await_booted` was called for.
 type Awaited = Arc<Mutex<HashSet<u32>>>;
 
-/// A backend like QEMU in two respects: a frozen machine has no endpoints yet, and asking for them is a mistake; and a
-/// machine that has not booted yet cannot be shut down gracefully, so a shutdown before `await_booted` is a mistake.
-struct EndpointsAfterResume(Arc<dyn Backend>, Awaited);
+/// A backend like QEMU in that a machine that has not booted yet cannot be shut down gracefully: a shutdown before
+/// `await_booted` is a mistake.
+struct ShutdownAfterBoot(Arc<dyn Backend>, Awaited);
 
-impl Backend for EndpointsAfterResume {
+impl Backend for ShutdownAfterBoot {
     fn launch(&self, spec: &MachineSpec) -> crate::Result<Box<dyn Machine>> {
         Ok(Box::new(Strict {
             inner: self.0.launch(spec)?,
-            resumed: false,
             awaited: self.1.clone(),
         }))
     }
@@ -37,7 +35,6 @@ impl Backend for EndpointsAfterResume {
     fn attach(&self, rec: &MachineRecord) -> crate::Result<Box<dyn Machine>> {
         Ok(Box::new(Strict {
             inner: self.0.attach(rec)?,
-            resumed: true,
             awaited: self.1.clone(),
         }))
     }
@@ -69,7 +66,6 @@ impl Backend for EndpointsAfterResume {
 
 struct Strict {
     inner: Box<dyn Machine>,
-    resumed: bool,
     awaited: Awaited,
 }
 
@@ -78,22 +74,12 @@ impl Machine for Strict {
         self.inner.record()
     }
 
-    fn ssh_endpoints(&self) -> &[(Endpoint, SocketAddr)] {
-        assert!(
-            self.resumed,
-            "the endpoints of a machine that has not run are not known"
-        );
-        self.inner.ssh_endpoints()
-    }
-
     fn serial_log(&self) -> &Path {
         self.inner.serial_log()
     }
 
     fn resume(&mut self) -> crate::Result<()> {
-        self.inner.resume()?;
-        self.resumed = true;
-        Ok(())
+        self.inner.resume()
     }
 
     fn release(&mut self) -> crate::Result<()> {
@@ -133,7 +119,7 @@ impl Machine for Strict {
     }
 }
 
-/// The fake target behind [`EndpointsAfterResume`]. Its `await_booted` is only valid on a running machine, and counts.
+/// The fake target behind [`ShutdownAfterBoot`]. Its `await_booted` is only valid on a running machine, and counts.
 struct StrictTarget {
     inner: FakeTarget,
     booted_waits: AtomicUsize,
@@ -152,7 +138,7 @@ impl StrictTarget {
 
 impl ContractTarget for StrictTarget {
     fn backend(&self) -> Arc<dyn Backend> {
-        Arc::new(EndpointsAfterResume(self.inner.backend(), self.awaited.clone()))
+        Arc::new(ShutdownAfterBoot(self.inner.backend(), self.awaited.clone()))
     }
 
     fn parent_layer(&self, store: &LayerStore) -> ChainLease {
@@ -184,9 +170,8 @@ impl ContractTarget for StrictTarget {
     }
 
     fn await_booted(&self, machine: &dyn Machine) -> crate::Result<()> {
-        // A machine that has not been resumed has no endpoints, and the call panics.
-        assert!(!machine.ssh_endpoints().is_empty(), "the machine was not resumed");
         let record = machine.record();
+        assert!(!record.ssh.is_empty(), "the machine was not resumed");
         assert!(
             VmProcess::attach(&record.process).unwrap().is_some(),
             "the machine is not running"
@@ -257,10 +242,6 @@ struct Deleting(Box<dyn Machine>);
 impl Machine for Deleting {
     fn record(&self) -> MachineRecord {
         self.0.record()
-    }
-
-    fn ssh_endpoints(&self) -> &[(Endpoint, SocketAddr)] {
-        self.0.ssh_endpoints()
     }
 
     fn serial_log(&self) -> &Path {
@@ -578,7 +559,7 @@ fn fake_has_run_only_after_the_process_runs(#[fixture(unicode_home)] home: &Path
     let mut machine = target.backend().launch(&spec).unwrap();
     assert!(!target.has_run(&spec));
     machine.resume().unwrap();
-    let port = machine.ssh_endpoints()[0].1.port();
+    let port = machine.record().ssh[0].addr.port();
     let vm = crate::contain::VmProcess::attach(&machine.record().process)
         .unwrap()
         .unwrap();
@@ -676,7 +657,7 @@ fn a_relaunch_in_the_same_directory_reads_only_its_own_run(#[fixture(unicode_hom
     second.resume().unwrap();
 
     let pid = second.record().process.pid;
-    assert!(answer(second.ssh_endpoints()[0].1.port()).starts_with(&format!("up pid={pid} ")));
+    assert!(answer(second.record().ssh[0].addr.port()).starts_with(&format!("up pid={pid} ")));
     second.kill(None).unwrap();
 }
 
