@@ -394,7 +394,7 @@ impl Default for Rename<'_> {
 }
 
 /// `call` run, in PowerShell 7, against the functions of the boot task as shipped (`Restart-Now`,
-/// `Set-ComputerNameFromSeed` and the removal of leftover requests), with everything that changes the system replaced
+/// `Set-ComputerNameFromSeed`, `Send-Failure` and the removal of leftover requests), with everything that changes the system replaced
 /// by a function that logs its call: `Rename-Computer`, the flush of the name, `Write-Whole`, `Send-Line`,
 /// `Start-Sleep` and `shutdown.exe` (a function outranks the application of that name). Returns the log, one entry per
 /// call, then `call`'s own entries; an error of `call` is the entry `threw:<message>`. `$meta` is the seed's `meta.json`,
@@ -446,7 +446,10 @@ $log
         &shipped_functions(
             &task,
             &[
+                "Get-DueShutdown",
                 "Restart-Now",
+                "Test-ShutdownDue",
+                "Send-Failure",
                 "Set-ComputerNameFromSeed",
                 "Test-RemovalPending",
                 "Get-Verbatim",
@@ -637,6 +640,48 @@ fn any_other_refusal_of_the_restart_ends_the_boot_naming_the_status(#[fixture(pw
             "threw:shutdown.exe /r ended with status 5",
         ]
     );
+}
+
+const FAIL: &str = "Send-Failure 'the disk is gone'";
+/// A request for a restart that changes nothing when one is due.
+const PROBE: &str = "shutdown:/r /t 315360000";
+
+#[skuld::test]
+fn a_failure_while_a_restart_is_scheduled_or_under_way_is_a_warning_and_cancels_nothing(
+    #[fixture(pwsh_wrap)] _group: &Group,
+) {
+    for status in [1190, 1115] {
+        let log = boot_task(
+            &Rename {
+                statuses: &[status],
+                ..Rename::default()
+            },
+            FAIL,
+        );
+        assert_eq!(log, [PROBE, "line:DEVVM-WARNING=the disk is gone"], "{status}");
+    }
+}
+
+#[skuld::test]
+fn a_failure_with_no_restart_due_is_final_and_the_restart_asked_for_is_taken_back(
+    #[fixture(pwsh_wrap)] _group: &Group,
+) {
+    let log = boot_task(&Rename::default(), FAIL);
+    assert_eq!(log, [PROBE, "shutdown:/a", "line:DEVVM-BOOT-FAILED=the disk is gone"]);
+}
+
+#[skuld::test]
+fn a_failure_is_final_when_windows_does_not_say_whether_a_restart_is_due(#[fixture(pwsh_wrap)] _group: &Group) {
+    for status in [5, 21, 1722] {
+        let log = boot_task(
+            &Rename {
+                statuses: &[status],
+                ..Rename::default()
+            },
+            FAIL,
+        );
+        assert_eq!(log, [PROBE, "line:DEVVM-BOOT-FAILED=the disk is gone"], "{status}");
+    }
 }
 
 /// A root under the test's directory with the requests `a` and `b`, each holding `script.ps1`, `stdout`, `caller` and

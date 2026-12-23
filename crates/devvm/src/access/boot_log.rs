@@ -9,8 +9,9 @@ use crate::serial_log::{LINE_ENDS, LogFollower};
 #[path = "boot_log_tests.rs"]
 mod boot_log_tests;
 
-/// The marker of a failed Windows boot task, which the error's text follows on the same line. The task sends it last
-/// and is not run again in the same boot, so sshd, which only the task starts, never comes.
+/// The marker of a failed Windows boot task, which the error's text follows on the same line. The task sends it last,
+/// and only when no restart or shutdown is due. It is not run again in the same boot, so sshd, which only the task
+/// starts, never comes.
 pub(crate) const BOOT_TASK_FAILED: &str = "DEVVM-BOOT-FAILED=";
 
 /// The start of the last line of a Linux panic. In `kernel/panic.c` (`panic` in 5.4, `vpanic` in 6.18),

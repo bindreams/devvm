@@ -940,7 +940,7 @@ fn the_boot_task_names_the_computer_from_the_seed_and_restarts_before_anything_e
     assert_before(&task, "Read-Seed $seedNames", call);
     assert_before(&task, call, "DEVVM-SEED-WRITTEN");
     assert_before(&task, call, "Start-Service");
-    // Inside the try: a failure of the rename is sent as DEVVM-BOOT-FAILED.
+    // Inside the try: a failure of the rename is sent.
     assert_before(
         &task,
         "try {
@@ -948,7 +948,7 @@ fn the_boot_task_names_the_computer_from_the_seed_and_restarts_before_anything_e
         call,
     );
     assert_before(&task, call, "\n} catch {");
-    assert_before(&task, "\n} catch {", "DEVVM-BOOT-FAILED=");
+    assert_before(&task, "\n} catch {", "Send-Failure ($_ | Out-String)");
     // The answer is checked as the one bool it is before it ends the boot.
     assert_before(&task, call, "if ($restarting -isnot [bool])");
     assert_before(&task, "if ($restarting -isnot [bool])", "if ($restarting) { exit 0 }");
@@ -1092,7 +1092,7 @@ try {",
         assert!(body.contains(step), "{step} is inside the try");
     }
     let handler = &task[at(&task, "\n} catch {")..];
-    assert!(handler.contains("DEVVM-BOOT-FAILED="));
+    assert!(handler.contains("Send-Failure ($_ | Out-String)"));
     assert!(!handler.contains("Start-Service"), "a failed boot never starts sshd");
     assert!(handler.contains("exit 1"));
     assert!(task.contains("$ErrorActionPreference = 'Stop'"));
@@ -1672,7 +1672,7 @@ fn the_x64_definition_hash_is_unchanged() {
     // Pinned: changing it rebuilds every existing x64 Windows base.
     assert_eq!(
         hex::encode(definition_hash(Arch::Amd64)),
-        "248baeda9798cb4f86127a49f40655e261f3a56ac6df9b2ac4b4cf24826c28bf"
+        "ba0a4793b3866e1404a287eb9a5268de9533da4572d791c3ebb7630ee4ffef20"
     );
 }
 

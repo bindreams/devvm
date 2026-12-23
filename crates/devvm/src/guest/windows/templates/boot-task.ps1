@@ -32,23 +32,46 @@ function Write-Whole([string]$Target, [byte[]]$Bytes, [string[]]$ReadSids = @())
     [Devvm.Disk]::FlushDirectory((Split-Path -Parent $Target))
 }
 
-# Restarts now, retrying while the system refuses as not ready (21, 1722, 1190; each distinct status logged once). Any
-# other refusal ends the boot. 1190 means a shutdown is scheduled: it is aborted, then the request is retried. One
-# already in progress (1115) counts as accepted. Status codes, not localized text, are read.
+# The restart or shutdown that is already due when `shutdown.exe /r` ends with $Status: 'scheduled', 'under way', or
+# nothing. Status codes, not localized text, are read.
+function Get-DueShutdown([int]$Status) {
+    switch ($Status) { 1190 { 'scheduled' } 1115 { 'under way' } }
+}
+
+# Restarts now, retrying while the system refuses as not ready (21, 1722) or because a shutdown is scheduled, which is
+# aborted first; each distinct status is logged once. Any other refusal ends the boot. A shutdown already under way
+# counts as accepted.
 function Restart-Now {
     $seen = @()
     while ($true) {
         shutdown.exe /r /f /t 0 | Out-Null
         $status = $LASTEXITCODE
-        if ($status -in 0, 1115) { return }
-        if ($status -notin 21, 1722, 1190) { throw "shutdown.exe /r ended with status $status" }
+        $due = Get-DueShutdown $status
+        if ($status -eq 0 -or $due -eq 'under way') { return }
+        if ($due -ne 'scheduled' -and $status -notin 21, 1722) { throw "shutdown.exe /r ended with status $status" }
         if ($status -notin $seen) {
             Send-Line "DEVVM-RESTART-REFUSED=$status"
             $seen += $status
         }
-        if ($status -eq 1190) { shutdown.exe /a | Out-Null }
+        if ($due -eq 'scheduled') { shutdown.exe /a | Out-Null }
         Start-Sleep -Milliseconds 200
     }
+}
+
+# Whether a restart or shutdown is scheduled or under way. Only a request for one tells: Windows refuses it when one is
+# due. One that is accepted, with the longest delay there is (10 years), is taken back.
+function Test-ShutdownDue {
+    shutdown.exe /r /t 315360000 | Out-Null
+    $status = $LASTEXITCODE
+    if ($status -eq 0) { shutdown.exe /a | Out-Null }
+    $null -ne (Get-DueShutdown $status)
+}
+
+# Sends the failure that ended the task. The host gives up on the guest at the marker, so a guest that is going down
+# sends a warning instead: that can be the cause, and the next boot runs the task again.
+function Send-Failure([string]$Failure) {
+    $marker = if (Test-ShutdownDue) { 'DEVVM-WARNING=' } else { '@@!BOOT_TASK_FAILED@@' }
+    Send-Line "$marker$Failure"
 }
 
 # The pending computer name on the disk: Rename-Computer writes it to the registry, which is flushed lazily.
@@ -212,6 +235,6 @@ try {
 
     Start-Service -Name sshd
 } catch {
-    Send-Line "@@!BOOT_TASK_FAILED@@$($_ | Out-String)"
+    Send-Failure ($_ | Out-String)
     exit 1
 }
