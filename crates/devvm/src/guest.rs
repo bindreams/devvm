@@ -215,7 +215,7 @@ pub(crate) struct BuildCtx {
     pub clock: Arc<dyn Clock>,
     /// The recipe's resources: a base build is as large as the instances of the recipe.
     pub resources: Resources,
-    /// The failure bound on the boot of a guest the build starts ([`crate::access::BootBound`]).
+    /// The failure bound on the boot of a guest the build starts ([`crate::access::Deadline`]).
     pub boot_bound: Duration,
     /// The build's own directory, which is removed when the build ends: what a base build needs only while it runs goes
     /// here, not in its layer.

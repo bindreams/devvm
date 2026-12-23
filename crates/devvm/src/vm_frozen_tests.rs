@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::access::keys::InstanceKeys;
-use crate::access::{Keepalive, SshSession, VmExit};
+use crate::access::{Keepalive, RequestError, SshSession, VmExit};
 use crate::backend::contract::KillsOnDrop;
 use crate::backend::fake::{FakeBackend, ask_to_exit};
 use crate::backend::table::table_tests::as_qemu;
 use crate::backend::{
-    AwaitEndOutcome, Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, RequestBounds, Storage,
+    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, Detail, Endpoint, KillOutcome, Machine, MachineRecord,
+    MachineSpec, RequestBounds, Storage,
 };
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
@@ -34,7 +35,9 @@ use crate::test_support::fixtures::{ChannelProgress, MemoryProgress, TO_THE_END,
 use crate::test_support::helper;
 use crate::test_support::host::TestHost;
 use crate::vm::vm_tests::{queued, step_name};
-use crate::{Command, ErrorKind, Guest, GuestKind, Instance, InstanceState, ListFilter, StartOptions, StopOptions};
+use crate::{
+    Command, ErrorKind, Guest, GuestKind, Instance, InstanceState, ListFilter, StartOptions, StopOptions, StopWait,
+};
 
 pub(super) fn memory_fixture(home: &Path) -> EngineFixture {
     engine_fixture(home, Arc::new(MemoryProgress::default()))
@@ -459,8 +462,12 @@ impl Backend for LateRecords {
         self.0.attach(rec)
     }
 
-    fn await_gone(&self, rec: &MachineRecord, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
-        self.0.await_gone(rec, deadline)
+    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
+        self.0.await_gone(rec)
+    }
+
+    fn await_gone_by(&self, rec: &MachineRecord, deadline: Instant) -> crate::Result<AwaitGoneOutcome> {
+        self.0.await_gone_by(rec, deadline)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -514,16 +521,20 @@ impl Machine for LateMachine {
         self.inner.try_wait()
     }
 
-    fn request_shutdown(&mut self, bounds: RequestBounds) -> crate::Result<()> {
+    fn request_shutdown(&mut self, bounds: RequestBounds) -> std::result::Result<(), RequestError> {
         self.inner.request_shutdown(bounds)
     }
 
-    fn await_end(&mut self, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
-        self.inner.await_end(deadline)
+    fn await_end(&mut self) -> crate::Result<()> {
+        self.inner.await_end()
     }
 
-    fn kill(&mut self) -> crate::Result<()> {
-        self.inner.kill()
+    fn await_end_by(&mut self, deadline: Instant) -> crate::Result<AwaitEndOutcome> {
+        self.inner.await_end_by(deadline)
+    }
+
+    fn kill(&mut self, deadline: Option<Instant>) -> crate::Result<KillOutcome> {
+        self.inner.kill(deadline)
     }
 }
 
@@ -612,7 +623,7 @@ fn stop_with_a_timeout_of_zero_leaves_the_vm_and_a_stop_after_its_end_reports_it
 
     instance
         .stop(&StopOptions {
-            timeout: Some(Duration::ZERO),
+            wait: StopWait::NoWait,
             kill: false,
         })
         .expect("the request was sent");
@@ -632,7 +643,7 @@ fn stop_at_its_timeout_leaves_the_vm_running_and_with_kill_ends_it(#[fixture(uni
     let stop = |kill| {
         instance
             .stop(&StopOptions {
-                timeout: Some(Duration::from_millis(200)),
+                wait: StopWait::Within(Duration::from_millis(200)),
                 kill,
             })
             .expect_err("the guest stays up")
@@ -668,8 +679,12 @@ impl Progress for PowersOffWhenWaitedFor {
 /// The guest was asked and powers off only during the start: what runs after it is a new boot.
 #[skuld::test]
 fn start_after_a_stop_that_did_not_see_the_power_off_boots_a_new_machine(#[fixture(unicode_home)] home: &Path) {
-    for (millis, stopped) in [(200, Err(ErrorKind::TimedOut)), (0, Ok(()))] {
-        let home = &home.join(millis.to_string());
+    let timed = StopWait::Within(Duration::from_millis(200));
+    for (name, wait, stopped) in [
+        ("timed", timed, Err(ErrorKind::TimedOut)),
+        ("no-wait", StopWait::NoWait, Ok(())),
+    ] {
+        let home = &home.join(name);
         std::fs::create_dir_all(home).unwrap();
         let progress = Arc::new(PowersOffWhenWaitedFor::default());
         let fx = engine_fixture_from(
@@ -684,10 +699,7 @@ fn start_after_a_stop_that_did_not_see_the_power_off_boots_a_new_machine(#[fixtu
         instance.start().unwrap();
         let first = recorded(&instance).unwrap();
         let _leak_guard = KillsOnDrop(&first);
-        let options = StopOptions {
-            timeout: Some(Duration::from_millis(millis)),
-            kill: false,
-        };
+        let options = StopOptions { wait, kill: false };
         assert_eq!(instance.stop(&options).map_err(|e| e.kind()), stopped);
         assert!(running(&first), "the guest has not powered off");
         let port = started_port(first.serial_log.parent().unwrap());
@@ -695,10 +707,7 @@ fn start_after_a_stop_that_did_not_see_the_power_off_boots_a_new_machine(#[fixtu
 
         instance.start().unwrap();
 
-        assert!(
-            !running(&first),
-            "{millis} ms: the machine that was to power off still runs"
-        );
+        assert!(!running(&first), "{name}: the machine that was to power off still runs");
         let second = recorded(&instance).unwrap();
         assert_ne!(first.process, second.process);
         assert_eq!(fx.fake.launches(), 2);
@@ -814,8 +823,12 @@ impl Backend for Spied {
         self.inner.attach(rec)
     }
 
-    fn await_gone(&self, rec: &MachineRecord, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
-        self.inner.await_gone(rec, deadline)
+    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
+        self.inner.await_gone(rec)
+    }
+
+    fn await_gone_by(&self, rec: &MachineRecord, deadline: Instant) -> crate::Result<AwaitGoneOutcome> {
+        self.inner.await_gone_by(rec, deadline)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -881,20 +894,24 @@ impl Machine for SpiedMachine {
         self.inner.try_wait()
     }
 
-    fn request_shutdown(&mut self, bounds: RequestBounds) -> crate::Result<()> {
+    fn request_shutdown(&mut self, bounds: RequestBounds) -> std::result::Result<(), RequestError> {
         self.inner.request_shutdown(bounds)
     }
 
-    fn await_end(&mut self, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
-        self.inner.await_end(deadline)
+    fn await_end(&mut self) -> crate::Result<()> {
+        self.inner.await_end()
     }
 
-    fn kill(&mut self) -> crate::Result<()> {
+    fn await_end_by(&mut self, deadline: Instant) -> crate::Result<AwaitEndOutcome> {
+        self.inner.await_end_by(deadline)
+    }
+
+    fn kill(&mut self, deadline: Option<Instant>) -> crate::Result<KillOutcome> {
         self.kills.fetch_add(1, Ordering::SeqCst);
         if self.fail_kill {
             return Err(crate::Error::new(ErrorKind::Io, "the control channel refused the kill"));
         }
-        self.inner.kill()
+        self.inner.kill(deadline)
     }
 }
 
@@ -928,8 +945,12 @@ impl Backend for NotesOpLock {
         self.inner.attach(rec)
     }
 
-    fn await_gone(&self, rec: &MachineRecord, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
-        self.inner.await_gone(rec, deadline)
+    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
+        self.inner.await_gone(rec)
+    }
+
+    fn await_gone_by(&self, rec: &MachineRecord, deadline: Instant) -> crate::Result<AwaitGoneOutcome> {
+        self.inner.await_gone_by(rec, deadline)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -995,16 +1016,20 @@ impl Machine for NotesOpLockMachine {
         self.inner.try_wait()
     }
 
-    fn request_shutdown(&mut self, bounds: RequestBounds) -> crate::Result<()> {
+    fn request_shutdown(&mut self, bounds: RequestBounds) -> std::result::Result<(), RequestError> {
         self.inner.request_shutdown(bounds)
     }
 
-    fn await_end(&mut self, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
-        self.inner.await_end(deadline)
+    fn await_end(&mut self) -> crate::Result<()> {
+        self.inner.await_end()
     }
 
-    fn kill(&mut self) -> crate::Result<()> {
-        self.inner.kill()
+    fn await_end_by(&mut self, deadline: Instant) -> crate::Result<AwaitEndOutcome> {
+        self.inner.await_end_by(deadline)
+    }
+
+    fn kill(&mut self, deadline: Option<Instant>) -> crate::Result<KillOutcome> {
+        self.inner.kill(deadline)
     }
 }
 

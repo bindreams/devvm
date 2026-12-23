@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
-use crate::access::refused;
+use crate::access::RequestError;
 use crate::backend::MachineRecord;
 use crate::backend::fake::FakeBackend;
 use crate::backend::table::table_tests::{as_qemu, no_backends, routed};
@@ -444,8 +444,10 @@ fn an_instance_whose_launch_did_not_finish_has_no_guest_to_reach(#[fixture(unico
 #[skuld::test]
 fn stop_that_cannot_shut_the_machine_down_keeps_the_record(#[fixture(unicode_home)] home: &Path) {
     let (fx, stub, _) = stub_fixture(home, Attach::Running);
-    let refusal = refused(Error::new(ErrorKind::Internal, "no power button"));
-    stub.fail_with("request_shutdown", refusal);
+    stub.fail_request(RequestError::Refused(Error::new(
+        ErrorKind::Internal,
+        "no power button",
+    )));
     let dir = instance_in(&fx, "foo", home);
     let socket = home.join("machine.sock");
     std::fs::write(&socket, b"x").unwrap();

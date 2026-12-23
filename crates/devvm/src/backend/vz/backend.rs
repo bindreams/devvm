@@ -9,12 +9,12 @@ use std::time::Instant;
 use super::checks::{macos_27, vz_checks};
 use super::control::{Provision, Request};
 use super::install::LazyHelper;
-use super::machine::{Helper, Launched, VzInstall, VzMachine, helper_log, wait_for_vm_end};
+use super::machine::{Helper, Launched, VzInstall, VzMachine, helper_log, wait_for_vm_end, wait_for_vm_end_by};
 use super::storage::{DISK, VzStorage};
 use crate::backend::qemu::backend::{abandon_launch, log_length};
 use crate::backend::qemu::qmp::{QmpEndpoint, Reservation};
 use crate::backend::{
-    AwaitEndOutcome, Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, MediaFormat, MediaKind,
+    AwaitGoneOutcome, Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, MediaFormat, MediaKind,
     SerialPort, Storage, check_machine_spec, directory_of,
 };
 use crate::contain::{VmCommand, VmProcess};
@@ -239,7 +239,7 @@ impl VzBackend {
     fn launch_helper(&self, spec: &MachineSpec, mode: &Mode) -> Result<Launched> {
         check_vz_spec(spec)?;
         macos_27(&self.host.macos_version()).map_err(|missing| Error::new(ErrorKind::Unavailable, missing))?;
-        wait_for_vm_end(self.host, &*self.progress, &spec.serial_log, None)?;
+        wait_for_vm_end(self.host, &*self.progress, &spec.serial_log)?;
         let run = self.run()?;
         QmpEndpoint::prepare_run_dir(self.host, run)?;
         let helper = self.helper.get()?;
@@ -317,12 +317,16 @@ impl Backend for VzBackend {
     }
 
     /// Waits for the VM's process, which outlives the helper ([`wait_for_vm_end`]).
-    fn await_gone(&self, record: &MachineRecord, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
-        let gone = wait_for_vm_end(self.host, &*self.progress, &record.serial_log, deadline)?;
+    fn await_gone(&self, record: &MachineRecord) -> Result<()> {
+        wait_for_vm_end(self.host, &*self.progress, &record.serial_log)
+    }
+
+    fn await_gone_by(&self, record: &MachineRecord, deadline: Instant) -> Result<AwaitGoneOutcome> {
+        let gone = wait_for_vm_end_by(self.host, &*self.progress, &record.serial_log, deadline)?;
         Ok(if gone {
-            AwaitEndOutcome::Ended
+            AwaitGoneOutcome::Gone
         } else {
-            AwaitEndOutcome::ProcessRemains
+            AwaitGoneOutcome::ProcessRemains
         })
     }
 

@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
-use devvm::{Arch, Network, StopOptions};
+use devvm::{Arch, Network, StopOptions, StopWait};
 
 #[cfg(test)]
 #[path = "args_tests.rs"]
@@ -57,10 +57,11 @@ impl StopFlags {
     pub(crate) fn options(&self) -> StopOptions {
         let default = StopOptions::default();
         StopOptions {
-            timeout: if self.no_timeout {
-                None
-            } else {
-                self.timeout.or(default.timeout)
+            wait: match self.timeout {
+                _ if self.no_timeout => StopWait::Unbounded,
+                Some(Duration::ZERO) => StopWait::NoWait,
+                Some(timeout) => StopWait::Within(timeout),
+                None => default.wait,
             },
             kill: self.kill,
         }

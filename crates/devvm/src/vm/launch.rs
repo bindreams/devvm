@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use crate::access::keys::{InstanceKeys, client_key_path};
 use crate::access::ssh_config::SshConfigEntry;
-use crate::access::{BootBound, SshSession, SshTarget, humanly};
+use crate::access::{Deadline, SshSession, SshTarget, humanly};
 use crate::backend::{
-    AwaitEndOutcome, Backend, Endpoint, FindOrAwaitGoneOutcome, Machine, MachineRecord, MachineSpec, process_remains,
+    AwaitEndOutcome, Backend, Endpoint, KillOutcome, Machine, MachineRecord, MachineSpec, process_remains_text,
 };
 use crate::contain::Lifetime;
 use crate::engine::keys::{ensure_keys, keys_dir, read_record, target_for};
@@ -16,7 +16,7 @@ use crate::guest::{GuestOs, SeedKeys, SeedSpec};
 use crate::instance::dir::{EndMachineError, InstanceDir, OpExclusive};
 use crate::instance::record::RecordedMachine;
 use crate::progress::Total;
-use crate::vm::ops::POWERING_OFF;
+use crate::vm::ops::{POWERING_OFF, START_WAITS};
 use crate::vm::{remove_leftovers, warn_for};
 use crate::{Error, ErrorKind, Result};
 
@@ -105,13 +105,12 @@ fn launch_machine(
     if let Some(recorded) = &record.machine {
         match recorded.launched() {
             Some(machine) => {
-                match dir.find_or_await_gone(op, &**backend, machine, None)? {
-                    FindOrAwaitGoneOutcome::Running(mut running) if recorded.shutdown_requested => {
+                match dir.find_machine(&**backend, machine)? {
+                    Some(mut running) if recorded.shutdown_requested => {
                         await_power_off(engine, dir, &**backend, &mut *running)?;
                     }
-                    FindOrAwaitGoneOutcome::Running(_) => return Ok(None),
-                    FindOrAwaitGoneOutcome::Gone => {}
-                    FindOrAwaitGoneOutcome::ProcessRemains => return Err(process_remains(&machine.serial_log)),
+                    Some(_) => return Ok(None),
+                    None => backend.await_gone(machine)?,
                 }
                 // The machine is dead, so its leftovers go.
                 dir.retire_machine(op, machine, engine.host(), &mut warn_for(engine, dir))?;
@@ -180,7 +179,8 @@ fn launch_machine(
     if let Err(e) = dir.update(op, &mut |record| record.machine = Some(unfinished.clone())) {
         // Not recorded, so nothing could find it again: it must not run.
         return Err(match kill_unrecorded(engine, dir, &mut *machine) {
-            Ok(()) => e,
+            Ok(KillOutcome::Ended) => e,
+            Ok(KillOutcome::ProcessRemains) => left_process(e, &machine_record),
             Err(kill) => survivor(e, kill, "it was never recorded, so nothing can find it"),
         });
     }
@@ -205,17 +205,15 @@ fn await_power_off(engine: &Engine, dir: &InstanceDir, backend: &dyn Backend, ma
     let name = dir.name();
     let task = engine.progress().task(format!("starting {name}"), Total::Unknown);
     task.status(POWERING_OFF);
-    let bound = BootBound::start(engine.boot_bound())?;
+    let bound = Deadline::start(engine.boot_bound())?;
     let record = machine.record();
     let kill = format!("`devvm stop --kill {name}` ends it");
     match machine
-        .await_end(bound.deadline())
+        .await_end_by(bound.at())
         .map_err(|e| e.with_step(kill.as_str()))?
     {
         AwaitEndOutcome::Ended => {}
-        AwaitEndOutcome::ProcessRemains => {
-            backend.await_gone(&record, None)?;
-        }
+        AwaitEndOutcome::ProcessRemains => backend.await_gone(&record)?,
         AwaitEndOutcome::StillRunning => {
             return Err(Error::new(
                 ErrorKind::Unavailable,
@@ -270,12 +268,16 @@ fn await_ready(
 /// start failed and comes back as the error. A machine that cannot be killed may still run, so its record stays and the
 /// next stop or remove of the instance ends it; the returned error then names both failures.
 fn abandon(engine: &Engine, dir: &InstanceDir, op: &OpExclusive, machine: &mut dyn Machine, cause: Error) -> Error {
-    if let Err(kill) = machine.kill() {
-        return survivor(
-            cause,
-            kill,
-            "its record is kept, and the next stop or remove of the instance ends it",
-        );
+    match machine.kill(None) {
+        Ok(KillOutcome::Ended) => {}
+        Ok(KillOutcome::ProcessRemains) => return left_process(cause, &machine.record()),
+        Err(kill) => {
+            return survivor(
+                cause,
+                kill,
+                "its record is kept, and the next stop or remove of the instance ends it",
+            );
+        }
     }
     if let Err(clear) = dir.retire_machine(op, &machine.record(), engine.host(), &mut warn_for(engine, dir)) {
         engine.progress().warn(&format!(
@@ -288,11 +290,20 @@ fn abandon(engine: &Engine, dir: &InstanceDir, op: &OpExclusive, machine: &mut d
     cause
 }
 
-/// Kills a machine that must not run, and deletes its leftovers once it is dead. The error is the failed kill.
-fn kill_unrecorded(engine: &Engine, dir: &InstanceDir, machine: &mut dyn Machine) -> Result<()> {
-    machine.kill()?;
-    remove_leftovers(engine, dir, &machine.record());
-    Ok(())
+/// Kills a machine that must not run, and deletes its leftovers once it is over. The error is the failed kill.
+fn kill_unrecorded(engine: &Engine, dir: &InstanceDir, machine: &mut dyn Machine) -> Result<KillOutcome> {
+    let killed = machine.kill(None)?;
+    if killed == KillOutcome::Ended {
+        remove_leftovers(engine, dir, &machine.record());
+    }
+    Ok(killed)
+}
+
+/// The error of a start that failed (`cause`) and killed `machine`, which left macOS's process for it.
+fn left_process(cause: Error, machine: &MachineRecord) -> Error {
+    cause
+        .with_step(process_remains_text(&machine.serial_log))
+        .with_step(START_WAITS)
 }
 
 /// The error of a start that failed (`cause`) while the machine it had launched could not be killed (`kill`).

@@ -21,7 +21,7 @@ use crate::backend::qemu::qmp::{Qmp, QmpEndpoint};
 use crate::backend::qemu::sidecar::QemuInstall;
 use crate::backend::qemu::storage::QemuStorage;
 use crate::backend::{
-    AwaitEndOutcome, Backend, Check, Detail, DeviceProfile, DiskBus, Endpoint, FileClaim, Firmware, Machine,
+    AwaitGoneOutcome, Backend, Check, Detail, DeviceProfile, DiskBus, Endpoint, FileClaim, Firmware, Machine,
     MachineRecord, MachineSpec, Media, MediaKind, NetModel, RequestBounds, SerialPort, Storage, Video,
 };
 use crate::contain::{Lifetime, VmProcess};
@@ -42,7 +42,7 @@ use crate::test_support::fixtures::stderr_progress;
 use crate::test_support::fixtures::{MemoryProgress, UNICODE_DIR, unicode_home};
 use crate::test_support::host::{NO_GUEST_RESET, WINDOWS_11};
 use crate::test_support::qemu::{ScratchRun, assert_unicode_socket_path, lazy_at, qemu_sidecar, scratch_run};
-use crate::{Arch, BuildOptions, ErrorKind, Network, Result};
+use crate::{Arch, BuildOptions, Error, ErrorKind, Network, Result};
 
 #[cfg(windows)]
 #[path = "backend_windows.rs"]
@@ -111,8 +111,12 @@ impl Backend for Observing {
         self.inner.attach(rec)
     }
 
-    fn await_gone(&self, rec: &MachineRecord, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
-        self.inner.await_gone(rec, deadline)
+    fn await_gone(&self, rec: &MachineRecord) -> Result<()> {
+        self.inner.await_gone(rec)
+    }
+
+    fn await_gone_by(&self, rec: &MachineRecord, deadline: Instant) -> Result<AwaitGoneOutcome> {
+        self.inner.await_gone_by(rec, deadline)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -659,7 +663,7 @@ fn vm_qemu_a_usb_disk_is_attached_read_only_and_removable(
         let inserted = block(drive).inserted.as_ref().expect("the medium is inserted");
         assert_eq!(inserted.ro, read_only, "{drive}: {blocks:?}");
     }
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 }
 
 #[skuld::test]
@@ -671,7 +675,7 @@ fn vm_qemu_a_killed_frozen_machine_leaves_no_socket_file_no_lock_file_and_no_ser
     let (spec, _parent) = target.prepared(home, 0, |_| {});
     let mut machine = target.backend().launch(&spec).unwrap();
 
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 
     assert_eq!(target.leftover_files(), Vec::<PathBuf>::new());
     assert!(!spec.serial_log.exists() || std::fs::metadata(&spec.serial_log).unwrap().len() == 0);
@@ -687,7 +691,7 @@ fn vm_qemu_deleting_an_earlier_machines_leftovers_leaves_the_next_launches_files
     let (spec, _parent) = target.prepared(home, 0, |_| {});
     let mut first = target.backend().launch(&spec).unwrap();
     let first_record = first.record();
-    first.kill().unwrap();
+    first.kill(None).unwrap();
     let mut second = target.backend().launch(&spec).unwrap();
     let second_record = second.record();
     assert_ne!(
@@ -705,7 +709,7 @@ fn vm_qemu_deleting_an_earlier_machines_leftovers_leaves_the_next_launches_files
     for path in existing {
         assert!(path.exists(), "{} was deleted", path.display());
     }
-    second.kill().unwrap();
+    second.kill(None).unwrap();
 }
 
 /// The hold is the proof of life: QEMU holds it from the spawn on, whether or not it ever ran, and the launcher's own
@@ -734,7 +738,7 @@ fn vm_qemu_a_launched_machine_holds_its_claim_until_it_is_dead(
     );
     assert!(record.leftovers.iter().all(|path| path.exists()));
 
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
     assert!(!claim.path.exists(), "the claim goes with the machine");
 }
 
@@ -755,7 +759,7 @@ fn vm_qemu_a_released_machine_still_holds_its_claim_after_its_launcher_has_exite
     ));
 
     let mut machine = target.backend().attach(&record).unwrap();
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
     assert!(!claim.path.exists());
 }
 
@@ -775,7 +779,7 @@ fn vm_qemu_launches_in_the_default_runtime_directory(
     machine.resume().unwrap();
 
     assert!(is_running(&machine.record()));
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 }
 
 #[skuld::test]
@@ -820,7 +824,7 @@ fn vm_qemu_launch_with_paths_under_space_and_non_ascii(
 
     assert!(is_running(&machine.record()));
     assert!(machine.ssh_endpoints()[0].1.ip().is_loopback());
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 }
 
 #[skuld::test]
@@ -838,7 +842,7 @@ fn vm_qemu_a_running_machine_leaves_no_leftovers_after_kill(
         "a running machine has its socket: {running:?}"
     );
 
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 
     assert!(!is_running(&machine.record()), "QEMU exited before kill returned");
     assert_eq!(target.leftover_files(), Vec::<PathBuf>::new(), "kill left files");
@@ -871,7 +875,7 @@ fn vm_qemu_release_before_resume_is_internal_and_on_an_attached_machine_is_ok(
         ErrorKind::Internal,
         "it already runs"
     );
-    attached.kill().unwrap();
+    attached.kill(None).unwrap();
 }
 
 #[skuld::test]
@@ -885,10 +889,10 @@ fn vm_qemu_a_frozen_machine_cannot_be_reset_or_shut_down_and_does_not_hang(
 
     assert_eq!(machine.reset().unwrap_err().kind(), ErrorKind::Internal);
     assert_eq!(
-        machine.request_shutdown(RequestBounds::NONE).unwrap_err().kind(),
+        Error::from(machine.request_shutdown(RequestBounds::NONE).unwrap_err()).kind(),
         ErrorKind::Internal
     );
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 }
 
 // Reset ---------------------------------------------------------------------------------------------------------------
@@ -916,7 +920,7 @@ fn vm_qemu_a_reset_of_a_no_reboot_machine_is_refused_and_leaves_it_running(
 
     assert!(is_running(&record), "nothing was sent that could end QEMU");
     assert_eq!(run_state(&record), "running");
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 }
 
 #[skuld::test]
@@ -971,7 +975,7 @@ fn vm_qemu_a_system_reset_without_no_reboot_keeps_the_process_and_its_forwards(
         "QEMU's forward is unchanged"
     );
     assert_eq!(run_state(&after), "running");
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 }
 
 #[skuld::test]
@@ -988,7 +992,7 @@ fn vm_qemu_a_machine_found_with_attach_can_be_reset(
     attached.reset().unwrap();
 
     assert_eq!(run_state(&machine.record()), "running");
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 }
 
 #[skuld::test]
@@ -1008,7 +1012,7 @@ fn vm_qemu_reset_on_a_host_without_guest_reset_is_unavailable_naming_windows_11_
     assert_eq!(error.message(), WINDOWS_11);
     assert!(is_running(&machine.record()), "no system_reset reached QEMU");
     assert_eq!(run_state(&machine.record()), "running");
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 }
 
 #[skuld::test]
@@ -1033,7 +1037,7 @@ fn vm_qemu_whpx_error_lines_in_qemu_log_are_not_a_failure(
 
     assert!(is_running(&machine.record()));
     assert_eq!(run_state(&machine.record()), "running");
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 }
 
 #[skuld::test]
@@ -1048,13 +1052,13 @@ fn vm_qemu_shutdown_of_a_paused_machine_fails_naming_the_state_and_returns(
     let record = machine.record();
     session_of(&record).stop().unwrap();
 
-    let error = machine.request_shutdown(RequestBounds::NONE).unwrap_err();
+    let error = Error::from(machine.request_shutdown(RequestBounds::NONE).unwrap_err());
 
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert!(error.message().contains("paused"), "{error}");
     assert_eq!(error.serial_log(), Some(spec.serial_log.as_path()), "{error}");
     assert!(is_running(&record), "the process is alive until the test kills it");
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 }
 
 #[skuld::test]
@@ -1072,5 +1076,5 @@ fn vm_qemu_reset_of_a_paused_machine_fails_naming_the_state_and_returns(
 
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert!(error.message().contains("paused"), "{error}");
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 }

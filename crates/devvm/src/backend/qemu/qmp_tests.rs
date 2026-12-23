@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{LaunchFileKind, Qmp, QmpEndpoint, VmEnd};
 use crate::ErrorKind;
-use crate::access::{is_bound_passed, is_not_started, is_refused};
+use crate::access::{RequestError, WaitError};
 use crate::backend::qemu::ports::Forward;
 use crate::backend::qemu::uds::UnixListener;
 use crate::host::{self, HoldOutcome, Link, ProcessWatch};
@@ -29,7 +29,7 @@ use crate::test_support::refusing::{REFUSED, Refusing};
 impl Qmp {
     /// `query-block`: the drives the machine's devices use, with what the guest sees of them.
     pub(crate) fn query_block(&mut self) -> crate::Result<Vec<qapi::qmp::BlockInfo>> {
-        self.execute(&qapi::qmp::query_block {})
+        Ok(self.execute(&qapi::qmp::query_block {})?)
     }
 }
 
@@ -551,7 +551,7 @@ impl ProcessWatch for GoneAtTheSecondPause {
 }
 
 /// A connect to `sock`, whose process is a [`GoneAtTheSecondPause`], with a deadline that has passed.
-fn connect_too_late(sock: &Sock) -> crate::Error {
+fn connect_too_late(sock: &Sock) -> WaitError {
     let process: Arc<dyn ProcessWatch> = Arc::new(GoneAtTheSecondPause(AtomicBool::new(false)));
     Qmp::connect_until(
         host::current(),
@@ -569,9 +569,10 @@ fn connect_too_late(sock: &Sock) -> crate::Error {
 fn connect_with_a_deadline_stops_waiting_for_the_listener_there() {
     let sock = sock();
 
-    let error = connect_too_late(&sock);
+    let WaitError::OutOfTime(error) = connect_too_late(&sock) else {
+        panic!("not the deadline");
+    };
 
-    assert!(is_bound_passed(&error), "{error}");
     assert_ne!(error.kind(), ErrorKind::TimedOut, "{error}");
     let path = sock.endpoint.path().display().to_string();
     assert!(error.message().contains(&path), "{error}");
@@ -583,9 +584,10 @@ fn connect_with_a_deadline_stops_waiting_for_another_session_there() {
     let mut held = FileLock::open_in_existing_dir(&sock.endpoint.lock_path()).unwrap();
     assert!(held.try_lock(Mode::Exclusive).unwrap());
 
-    let error = connect_too_late(&sock);
+    let WaitError::OutOfTime(error) = connect_too_late(&sock) else {
+        panic!("not the deadline");
+    };
 
-    assert!(is_bound_passed(&error), "{error}");
     assert_ne!(error.kind(), ErrorKind::TimedOut, "{error}");
     assert!(error.message().contains("another devvm process"), "{error}");
 }
@@ -599,9 +601,11 @@ fn a_session_with_a_deadline_ends_a_command_that_has_no_answer_there() {
         assert!(session.command().is_none());
     });
     let mut qmp = sock.connect().unwrap();
-    let error = qmp.system_powerdown(Some(Instant::now())).unwrap_err();
+    let error = match qmp.system_powerdown(Some(Instant::now())).unwrap_err() {
+        RequestError::Unanswered(WaitError::OutOfTime(error)) => error,
+        other => panic!("{other:?}"),
+    };
 
-    assert!(is_bound_passed(&error), "{error}");
     assert_ne!(error.kind(), ErrorKind::TimedOut, "{error}");
     drop(qmp);
     server.join().unwrap();
@@ -925,7 +929,7 @@ fn a_read_error_while_the_process_cannot_be_asked_is_reported_and_not_taken_for_
     watch.fail_reads_with(std::io::ErrorKind::PermissionDenied);
     watch.refuse_has_exited();
 
-    let error = qmp.wait_for_end().unwrap_err();
+    let error = crate::Error::from(qmp.wait_for_end().unwrap_err());
 
     assert_eq!(error.kind(), ErrorKind::Io, "{error}");
     drop(qmp);
@@ -953,7 +957,7 @@ fn a_corrupt_line_is_reported_as_itself_even_when_the_process_has_exited_since()
     .unwrap();
     server.wait().unwrap();
 
-    let error = qmp.wait_for_end().unwrap_err();
+    let error = crate::Error::from(qmp.wait_for_end().unwrap_err());
 
     assert_eq!(error.kind(), ErrorKind::Io, "{error}");
     drop(qmp);
@@ -1130,6 +1134,7 @@ fn shutdown_of_a_vm_that_is_already_paused_fails_naming_the_state_and_sends_no_p
     let error = qmp
         .require_state(&["running", "suspended", "shutdown"], "shut down the VM", serial)
         .unwrap_err();
+    let error = crate::Error::from(error);
     drop(qmp);
 
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
@@ -1317,8 +1322,11 @@ fn a_powerdown_is_refused_only_by_an_error_that_qemu_answers() {
         drop(qmp);
 
         server.join().unwrap();
-        assert_eq!(is_refused(&error), is_refusal, "{name}: {error}");
-        assert!(!is_not_started(&error), "{name}: {error}");
+        match error {
+            RequestError::Refused(_) => assert!(is_refusal, "{name}"),
+            RequestError::Unanswered(WaitError::Failed(_)) => assert!(!is_refusal, "{name}"),
+            other => panic!("{name}: {other:?}"),
+        }
     }
 }
 
@@ -1450,7 +1458,7 @@ fn a_server_that_closes_after_query_status_loses_the_next_command() {
     assert_eq!(qmp.query_status().unwrap().state, "running");
     server.join().unwrap();
     process.exit();
-    let error = qmp.system_powerdown(None).unwrap_err();
+    let error = crate::Error::from(qmp.system_powerdown(None).unwrap_err());
 
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
 }
@@ -1478,7 +1486,7 @@ fn a_line_that_is_not_text_is_an_io_error_and_not_a_lost_connection() {
     });
 
     let mut qmp = sock.connect().unwrap();
-    let error = qmp.query_status().unwrap_err();
+    let error = crate::Error::from(qmp.query_status().unwrap_err());
     drop(qmp);
 
     assert_eq!(error.kind(), ErrorKind::Io, "{error}");

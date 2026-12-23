@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::access::sftp::Sftp;
 use crate::access::{SshSession, is_not_started};
-use crate::backend::Machine;
+use crate::backend::{KillOutcome, Machine, process_remains_text};
 use crate::contain::Lifetime;
 use crate::engine::Engine;
 use crate::engine::keys::read_record;
@@ -242,8 +242,8 @@ impl Vm {
 }
 
 impl Drop for Vm {
-    /// Kills the machine and removes the instance. The kill returns once the VM has ended ([`Machine::kill`]): a macOS
-    /// VM's process may outlive its helper.
+    /// Kills the machine and removes the instance. It waits for macOS's process for the VM, which may outlive the
+    /// helper, however long that takes ([`Machine::kill`]).
     fn drop(&mut self) {
         let Some(instance) = self.instance.as_ref() else {
             return;
@@ -253,12 +253,15 @@ impl Drop for Vm {
         let machine = self.machine.get_mut().unwrap_or_else(PoisonError::into_inner).take();
         let dead = match machine {
             Some(mut machine) => {
-                if let Err(e) = machine.kill() {
+                let why = match machine.kill(None) {
+                    Ok(KillOutcome::Ended) => None,
+                    Ok(KillOutcome::ProcessRemains) => Some(process_remains_text(machine.serial_log())),
+                    Err(e) => Some(format!("its VM could not be killed ({})", e.message())),
+                };
+                if let Some(why) = why {
                     progress.warn(&format!(
-                        "instance {} could not be removed: its VM could not be killed ({}); the next devvm command \
-                         retries",
+                        "instance {} could not be removed: {why}; the next devvm command retries",
                         dir.name(),
-                        e.message()
                     ));
                     return;
                 }

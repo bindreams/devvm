@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use super::{VzMachine, wait_for_vm_end};
 use crate::ErrorKind;
-use crate::access::is_not_started;
-use crate::backend::{AwaitEndOutcome, Backend, Machine, MachineRecord, RequestBounds, is_process_remains};
+use crate::access::{RequestError, WaitError};
+use crate::backend::{AwaitEndOutcome, AwaitGoneOutcome, Backend, KillOutcome, Machine, MachineRecord, RequestBounds};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::host;
@@ -22,7 +22,7 @@ fn the_end_of_a_vm_whose_serial_log_is_not_there_is_not_waited_for(#[fixture(uni
     let serial_log = home.join("serial.log");
     let (progress, messages) = ChannelProgress::new();
 
-    wait_for_vm_end(host::current(), &*progress, &serial_log, None).unwrap();
+    wait_for_vm_end(host::current(), &*progress, &serial_log).unwrap();
 
     assert_eq!(messages.try_recv().ok(), None);
     assert!(!serial_log.exists(), "the wait made the serial log");
@@ -38,7 +38,7 @@ fn the_end_of_a_vm_that_holds_its_serial_log_is_waited_for_saying_so(#[fixture(u
     std::thread::scope(|scope| {
         let waited = serial_log.clone();
         // The progress goes with the wait, so a wait that ends without a word ends the receive too.
-        let wait = scope.spawn(move || wait_for_vm_end(host::current(), &*progress, &waited, None));
+        let wait = scope.spawn(move || wait_for_vm_end(host::current(), &*progress, &waited));
         assert_eq!(
             messages.recv().ok(),
             Some(format!(
@@ -97,7 +97,7 @@ fn a_passed_deadline_leaves_a_vm_that_outlives_its_helper(#[fixture(unicode_home
     let vm = running_vm(&home.join("serial.log"));
     let mut machine = machine_without_helper(home, Arc::new(EndsWhenWaitedFor(Mutex::new(vm))));
 
-    let outcome = machine.await_end(Some(Instant::now())).unwrap();
+    let outcome = machine.await_end_by(Instant::now()).unwrap();
 
     assert_eq!(outcome, AwaitEndOutcome::ProcessRemains);
     assert!(home.join("leftover").exists(), "the VM had not ended");
@@ -109,7 +109,7 @@ fn an_await_with_time_left_ends_with_a_vm_that_outlives_its_helper(#[fixture(uni
     let mut machine = machine_without_helper(home, Arc::new(EndsWhenWaitedFor(Mutex::new(vm))));
 
     let outcome = machine
-        .await_end(Some(Instant::now() + Duration::from_secs(3600)))
+        .await_end_by(Instant::now() + Duration::from_secs(3600))
         .unwrap();
 
     assert_eq!(outcome, AwaitEndOutcome::Ended);
@@ -123,7 +123,7 @@ fn a_deadline_that_passes_during_the_wait_for_the_vm_ends_it(#[fixture(unicode_h
     let mut machine = machine_without_helper(home, progress);
 
     let outcome = machine
-        .await_end(Some(Instant::now() + Duration::from_millis(100)))
+        .await_end_by(Instant::now() + Duration::from_millis(100))
         .unwrap();
 
     assert_eq!(outcome, AwaitEndOutcome::ProcessRemains);
@@ -135,9 +135,9 @@ fn a_kill_by_a_passed_deadline_leaves_a_vm_that_outlives_its_helper(#[fixture(un
     let vm = running_vm(&home.join("serial.log"));
     let mut machine = machine_without_helper(home, Arc::new(EndsWhenWaitedFor(Mutex::new(vm))));
 
-    let error = machine.kill_by(Some(Instant::now())).unwrap_err();
+    let outcome = machine.kill(Some(Instant::now())).unwrap();
 
-    assert!(is_process_remains(&error), "{error}");
+    assert_eq!(outcome, KillOutcome::ProcessRemains);
     assert!(home.join("leftover").exists(), "the VM had not ended");
 }
 
@@ -146,8 +146,9 @@ fn a_kill_waits_for_a_vm_that_outlives_its_helper(#[fixture(unicode_home)] home:
     let vm = running_vm(&home.join("serial.log"));
     let mut machine = machine_without_helper(home, Arc::new(EndsWhenWaitedFor(Mutex::new(vm))));
 
-    machine.kill().unwrap();
+    let outcome = machine.kill(None).unwrap();
 
+    assert_eq!(outcome, KillOutcome::Ended);
     assert!(!home.join("leftover").exists(), "the leftover was not removed");
 }
 
@@ -159,11 +160,12 @@ fn a_machine_that_no_longer_runs_is_waited_for_until_the_deadline(#[fixture(unic
     let record = machine_without_helper(home, progress.clone()).record();
     let backend = backend_over(&home.join("helper"), home, progress);
 
-    let looked = backend.await_gone(&record, Some(Instant::now())).unwrap();
-    let waited = backend.await_gone(&record, None).unwrap();
+    let looked = backend.await_gone_by(&record, Instant::now()).unwrap();
+    backend.await_gone(&record).unwrap();
+    let after = backend.await_gone_by(&record, Instant::now()).unwrap();
 
-    assert_eq!(looked, AwaitEndOutcome::ProcessRemains);
-    assert_eq!(waited, AwaitEndOutcome::Ended);
+    assert_eq!(looked, AwaitGoneOutcome::ProcessRemains);
+    assert_eq!(after, AwaitGoneOutcome::Gone, "the wait without a limit saw the end");
 }
 
 #[skuld::test]
@@ -173,6 +175,8 @@ fn the_power_button_that_a_macos_vm_lacks_was_not_pressed(#[fixture(unicode_home
 
     let error = machine.request_shutdown(RequestBounds::NONE).unwrap_err();
 
+    let RequestError::NotSent(WaitError::Failed(error)) = error else {
+        panic!("{error:?}");
+    };
     assert_eq!(error.kind(), ErrorKind::NotSupported, "{error}");
-    assert!(is_not_started(&error), "{error}");
 }

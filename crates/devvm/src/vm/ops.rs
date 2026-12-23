@@ -3,15 +3,14 @@
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::access::session::RETRY_PAUSE;
 use crate::access::{
-    Attempts, BootBound, ExecEnd, Keepalive, SshSession, SshTarget, humanly, is_bound_passed, is_not_started,
-    is_refused, is_vm_exited, refused,
+    Attempts, Deadline, ExecEnd, Keepalive, RequestError, SshSession, SshTarget, WaitError, humanly, is_vm_exited,
 };
 use crate::backend::{
-    AwaitEndOutcome, Machine, MachineRecord, NOT_ASKED, RequestBounds, is_process_remains, process_remains_text,
+    AwaitEndOutcome, KillOutcome, MACOS_PROCESS_END_BOUND, Machine, NOT_ASKED, RequestBounds, process_remains_text,
 };
 use crate::contain::VmProcess;
 use crate::engine::Engine;
@@ -23,7 +22,7 @@ use crate::instance::dir::{InstanceDir, OpExclusive, OpHeld};
 use crate::instance::record::InstanceRecord;
 use crate::progress::Total;
 use crate::vm::warn_for;
-use crate::{Command, Error, ErrorKind, Result, StopOptions};
+use crate::{Command, Error, ErrorKind, Result, StopWait};
 
 #[cfg(test)]
 #[path = "ops_tests.rs"]
@@ -100,8 +99,8 @@ pub(super) fn copy_out(
 }
 
 /// Ends `machine`, the machine of `dir`, gracefully, as `guest` is shut down ([`GuestOs::shutdown`]), and returns once
-/// its process has exited, however long the guest takes. Only connecting to a guest that is shut down by a command has a
-/// bound, the engine's boot bound. A guest that cannot be asked is the error, and the machine is left running.
+/// its process has exited, however long the guest takes: a stop within [`StopBounds::of_build`]. A guest that cannot be
+/// asked is the error, and the machine is left running.
 pub(super) fn shut_down(
     engine: &Engine,
     dir: &InstanceDir,
@@ -109,76 +108,114 @@ pub(super) fn shut_down(
     guest: &dyn GuestOs,
     machine: &mut dyn Machine,
 ) -> Result<()> {
-    match guest.shutdown() {
-        Shutdown::PowerButton => machine.request_shutdown(RequestBounds::NONE)?,
-        Shutdown::Command(command) => {
-            let attempts = Attempts::UntilUp(BootBound::start(engine.boot_bound())?);
-            if let Some(session) = connect_unless_gone(engine, dir, op, machine, attempts)? {
-                return shut_down_by_command(guest, &session, &command, machine);
-            }
-        }
-    }
-    machine.await_end(None).map(drop)
+    let bounds = StopBounds::of_build(engine)?;
+    send_request(engine, dir, op, guest, machine, &bounds, None)?;
+    machine.await_end()
 }
 
-/// Until when each phase of [`Instance::stop`](crate::Instance::stop) may go on once it holds the op lock. D is one
-/// deadline, made here: the timeout from now, or the handshake bound for a timeout of zero.
+/// Until when each phase of [`Instance::stop`](crate::Instance::stop) may go on once it holds the op lock: [`StopWait`]
+/// resolved. D is one deadline, made here: the timeout from now, or the handshake bound for a stop that does not wait.
 ///
-/// | phase | `--timeout T` | `--timeout 0` | `--no-timeout` |
+/// | phase | `Within` | `NoWait` | `Unbounded` |
 /// |---|---|---|---|
-/// | `find`: the end of a machine that no longer runs | D | D | none |
-/// | `send`: connecting, until the request is sent | D | D | the engine's boot bound |
-/// | `answer`: the answer to the request | D | D | none |
-/// | `end`: the power-off | D | one look | none |
+/// | find: the end of a machine that no longer runs | D | D | none |
+/// | connect | D | D, one attempt | the engine's boot bound |
+/// | send: until the request is sent | D | D | `send` |
+/// | answer: the answer to the request | D | D | none |
+/// | end: the power-off | D | one look | none |
 ///
-/// The wait for the op lock comes before these and has none. A kill comes after them, with bounds of its own
+/// The wait for the op lock comes before these and has none. A kill comes after them, with a bound of its own
 /// ([`Machine::kill`]).
-pub(super) struct StopBounds {
-    find: BootBound,
-    send: BootBound,
-    answer: BootBound,
-    end: BootBound,
-    kind: StopBoundsKind,
-}
-
-/// Which column of [`StopBounds`] it is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StopBoundsKind {
-    Timeout,
-    NoWait,
-    NoTimeout,
+pub(super) enum StopBounds {
+    Within(Deadline),
+    NoWait(Deadline),
+    Unbounded {
+        connect: Deadline,
+        /// `connect` for a stop, and `None` for a build.
+        send: Option<Deadline>,
+    },
 }
 
 impl StopBounds {
-    pub(super) fn start(engine: &Engine, options: &StopOptions) -> Result<StopBounds> {
-        let all = |bound, end, kind| StopBounds {
-            find: bound,
-            send: bound,
-            answer: bound,
-            end,
-            kind,
-        };
-        if options.timeout == Some(Duration::ZERO) {
-            let handshake = BootBound::start(Keepalive::STANDARD.handshake_bound()?)?;
-            return Ok(all(
-                handshake,
-                BootBound::start(Duration::ZERO)?,
-                StopBoundsKind::NoWait,
-            ));
+    pub(super) fn start(engine: &Engine, wait: StopWait) -> Result<StopBounds> {
+        match wait {
+            StopWait::NoWait => Ok(StopBounds::NoWait(Deadline::start(
+                Keepalive::STANDARD.handshake_bound()?,
+            )?)),
+            StopWait::Within(timeout) => match Deadline::start(timeout) {
+                Ok(deadline) => Ok(StopBounds::Within(deadline)),
+                Err(_too_long) => StopBounds::start(engine, StopWait::Unbounded),
+            },
+            StopWait::Unbounded => {
+                let connect = Deadline::start(engine.boot_bound())?;
+                Ok(StopBounds::Unbounded {
+                    send: Some(connect.clone()),
+                    connect,
+                })
+            }
         }
-        // A timeout too long for the clock is none.
-        if let Some(timeout) = options.timeout.and_then(|timeout| BootBound::start(timeout).ok()) {
-            return Ok(all(timeout, timeout, StopBoundsKind::Timeout));
-        }
-        Ok(StopBounds {
-            send: BootBound::start(engine.boot_bound())?,
-            ..all(BootBound::UNLIMITED, BootBound::UNLIMITED, StopBoundsKind::NoTimeout)
+    }
+
+    /// The bounds of a guest that a build shuts down: only connecting to it has one.
+    fn of_build(engine: &Engine) -> Result<StopBounds> {
+        Ok(StopBounds::Unbounded {
+            connect: Deadline::start(engine.boot_bound())?,
+            send: None,
         })
     }
 
     pub(super) fn find(&self) -> Option<Instant> {
-        self.find.deadline()
+        self.answer().map(|deadline| deadline.at())
     }
+
+    /// A stop that does not wait for the guest does not wait for its SSH to come up either.
+    fn connect(&self) -> Attempts {
+        match self {
+            StopBounds::NoWait(deadline) => Attempts::Once(deadline.clone()),
+            StopBounds::Within(deadline) | StopBounds::Unbounded { connect: deadline, .. } => {
+                Attempts::UntilUp(deadline.clone())
+            }
+        }
+    }
+
+    fn send(&self) -> Option<Deadline> {
+        match self {
+            StopBounds::Within(deadline) | StopBounds::NoWait(deadline) => Some(deadline.clone()),
+            StopBounds::Unbounded { send, .. } => send.clone(),
+        }
+    }
+
+    fn answer(&self) -> Option<Deadline> {
+        match self {
+            StopBounds::Within(deadline) | StopBounds::NoWait(deadline) => Some(deadline.clone()),
+            StopBounds::Unbounded { .. } => None,
+        }
+    }
+
+    fn await_power_off(&self, machine: &mut dyn Machine) -> Result<PowerOff> {
+        let (deadline, still_running) = match self {
+            StopBounds::Within(deadline) => (
+                deadline.at(),
+                format!("the guest did not power off within {}", humanly(deadline.limit())),
+            ),
+            StopBounds::NoWait(_) => (Instant::now(), "the guest was asked to shut down".to_owned()),
+            StopBounds::Unbounded { .. } => return machine.await_end().map(|()| PowerOff::Ended),
+        };
+        Ok(match machine.await_end_by(deadline)? {
+            AwaitEndOutcome::Ended => PowerOff::Ended,
+            AwaitEndOutcome::StillRunning => PowerOff::StillRunning(still_running),
+            AwaitEndOutcome::ProcessRemains => PowerOff::ProcessRemains,
+        })
+    }
+}
+
+/// How a guest that was asked to shut down is at the end of its phase of a stop.
+enum PowerOff {
+    Ended,
+    /// With what the stop says of it.
+    StillRunning(String),
+    /// As [`AwaitEndOutcome::ProcessRemains`].
+    ProcessRemains,
 }
 
 /// How [`stop`] went.
@@ -213,42 +250,36 @@ pub(super) fn stop(
     if let Shutdown::Command(_) = guest.shutdown() {
         task.status(WAITING_FOR_SSH);
     }
-    let no_wait = bounds.kind == StopBoundsKind::NoWait;
+    let no_wait = matches!(bounds, StopBounds::NoWait(_));
     let serial_log = machine.record().serial_log;
     let ended = match request_shutdown(engine, dir, op, guest, machine, bounds, found) {
         Ok(()) => {
             if !no_wait {
                 task.status(POWERING_OFF);
             }
-            machine.await_end(bounds.end.deadline())
+            bounds.await_power_off(machine).map_err(WaitError::Failed)
         }
-        Err(RequestError::NotAsked(e)) => Err(e.with_step(NOT_ASKED)),
-        Err(RequestError::Refused(e) | RequestError::Unanswered(e)) => Err(e),
+        Err(RequestError::NotSent(e)) => Err(e.map(|e| e.with_step(NOT_ASKED))),
+        Err(e @ (RequestError::Refused(_) | RequestError::Unanswered(_))) => Err(e.into()),
     };
-    let limit = humanly(bounds.end.limit());
     let error = match ended {
-        Ok(AwaitEndOutcome::Ended) => {
+        Ok(PowerOff::Ended) => {
             task.finish();
             return Ok(StopOutcome::Ended);
         }
-        Ok(AwaitEndOutcome::StillRunning | AwaitEndOutcome::ProcessRemains) if no_wait && !kill => {
+        Ok(PowerOff::StillRunning(_) | PowerOff::ProcessRemains) if no_wait && !kill => {
             task.finish();
             return Ok(StopOutcome::Requested);
         }
-        Ok(AwaitEndOutcome::ProcessRemains) => return Err(process_remains_in_time(&serial_log)),
-        Ok(AwaitEndOutcome::StillRunning) => {
-            let text = if no_wait {
-                "the guest was asked to shut down".to_owned()
-            } else {
-                format!("the guest did not power off within {limit}")
-            };
-            Error::new(ErrorKind::TimedOut, text).with_serial_log(&serial_log)
-        }
-        Err(e) if bounds.kind == StopBoundsKind::Timeout && is_bound_passed(&e) => e.with_context(
-            ErrorKind::TimedOut,
-            format!("the guest did not shut down within {limit}"),
-        ),
-        Err(e) => e,
+        Ok(PowerOff::ProcessRemains) => return Err(process_remains_in_time(&serial_log)),
+        Ok(PowerOff::StillRunning(text)) => Error::new(ErrorKind::TimedOut, text).with_serial_log(&serial_log),
+        Err(e) => match (e, bounds) {
+            (WaitError::OutOfTime(e), StopBounds::Within(deadline)) => e.with_context(
+                ErrorKind::TimedOut,
+                format!("the guest did not shut down within {}", humanly(deadline.limit())),
+            ),
+            (e, _) => e.into(),
+        },
     };
     if !kill {
         return Err(match error.kind() {
@@ -257,57 +288,30 @@ pub(super) fn stop(
         });
     }
     task.status("killing the VM");
-    let killed = machine.kill();
-    if let Err(failed) = &killed
-        && !is_process_remains(failed)
-    {
-        return Err(failed
-            .clone()
-            .with_step_naming(&error, |error| format!("the VM was to be killed because of {error}")));
-    }
+    let killed = machine
+        .kill(Some(Instant::now() + MACOS_PROCESS_END_BOUND))
+        .map_err(|failed| {
+            failed.with_step_naming(&error, |error| format!("the VM was to be killed because of {error}"))
+        })?;
     let error = if no_wait && error.kind() != ErrorKind::TimedOut {
         error.with_context(ErrorKind::TimedOut, "the VM was killed without waiting for the guest")
     } else {
         error.with_step("the VM was killed")
     };
     match killed {
-        Ok(()) => Ok(StopOutcome::Killed(error)),
-        Err(_) => Err(error
+        KillOutcome::Ended => Ok(StopOutcome::Killed(error)),
+        KillOutcome::ProcessRemains => Err(error
             .with_step(process_remains_text(&serial_log))
             .with_step(START_WAITS)),
     }
 }
 
 /// What becomes of a process that [`process_remains_text`] names.
-const START_WAITS: &str = "the next `start` waits for it";
+pub(super) const START_WAITS: &str = "the next `start` waits for it";
 
 /// The error of a stop whose time ran out when the VM had ended and macOS's process for it had not.
 pub(super) fn process_remains_in_time(serial_log: &Path) -> Error {
     Error::new(ErrorKind::TimedOut, process_remains_text(serial_log)).with_step(START_WAITS)
-}
-
-/// Why [`request_shutdown`] failed. The machine is left running.
-enum RequestError {
-    /// Nothing of the request reached the guest.
-    NotAsked(Error),
-    /// The request was sent, and its answer is a failure.
-    Refused(Error),
-    /// The request was sent, and the guest did not say whether it took it.
-    Unanswered(Error),
-}
-
-impl RequestError {
-    /// What a failed attempt to send the request says of it. An error marked as neither may be of a request that
-    /// arrived.
-    fn of(error: Error) -> RequestError {
-        if is_not_started(&error) {
-            RequestError::NotAsked(error)
-        } else if is_refused(&error) {
-            RequestError::Refused(error)
-        } else {
-            RequestError::Unanswered(error)
-        }
-    }
 }
 
 /// The mark [`shutdown_requested`](crate::instance::record::RecordedMachine::shutdown_requested) of a machine while its
@@ -406,68 +410,67 @@ fn request_shutdown(
         open: false,
         warned: Vec::new(),
     };
-    let asked = send_request(engine, dir, op, guest, machine, bounds, &mut mark);
+    let asked = send_request(engine, dir, op, guest, machine, bounds, Some(&mut mark));
     mark.settle(&asked);
     asked
 }
 
 /// Sends the request of [`request_shutdown`], keeping `mark` for each attempt; how the last one ends is the caller's to
-/// settle.
+/// settle. A build keeps none.
 ///
-/// A session that ends before the command is sent is tried again as a failed connect is, until the bound of sending
+/// A session that ends before the command is sent is tried again as a failed connect is, until the bound of connecting
 /// passes: a guest that is going down may still accept connections.
 fn send_request(
     engine: &Engine,
     dir: &InstanceDir,
-    op: &OpExclusive,
+    op: &impl OpHeld,
     guest: &dyn GuestOs,
     machine: &mut dyn Machine,
     bounds: &StopBounds,
-    mark: &mut Mark<'_>,
+    mut mark: Option<&mut Mark<'_>>,
 ) -> std::result::Result<(), RequestError> {
     let command = match guest.shutdown() {
         Shutdown::PowerButton => {
-            mark.before_send();
-            return machine
-                .request_shutdown(RequestBounds {
-                    sent: bounds.send.deadline(),
-                    answered: bounds.answer.deadline(),
-                })
-                .map_err(RequestError::of);
+            if let Some(mark) = &mut mark {
+                mark.before_send();
+            }
+            return machine.request_shutdown(RequestBounds {
+                sent: bounds.send().map(|deadline| deadline.at()),
+                answered: bounds.answer().map(|deadline| deadline.at()),
+            });
         }
         Shutdown::Command(command) => command,
     };
-    // A stop that does not wait for the guest does not wait for its SSH to come up either.
-    let no_wait = bounds.kind == StopBoundsKind::NoWait;
-    let attempts = if no_wait {
-        Attempts::Once(bounds.send)
-    } else {
-        Attempts::UntilUp(bounds.send)
-    };
     let mut lost: Option<Error> = None;
-    let not_asked = |e: Error, lost: Option<&Error>| {
-        RequestError::NotAsked(match lost {
-            Some(lost) => e.with_step_naming(lost, |lost| {
-                format!("the last session ended before the request was sent ({lost})")
+    let not_sent = |e: WaitError, lost: Option<&Error>| {
+        RequestError::NotSent(match lost {
+            Some(lost) => e.map(|e| {
+                e.with_step_naming(lost, |lost| {
+                    format!("the last session ended before the request was sent ({lost})")
+                })
             }),
             None => e,
         })
     };
     loop {
         let connected =
-            connect_unless_gone(engine, dir, op, machine, attempts).map_err(|e| not_asked(e, lost.as_ref()))?;
+            connect_unless_gone(engine, dir, op, machine, bounds.connect()).map_err(|e| not_sent(e, lost.as_ref()))?;
         let Some(session) = connected else {
             return Ok(());
         };
-        session.bound_by(Some(bounds.send));
-        mark.before_send();
-        let line = guest.wrap(&command).map_err(|e| not_asked(e, lost.as_ref()))?;
-        match run_shutdown_command(&session, &command, &line, bounds.answer).map_err(RequestError::of) {
-            Err(RequestError::NotAsked(e)) if !no_wait && !is_bound_passed(&e) => {
-                mark.not_asked();
+        session.set_deadline(bounds.send());
+        if let Some(mark) = &mut mark {
+            mark.before_send();
+        }
+        let line = guest.wrap(&command).map_err(|e| not_sent(e.into(), lost.as_ref()))?;
+        match run_shutdown_command(&session, &command, &line, bounds.answer()) {
+            Err(RequestError::NotSent(WaitError::Failed(e))) if !matches!(bounds, StopBounds::NoWait(_)) => {
+                if let Some(mark) = &mut mark {
+                    mark.not_asked();
+                }
                 lost = Some(e);
             }
-            Err(RequestError::NotAsked(e)) => return Err(not_asked(e, lost.as_ref())),
+            Err(RequestError::NotSent(e)) => return Err(not_sent(e, lost.as_ref())),
             asked => return asked,
         }
         std::thread::sleep(RETRY_PAUSE);
@@ -481,17 +484,31 @@ fn connect_unless_gone(
     op: &impl OpHeld,
     machine: &dyn Machine,
     attempts: Attempts,
-) -> Result<Option<SshSession>> {
+) -> std::result::Result<Option<SshSession>, WaitError> {
     let record = machine.record();
-    match target_of(engine, dir, &record, op).and_then(|target| connect(engine, &target, &record, attempts)) {
+    let connect = |target: SshTarget| {
+        SshSession::connect_by(
+            &target,
+            Keepalive::STANDARD,
+            engine.vm_exit(&record)?,
+            attempts,
+            engine.progress().as_ref(),
+        )
+    };
+    match target_of(engine, dir, &record, op)
+        .map_err(WaitError::Failed)
+        .and_then(connect)
+    {
         Ok(session) => Ok(Some(session)),
-        Err(e) if is_vm_exited(&e) => Ok(None),
+        Err(WaitError::Failed(e)) if is_vm_exited(&e) => Ok(None),
         // An error the watcher did not mark (no watch, no target): a process seen gone is gone.
         Err(e) => match VmProcess::attach(&record.process) {
             Ok(None) => Ok(None),
             Ok(Some(_)) => Err(e),
-            Err(unknown) => Err(e.with_step_naming(&unknown, |unknown| {
-                format!("whether the VM process still runs is unknown: {unknown}")
+            Err(unknown) => Err(e.map(|e| {
+                e.with_step_naming(&unknown, |unknown| {
+                    format!("whether the VM process still runs is unknown: {unknown}")
+                })
             })),
         },
     }
@@ -505,21 +522,25 @@ pub(crate) fn shut_down_by_command(
     command: &Command,
     machine: &mut dyn Machine,
 ) -> Result<()> {
-    // The boot bound ended the connect; it must not end the shutdown command.
-    session.finish_boot();
-    run_shutdown_command(session, command, &guest.wrap(command)?, BootBound::UNLIMITED)?;
-    machine.await_end(None).map(drop)
+    // The deadline of the connect must not end the shutdown command.
+    session.lift_deadline();
+    run_shutdown_command(session, command, &guest.wrap(command)?, None)?;
+    machine.await_end()
 }
 
-/// Runs a guest's shutdown `command`, wrapped as `line`, over `session`, whose bound covers sending it; `answer`
-/// covers its status. A command whose connection or time is lost after it was sent, or that TERM or HUP ended without
-/// a core dump (how a guest going down ends its processes), has started the shutdown. Another status than 0 is
-/// `unavailable`, naming the command and the status, and [`is_refused`]. An error that is neither that nor
-/// [`is_not_started`] is of a command that may run.
-fn run_shutdown_command(session: &SshSession, command: &Command, line: &str, answer: BootBound) -> Result<()> {
+/// Runs a guest's shutdown `command`, wrapped as `line`, over `session`, whose deadline covers sending it; `answer`
+/// covers its status, and `None` is no limit. A command whose connection or time is lost after it was sent, or that TERM
+/// or HUP ended without a core dump (how a guest going down ends its processes), has started the shutdown. Another
+/// status than 0 is a refusal: `unavailable`, naming the command and the status.
+fn run_shutdown_command(
+    session: &SshSession,
+    command: &Command,
+    line: &str,
+    answer: Option<Deadline>,
+) -> std::result::Result<(), RequestError> {
     match session.exec_collect_answered_by(line, answer) {
         Ok(output) if output.status == ExitStatus::Code(0) || is_going_down(&output.status) => Ok(()),
-        Ok(output) => Err(refused(Error::new(
+        Ok(output) => Err(RequestError::Refused(Error::new(
             ErrorKind::Unavailable,
             format!(
                 "the guest's shutdown command `{}` ended with {}: {}",
@@ -528,7 +549,7 @@ fn run_shutdown_command(session: &SshSession, command: &Command, line: &str, ans
                 output.stderr_lossy().trim()
             ),
         ))),
-        Err(e) if e.kind() == ErrorKind::ConnectionLost && !is_not_started(&e) => Ok(()),
+        Err(RequestError::Unanswered(e)) if e.is_silence() => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -539,7 +560,7 @@ fn is_going_down(status: &ExitStatus) -> bool {
     matches!(status, ExitStatus::Signal { name, core_dumped: false } if name == "TERM" || name == "HUP")
 }
 
-/// The machine of `dir`, named by its `record` (read under `op`), and a new connection to it ([`connect`]).
+/// The machine of `dir`, named by its `record` (read under `op`), and a new connection to it ([`connect_once`]).
 pub(super) fn reach(
     engine: &Engine,
     dir: &InstanceDir,
@@ -551,20 +572,14 @@ pub(super) fn reach(
     Ok((running, session))
 }
 
-/// A new connection to `running`, whose guest should be up.
+/// A new connection to `running`, whose guest should be up; the exit of its machine's process ends it. (A guest that is
+/// still booting is `ready::reconnect_after_reset`'s.)
 fn connect_once(engine: &Engine, running: &Running) -> Result<SshSession> {
-    let attempts = Attempts::once(Keepalive::STANDARD)?;
-    connect(engine, &running.target, &running.record, attempts)
-}
-
-/// A new connection to `machine` at `target`, by `attempts`; the exit of the machine's process ends it (`is_vm_exited`).
-/// (A guest that is still booting is `ready::reconnect_after_reset`'s.)
-fn connect(engine: &Engine, target: &SshTarget, machine: &MachineRecord, attempts: Attempts) -> Result<SshSession> {
-    SshSession::connect_by(
-        target,
+    SshSession::connect(
+        &running.target,
         Keepalive::STANDARD,
-        engine.vm_exit(machine)?,
-        attempts,
+        engine.vm_exit(&running.record)?,
+        None,
         engine.progress().as_ref(),
     )
 }

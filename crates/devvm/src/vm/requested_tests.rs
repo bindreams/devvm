@@ -3,12 +3,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use super::ops_tests::{running_instance, shut_down_by, shut_down_by_telling, within};
+use super::ops_tests::{running_instance, shut_down_by, shut_down_by_telling, within, without_waiting};
 use super::stop_tests::{assert_bounded, record_unfinished};
-use super::{RequestError, StopBounds, StopBoundsKind, request_shutdown};
-use crate::access::{BootBound, not_started, refused};
+use super::{StopBounds, request_shutdown};
+use crate::access::RequestError;
+use crate::access::session::session_tests::deadline_on_demand;
 use crate::backend::{AwaitEndOutcome, Backend};
 use crate::engine::DEFAULT_BOOT_BOUND;
 use crate::engine::engine_tests::{
@@ -65,7 +66,7 @@ fn a_stop_marks_the_machine_before_the_power_button_is_pressed(#[fixture(unicode
             .push(text.contains("\"shutdown_requested\": true"));
     });
 
-    instance.stop(&within(0, false)).unwrap();
+    instance.stop(&without_waiting(false)).unwrap();
 
     assert_eq!(stub.calls(), ["attach", "request_shutdown", "await_end"]);
     assert_eq!(*seen.lock().unwrap(), [true, true]);
@@ -194,7 +195,6 @@ struct Left {
 /// Asks a guest whose mark is `found`. The record can be written before the request is sent if `first_write`, and after
 /// that if `last_write`.
 fn left_by(home: &Path, way: Way, end: End, found: bool, first_write: bool, last_write: bool) -> Left {
-    let hour = BootBound::start(Duration::from_secs(3600)).unwrap();
     let script = match end {
         End::NotSent | End::Answered => "exit 0",
         End::Refused => "exit 3",
@@ -208,36 +208,34 @@ fn left_by(home: &Path, way: Way, end: End, found: bool, first_write: bool, last
     let dir = instance.dir();
     let record = Record::of(dir);
     mark(dir, found);
-    let mut bounds = StopBounds {
-        find: hour,
-        send: hour,
-        answer: hour,
-        end: hour,
-        kind: StopBoundsKind::Timeout,
-    };
-    if end == End::SentThenBound {
-        bounds.answer = BootBound::start(Duration::ZERO).unwrap();
-    }
+    let (deadline, lets_pass) = deadline_on_demand();
+    let mut bounds = StopBounds::Within(deadline.clone());
     match (way, end) {
         (Way::PowerButton, _) => fx.guests.shuts_down_by_power_button(),
         (Way::Command, End::NotSent) => {
             // One attempt.
-            bounds.kind = StopBoundsKind::NoWait;
+            bounds = StopBounds::NoWait(deadline);
             fx.server.drop_on_channel_opens(1);
         }
         (Way::Command, _) => {}
         (Way::CommandAfterRetry, End::NotSent) => {
-            // Only the bound ends the attempts. The row holds however many fit in it.
-            bounds.send = BootBound::start(Duration::from_secs(1)).unwrap();
+            // Only the bound ends the attempts: it passes during the second.
             fx.server.drop_on_channel_opens(usize::MAX);
+            let (mut logins, at_login) = (0, lets_pass.clone());
+            fx.server.on_login(move || {
+                logins += 1;
+                if logins == 2 {
+                    at_login.now();
+                }
+            });
         }
         (Way::CommandAfterRetry, _) => fx.server.drop_on_channel_opens(1),
     }
     let error = Error::new(ErrorKind::Io, "the control socket failed");
     match (way, end) {
-        (Way::PowerButton, End::NotSent) => stub.fail_with("request_shutdown", not_started(error)),
-        (Way::PowerButton, End::Refused) => stub.fail_with("request_shutdown", refused(error)),
-        (Way::PowerButton, End::SentThenIo) => stub.fail_with("request_shutdown", error),
+        (Way::PowerButton, End::NotSent) => stub.fail_request(RequestError::not_sent(error)),
+        (Way::PowerButton, End::Refused) => stub.fail_request(RequestError::Refused(error)),
+        (Way::PowerButton, End::SentThenIo) => stub.fail_request(RequestError::unanswered(error)),
         _ => {}
     }
     let op = dir.op_exclusive().unwrap();
@@ -249,7 +247,15 @@ fn left_by(home: &Path, way: Way, end: End, found: bool, first_write: bool, last
     stub.on_stop(move || at_button.set_broken(!last_write));
     record.set_broken(!first_write);
 
-    let asked = request_shutdown(&fx.engine, dir, &op, &*guest, &mut *machine, &bounds, found);
+    let asked = std::thread::scope(|scope| {
+        if end == End::SentThenBound {
+            scope.spawn(|| {
+                fx.server.wait_for_commands(1);
+                lets_pass.now();
+            });
+        }
+        request_shutdown(&fx.engine, dir, &op, &*guest, &mut *machine, &bounds, found)
+    });
 
     record.set_broken(false);
     Left {
@@ -260,9 +266,9 @@ fn left_by(home: &Path, way: Way, end: End, found: bool, first_write: bool, last
             Way::Command | Way::CommandAfterRetry => !fx.server.commands().is_empty(),
         },
         error: asked.err().map(|e| match e {
-            RequestError::NotAsked(e) => ("not asked", e.kind()),
+            RequestError::NotSent(e) => ("not sent", Error::from(e).kind()),
             RequestError::Refused(e) => ("refused", e.kind()),
-            RequestError::Unanswered(e) => ("unanswered", e.kind()),
+            RequestError::Unanswered(e) => ("unanswered", Error::from(e).kind()),
         }),
         warnings: progress.warnings().iter().map(|w| Warns::of(w)).collect(),
     }
@@ -274,7 +280,7 @@ fn left_by(home: &Path, way: Way, end: End, found: bool, first_write: bool, last
 fn a_request_leaves_the_mark_that_its_end_asks_for(#[fixture(unicode_home)] home: &Path) {
     use End::{Answered, ExecRefused, NotSent, Refused, SentThenBound, SentThenIo, SentThenNoStatus};
     let by_command = [
-        (NotSent, Some(("not asked", ErrorKind::ConnectionLost))),
+        (NotSent, Some(("not sent", ErrorKind::ConnectionLost))),
         (Refused, Some(("refused", ErrorKind::Unavailable))),
         (ExecRefused, Some(("refused", ErrorKind::Io))),
         (Answered, None),
@@ -284,7 +290,7 @@ fn a_request_leaves_the_mark_that_its_end_asks_for(#[fixture(unicode_home)] home
     ];
     // A lost or late answer to the power button is `Ok` of the machine itself.
     let by_button = [
-        (NotSent, Some(("not asked", ErrorKind::Io))),
+        (NotSent, Some(("not sent", ErrorKind::Io))),
         (Refused, Some(("refused", ErrorKind::Io))),
         (Answered, None),
         (SentThenIo, Some(("unanswered", ErrorKind::Io))),

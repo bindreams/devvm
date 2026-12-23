@@ -7,7 +7,7 @@ use secrecy::ExposeSecret;
 
 use crate::access::keys::InstanceKeys;
 use crate::access::session::RETRY_PAUSE;
-use crate::access::{BootBound, SshTarget};
+use crate::access::{Deadline, SshTarget};
 use crate::backend::MachineRecord;
 use crate::engine::engine_tests::{EngineFixture, engine_fixture, gone_process, memory, running_machine};
 use crate::engine::ready::{boot_id_unchanged, connect_failed, connect_ready, reconnect_after_reset};
@@ -277,9 +277,9 @@ fn a_boot_id_that_stayed_unreadable_names_the_last_failed_read_the_bound_and_the
         ErrorKind::Io,
         "reading the guest's boot id with `cat` ended with exit code 1",
     );
-    let bound = BootBound::start(Duration::from_secs(90)).unwrap();
+    let bound = Deadline::start(Duration::from_secs(90)).unwrap();
 
-    let error = boot_id_unchanged(&target, "boot-0", bound, Some(&read));
+    let error = boot_id_unchanged(&target, "boot-0", &bound, Some(&read));
 
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     for part in [
@@ -298,9 +298,9 @@ fn a_failed_read_that_names_the_serial_log_is_embedded_without_it(#[fixture(unic
     let fx = engine_fixture(home, memory());
     let target = target_at(&fx, home);
     let read = Error::new(ErrorKind::ConnectionLost, "reading the boot id").with_serial_log(&target.serial_log);
-    let bound = BootBound::start(Duration::from_secs(90)).unwrap();
+    let bound = Deadline::start(Duration::from_secs(90)).unwrap();
 
-    let error = boot_id_unchanged(&target, "boot-0", bound, Some(&read));
+    let error = boot_id_unchanged(&target, "boot-0", &bound, Some(&read));
 
     assert_eq!(error.message().matches("serial log:").count(), 1, "{error}");
     assert!(
@@ -333,9 +333,9 @@ fn a_connect_that_fails_after_a_failed_read_names_the_read_and_the_serial_log_on
 fn a_boot_id_that_stayed_the_old_one_names_no_failed_read(#[fixture(unicode_home)] home: &Path) {
     let fx = engine_fixture(home, memory());
     let target = target_at(&fx, home);
-    let bound = BootBound::start(Duration::from_secs(90)).unwrap();
+    let bound = Deadline::start(Duration::from_secs(90)).unwrap();
 
-    let error = boot_id_unchanged(&target, "boot-0", bound, None);
+    let error = boot_id_unchanged(&target, "boot-0", &bound, None);
 
     assert!(!error.message().contains("the last read failed"), "{error}");
     assert!(error.message().contains("it did not happen within 1m 30s"), "{error}");

@@ -12,7 +12,7 @@ use super::sidecar::{LazyInstall, QemuInstall};
 use super::storage::QemuStorage;
 use super::sweep::sweep_run_dir;
 use crate::backend::{
-    AwaitEndOutcome, Backend, Check, Detail, FileClaim, Machine, MachineRecord, MachineSpec, Storage, remove_files,
+    AwaitGoneOutcome, Backend, Check, Detail, FileClaim, Machine, MachineRecord, MachineSpec, Storage, remove_files,
 };
 use crate::contain::{VmCommand, VmProcess};
 use crate::host::{Hold, Host, is_absent, remove_tree};
@@ -227,8 +227,12 @@ impl Backend for QemuBackend {
     }
 
     /// Nothing to wait for: QEMU's process is the whole machine.
-    fn await_gone(&self, _record: &MachineRecord, _deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
-        Ok(AwaitEndOutcome::Ended)
+    fn await_gone(&self, _record: &MachineRecord) -> Result<()> {
+        Ok(())
+    }
+
+    fn await_gone_by(&self, _record: &MachineRecord, _deadline: Instant) -> Result<AwaitGoneOutcome> {
+        Ok(AwaitGoneOutcome::Gone)
     }
 
     fn storage(&self) -> &dyn Storage {

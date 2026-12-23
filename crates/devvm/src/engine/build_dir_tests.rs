@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::backend::AwaitEndOutcome;
+use crate::backend::AwaitGoneOutcome;
 use crate::backend::table::table_tests::{no_backends, routed};
 use crate::engine::build_dir::{BuildDir, is_directory, read_machine, record_machine, sweep};
 use crate::engine::engine_tests::{dead_machine, engine_with, is_there, memory};
@@ -448,7 +448,7 @@ fn a_build_whose_machine_may_still_run_keeps_its_directory_and_record_until_a_sw
 #[skuld::test]
 fn a_sweep_leaves_a_build_whose_vm_has_ended_but_not_its_process(#[fixture(unicode_home)] home: &Path) {
     let stub = StubBackend::new(Attach::Gone);
-    stub.gone_as(AwaitEndOutcome::ProcessRemains);
+    stub.gone_as(AwaitGoneOutcome::ProcessRemains);
     let progress = memory();
     let engine = engine_with_stub(home, progress.clone(), stub.clone());
     let (hex, dir) = dead_build(&engine, &Dirs::under(home));
@@ -467,7 +467,7 @@ fn a_sweep_leaves_a_build_whose_vm_has_ended_but_not_its_process(#[fixture(unico
         ),
         "{warnings:?}"
     );
-    stub.gone_as(AwaitEndOutcome::Ended);
+    stub.gone_as(AwaitGoneOutcome::Gone);
     sweep(&engine, Instant::now());
     assert!(!is_there(&dir));
 }

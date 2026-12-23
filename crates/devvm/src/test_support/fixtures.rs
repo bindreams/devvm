@@ -15,7 +15,7 @@ pub const UNICODE_DIR: &str = "unicode-\u{e9} \u{416} \u{4e16} \u{1f600}";
 
 /// A stop that waits for its guest however long it takes: for a test whose subject is not the timeout.
 pub const TO_THE_END: crate::StopOptions = crate::StopOptions {
-    timeout: None,
+    wait: crate::StopWait::Unbounded,
     kill: false,
 };
 

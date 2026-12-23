@@ -40,6 +40,7 @@ pub use host::{Unavailable, host_exit_width};
 pub use instance::info::{InstanceInfo, InstanceState};
 pub use types::{
     Arch, BuildOptions, Command, ContentHash, GuestKind, Network, RunAs, Sha256, Sha512, StartOptions, StopOptions,
+    StopWait,
 };
 pub use vm::{Guest, Image, Instance, Vm, availability};
 

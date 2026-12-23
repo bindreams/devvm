@@ -52,7 +52,7 @@ use tokio::sync::Notify;
 use crate::Error;
 use crate::access::keys::InstanceKeys;
 use crate::access::runtime;
-use crate::access::{BootBound, Keepalive, SshSession, SshTarget, VmExit};
+use crate::access::{Deadline, Keepalive, SshSession, SshTarget, VmExit};
 use crate::progress::NullProgress;
 use crate::test_groups::openssh_sftp;
 
@@ -1140,11 +1140,11 @@ impl Rig {
         }
     }
 
-    pub fn connect_with(&self, vm: VmExit, boot: Option<BootBound>) -> Result<SshSession, Error> {
+    pub fn connect_with(&self, vm: VmExit, boot: Option<Deadline>) -> Result<SshSession, Error> {
         SshSession::connect(&self.target(), Keepalive::STANDARD, vm, boot, &NullProgress)
     }
 
-    /// A session with no boot bound and no VM to watch.
+    /// A session with no deadline and no VM to watch.
     pub fn connect(&self) -> SshSession {
         self.connect_with(VmExit::never(), None)
             .expect("the test server accepts the client")

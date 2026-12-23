@@ -335,9 +335,9 @@ impl VmProcess {
     }
 
     /// [`VmProcess::wait`] that gives up at `deadline`: whether the process has exited. A deadline that has passed still
-    /// looks once; `None` is no limit.
-    pub(crate) fn wait_until(&self, deadline: Option<Instant>) -> Result<bool> {
-        wait_for_exit(self.id(), deadline)
+    /// looks once.
+    pub(crate) fn wait_until(&self, deadline: Instant) -> Result<bool> {
+        wait_for_exit(self.id(), Some(deadline))
     }
 
     /// The exit status of the process if it has exited, `None` while it runs: std's `Child::try_wait`. It reads the

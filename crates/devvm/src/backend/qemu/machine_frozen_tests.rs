@@ -9,7 +9,7 @@ use serde_json::json;
 
 use super::QemuMachine;
 use crate::Arch;
-use crate::access::{is_bound_passed, is_not_started};
+use crate::access::{RequestError, WaitError};
 use crate::backend::contract::shut_down;
 use crate::backend::fake::{ask_to_crash, ask_to_exit};
 use crate::backend::qemu::qmp::qmp_tests::{Log, Server, Session, serve};
@@ -186,11 +186,11 @@ fn a_guest_that_stays_up_after_the_ack_is_still_running_at_the_deadline(#[fixtur
     let mut machine = world.attached();
     machine.request_shutdown(RequestBounds::NONE).unwrap();
 
-    let outcome = machine.await_end(Some(Instant::now())).unwrap();
+    let outcome = machine.await_end_by(Instant::now()).unwrap();
 
     assert_eq!(outcome, AwaitEndOutcome::StillRunning);
     assert!(world.handle().is_alive().unwrap(), "the wait ended the VM");
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
     server.join().unwrap();
 }
 
@@ -201,7 +201,7 @@ fn a_kill_between_the_request_and_the_wait_removes_the_lock_file(#[fixture(unico
     let mut machine = world.attached();
     machine.request_shutdown(RequestBounds::NONE).unwrap();
 
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 
     server.join().unwrap();
     assert!(
@@ -219,10 +219,11 @@ fn sent_by(deadline: Instant) -> RequestBounds {
 }
 
 /// `error` is of a request that ran out of time before it was sent. `TimedOut` is a stop's alone to report.
-fn assert_out_of_time_unasked(error: &Error) {
+fn assert_out_of_time_unasked(error: &RequestError) {
+    let RequestError::NotSent(WaitError::OutOfTime(error)) = error else {
+        panic!("{error:?}");
+    };
     assert_ne!(error.kind(), ErrorKind::TimedOut, "{error}");
-    assert!(is_bound_passed(error), "{error}");
-    assert!(is_not_started(error), "{error}");
 }
 
 /// The bound of sending covers the session until the request is written, and no further.
@@ -237,7 +238,7 @@ fn the_reply_to_the_request_is_under_the_bound_of_the_answer(#[fixture(unicode_h
     machine.request_shutdown(sent_by(sent)).unwrap();
 
     assert_eq!(watch.deadlines(), [Some(sent), None]);
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
     server.join().unwrap();
 }
 
@@ -260,10 +261,10 @@ fn a_request_whose_reply_does_not_come_in_time_is_a_request(#[fixture(unicode_ho
         .unwrap();
 
     assert_eq!(
-        machine.await_end(Some(Instant::now())).unwrap(),
+        machine.await_end_by(Instant::now()).unwrap(),
         AwaitEndOutcome::StillRunning
     );
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
     server.join().unwrap();
 }
 
@@ -330,10 +331,10 @@ fn a_session_lost_under_the_reply_to_the_request_is_a_request(#[fixture(unicode_
     machine.request_shutdown(RequestBounds::NONE).unwrap();
 
     assert_eq!(
-        machine.await_end(Some(Instant::now())).unwrap(),
+        machine.await_end_by(Instant::now()).unwrap(),
         AwaitEndOutcome::StillRunning
     );
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
     server.join().unwrap();
 }
 
@@ -349,7 +350,7 @@ fn assert_a_stopped_vm_ends_the_wait(home: &Path, script: impl Fn(&mut Session) 
     });
     let mut machine = world.attached();
 
-    let outcome = machine.await_end(Some(Instant::now() + Duration::from_secs(60)));
+    let outcome = machine.await_end_by(Instant::now() + Duration::from_secs(60));
 
     drop(machine);
     world.end_qemu();
@@ -388,7 +389,7 @@ fn the_end_of_a_vm_that_another_process_asked_to_shut_down_is_awaited(#[fixture(
     let mut machine = world.attached();
 
     // QEMU ends once it was asked for its state; the time is for a wait that does not ask.
-    let ended = machine.await_end(Some(Instant::now() + Duration::from_secs(60)));
+    let ended = machine.await_end_by(Instant::now() + Duration::from_secs(60));
 
     assert_eq!(ended.unwrap(), AwaitEndOutcome::Ended);
 

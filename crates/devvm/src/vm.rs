@@ -190,7 +190,7 @@ impl Instance {
         };
         let backend = self.engine.backends().for_guest(record.guest)?;
         let warn = &mut warn_for(&self.engine, dir);
-        let bounds = StopBounds::start(&self.engine, options)?;
+        let bounds = StopBounds::start(&self.engine, options.wait)?;
         let Some(machine) = recorded.launched() else {
             // The mark is cleared only under this lock, so its launcher died: the machine was never handed over.
             let host = self.engine.host();

@@ -114,16 +114,12 @@ fn wait_until_a_deadline_leaves_a_running_process_and_sees_one_that_has_exited()
     let mut vm = VmProcess::attach(&sleeper.record()).unwrap().unwrap();
     let now = Instant::now();
 
-    assert!(
-        !vm.wait_until(Some(now)).unwrap(),
-        "a running process was reported gone"
-    );
-    assert!(!vm.wait_until(Some(now + Duration::from_millis(50))).unwrap());
+    assert!(!vm.wait_until(now).unwrap(), "a running process was reported gone");
+    assert!(!vm.wait_until(now + Duration::from_millis(50)).unwrap());
     assert!(vm.is_alive().unwrap(), "the wait ended the process");
 
     vm.kill().unwrap();
-    assert!(vm.wait_until(Some(now)).unwrap(), "a passed deadline still looks once");
-    assert!(vm.wait_until(None).unwrap());
+    assert!(vm.wait_until(now).unwrap(), "a passed deadline still looks once");
 }
 
 #[skuld::test]

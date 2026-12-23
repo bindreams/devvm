@@ -89,13 +89,9 @@ pub struct StartOptions {
 }
 
 /// How long [`Instance::stop`](crate::Instance::stop) waits for the guest to power off, and what it does then.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StopOptions {
-    /// Counted from when the machine is found, which waits for other commands on the instance. A guest that is shut
-    /// down by a command over SSH is connected to within it. `None`, or a time too long for the clock, waits until the
-    /// guest powers off; a request that cannot be sent is still given up on after 10 minutes. Zero sends the request and
-    /// does not wait for the guest; the request itself, and its answer, get 20 seconds.
-    pub timeout: Option<Duration>,
+    pub wait: StopWait,
     /// Kill the VM when the time runs out or the guest cannot be asked to shut down. macOS then gets 30 seconds to end
     /// its own process for the VM.
     pub kill: bool,
@@ -105,10 +101,22 @@ impl Default for StopOptions {
     /// 30 seconds, without a kill.
     fn default() -> StopOptions {
         StopOptions {
-            timeout: Some(Duration::from_secs(30)),
+            wait: StopWait::Within(Duration::from_secs(30)),
             kill: false,
         }
     }
+}
+
+/// How long [`Instance::stop`](crate::Instance::stop) waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopWait {
+    /// Send the request and do not wait for the guest; the request itself, and its answer, get 20 seconds.
+    NoWait,
+    /// Counted from when the machine is found, which waits for other commands on the instance. A guest that is shut
+    /// down by a command over SSH is connected to within it. A time too long for the clock is `Unbounded`.
+    Within(Duration),
+    /// Until the guest powers off; a request that cannot be sent is still given up on after 10 minutes.
+    Unbounded,
 }
 
 #[derive(Clone, Debug, Default)]

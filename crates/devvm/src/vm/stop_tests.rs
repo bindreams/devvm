@@ -5,9 +5,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{RequestError, StopBounds, StopBoundsKind, request_shutdown, shut_down};
-use crate::access::{BootBound, Keepalive, VmExit, bound_passed, not_started};
-use crate::backend::{AwaitEndOutcome, Backend, NOT_ASKED, process_remains, process_remains_text};
+use super::{StopBounds, send_request, shut_down};
+use crate::access::session::session_tests::deadline_on_demand;
+use crate::access::{Keepalive, RequestError, VmExit, WaitError};
+use crate::backend::{AwaitEndOutcome, AwaitGoneOutcome, Backend, KillOutcome, NOT_ASKED, process_remains_text};
 use crate::engine::DEFAULT_BOOT_BOUND;
 use crate::engine::engine_tests::{
     EngineFixture, dead_machine, instance_in, record_machine, running_machine, stub_fixture, watch_with,
@@ -20,15 +21,15 @@ use crate::test_support::fixtures::unicode_home;
 use crate::test_support::host::TestHost;
 use crate::test_support::sshd::{SshdOptions, TestSshd};
 use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
-use crate::{Error, ErrorKind, Instance, StopOptions};
+use crate::{Error, ErrorKind, Instance, StopOptions, StopWait};
 
 /// No wait in these tests lasts: the stub says at once that its deadline has passed.
 const HOUR: Duration = Duration::from_secs(3600);
 
-/// The forms of the timeout flags.
-const TIMEOUT: Option<Duration> = Some(HOUR);
-const ZERO: Option<Duration> = Some(Duration::ZERO);
-const NO_TIMEOUT: Option<Duration> = None;
+/// How long a stop waits, by the timeout flag that says so.
+const TIMEOUT: StopWait = StopWait::Within(HOUR);
+const ZERO: StopWait = StopWait::NoWait;
+const NO_TIMEOUT: StopWait = StopWait::Unbounded;
 
 /// The one phase whose bound passes.
 #[derive(Clone, Copy, Debug)]
@@ -84,18 +85,18 @@ fn stalling(home: &Path, stall: Stall, kill: Kill) -> (EngineFixture, Arc<StubBa
     } else {
         record_machine(&dir, &machine);
     }
-    stub.gone_as(AwaitEndOutcome::ProcessRemains);
+    stub.gone_as(AwaitGoneOutcome::ProcessRemains);
     match stall {
         Stall::Find | Stall::FindUnfinished => {}
-        Stall::Send => stub.fail_with(
-            "request_shutdown",
-            not_started(bound_passed(Error::new(ErrorKind::Unavailable, "no answer in time"))),
-        ),
+        Stall::Send => stub.fail_request(RequestError::NotSent(WaitError::OutOfTime(Error::new(
+            ErrorKind::Unavailable,
+            "no answer in time",
+        )))),
         Stall::PowerOff => stub.end_as(AwaitEndOutcome::StillRunning),
         Stall::Process => stub.end_as(AwaitEndOutcome::ProcessRemains),
     }
     if kill == Kill::ProcessRemains {
-        stub.fail_with("kill", process_remains(&home.join("serial.log")));
+        stub.kill_as(KillOutcome::ProcessRemains);
     }
     let instance = Instance::open_in(&fx.engine, "foo").unwrap();
     (fx, stub, instance)
@@ -155,13 +156,13 @@ fn a_stop_that_stalls_reports_and_kills_by_the_phase_and_the_flags(#[fixture(uni
         (Process, ZERO, clean, 124, Says::ProcessRemains),
     ];
     let mut wrong = Vec::new();
-    for (n, (stall, timeout, kill, exit, says)) in table.into_iter().enumerate() {
+    for (n, (stall, wait, kill, exit, says)) in table.into_iter().enumerate() {
         let home = &home.join(n.to_string());
         std::fs::create_dir_all(home).unwrap();
         let (_fx, stub, instance) = stalling(home, stall, kill);
 
         let stopped = instance.stop(&StopOptions {
-            timeout,
+            wait,
             kill: kill != Kill::No,
         });
 
@@ -189,7 +190,7 @@ fn a_stop_that_stalls_reports_and_kills_by_the_phase_and_the_flags(#[fixture(uni
         let expected = (exit, says, matches!(stall, Send), killed, says != Says::Killed);
         if seen != expected {
             wrong.push(format!(
-                "{stall:?} {timeout:?} {kill:?}:\n  expected {expected:?}\n  seen     {seen:?}\n  {text}"
+                "{stall:?} {wait:?} {kill:?}:\n  expected {expected:?}\n  seen     {seen:?}\n  {text}"
             ));
         }
     }
@@ -208,13 +209,13 @@ fn stop_of_an_unfinished_launch_whose_kill_leaves_the_process_says_so(#[fixture(
     let mut machine = dead_machine(Vec::new());
     machine.serial_log = home.join("serial.log");
     record_unfinished(&dir, machine);
-    stub.fail_with("kill", process_remains(&home.join("serial.log")));
+    stub.kill_as(KillOutcome::ProcessRemains);
 
     let before = Instant::now();
     let error = Instance::open_in(&fx.engine, "foo")
         .unwrap()
         .stop(&StopOptions {
-            timeout: TIMEOUT,
+            wait: TIMEOUT,
             kill: false,
         })
         .expect_err("the process remains");
@@ -235,19 +236,15 @@ fn stop_of_an_unfinished_launch_whose_kill_leaves_the_process_says_so(#[fixture(
     assert!(dir.record().unwrap().machine.is_some(), "the machine is still recorded");
 }
 
-/// The deadlines a stop with `timeout` hands to its waits, over a backend that finds `attach`, and the time before and
+/// The deadlines a stop that waits as `wait` says hands to its waits, over a backend that finds `attach`, and the time before and
 /// after the stop.
-fn deadlines(
-    home: &Path,
-    attach: Attach,
-    timeout: Option<Duration>,
-) -> (Vec<(WaitKind, Option<Instant>)>, [Instant; 2]) {
+fn deadlines(home: &Path, attach: Attach, wait: StopWait) -> (Vec<(WaitKind, Option<Instant>)>, [Instant; 2]) {
     let (fx, stub, _) = stub_fixture(home, attach);
     let dir = instance_in(&fx, "foo", home);
     record_machine(&dir, &dead_machine(Vec::new()));
     let instance = Instance::open_in(&fx.engine, "foo").unwrap();
     let before = Instant::now();
-    instance.stop(&StopOptions { timeout, kill: false }).unwrap();
+    instance.stop(&StopOptions { wait, kill: false }).unwrap();
     (stub.deadlines(), [before, Instant::now()])
 }
 
@@ -270,19 +267,19 @@ fn each_wait_of_a_stop_is_given_the_bound_of_its_phase(#[fixture(unicode_home)] 
         home
     };
 
-    for (name, timeout, bound) in [("t", TIMEOUT, HOUR), ("zero", ZERO, handshake)] {
-        let (found, during) = deadlines(&home(name), Attach::Running, timeout);
+    for (name, wait, bound) in [("t", TIMEOUT, HOUR), ("zero", ZERO, handshake)] {
+        let (found, during) = deadlines(&home(name), Attach::Running, wait);
         let [(Sent, sent), (Answered, answered), (End, end)] = found[..] else {
             panic!("{name}: {found:?}");
         };
         assert_bounded(name, sent, bound, during);
         assert_eq!(answered, sent, "{name}: one deadline");
-        if timeout == ZERO {
+        if wait == ZERO {
             assert_bounded("the look at the end", end, Duration::ZERO, during);
         } else {
             assert_eq!(end, sent, "{name}: one deadline");
         }
-        let (gone, during) = deadlines(&home(&format!("{name}-gone")), Attach::Gone, timeout);
+        let (gone, during) = deadlines(&home(&format!("{name}-gone")), Attach::Gone, wait);
         let [(Gone, gone)] = gone[..] else {
             panic!("{name}: {gone:?}");
         };
@@ -319,10 +316,10 @@ fn a_build_presses_the_power_button_and_waits_without_a_bound(#[fixture(unicode_
     );
 }
 
-/// The server never confirms the channel. The bound of the answer has passed, so it would end the wait at once: what the
-/// wait ends with is the VM's exit, which comes only once the channel is asked for.
+/// The deadline of connecting ends no part of a build's request. The server never confirms the channel, so what the wait
+/// ends with is the VM's exit, which comes only once the channel is asked for.
 #[skuld::test]
-fn opening_the_channel_of_the_shutdown_command_is_under_the_bound_of_sending(#[fixture(unicode_home)] home: &Path) {
+fn the_deadline_of_connecting_does_not_end_the_request_of_a_build(#[fixture(unicode_home)] home: &Path) {
     use secrecy::ExposeSecret;
 
     let (fx, stub, _) = stub_fixture(home, Attach::Running);
@@ -351,19 +348,13 @@ fn opening_the_channel_of_the_shutdown_command_is_under_the_bound_of_sending(#[f
         .unwrap();
     let mut machine = stub.attach(&record).unwrap();
     let guest = fx.engine.guests().os(dir.record().unwrap().guest).unwrap();
-    let hour = BootBound::start(HOUR).unwrap();
-    let bounds = StopBounds {
-        find: hour,
-        send: hour,
-        answer: BootBound::start(Duration::ZERO).unwrap(),
-        end: hour,
-        kind: StopBoundsKind::NoTimeout,
-    };
+    let (connect, lets_pass) = deadline_on_demand();
+    // The session is up by the time the command is wrapped, and its channel is not asked for yet.
+    fx.guests.on_wrap(move || lets_pass.now());
+    let bounds = StopBounds::Unbounded { connect, send: None };
 
-    let asked = request_shutdown(&fx.engine, &dir, &op, &*guest, &mut *machine, &bounds, false);
+    let asked = send_request(&fx.engine, &dir, &op, &*guest, &mut *machine, &bounds, None);
 
-    if let Err(RequestError::NotAsked(e) | RequestError::Refused(e) | RequestError::Unanswered(e)) = asked {
-        panic!("another bound than the one of sending ended the wait: {e}");
-    }
+    asked.expect("a VM that has exited needs no asking");
     assert!(sshd.commands().is_empty(), "{:?}", sshd.commands());
 }

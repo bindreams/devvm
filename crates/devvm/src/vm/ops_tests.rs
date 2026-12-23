@@ -23,7 +23,7 @@ use crate::test_support::host::TestHost;
 use crate::test_support::sshd::{TestSshd, refused_addr};
 use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
 use crate::vm::Guest;
-use crate::{Command, ErrorKind, Instance, StopOptions};
+use crate::{Command, ErrorKind, Instance, StopOptions, StopWait};
 
 /// The instance `foo` with its keys, recorded as running as this process with its SSH endpoint at the fixture's server,
 /// which trusts the instance's keys.
@@ -439,12 +439,19 @@ pub(super) fn unreachable_by(home: &Path, process: ProcessIdRecord) -> (EngineFi
 /// A stop that gives its guest `millis`, then kills the VM if `kill`.
 pub(super) fn within(millis: u64, kill: bool) -> StopOptions {
     StopOptions {
-        timeout: Some(Duration::from_millis(millis)),
+        wait: StopWait::Within(Duration::from_millis(millis)),
         kill,
     }
 }
 
 /// The last of the stub's calls that ends or awaits its machine.
+pub(super) fn without_waiting(kill: bool) -> StopOptions {
+    StopOptions {
+        wait: StopWait::NoWait,
+        kill,
+    }
+}
+
 fn last_call(stub: &StubBackend) -> String {
     stub.calls().last().cloned().unwrap_or_default()
 }
@@ -566,7 +573,7 @@ fn stop_asks_again_after_a_session_that_ended_before_the_command_was_sent(#[fixt
         misbehave(&fx.server, 2);
 
         let stopped = instance.stop(&StopOptions {
-            timeout: None,
+            wait: StopWait::Unbounded,
             kill: true,
         });
 
@@ -619,7 +626,7 @@ fn stop_with_a_timeout_of_zero_tries_one_session(#[fixture(unicode_home)] home: 
     let (fx, stub, instance) = shut_down_by(home, "exit 0");
     fx.server.drop_on_channel_opens(1);
 
-    let error = instance.stop(&within(0, false)).expect_err("nothing was sent");
+    let error = instance.stop(&without_waiting(false)).expect_err("nothing was sent");
 
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert!(error.message().contains(NOT_ASKED), "{error}");
@@ -633,7 +640,7 @@ fn stop_with_a_timeout_of_zero_runs_the_command_and_leaves_the_guest_to_end(#[fi
     let (fx, stub, instance) = shut_down_by_telling(home, "exit 0", progress.clone());
     stub.never_end();
 
-    instance.stop(&within(0, false)).expect("the request was sent");
+    instance.stop(&without_waiting(false)).expect("the request was sent");
 
     assert_eq!(fx.server.commands(), ["exit 0"]);
     assert!(!stub.calls().contains(&"kill".to_owned()), "{:?}", stub.calls());
@@ -646,7 +653,9 @@ fn stop_with_a_timeout_of_zero_and_kill_runs_the_command_then_kills(#[fixture(un
     let (fx, stub, instance) = shut_down_by(home, "exit 0");
     stub.never_end();
 
-    let error = instance.stop(&within(0, true)).expect_err("the machine was killed");
+    let error = instance
+        .stop(&without_waiting(true))
+        .expect_err("the machine was killed");
 
     assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
     assert!(error.message().contains("the VM was killed"), "{error}");
@@ -663,7 +672,7 @@ fn stop_with_a_timeout_of_zero_and_kill_runs_the_command_then_kills(#[fixture(un
 fn stop_with_a_timeout_of_zero_fails_when_the_guest_cannot_be_reached(#[fixture(unicode_home)] home: &Path) {
     let (_fx, stub, instance) = unreachable_by(home, ProcessId::current().to_record().unwrap());
 
-    let error = instance.stop(&within(0, false)).expect_err("nothing was sent");
+    let error = instance.stop(&without_waiting(false)).expect_err("nothing was sent");
 
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert!(error.message().contains(NOT_ASKED), "{error}");
@@ -675,7 +684,9 @@ fn stop_with_a_timeout_of_zero_fails_when_the_guest_cannot_be_reached(#[fixture(
 fn stop_with_a_timeout_of_zero_and_kill_kills_a_guest_that_cannot_be_reached(#[fixture(unicode_home)] home: &Path) {
     let (_fx, stub, instance) = unreachable_by(home, ProcessId::current().to_record().unwrap());
 
-    let error = instance.stop(&within(0, true)).expect_err("the machine was killed");
+    let error = instance
+        .stop(&without_waiting(true))
+        .expect_err("the machine was killed");
 
     assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
     assert!(error.message().contains(NOT_ASKED), "{error}");
@@ -695,7 +706,7 @@ fn stop_with_kill_kills_a_machine_whose_shutdown_command_failed_and_keeps_that_e
 
     let error = instance
         .stop(&StopOptions {
-            timeout: None,
+            wait: StopWait::Unbounded,
             kill: true,
         })
         .expect_err("the guest refused to shut down");
@@ -755,7 +766,7 @@ fn stop_with_kill_and_without_a_timeout_kills_a_guest_that_cannot_be_reached(#[f
 
     let error = instance
         .stop(&StopOptions {
-            timeout: None,
+            wait: StopWait::Unbounded,
             kill: true,
         })
         .expect_err("the guest cannot be reached");
@@ -798,7 +809,7 @@ fn stop_takes_a_timeout_too_long_for_the_clock_as_none(#[fixture(unicode_home)] 
 
     instance
         .stop(&StopOptions {
-            timeout: Some(Duration::MAX),
+            wait: StopWait::Within(Duration::MAX),
             kill: false,
         })
         .unwrap();

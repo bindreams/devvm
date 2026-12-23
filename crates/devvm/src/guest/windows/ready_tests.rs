@@ -2,7 +2,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::{ProbeOutcome, assess};
-use crate::access::{BootBound, VmExit};
+use crate::access::{Deadline, VmExit};
 use crate::exit::{ExitStatus, Output};
 use crate::guest::windows::WindowsGuest;
 use crate::guest::{GuestOs, Readiness};
@@ -114,7 +114,7 @@ fn a_probe_whose_output_was_lost_names_the_loss_once_and_keeps_its_serial_log_ta
 /// The boot bound is the one failure bound of the wait, which re-checks its condition until it holds.
 fn the_bound_ends_the_wait(home: &Path, probes: Vec<ProbeReply>) -> crate::Error {
     let rig = rig(home, probes);
-    let bound = BootBound::start(Duration::from_secs(2)).unwrap();
+    let bound = Deadline::start(Duration::from_secs(2)).unwrap();
     let session = rig.connect_with(VmExit::never(), Some(bound)).unwrap();
     let error = WindowsGuest.wait_ready(&session).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use futures::FutureExt;
 
-use super::{Arrived, EVENT_BUFFER, Event, ExecEnd, relay, run_exec};
+use super::{Arrived, EVENT_BUFFER, Event, ExecEnd, OnceSent, relay, run_exec};
 use crate::access::{Keepalive, SshSession, VmExit, runtime};
 use crate::exit::{ExitStatus, ExitWidth, Report, status_json};
 use crate::progress::NullProgress;
@@ -51,7 +51,7 @@ fn a_vm_exit_ends_an_exec_whose_close_has_no_room_in_the_session_queue(#[fixture
     let running = runtime::spawn(run_exec(
         session.inner.clone(),
         "hold".to_owned(),
-        None,
+        OnceSent::Keep,
         events,
         Arc::default(),
     ))
@@ -76,7 +76,7 @@ fn a_vm_exit_ends_an_exec_whose_close_has_no_room_in_the_session_queue(#[fixture
         end
     })
     .unwrap();
-    let error = end.unwrap_err();
+    let error = Error::from(end.unwrap_err());
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert!(error.message().contains("VM process exited"), "{error}");
 }

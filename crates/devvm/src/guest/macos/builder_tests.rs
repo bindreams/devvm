@@ -8,7 +8,7 @@ use secrecy::SecretString;
 
 use super::{MacosBuilder, SSHD_CONFIG, base_disk_size, install_files};
 use crate::access::session::session_tests::arm_boot_bound;
-use crate::access::{BootBound, VmExit};
+use crate::access::{Deadline, VmExit};
 use crate::guest::BaseBuilder;
 use crate::progress::NullProgress;
 use crate::recipe::embedded;
@@ -187,7 +187,7 @@ fn installing_the_build_files_is_not_ended_by_a_boot_bound_that_has_passed(#[fix
     let session = rig
         .connect_with(
             VmExit::never(),
-            Some(BootBound::start(Duration::from_secs(3600)).unwrap()),
+            Some(Deadline::start(Duration::from_secs(3600)).unwrap()),
         )
         .expect("connects within the bound");
     arm_boot_bound(&session, Duration::ZERO);

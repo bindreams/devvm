@@ -11,12 +11,12 @@ use std::time::Instant;
 
 use super::backend::{PROGRAM, Started};
 use super::control::{Request, Session, installed, started};
-use crate::access::not_started;
+use crate::access::RequestError;
 use crate::backend::qemu::machine::{printed_since, unreadable_log};
 use crate::backend::qemu::qmp::QmpEndpoint;
 use crate::backend::{
-    AwaitEndOutcome, Endpoint, FileClaim, MACOS_PROCESS_END_BOUND, Machine, MachineExit, MachineRecord,
-    PRINTED_NOTHING, RequestBounds, SshEndpoint, directory_of, process_remains,
+    AwaitEndOutcome, Endpoint, FileClaim, KillOutcome, Machine, MachineExit, MachineRecord, PRINTED_NOTHING,
+    RequestBounds, SshEndpoint, directory_of,
 };
 use crate::contain::VmProcess;
 use crate::host::watch::RETRY;
@@ -37,36 +37,46 @@ pub(super) fn helper_log(dir: &Path) -> PathBuf {
     dir.join("vz-helper.log")
 }
 
-/// Waits until the VM that writes `serial_log` has ended, by the file's lock (see `devvm_vz_helper::protocol`), or
-/// `deadline` has passed: whether the VM has ended. A deadline that has passed already still looks once; `None` is no
-/// limit. A file that is not there was never a VM's.
-pub(super) fn wait_for_vm_end(
+/// Waits until the VM that writes `serial_log` has ended, by the file's lock (see `devvm_vz_helper::protocol`), however
+/// long that takes. A file that is not there was never a VM's.
+pub(super) fn wait_for_vm_end(host: &'static dyn Host, progress: &dyn Progress, serial_log: &Path) -> Result<()> {
+    let Some(mut lock) = FileLock::open_existing_with_host(host, serial_log)? else {
+        return Ok(());
+    };
+    lock.lock(Mode::Exclusive, &end_of_vm(serial_log), &mut |message| {
+        progress.message(message)
+    })
+}
+
+/// [`wait_for_vm_end`] given up on at `deadline`: whether the VM has ended. A deadline that has passed already still
+/// looks once.
+pub(super) fn wait_for_vm_end_by(
     host: &'static dyn Host,
     progress: &dyn Progress,
     serial_log: &Path,
-    deadline: Option<Instant>,
+    deadline: Instant,
 ) -> Result<bool> {
     let Some(mut lock) = FileLock::open_existing_with_host(host, serial_log)? else {
         return Ok(true);
     };
-    // The OS has no lock wait with a limit, so one with a deadline looks again after each pause.
-    let mut until_deadline = deadline.map(|deadline| {
-        move || -> Result<bool> {
+    lock.lock_while(
+        Mode::Exclusive,
+        &end_of_vm(serial_log),
+        &mut |message| progress.message(message),
+        // The OS has no lock wait with a limit, so this looks again after each pause.
+        Some(&mut || {
             let passed = Instant::now() >= deadline;
             if !passed {
                 std::thread::sleep(RETRY);
             }
             Ok(passed)
-        }
-    });
-    lock.lock_while(
-        Mode::Exclusive,
-        &format!("the VM that writes {} to end", serial_log.display()),
-        &mut |message| progress.message(message),
-        until_deadline
-            .as_mut()
-            .map(|pause| pause as &mut dyn FnMut() -> Result<bool>),
+        }),
     )
+}
+
+/// What a wait for the VM that writes `serial_log` is said to wait for.
+fn end_of_vm(serial_log: &Path) -> String {
+    format!("the VM that writes {} to end", serial_log.display())
 }
 
 /// A helper process and its control socket: what a run and an install share.
@@ -154,37 +164,38 @@ impl Helper {
 
     /// The helper exits once its VM has stopped; this returns once its VM's process has exited too
     /// ([`wait_for_vm_end`]).
-    fn await_end(&mut self, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
+    fn await_end(&mut self) -> Result<()> {
+        self.vm.wait()?;
+        wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log)?;
+        self.remove_leftovers();
+        Ok(())
+    }
+
+    fn await_end_by(&mut self, deadline: Instant) -> Result<AwaitEndOutcome> {
         if !self.vm.wait_until(deadline)? {
             return Ok(AwaitEndOutcome::StillRunning);
         }
-        if !wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log, deadline)? {
+        if !wait_for_vm_end_by(self.host, &*self.progress, &self.record.serial_log, deadline)? {
             return Ok(AwaitEndOutcome::ProcessRemains);
         }
         self.remove_leftovers();
         Ok(AwaitEndOutcome::Ended)
     }
 
-    /// Kills the helper, which ends its VM, and returns once its VM's process has exited too. One that has not within
-    /// [`MACOS_PROCESS_END_BOUND`] is the error ([`process_remains`]).
-    fn kill(&mut self) -> Result<()> {
+    /// Kills the helper, which ends its VM, and waits for its VM's process until `deadline`.
+    fn kill(&mut self, deadline: Option<Instant>) -> Result<KillOutcome> {
         self.vm.kill()?;
-        self.finish_kill(Some(Instant::now() + MACOS_PROCESS_END_BOUND))
-    }
-
-    /// [`Helper::kill`] that gives macOS until `deadline`.
-    fn kill_by(&mut self, deadline: Option<Instant>) -> Result<()> {
-        self.vm.kill()?;
-        self.finish_kill(deadline)
-    }
-
-    /// The rest of a kill, once the helper has exited.
-    fn finish_kill(&self, deadline: Option<Instant>) -> Result<()> {
-        if !wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log, deadline)? {
-            return Err(process_remains(&self.record.serial_log));
+        let serial_log = &self.record.serial_log;
+        match deadline {
+            None => wait_for_vm_end(self.host, &*self.progress, serial_log)?,
+            Some(deadline) => {
+                if !wait_for_vm_end_by(self.host, &*self.progress, serial_log, deadline)? {
+                    return Ok(KillOutcome::ProcessRemains);
+                }
+            }
         }
         self.remove_leftovers();
-        Ok(())
+        Ok(KillOutcome::Ended)
     }
 
     fn remove_leftovers(&self) {
@@ -279,12 +290,12 @@ impl VzInstall {
         let mut session = self.helper.resume_with(&self.start, self.log_from)?;
         installed(&mut || session.next(), report).map_err(|e| self.helper.explain(e, self.log_from))?;
         drop(session);
-        self.helper.await_end(None).map(drop)
+        self.helper.await_end()
     }
 
     /// [`Helper::kill`].
-    pub(crate) fn kill(&mut self) -> Result<()> {
-        self.helper.kill()
+    pub(crate) fn kill(&mut self, deadline: Option<Instant>) -> Result<KillOutcome> {
+        self.helper.kill(deadline)
     }
 }
 
@@ -358,22 +369,22 @@ impl Machine for VzMachine {
 
     /// `NotSupported`: Virtualization.framework's stop request opens loginwindow's Shut Down dialog, which nothing
     /// headless answers. A macOS guest is shut down from inside ([`crate::guest::Shutdown::Command`]).
-    fn request_shutdown(&mut self, _bounds: RequestBounds) -> Result<()> {
-        Err(not_started(Error::new(
+    fn request_shutdown(&mut self, _bounds: RequestBounds) -> std::result::Result<(), RequestError> {
+        Err(RequestError::not_sent(Error::new(
             ErrorKind::NotSupported,
             "a macOS VM has no power button devvm can press; the guest shuts itself down",
         )))
     }
 
-    fn await_end(&mut self, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
-        self.helper.await_end(deadline)
+    fn await_end(&mut self) -> Result<()> {
+        self.helper.await_end()
     }
 
-    fn kill(&mut self) -> Result<()> {
-        self.helper.kill()
+    fn await_end_by(&mut self, deadline: Instant) -> Result<AwaitEndOutcome> {
+        self.helper.await_end_by(deadline)
     }
 
-    fn kill_by(&mut self, deadline: Option<Instant>) -> Result<()> {
-        self.helper.kill_by(deadline)
+    fn kill(&mut self, deadline: Option<Instant>) -> Result<KillOutcome> {
+        self.helper.kill(deadline)
     }
 }

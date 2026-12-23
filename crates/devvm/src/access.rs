@@ -1,6 +1,7 @@
 //! Reaching a running guest: instance keys, `ssh_config` entries and the embedded SSH client.
 
 pub(crate) mod exec;
+pub(crate) mod failure;
 #[cfg(test)]
 #[path = "access/heap_tests.rs"]
 pub(crate) mod heap_tests;
@@ -12,7 +13,8 @@ pub(crate) mod sftp;
 pub(crate) mod ssh_config;
 
 pub(crate) use exec::ExecEnd;
+pub(crate) use failure::{RequestError, WaitError};
 pub(crate) use session::{
-    Attempts, BootBound, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit, WatchEnd, bound_passed, humanly,
-    is_bound_passed, is_not_started, is_refused, is_vm_exited, not_started, refused, vm_exited,
+    Attempts, Deadline, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit, WatchEnd, humanly, is_not_started,
+    is_vm_exited, vm_exited,
 };

@@ -8,7 +8,7 @@ use crate::access::{VmExit, is_vm_exited};
 use crate::backend::fake::FakeBackend;
 use crate::backend::table::table_tests::{as_qemu, no_backends, routed};
 use crate::backend::{
-    AwaitEndOutcome, Backend, Backends, Endpoint, MACOS_PROCESS_END_BOUND, MachineRecord, SshEndpoint, process_remains,
+    AwaitGoneOutcome, Backend, Backends, Endpoint, KillOutcome, MACOS_PROCESS_END_BOUND, MachineRecord, SshEndpoint,
 };
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, LaunchHooks, ListFilter, NoHooks, build_dir};
@@ -995,8 +995,8 @@ fn reap_keeps_the_conf_of_an_instance_whose_record_it_cannot_read(#[fixture(unic
 /// `attach` finds or not, and runs a pass over them: the deadlines its waits were given, and the time before and after.
 fn deadlines_of_a_pass(home: &Path, attach: Attach) -> (Vec<(WaitKind, Option<Instant>)>, [Instant; 2]) {
     let (fx, stub, _) = stub_fixture(home, attach);
-    stub.gone_as(AwaitEndOutcome::ProcessRemains);
-    stub.fail_with("kill", process_remains(Path::new("serial.log")));
+    stub.gone_as(AwaitGoneOutcome::ProcessRemains);
+    stub.kill_as(KillOutcome::ProcessRemains);
     for name in ["bar", "foo"] {
         let dir = instance_in(&fx, name, home);
         let op = dir.op_exclusive().unwrap();

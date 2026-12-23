@@ -11,11 +11,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::access::RequestError;
 use crate::backend::contract::{self, ContractTarget};
 use crate::backend::{
-    AwaitEndOutcome, Backend, Check, Detail, DeviceProfile, DiskBus, Endpoint, FileClaim, Machine, MachineExit,
-    MachineRecord, MachineSpec, NetModel, Patch, RequestBounds, SerialPort, SshEndpoint, Storage, Video,
-    check_blank_disk_size, check_machine_spec, check_overlay, make_overlay,
+    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, Detail, DeviceProfile, DiskBus, Endpoint, FileClaim,
+    KillOutcome, Machine, MachineExit, MachineRecord, MachineSpec, NetModel, Patch, RequestBounds, SerialPort,
+    SshEndpoint, Storage, Video, check_blank_disk_size, check_machine_spec, check_overlay, make_overlay,
 };
 use crate::contain::{Lifetime, VmProcess};
 use crate::host::{self, Accel, Host};
@@ -418,8 +419,12 @@ impl Backend for FakeBackend {
     }
 
     /// Nothing to wait for: the fake machine's process is the whole machine.
-    fn await_gone(&self, _record: &MachineRecord, _deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
-        Ok(AwaitEndOutcome::Ended)
+    fn await_gone(&self, _record: &MachineRecord) -> Result<()> {
+        Ok(())
+    }
+
+    fn await_gone_by(&self, _record: &MachineRecord, _deadline: Instant) -> Result<AwaitGoneOutcome> {
+        Ok(AwaitGoneOutcome::Gone)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -558,20 +563,25 @@ impl Machine for FakeMachine {
     }
 
     /// Asks the VM over its endpoint to exit, like a guest asked to power off.
-    fn request_shutdown(&mut self, _bounds: RequestBounds) -> Result<()> {
+    fn request_shutdown(&mut self, _bounds: RequestBounds) -> std::result::Result<(), RequestError> {
         if self.shutdown_fails {
-            return Err(Error::new(
+            return Err(RequestError::unanswered(Error::new(
                 ErrorKind::Io,
                 "the fake machine's guest does not power down",
-            ));
+            )));
         }
         if self.shutdown_ignored {
             return Ok(());
         }
-        ask_to_exit(self.endpoint()?)
+        self.endpoint().and_then(ask_to_exit).map_err(RequestError::unanswered)
     }
 
-    fn await_end(&mut self, deadline: Option<Instant>) -> Result<AwaitEndOutcome> {
+    fn await_end(&mut self) -> Result<()> {
+        self.vm.wait()?;
+        self.remove_leftovers()
+    }
+
+    fn await_end_by(&mut self, deadline: Instant) -> Result<AwaitEndOutcome> {
         if !self.vm.wait_until(deadline)? {
             return Ok(AwaitEndOutcome::StillRunning);
         }
@@ -579,13 +589,13 @@ impl Machine for FakeMachine {
         Ok(AwaitEndOutcome::Ended)
     }
 
-    fn kill(&mut self) -> Result<()> {
+    fn kill(&mut self, _deadline: Option<Instant>) -> Result<KillOutcome> {
         self.vm.kill()?;
         self.remove_leftovers()?;
         if self.kill_fails {
             return Err(Error::new(ErrorKind::Io, "the fake machine's kill fails"));
         }
-        Ok(())
+        Ok(KillOutcome::Ended)
     }
 }
 

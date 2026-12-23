@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use crate::backend::fake::FakeBackend;
 use crate::backend::table::table_tests::{as_qemu, no_backends, routed, split};
-use crate::backend::{AwaitEndOutcome, Backend, MACOS_PROCESS_END_BOUND, MachineRecord};
+use crate::backend::{AwaitGoneOutcome, Backend, MACOS_PROCESS_END_BOUND, MachineRecord};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::engine_tests::dead_machine;
@@ -139,7 +139,7 @@ fn the_vm_of_a_dead_owner_is_killed_through_the_backend_of_its_guest_kind(#[fixt
 #[skuld::test]
 fn an_instance_whose_vm_has_ended_but_not_its_process_is_left_for_the_next_pass(#[fixture(unicode_home)] home: &Path) {
     let stub = StubBackend::new(Attach::Gone);
-    stub.gone_as(AwaitEndOutcome::ProcessRemains);
+    stub.gone_as(AwaitGoneOutcome::ProcessRemains);
     let fx = fixture_with(home, as_qemu(stub.clone()));
     let owned = create(&fx, Some("foo"));
     set_machine(owned.dir(), dead_machine(Vec::new()));
@@ -168,7 +168,7 @@ fn an_instance_whose_vm_has_ended_but_not_its_process_is_left_for_the_next_pass(
         during.contains(&(deadline - MACOS_PROCESS_END_BOUND)),
         "the pass gives macOS another time than {MACOS_PROCESS_END_BOUND:?}"
     );
-    stub.gone_as(AwaitEndOutcome::Ended);
+    stub.gone_as(AwaitGoneOutcome::Gone);
     assert_eq!(fx.registry.reap().reaped, ["foo"]);
 }
 

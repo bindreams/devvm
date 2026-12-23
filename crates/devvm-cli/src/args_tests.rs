@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{CommandFactory, Parser};
-use devvm::{Arch, Network, StopOptions};
+use devvm::{Arch, Network, StopOptions, StopWait};
 
 use crate::args::{Cli, Cmd, CpSide, VmFlags, parse_cp_side};
 
@@ -160,8 +160,8 @@ fn stop_options(args: &[&str]) -> StopOptions {
 
 #[skuld::test]
 fn stop_flags() {
-    let millis = |millis| Some(Duration::from_millis(millis));
-    let table: [(&[&str], Option<Duration>, bool); 14] = [
+    let millis = |millis| StopWait::Within(Duration::from_millis(millis));
+    let table: [(&[&str], StopWait, bool); 14] = [
         (&[], millis(30_000), false),
         (&["--timeout", "10s"], millis(10_000), false),
         (&["--timeout", "1m"], millis(60_000), false),
@@ -170,15 +170,15 @@ fn stop_flags() {
         (&["--timeout", "500ms"], millis(500), false),
         (&["--timeout", "1.5"], millis(1500), false),
         (&["--timeout", "45"], millis(45_000), false),
-        (&["--timeout", "0"], millis(0), false),
-        (&["--timeout", "0s", "--kill"], millis(0), true),
-        (&["--no-timeout"], None, false),
-        (&["--no-timeout", "--kill"], None, true),
+        (&["--timeout", "0"], StopWait::NoWait, false),
+        (&["--timeout", "0s", "--kill"], StopWait::NoWait, true),
+        (&["--no-timeout"], StopWait::Unbounded, false),
+        (&["--no-timeout", "--kill"], StopWait::Unbounded, true),
         (&["--kill", "--no-kill"], millis(30_000), false),
         (&["--no-kill", "--kill"], millis(30_000), true),
     ];
-    for (args, timeout, kill) in table {
-        assert_eq!(stop_options(args), StopOptions { timeout, kill }, "{args:?}");
+    for (args, wait, kill) in table {
+        assert_eq!(stop_options(args), StopOptions { wait, kill }, "{args:?}");
     }
 }
 

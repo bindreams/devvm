@@ -22,7 +22,7 @@ use crate::backend::vz::control::TWO_VM_LIMIT;
 use crate::backend::vz::install::{HELPER, HelperEntry, LazyHelper};
 use crate::backend::vz::storage::{AUX, DISK, HARDWARE};
 use crate::backend::{
-    AwaitEndOutcome, Backend, Check, Detail, Machine, MachineRecord, MachineSpec, Storage, end_machine,
+    AwaitGoneOutcome, Backend, Check, Detail, Machine, MachineRecord, MachineSpec, Storage, end_machine,
 };
 use crate::config::ConfigFile;
 use crate::contain::{Lifetime, VmProcess};
@@ -108,8 +108,12 @@ impl Backend for Recording {
         self.inner.attach(rec)
     }
 
-    fn await_gone(&self, rec: &MachineRecord, deadline: Option<Instant>) -> crate::Result<AwaitEndOutcome> {
-        self.inner.await_gone(rec, deadline)
+    fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
+        self.inner.await_gone(rec)
+    }
+
+    fn await_gone_by(&self, rec: &MachineRecord, deadline: Instant) -> crate::Result<AwaitGoneOutcome> {
+        self.inner.await_gone_by(rec, deadline)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -370,14 +374,14 @@ fn a_third_vz_launch_fails_unavailable_with_the_two_vm_message_and_leaves_no_pro
     assert!(error.message().contains(TWO_VM_LIMIT), "{error}");
 
     // As the engine does with a machine that did not resume.
-    third.kill().unwrap();
+    third.kill(None).unwrap();
     assert!(
         !contract::is_running(&record),
         "the refused machine's helper still runs"
     );
     contract::assert_no_leftovers(&target, &before, "the refused start");
     for machine in &mut running {
-        machine.kill().unwrap();
+        machine.kill(None).unwrap();
     }
 }
 
@@ -519,11 +523,11 @@ fn the_end_of_a_machine_waits_for_its_vm_process(inputs: &Inputs, home: &Path, e
     let _held = Stopped::new(vm);
     let _waits = let_go_when_waited(said, &record.serial_log, vm);
     match end {
-        EndPath::Kill => backend.attach(&record).unwrap().kill().unwrap(),
+        EndPath::Kill => drop(backend.attach(&record).unwrap().kill(None).unwrap()),
         EndPath::AwaitEnd => {
             let mut first = backend.attach(&record).unwrap();
             kill_helper(&record);
-            assert_eq!(first.await_end(None).unwrap(), AwaitEndOutcome::Ended);
+            first.await_end().unwrap();
         }
         EndPath::EndMachine => {
             kill_helper(&record);
@@ -542,8 +546,8 @@ fn the_end_of_a_machine_waits_for_its_vm_process(inputs: &Inputs, home: &Path, e
     third
         .resume()
         .expect("a macOS VM started right after another's end, with one more running");
-    third.kill().unwrap();
-    second.kill().unwrap();
+    third.kill(None).unwrap();
+    second.kill(None).unwrap();
 }
 
 #[skuld::test]
@@ -635,7 +639,7 @@ fn a_lookup_during_a_start_neither_waits_nor_fails_the_start(
     started.expect("the start failed");
     assert!(found.is_none(), "a machine whose helper has exited was found");
     assert!(!waits.join().unwrap(), "the lookup waited for the VM's process");
-    next.kill().unwrap();
+    next.kill(None).unwrap();
 }
 
 /// A start while another process holds the machine's serial log, with no record that names its VM (the user cleared it
@@ -671,7 +675,7 @@ fn a_start_while_another_process_holds_the_serial_log_says_it_waits_and_starts_o
     let (mut machine, started) = starting.join().unwrap();
 
     started.expect("the start failed");
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 }
 
 // Helpers =============================================================================================================
