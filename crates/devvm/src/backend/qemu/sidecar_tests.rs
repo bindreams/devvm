@@ -11,7 +11,7 @@ use super::{
     Download, LazyInstall, ManifestEntry, QemuInstall, Source, Verify, client_at, configured, manifest_entry,
     run_version,
 };
-use crate::backend::qemu::args::{ArchFiles, device_roms};
+use crate::backend::qemu::args::{ArchFiles, EVERY_GUESTS_ROM};
 use crate::config::{Config, ConfigFile};
 use crate::host::{self, SystemDirs};
 use crate::progress::{Event, Outcome as TaskOutcome};
@@ -26,7 +26,7 @@ const URL: &str = "https://example.test/qemu.zip";
 /// Libraries as the builds hold them: beside the tools on Windows, in `lib` on macOS.
 const LIBRARIES: [&str; 2] = ["bin/libglib-2.0-0.dll", "lib/libglib-2.0.0.dylib"];
 
-/// The ROMs of every device that devvm knows; no guest has an `e1000`.
+/// The ROMs of every device that devvm knows: no guest has an `e1000`, and only a Windows guest has a `VGA`.
 const ROMS: [&str; 3] = ["efi-virtio.rom", "efi-e1000.rom", "vgabios-stdvga.bin"];
 
 /// The files of a sidecar zip that devvm looks for, with a marker as content.
@@ -384,13 +384,16 @@ fn resolve_without(home: &Path, lost: &str, verify: Verify) -> (World, PathBuf, 
 }
 
 #[skuld::test]
-fn a_build_that_cannot_be_repaired_is_used_when_no_guest_here_needs_the_file(#[fixture(unicode_home)] home: &Path) {
+fn a_build_that_cannot_be_repaired_is_used_when_not_every_guest_here_needs_the_file(
+    #[fixture(unicode_home)] home: &Path,
+) {
     let files = ArchFiles::of(other_arch());
     let lost = [
         in_bin(&files.system),
         format!("share/{}", files.code),
         format!("share/{}", files.vars),
         "share/efi-e1000.rom".to_owned(),
+        "share/vgabios-stdvga.bin".to_owned(),
     ];
     for (index, lost) in lost.iter().enumerate() {
         let (world, bin, resolved) = resolve_without(&home.join(index.to_string()), lost, prints(VERSION));
@@ -427,7 +430,7 @@ fn a_build_that_cannot_be_repaired_is_an_error_naming_the_file_when_a_launch_her
     needed.extend(
         share
             .iter()
-            .chain(device_roms(Arch::host()))
+            .chain([&EVERY_GUESTS_ROM])
             .map(|name| format!("share/{name}")),
     );
     for (index, lost) in needed.iter().enumerate() {

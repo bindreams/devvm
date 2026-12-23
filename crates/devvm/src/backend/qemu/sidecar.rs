@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use super::args::{ArchFiles, device_roms};
+use super::args::{ArchFiles, EVERY_GUESTS_ROM};
 use crate::config::{Config, ConfigFile};
 use crate::host::{HeldFile, Host, SystemDirs, canonical_or_raw};
 use crate::lazy::Lazy;
@@ -264,7 +264,7 @@ impl Source {
         };
         let usable = |published: &Path, missing: &[PathBuf]| {
             let share = require_for_launch(&published.join("bin"), &[published.join("share")], Arch::host())?;
-            if let Some(rom) = first_missing(&share, device_roms(Arch::host())) {
+            if let Some(rom) = first_missing(&share, &[EVERY_GUESTS_ROM]) {
                 return Err(incomplete(format!("{} is missing", rom.display())));
             }
             // The rest of these directories is the libraries the tools are linked with. The tools are not run to find

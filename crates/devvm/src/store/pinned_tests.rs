@@ -370,6 +370,18 @@ fn a_build_that_lacks_what_a_launch_needs_is_an_error_naming_it_when_its_zip_can
     assert_names_the_build(error.message(), &published);
 }
 
+/// On every host a look below something that is no directory, or at a name no file can have, fails.
+#[skuld::test]
+fn a_file_that_cannot_be_looked_at_is_known_to_be_missing(#[fixture(unicode_home)] home: &Path) {
+    let files = ["share/b.fd", "share/\0"].map(PathBuf::from);
+    std::fs::create_dir(home.join("share")).unwrap();
+    std::fs::write(home.join("share/b.fd"), "").unwrap();
+    super::files::write_list(home, &files).unwrap();
+    assert!(super::files::is_complete(home).is_err(), "the look fails");
+
+    assert_eq!(super::files::known_missing(home), Some(vec![files[1].clone()]));
+}
+
 /// A list that is there and cannot be read leaves open what is missing; here a directory has its name.
 #[skuld::test]
 fn a_build_whose_list_cannot_be_read_is_used_with_a_warning(#[fixture(unicode_home)] home: &Path) {

@@ -79,15 +79,11 @@ impl ArchFiles {
     }
 }
 
-/// The files in the share directory, besides the firmware, without which QEMU does not start a guest of `arch`: the ROMs
-/// of `virtio-net-pci`, which every guest has, and of `VGA`, which an amd64 Windows guest has. Measured with QEMU 11.1.2,
-/// by removing one file at a time for each device of [`build_args`]; `e1000` needs `efi-e1000.rom`, but no guest has one.
-pub(crate) fn device_roms(arch: Arch) -> &'static [&'static str] {
-    match arch {
-        Arch::Amd64 => &["efi-virtio.rom", "vgabios-stdvga.bin"],
-        Arch::Arm64 => &["efi-virtio.rom"],
-    }
-}
+/// The ROM of `virtio-net-pci`, in the share directory: besides the firmware ([`ArchFiles`]) the one file there without
+/// which QEMU starts no guest of devvm's. Measured with QEMU 11.1.2, by removing one file at a time for each device of
+/// [`build_args`]. `VGA`, which an amd64 Windows guest has, needs `vgabios-stdvga.bin` too, and `e1000`, which none has,
+/// `efi-e1000.rom`.
+pub(crate) const EVERY_GUESTS_ROM: &str = "efi-virtio.rom";
 
 /// The guest port a forward reaches. `Elevated` has none until the Windows guest exists.
 pub(crate) fn guest_port(endpoint: Endpoint) -> Result<u16> {

@@ -39,14 +39,12 @@ pub(super) fn is_complete(dir: &Path) -> Result<bool> {
     }
 }
 
-/// The files on the list of the install `dir` that are not there. `None`, not known, when it has no list that can be
-/// read; a failed look at a file is an error.
-pub(super) fn known_missing(dir: &Path) -> Result<Option<Vec<PathBuf>>> {
-    let Ok(Some(files)) = read_list(dir) else {
-        return Ok(None);
-    };
-    let missing = missing(dir, &files)?;
-    Ok(Some(missing.into_iter().map(Path::to_owned).collect()))
+/// The files on the list of the install `dir` that are not there or cannot be looked at. `None`, not known, when it has
+/// no list that can be read.
+pub(super) fn known_missing(dir: &Path) -> Option<Vec<PathBuf>> {
+    let files = read_list(dir).ok().flatten()?;
+    let missing = |file: &PathBuf| !std::fs::metadata(dir.join(file)).is_ok_and(|found| found.is_file());
+    Some(files.into_iter().filter(missing).collect())
 }
 
 /// Whether an install is at `dir`, complete or not. A failed look is an error, never "no".

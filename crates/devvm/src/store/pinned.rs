@@ -243,7 +243,7 @@ impl Cache<'_> {
                 return Ok(None);
             }
             let install = self.hold_locked(published, &lock)?;
-            let missing = files::known_missing(published)?;
+            let missing = files::known_missing(published);
             // Another devvm may have made it whole meanwhile.
             let whole = missing.as_ref().is_some_and(Vec::is_empty);
             let lacks = (!whole).then(|| usable(published, missing.as_deref().unwrap_or_default()));
