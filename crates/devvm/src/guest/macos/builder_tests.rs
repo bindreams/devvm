@@ -4,16 +4,17 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 
 use super::{
-    EDIT, MacosBuilder, SSHD_CONFIG, WORK_DIR, await_first_login, base_disk_size, checked, flush_edited_disk,
-    install_files, run_edit,
+    Build, EDIT, EDIT_DIR, MacosBuilder, SSHD_CONFIG, WORK_DIR, await_first_login, base_disk_size, checked,
+    flush_edited_disk, install_files, run_edit,
 };
 use crate::access::session::session_tests::arm_boot_bound;
 use crate::access::{Deadline, SshSession, VmExit};
 use crate::backend::vz::storage::DISK;
 use crate::copy::heap_tests::sha256_of;
+use crate::engine::engine_tests::running_machine;
 use crate::exit::{ExitStatus, Output};
 use crate::guest::BaseBuilder;
 use crate::guest::macos::restore_image::restore_image_tests::{image, system_version};
@@ -21,7 +22,7 @@ use crate::progress::NullProgress;
 use crate::recipe::{Pin, Source, embedded};
 use crate::store::fetch::{Artifact, Fetcher};
 use crate::store::layers::Built;
-use crate::store::layers::layers_tests::{env, key, request};
+use crate::store::layers::layers_tests::{self, env, key, request};
 use crate::test_support::fixtures::{build_ctx, unicode_home};
 use crate::test_support::host::RecordingHost;
 use crate::test_support::sshd::{ProbeReply, Rig};
@@ -116,6 +117,9 @@ fn a_build_the_recipe_or_the_helper_refuses_fails_before_the_image_downloads(#[f
     }
 }
 
+/// How a build fails whose `macos-27` base does: not as a failure of the release it is for.
+const NO_EDITOR: &str = "the macos-27 base, whose guest edits the installed disk: no base in this test";
+
 /// A release older than macOS 27 takes the `macos-27` base to edit its disk, and is refused without it before its own disk
 /// is made. That disk is there already, so a build that goes on to make it fails there.
 #[skuld::test]
@@ -123,8 +127,8 @@ fn only_a_release_before_macos_27_needs_the_macos_27_base_and_before_its_disk_is
     #[fixture(unicode_home)] home: &Path,
 ) {
     for (version, needs, fails) in [
-        ("26.6.2", Some("macos-27"), "no base in this test"),
-        ("15.6.1", Some("macos-27"), "no base in this test"),
+        ("26.6.2", Some("macos-27"), NO_EDITOR),
+        ("15.6.1", Some("macos-27"), NO_EDITOR),
         ("27.0", None, "cannot make the"),
     ] {
         let home = home.join(version);
@@ -174,6 +178,51 @@ fn only_a_release_before_macos_27_needs_the_macos_27_base_and_before_its_disk_is
         assert_eq!(*asked.lock().unwrap(), Vec::from_iter(needs), "{version}");
         assert_eq!(transport.asked(), Vec::<String>::new(), "{version}");
     }
+}
+
+/// A guest that restarts during its boot, or drops the connection, is reached again.
+#[skuld::test]
+fn an_editor_guest_that_drops_the_connection_while_it_boots_is_connected_to_again(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let rig = Rig::with(home, |options| {
+        options.exec_replies = vec![ProbeReply::new(0, "applied\n", "")];
+    });
+    rig.sshd
+        .install(&rig.keys.client_public, rig.keys.host_private.expose_secret());
+    rig.sshd.drop_on_channel_opens(1);
+    let (builder, _) = builder(home, 27);
+    let ctx = build_ctx(home, Arch::Arm64);
+    let build = Build::new(&builder, &ctx).unwrap();
+
+    build
+        .editor_session(&running_machine(home, rig.sshd.addr()), &rig.keys)
+        .unwrap();
+
+    assert_eq!(rig.sshd.connections(), 2);
+}
+
+/// The person asked for another release than the one of the guest that fails.
+#[skuld::test]
+fn an_edit_that_fails_says_that_the_editor_guest_failed(#[fixture(unicode_home)] home: &Path) {
+    let env = env(home);
+    let editor = layers_tests::build(&env, key(1), None);
+    let (builder, _) = builder(home, 27);
+    let ctx = build_ctx(home, Arch::Arm64);
+    let build = Build::new(&builder, &ctx).unwrap();
+    std::fs::create_dir(build.work.join(EDIT_DIR)).unwrap();
+
+    let error = build
+        .edit(&editor, &home.join(DISK), &SecretString::from(PASSWORD))
+        .expect_err("the editor's directory is taken");
+
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    assert!(
+        error
+            .message()
+            .starts_with("the macos-27 guest that edits the installed disk: cannot create"),
+        "{error}"
+    );
 }
 
 /// The base is installed at the size its instances get ([`super::BASE_DISK`]).

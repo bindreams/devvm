@@ -1,5 +1,7 @@
 //! An instance's SSH keys and the connection target built from them.
 
+use std::fmt::Display;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use crate::access::SshTarget;
@@ -9,7 +11,6 @@ use crate::engine::Engine;
 use crate::host::Host;
 use crate::instance::dir::{InstanceDir, OpExclusive, OpHeld};
 use crate::instance::expiry::warn_if_expired;
-use crate::instance::name::InstanceName;
 use crate::instance::record::{InstanceRecord, RecordedMachine};
 use crate::vm::warn_for;
 use crate::{Error, ErrorKind, Result};
@@ -57,16 +58,21 @@ fn not_running(record: &InstanceRecord) -> Error {
     )
 }
 
-/// What a process needs to connect to `machine`, the machine of instance `name`, with `keys`.
-pub(crate) fn target_for(name: &InstanceName, machine: &MachineRecord, keys: &InstanceKeys) -> Result<SshTarget> {
+/// The loopback address that reaches the SSH port of the guest of `machine`, the machine of `who`.
+pub(crate) fn ssh_address(who: impl Display, machine: &MachineRecord) -> Result<SocketAddr> {
     let Some(endpoint) = machine.ssh.iter().find(|e| e.endpoint == Endpoint::Normal) else {
         return Err(Error::new(
             ErrorKind::Internal,
-            format!("the machine of instance {name} reports no SSH endpoint"),
+            format!("the machine of {who} reports no SSH endpoint"),
         ));
     };
+    Ok(endpoint.addr)
+}
+
+/// What a process needs to connect to `machine`, the machine of `who`, with `keys`.
+pub(crate) fn target_for(who: impl Display, machine: &MachineRecord, keys: &InstanceKeys) -> Result<SshTarget> {
     Ok(SshTarget {
-        addr: endpoint.addr,
+        addr: ssh_address(who, machine)?,
         user: SSH_USER.to_owned(),
         client_private: keys.client_private.clone(),
         host_public: keys.host_public.clone(),
@@ -127,7 +133,7 @@ pub(crate) fn target_of(
     _op: &impl OpHeld,
 ) -> Result<SshTarget> {
     target_for(
-        dir.name(),
+        format_args!("instance {}", dir.name()),
         machine,
         &InstanceKeys::read_private(engine.host(), &keys_dir(dir), &mut warn_for(engine, dir))?,
     )

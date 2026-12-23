@@ -16,16 +16,17 @@ use super::MacosGuest;
 use super::restore_image::{FirstBoot, first_boot, restore_image_version};
 use super::seed::{APPLY_SCRIPT, APPLY_SCRIPT_PATH, DAEMON, DAEMON_PATH, SSHD_CONFIG, SSHD_CONFIG_PATH};
 use crate::access::keys::InstanceKeys;
-use crate::access::{Deadline, Keepalive, PasswordTarget, SshSession, SshTarget, VmExit};
+use crate::access::{Deadline, Keepalive, PasswordTarget, SshSession};
 use crate::backend::vz::backend::{VzBackend, check_vz_spec};
 use crate::backend::vz::checks::macos_27;
 use crate::backend::vz::control::Provision;
-use crate::backend::vz::machine::VzMachine;
 use crate::backend::vz::storage::DISK;
 use crate::backend::{Backend, Endpoint, KillOutcome, Machine, MachineRecord, MachineSpec, process_remains_text};
-use crate::contain::{Lifetime, VmProcess};
+use crate::contain::Lifetime;
 use crate::engine::build_dir::record_machine;
-use crate::engine::keys::SSH_USER;
+use crate::engine::keys::{SSH_USER, ssh_address, target_for};
+use crate::engine::ready::await_boot;
+use crate::engine::watch_vm;
 use crate::exit::{ExitStatus, Output};
 use crate::guest::{BaseBuilder, BuildCtx, GuestOs, SeedKeys, SeedSpec};
 use crate::host::Host;
@@ -50,6 +51,9 @@ const EDIT_DIR: &str = "edit";
 
 /// The embedded recipe whose guest edits the disk of a release older than macOS 27.
 const EDITOR_BASE: &str = "macos-27";
+
+/// How a message names the guest of [`EDITOR_BASE`].
+const EDITOR: &str = "the macos-27 guest that edits the installed disk";
 
 /// Run as root in the [`EDITOR_BASE`] guest with the installed disk plugged in, given the guest directory that holds
 /// the build password and the account to make.
@@ -264,7 +268,13 @@ impl<'a> Build<'a> {
         let first_boot = first_boot(restore_image_version(&ipsw)?);
         let editor = match first_boot {
             FirstBoot::Provisioned => None,
-            FirstBoot::EditedOffline => Some(self.ctx.base(EDITOR_BASE)?),
+            FirstBoot::EditedOffline => Some(self.ctx.base(EDITOR_BASE).map_err(|error| {
+                let kind = error.kind();
+                error.with_context(
+                    kind,
+                    format!("the {EDITOR_BASE} base, whose guest edits the installed disk"),
+                )
+            })?),
         };
         create_disk(&disk, size)?;
         self.install(&install, &ipsw)?;
@@ -335,8 +345,16 @@ impl<'a> Build<'a> {
 
     /// Makes the build-only account on the installed `disk`, with `password`, from a guest of `editor` (the
     /// [`EDITOR_BASE`] base) it is plugged into, and returns once that guest has shut down and its VM's process has
-    /// ended, so the disk is free.
+    /// ended, so the disk is free. A failure says that it is [`EDITOR`]'s.
     fn edit(&self, editor: &ChainLease, disk: &Path, password: &SecretString) -> Result<()> {
+        self.edit_from(editor, disk, password).map_err(|error| {
+            let kind = error.kind();
+            error.with_context(kind, EDITOR)
+        })
+    }
+
+    /// [`Build::edit`], whose failures do not say whose they are.
+    fn edit_from(&self, editor: &ChainLease, disk: &Path, password: &SecretString) -> Result<()> {
         self.task
             .status(format!("starting a {EDITOR_BASE} guest to edit the installed disk"));
         let dir = self.work.join(EDIT_DIR);
@@ -364,14 +382,11 @@ impl<'a> Build<'a> {
         )?;
         spec.media.push(seed.media);
         let mut machine = self.builder.backend.launch_vz(&spec)?;
-        let record = machine.record();
         let edited = self
-            .record(&record)
+            .record(&machine.record())
             .and_then(|()| machine.resume())
-            .and_then(|()| self.connect_with_key(&machine, &record, &keys))
+            .and_then(|()| self.editor_session(&machine.record(), &keys))
             .and_then(|session| {
-                MacosGuest.wait_ready(&session)?;
-                session.lift_deadline();
                 self.task.status("editing the installed disk");
                 machine.attach_usb(disk)?;
                 run_edit(
@@ -390,20 +405,15 @@ impl<'a> Build<'a> {
         }
     }
 
-    /// A session as the guest account to the [`EDITOR_BASE`] guest of `machine`, which takes `keys`, once it answers.
-    fn connect_with_key(&self, machine: &VzMachine, record: &MachineRecord, keys: &InstanceKeys) -> Result<SshSession> {
-        SshSession::connect(
-            &SshTarget {
-                addr: ssh_address(machine)?,
-                user: SSH_USER.to_owned(),
-                client_private: keys.client_private.clone(),
-                host_public: keys.host_public.clone(),
-                serial_log: record.serial_log.clone(),
-            },
-            Keepalive::STANDARD,
-            VmExit::watch(vm_process(record)?)?,
-            Some(Deadline::start(self.ctx.boot_bound)?),
+    /// A session as the guest account to the [`EDITOR_BASE`] guest of `machine`, which takes `keys`, once it has booted.
+    fn editor_session(&self, machine: &MachineRecord, keys: &InstanceKeys) -> Result<SshSession> {
+        await_boot(
             &*self.ctx.progress,
+            &MacosGuest,
+            EDITOR,
+            &target_for(EDITOR, machine, keys)?,
+            &watch_vm(machine)?,
+            &Deadline::start(self.ctx.boot_bound)?,
         )
     }
 
@@ -415,7 +425,7 @@ impl<'a> Build<'a> {
         let provisioned = self
             .record(&record)
             .and_then(|()| machine.resume())
-            .and_then(|()| self.connect(&*machine, &record, password.clone()))
+            .and_then(|()| self.connect(&machine.record(), password.clone()))
             .and_then(|session| {
                 match first_boot {
                     FirstBoot::Provisioned => {
@@ -447,16 +457,16 @@ impl<'a> Build<'a> {
     }
 
     /// A session as the build-only account to the guest of `machine`, once it answers.
-    fn connect(&self, machine: &dyn Machine, record: &MachineRecord, password: SecretString) -> Result<SshSession> {
+    fn connect(&self, machine: &MachineRecord, password: SecretString) -> Result<SshSession> {
         SshSession::connect_with_password(
             &PasswordTarget {
-                addr: ssh_address(machine)?,
+                addr: ssh_address("the macOS base", machine)?,
                 user: SSH_USER.to_owned(),
                 password,
-                serial_log: record.serial_log.clone(),
+                serial_log: machine.serial_log.clone(),
             },
             Keepalive::STANDARD,
-            VmExit::watch(vm_process(record)?)?,
+            watch_vm(machine)?,
             Some(Deadline::start(self.ctx.boot_bound)?),
             &*self.ctx.progress,
         )
@@ -465,32 +475,6 @@ impl<'a> Build<'a> {
     fn record(&self, machine: &MachineRecord) -> Result<()> {
         record_machine(self.builder.host, &self.ctx.work, GuestKind::Macos, machine)
     }
-}
-
-/// The loopback address that reaches the SSH port of the guest of `machine`.
-fn ssh_address(machine: &dyn Machine) -> Result<std::net::SocketAddr> {
-    machine
-        .ssh_endpoints()
-        .iter()
-        .find(|(endpoint, _)| *endpoint == Endpoint::Normal)
-        .map(|(_, addr)| *addr)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorKind::Internal,
-                "the machine of a macOS build reports no SSH endpoint",
-            )
-        })
-}
-
-/// The VM process of the machine `record` names, for a session's watch: `ConnectionLost` once it has exited.
-fn vm_process(record: &MachineRecord) -> Result<VmProcess> {
-    VmProcess::attach(&record.process)?.ok_or_else(|| {
-        Error::new(
-            ErrorKind::ConnectionLost,
-            "the VM process of a macOS build exited before its guest answered",
-        )
-        .with_serial_log(&record.serial_log)
-    })
 }
 
 fn create_dir(dir: &Path) -> Result<()> {

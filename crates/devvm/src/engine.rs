@@ -46,6 +46,16 @@ mod engine_qemu_tests;
 /// every start, which waits for the guest to answer.
 pub(crate) const DEFAULT_BOOT_BOUND: Duration = Duration::from_secs(10 * 60);
 
+/// A new watcher of the VM process `machine` names. A process that is already gone is `connection-lost`.
+pub(crate) fn watch_vm(machine: &MachineRecord) -> Result<VmExit> {
+    let Some(process) = VmProcess::attach(&machine.process)? else {
+        return Err(vm_exited(
+            Error::new(ErrorKind::ConnectionLost, "the VM process exited").with_serial_log(&machine.serial_log),
+        ));
+    };
+    VmExit::watch(process)
+}
+
 /// Which instances `list` returns.
 #[derive(Clone, Debug)]
 pub enum ListFilter {
@@ -243,12 +253,7 @@ impl Engine {
         if let Some((_, exit)) = exits.iter().find(|(process, _)| *process == machine.process) {
             return Ok(exit.clone());
         }
-        let Some(process) = VmProcess::attach(&machine.process)? else {
-            return Err(vm_exited(
-                Error::new(ErrorKind::ConnectionLost, "the VM process exited").with_serial_log(&machine.serial_log),
-            ));
-        };
-        let exit = VmExit::watch(process)?;
+        let exit = watch_vm(machine)?;
         exits.push((machine.process.clone(), exit.clone()));
         Ok(exit)
     }
