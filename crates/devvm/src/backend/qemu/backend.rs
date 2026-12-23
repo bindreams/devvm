@@ -5,14 +5,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::args::{ArchFiles, LaunchPaths, build_args};
-use super::checks::qemu_check;
+use super::checks::{check_available, qemu_check};
 use super::machine::{QemuMachine, qemu_log};
 use super::qmp::{QmpEndpoint, Reservation};
 use super::sidecar::{LazyInstall, QemuInstall};
 use super::storage::QemuStorage;
 use super::sweep::sweep_run_dir;
 use crate::backend::{
-    AwaitGoneOutcome, Backend, Check, Detail, FileClaim, Machine, MachineRecord, MachineSpec, Storage, remove_files,
+    AwaitGoneOutcome, Backend, Check, FileClaim, Machine, MachineRecord, MachineSpec, Storage, remove_files,
 };
 use crate::contain::{VmCommand, VmProcess};
 use crate::host::{HeldFile, Hold, Host, is_absent, remove_tree};
@@ -250,8 +250,12 @@ impl Backend for QemuBackend {
         sweep_run_dir(self.host, self.run(), warn);
     }
 
-    fn checks(&self, detail: Detail) -> Vec<Check> {
-        vec![qemu_check(&self.install, detail)]
+    fn check_available(&self) -> Result<()> {
+        check_available(&self.install)
+    }
+
+    fn checks(&self) -> Vec<Check> {
+        vec![qemu_check(&self.install)]
     }
 
     /// WHPX does not support saving a running machine's memory.

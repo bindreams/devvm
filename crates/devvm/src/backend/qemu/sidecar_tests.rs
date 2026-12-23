@@ -8,7 +8,7 @@ use zip::System;
 use zip::write::SimpleFileOptions;
 
 use super::{
-    Download, LazyInstall, ManifestEntry, QemuInstall, Source, Verify, client_at, configured, manifest_entry,
+    Download, LazyInstall, ManifestEntry, QemuInstall, Source, Verify, client_at, configured, entry_in, manifest_entry,
     run_version,
 };
 use crate::backend::qemu::args::ArchFiles;
@@ -18,6 +18,7 @@ use crate::progress::{Event, Outcome as TaskOutcome};
 use crate::store::fetch::{Fetcher, Response, Resume, Transport};
 use crate::test_groups::{Group, symlinks};
 use crate::test_support::fixtures::{MemoryProgress, UNICODE_DIR, unicode_home};
+use crate::test_support::host::RecordingHost;
 use crate::test_support::qemu::write_config;
 use crate::test_support::symlink::symlink;
 use crate::{Arch, Dirs, Error, ErrorKind, Result, Sha256};
@@ -150,6 +151,7 @@ impl Cached {
             qemu_version: version.to_owned(),
             url: URL.to_owned(),
             sha256: sha_of(&zip),
+            min_macos: None,
         };
         Source::new(
             host::current(),
@@ -190,6 +192,7 @@ fn world_with(home: &Path, served: Vec<u8>, pinned: Sha256, asked: Arc<Mutex<Vec
         qemu_version: VERSION.to_owned(),
         url: URL.to_owned(),
         sha256: pinned,
+        min_macos: None,
     };
     let source = Source::new(
         host::current(),
@@ -263,10 +266,73 @@ fn manifest_has_the_windows_entry_and_rejects_an_unknown_triple() {
     let entry = manifest_entry("x86_64-pc-windows-msvc").unwrap();
     assert!(entry.url.contains(&entry.qemu_version), "{entry:?}");
     assert!(entry.url.ends_with("x86_64-pc-windows-msvc.zip"), "{entry:?}");
+    assert_eq!(entry.min_macos, None);
 
     let error = manifest_entry("riscv64-unknown-plan9").unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unavailable);
     assert!(error.message().contains("riscv64-unknown-plan9"), "{error}");
+}
+
+#[skuld::test]
+fn the_manifest_states_the_oldest_macos_for_a_macos_target_and_for_no_other() {
+    const MAC: &str = "aarch64-apple-darwin";
+    const WINDOWS: &str = "x86_64-pc-windows-msvc";
+    let entry = |triple: &str, more: &str| {
+        let sha = sha_of(b"zip");
+        let text =
+            format!("[targets.{triple}]\nqemu_version = \"{VERSION}\"\nurl = \"{URL}\"\nsha256 = \"{sha}\"\n{more}");
+        entry_in(&text, triple)
+    };
+
+    assert_eq!(entry(MAC, "min_macos = 26\n").unwrap().min_macos, Some(26));
+    assert_eq!(entry(WINDOWS, "").unwrap().min_macos, None);
+    for (triple, more) in [
+        (MAC, ""),
+        (MAC, "min_macos = \"26\"\n"),
+        ("x86_64-apple-darwin", ""),
+        (WINDOWS, "min_macos = 26\n"),
+    ] {
+        let error = entry(triple, more).expect_err("the table is invalid");
+        assert_eq!(error.kind(), ErrorKind::Internal, "{triple} {more:?}: {error}");
+        for part in ["the embedded qemu-manifest.toml is invalid", "min_macos"] {
+            assert!(error.message().contains(part), "{triple} {more:?}: {error}");
+        }
+    }
+}
+
+/// A launch of an already built image runs no build, so `get` itself has to refuse.
+#[skuld::test]
+fn a_mac_older_than_the_build_needs_downloads_nothing_and_uses_no_cached_build(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home, zip_of(&files()));
+    let entry = ManifestEntry {
+        min_macos: Some(26),
+        ..world.entry.clone()
+    };
+    let on = |major, minor| {
+        LazyInstall::from_source(Source::new(
+            Box::leak(Box::new(RecordingHost::on_macos(major, minor))),
+            world.dirs.clone(),
+            Arc::new(ConfigFile::new(&world.dirs)),
+            world.fetcher.clone(),
+            world.progress.clone(),
+            pinning(Ok(entry.clone()), verified(&world.asked)),
+        ))
+    };
+    let refused = || {
+        let error = on(15, 6).get().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+        assert_eq!(
+            error.message(),
+            "devvm's QEMU needs macOS 26 or later; this Mac runs macOS 15.6"
+        );
+    };
+
+    refused();
+    assert_eq!(world.transport.gets(), 0);
+
+    on(26, 0).get().unwrap();
+    assert_eq!(world.transport.gets(), 1);
+    refused();
 }
 
 #[skuld::test]
@@ -928,6 +994,7 @@ pub(crate) fn extract_and_wait(args: &[String]) {
         qemu_version: VERSION.to_owned(),
         url: args[1].clone(),
         sha256: args[2].parse().unwrap(),
+        min_macos: None,
     };
     let verify: Verify = Arc::new(|_, _| {
         println!("extracted");

@@ -68,15 +68,20 @@ def write_manifest(
     tables: dict[str, tuple[str, str]],
     versions: dict[str, str] | None = None,
     track: assets.Track = assets.TRACKS["qemu"],
+    min_macos: dict[str, str] | None = None,
 ) -> Path:
     """A manifest of `track` with a `[targets.<key>]` table per key of `tables`, naming REPO's build zip of (tag, triple)
-    with its sha256, and the tag's version unless `versions` names another for the key."""
+    with its sha256, and the tag's version unless `versions` names another for the key. `min_macos` holds that key's
+    TOML value per table that has it: by default the darwin table of a qemu manifest."""
+    if min_macos is None:
+        min_macos = {DARWIN: "26"} if track is assets.TRACKS["qemu"] else {}
     path.write_text(
         "".join(
             f"[targets.{key}]\n"
             f'{track.version_key} = "{(versions or {}).get(key) or track.tag.match(tag).group(1)}"\n'
             f'url = "{assets.release_url(REPO, tag, f"{tag}-{triple}.zip")}"\n'
             f'sha256 = "{hashlib.sha256(zip_bytes(tag, triple)).hexdigest()}"\n'
+            + (f"min_macos = {min_macos[key]}\n" if key in min_macos else "")
             for key, (tag, triple) in tables.items()
         )
     )
@@ -174,6 +179,23 @@ def test_a_table_without_sha256_fails(tmp_path, capsys):
     assert check_manifest(manifest, released(WINDOWS_4), WINDOWS_4) == 1
     assert f"FAIL: {WINDOWS}: missing sha256" in capsys.readouterr().out
 
+
+@pytest.mark.parametrize(
+    ("min_macos", "failure"),
+    [
+        pytest.param({}, f"{DARWIN}: missing min_macos", id="darwin-without-it"),
+        pytest.param({DARWIN: '"26"'}, f"{DARWIN}: min_macos '26' is not an integer", id="a-string"),
+        pytest.param({DARWIN: "26.1"}, f"{DARWIN}: min_macos 26.1 is not an integer", id="a-float"),
+        pytest.param({DARWIN: "true"}, f"{DARWIN}: min_macos True is not an integer", id="a-boolean"),
+        pytest.param({DARWIN: "26", WINDOWS: "26"}, f"{WINDOWS}: min_macos in a table", id="windows-with-it"),
+    ],
+)
+def test_the_lowest_macos_is_an_integer_in_the_darwin_table_and_in_no_other(tmp_path, capsys, min_macos, failure):
+    manifest = write_manifest(tmp_path / "m.toml", {WINDOWS: WINDOWS_4, DARWIN: DARWIN_5}, min_macos=min_macos)
+    assert check_manifest(manifest, released(WINDOWS_4, DARWIN_5), WINDOWS_4, DARWIN_5) == 1
+    assert f"FAIL: {failure}" in capsys.readouterr().out
+
+
 # check-manifest, vz-helper track --------------------------------------------------------------------------------------
 
 VZ = assets.TRACKS["vz-helper"]
@@ -202,6 +224,12 @@ def test_a_vz_helper_table_whose_version_is_not_its_releases_fails(tmp_path, cap
     manifest = write_manifest(tmp_path / "m.toml", {DARWIN: VZ_1}, {DARWIN: "0.2.0"}, track=VZ)
     assert check_manifest(manifest, released(VZ_1), VZ_1, track="vz-helper") == 1
     assert f"FAIL: {DARWIN}: version 0.2.0" in capsys.readouterr().out
+
+
+def test_a_vz_helper_table_that_states_the_lowest_macos_fails(tmp_path, capsys):
+    manifest = write_manifest(tmp_path / "m.toml", {DARWIN: VZ_1}, track=VZ, min_macos={DARWIN: "27"})
+    assert check_manifest(manifest, released(VZ_1), VZ_1, track="vz-helper") == 1
+    assert f"FAIL: {DARWIN}: min_macos in a table" in capsys.readouterr().out
 
 
 def test_a_vz_helper_table_naming_a_qemu_zip_fails(tmp_path, capsys):
@@ -307,8 +335,17 @@ def built_zips(tmp_path: Path) -> list[Path]:
     return zips
 
 
-def stanza(zips: list[Path], targets: str, manifest: Path, track: str = "qemu", tag: str = TAG) -> int:
-    args = argparse.Namespace(zip=zips, tag=tag, repo=REPO, targets=targets, manifest=manifest, track=track)
+def stanza(
+    zips: list[Path],
+    targets: str,
+    manifest: Path,
+    track: str = "qemu",
+    tag: str = TAG,
+    min_macos: int | None = 26,
+) -> int:
+    args = argparse.Namespace(
+        zip=zips, tag=tag, repo=REPO, targets=targets, manifest=manifest, track=track, min_macos=min_macos
+    )
     return assets.cmd_stanza(args)
 
 
@@ -323,6 +360,19 @@ def test_the_stanza_holds_only_the_targets_the_release_moves(tmp_path, capsys):
 def test_the_stanza_holds_every_target_the_release_moves(tmp_path, capsys):
     assert stanza(built_zips(tmp_path), "x86_64-pc-windows-msvc,aarch64-apple-darwin", tmp_path / "absent.toml") == 0
     assert sorted(tomllib.loads(capsys.readouterr().out)["targets"]) == sorted(assets.QEMU.triples)
+
+
+def test_only_the_darwin_table_states_the_lowest_macos(tmp_path, capsys):
+    assert stanza(built_zips(tmp_path), f"{WINDOWS},{DARWIN}", tmp_path / "absent.toml") == 0
+    tables = tomllib.loads(capsys.readouterr().out)["targets"]
+    assert tables[DARWIN]["min_macos"] == 26
+    assert "min_macos" not in tables[WINDOWS]
+
+
+def test_a_qemu_stanza_that_moves_darwin_without_the_lowest_macos_fails(tmp_path):
+    manifest = write_manifest(tmp_path / "committed.toml", {WINDOWS: WINDOWS_4})
+    with pytest.raises(SystemExit, match="--min-macos"):
+        stanza(built_zips(tmp_path), DARWIN, manifest, min_macos=None)
 
 
 @pytest.mark.parametrize("targets", ["riscv64-unknown-none", "aarch64-apple-darwin,", ""])
@@ -353,7 +403,7 @@ def test_a_stanza_that_leaves_a_target_without_a_table_fails(tmp_path):
 def test_a_vz_helper_stanza_names_its_zip_with_the_helpers_version(tmp_path, capsys):
     zip_path = tmp_path / f"{VZ_1[0]}-{DARWIN}.zip"
     zip_path.write_bytes(b"helper")
-    assert stanza([zip_path], DARWIN, tmp_path / "absent.toml", track="vz-helper", tag=VZ_1[0]) == 0
+    assert stanza([zip_path], DARWIN, tmp_path / "absent.toml", track="vz-helper", tag=VZ_1[0], min_macos=None) == 0
     assert tomllib.loads(capsys.readouterr().out) == {
         "targets": {
             DARWIN: {

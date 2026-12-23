@@ -158,7 +158,7 @@ impl BaseBuilder for MacosBuilder {
                 "a macOS base is built from Apple's restore image, which the recipe's `from: ipsw` names",
             ));
         };
-        macos_27(&self.host.macos_version()).map_err(|missing| Error::new(ErrorKind::Unavailable, missing))?;
+        macos_27(&self.host.macos_version())?;
         Build::new(self, ctx)?.run(pin, staging)?;
         // The store owns the key, the generation and the creation time; it reads only the expiry from what a base
         // builder returns.

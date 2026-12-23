@@ -45,9 +45,8 @@ pub(crate) struct QemuParts {
     pub guests: QemuGuests,
 }
 
-/// The QEMU backend and the Linux and Windows guests over one `LazyInstall` and one `QemuStorage`, which the guest's builder reaches
-/// through `Storage::import_base`. Nothing is resolved, downloaded or created here: only a launch, a disk, a layer
-/// commit or a base import resolve the install, so `ls`, `rm` and `stop` work offline. Only those uses and the QEMU
+/// The parts over devvm's own [`LazyInstall`]. Nothing is resolved, downloaded or created here: only a launch, a disk, a
+/// layer commit or a base import resolve the install, so `ls`, `rm` and `stop` work offline. Only those uses and the QEMU
 /// check read `config`. On a host with no manifest entry the parts still build, and the first use that needs QEMU
 /// fails naming the triple.
 pub(crate) fn qemu_parts(
@@ -57,17 +56,24 @@ pub(crate) fn qemu_parts(
     host: &'static dyn Host,
     progress: Arc<dyn Progress>,
 ) -> QemuParts {
-    let install = Arc::new(LazyInstall::new(
-        dirs.clone(),
-        config,
-        fetcher.clone(),
-        progress.clone(),
-        host,
-    ));
+    let install = LazyInstall::new(dirs.clone(), config, fetcher.clone(), progress.clone(), host);
+    parts_over(install, dirs, fetcher, host, progress)
+}
+
+/// The QEMU backend and the Linux and Windows guests over `install` and one `QemuStorage`, which the guest's builder
+/// reaches through `Storage::import_base`.
+pub(crate) fn parts_over(
+    install: LazyInstall,
+    dirs: &Dirs,
+    fetcher: Arc<Fetcher>,
+    host: &'static dyn Host,
+    progress: Arc<dyn Progress>,
+) -> QemuParts {
+    let install = Arc::new(install);
     let storage = Arc::new(QemuStorage::new(install.clone(), host));
     let linux = Arc::new(LinuxBuilder::new(fetcher.clone(), storage.clone()));
     let backend = Arc::new(QemuBackend::new(
-        install.clone(),
+        install,
         storage,
         host,
         dirs.run().map(Path::to_path_buf),

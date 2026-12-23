@@ -3,12 +3,12 @@ use std::process::Command;
 use std::sync::Arc;
 
 use super::{host_checks, iso_check, iso_checks, tool_check};
+use crate::backend::Check;
 use crate::backend::fake::FakeBackend;
 use crate::backend::qemu;
 use crate::backend::table::Backends;
 use crate::backend::table::table_tests::{as_qemu, no_backends, split};
 use crate::backend::vz::vz_parts;
-use crate::backend::{Backend, Check, Detail};
 use crate::config::ConfigFile;
 use crate::copy::heap_tests::sha256_of;
 use crate::engine::Engine;
@@ -21,7 +21,7 @@ use crate::test_support::fixtures::{MemoryProgress, iso_fixture, unicode_home};
 use crate::test_support::helper;
 use crate::test_support::host::{NO_ACCELERATOR, NoAccelHost, RecordingHost, TestHost};
 use crate::test_support::transport::RefusingTransport;
-use crate::{Arch, Dirs, Unavailable};
+use crate::{Arch, Dirs, Error, ErrorKind, Unavailable};
 
 fn passing(name: &str) -> Check {
     Check {
@@ -30,30 +30,22 @@ fn passing(name: &str) -> Check {
     }
 }
 
-fn failing(name: &str, why: &str) -> Check {
-    Check {
-        name: name.to_owned(),
-        outcome: Err(why.to_owned()),
-    }
+fn lacking(why: &str) -> FakeBackend {
+    FakeBackend::new(&TestHost).with_unavailable(Error::new(ErrorKind::Unavailable, why))
 }
 
-/// An engine on `host` over a fake backend whose checks are `checks`, or over an empty table.
-fn engine_checking(home: &Path, host: &'static dyn Host, checks: Option<Vec<Check>>) -> Arc<Engine> {
-    let backends = match checks {
-        Some(checks) => as_qemu(Arc::new(FakeBackend::new(&TestHost).with_checks(checks))),
-        None => no_backends(),
-    };
+/// An engine on `host` over `backend`, or over an empty table.
+fn engine_checking(home: &Path, host: &'static dyn Host, backend: Option<FakeBackend>) -> Arc<Engine> {
+    let backends = backend.map_or_else(no_backends, |backend| as_qemu(Arc::new(backend)));
     engine_with(Dirs::under(home), host, backends, Arc::new(FakeGuests), memory())
 }
 
-/// An engine whose Linux guests run on a backend whose checks are `linux`, and Windows guests on another whose checks are
-/// `windows`.
-fn engine_with_two_backends(home: &Path, linux: Vec<Check>, windows: Vec<Check>) -> Arc<Engine> {
-    let backend = |checks| Arc::new(FakeBackend::new(&TestHost).with_checks(checks)) as Arc<dyn Backend>;
+/// An engine whose Linux guests run on `linux`, and Windows guests on `windows`.
+fn engine_with_two_backends(home: &Path, linux: FakeBackend, windows: FakeBackend) -> Arc<Engine> {
     engine_with(
         Dirs::under(home),
         &TestHost,
-        split(backend(linux), backend(windows)),
+        split(Arc::new(linux), Arc::new(windows)),
         Arc::new(FakeGuests),
         memory(),
     )
@@ -66,19 +58,15 @@ fn missing(result: Result<(), Unavailable>) -> String {
 #[skuld::test]
 fn availability_names_the_missing_piece_for_each_cause(#[fixture(unicode_home)] home: &Path) {
     // No accelerator.
-    let engine = engine_checking(home, &NoAccelHost, Some(vec![passing("qemu")]));
+    let engine = engine_checking(home, &NoAccelHost, Some(FakeBackend::new(&TestHost)));
     assert_eq!(missing(engine.availability()), NO_ACCELERATOR);
 
     // The backend lacks something.
-    let engine = engine_checking(
-        home,
-        &TestHost,
-        Some(vec![passing("one"), failing("qemu", "QEMU is gone")]),
-    );
+    let engine = engine_checking(home, &TestHost, Some(lacking("QEMU is gone")));
     assert_eq!(missing(engine.availability()), "QEMU is gone");
 
     // The accelerator is named before the backend's pieces.
-    let engine = engine_checking(home, &NoAccelHost, Some(vec![failing("qemu", "QEMU is gone")]));
+    let engine = engine_checking(home, &NoAccelHost, Some(lacking("QEMU is gone")));
     assert_eq!(missing(engine.availability()), NO_ACCELERATOR);
 
     // No backend in this build.
@@ -86,7 +74,7 @@ fn availability_names_the_missing_piece_for_each_cause(#[fixture(unicode_home)] 
     assert!(missing(engine.availability()).starts_with("no guests can run on"));
 
     // Nothing is missing.
-    let engine = engine_checking(home, &TestHost, Some(vec![passing("qemu")]));
+    let engine = engine_checking(home, &TestHost, Some(FakeBackend::new(&TestHost)));
     engine.availability().expect("everything passes");
 }
 
@@ -102,7 +90,7 @@ fn availability_passes_on_a_host_whose_vz_requirement_is_unmet(#[fixture(unicode
         Arc::new(RefusingTransport::default()),
         progress.clone(),
     ));
-    let mut by_guest = qemu::by_guest(Arc::new(FakeBackend::new(&TestHost).with_checks(vec![passing("qemu")])));
+    let mut by_guest = qemu::by_guest(Arc::new(FakeBackend::new(&TestHost)));
     by_guest.extend(vz_parts(&dirs, Arc::new(ConfigFile::new(&dirs)), fetcher, host, progress.clone()).by_guest);
     let engine = engine_with(
         dirs,
@@ -129,13 +117,11 @@ fn availability_passes_on_a_host_whose_vz_requirement_is_unmet(#[fixture(unicode
 }
 
 #[skuld::test]
-fn availability_names_the_failing_line_of_the_second_backend_when_the_first_passes(
-    #[fixture(unicode_home)] home: &Path,
-) {
+fn availability_names_what_the_second_backend_lacks_when_the_first_lacks_nothing(#[fixture(unicode_home)] home: &Path) {
     let engine = engine_with_two_backends(
         home,
-        vec![passing("linux")],
-        vec![failing("windows", "the Windows backend is gone")],
+        FakeBackend::new(&TestHost),
+        lacking("the Windows backend is gone"),
     );
 
     assert_eq!(missing(engine.availability()), "the Windows backend is gone");
@@ -157,39 +143,6 @@ fn availability_ignores_what_only_doctor_reports(#[fixture(unicode_home)] home: 
     engine
         .availability()
         .expect("free space is a doctor line, not availability");
-}
-
-#[skuld::test]
-fn availability_asks_the_backend_for_brief_lines_and_doctor_for_full_ones(#[fixture(unicode_home)] home: &Path) {
-    let backend = Arc::new(FakeBackend::new(&TestHost).with_checks(vec![passing("qemu")]));
-    let engine = engine_with(
-        Dirs::under(home),
-        &TestHost,
-        as_qemu(backend.clone()),
-        Arc::new(FakeGuests),
-        memory(),
-    );
-
-    engine.availability().expect("everything passes");
-    engine.checks();
-
-    assert_eq!(backend.details_asked(), [Detail::Brief, Detail::Full]);
-}
-
-#[skuld::test]
-fn availability_does_not_ask_the_backend_once_the_accelerator_has_failed(#[fixture(unicode_home)] home: &Path) {
-    let backend = Arc::new(FakeBackend::new(&TestHost).with_checks(vec![passing("qemu")]));
-    let engine = engine_with(
-        Dirs::under(home),
-        &NoAccelHost,
-        as_qemu(backend.clone()),
-        Arc::new(FakeGuests),
-        memory(),
-    );
-
-    assert_eq!(missing(engine.availability()), NO_ACCELERATOR);
-
-    assert!(backend.details_asked().is_empty(), "{:?}", backend.details_asked());
 }
 
 #[skuld::test]
@@ -351,7 +304,11 @@ fn a_tool_that_succeeds_with_only_blank_stdout_passes_with_the_first_line_of_std
 
 #[skuld::test]
 fn the_engine_lists_the_host_checks_then_the_tools_then_the_backends(#[fixture(unicode_home)] home: &Path) {
-    let engine = engine_checking(home, &TestHost, Some(vec![passing("qemu")]));
+    let engine = engine_checking(
+        home,
+        &TestHost,
+        Some(FakeBackend::new(&TestHost).with_checks(vec![passing("qemu")])),
+    );
 
     let names: Vec<_> = engine.checks().into_iter().map(|check| check.name).collect();
 
@@ -373,8 +330,8 @@ fn the_engine_lists_the_host_checks_then_the_tools_then_the_backends(#[fixture(u
 fn doctor_lists_the_lines_of_each_backend_in_table_order(#[fixture(unicode_home)] home: &Path) {
     let engine = engine_with_two_backends(
         home,
-        vec![passing("linux one"), passing("linux two")],
-        vec![passing("windows")],
+        FakeBackend::new(&TestHost).with_checks(vec![passing("linux one"), passing("linux two")]),
+        FakeBackend::new(&TestHost).with_checks(vec![passing("windows")]),
     );
 
     let names: Vec<_> = engine.checks().into_iter().map(|check| check.name).collect();

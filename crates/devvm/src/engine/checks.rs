@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use super::Engine;
-use crate::backend::{Check, Detail};
+use crate::backend::Check;
 use crate::copy::Git;
 use crate::host::Host;
 use crate::iso::{IsoMemo, Known, QuarantineOutcome};
@@ -38,24 +38,19 @@ impl Engine {
         checks.push(ssh_check(self.host));
         checks.push(git_check(self.host, self.progress.as_ref()));
         checks.extend(iso_checks(&IsoMemo::new(&self.dirs), self.host, self.progress.as_ref()));
-        checks.extend(self.backends().checks(Detail::Full));
+        checks.extend(self.backends().checks());
         checks
     }
 
-    /// Whether this host can run VMs; what is missing otherwise. The first failing line among the accelerator and the
-    /// backends', with the backends asked only when the accelerator passes, and only [`Detail::Brief`]. Free space and
-    /// the tools are `doctor` lines only.
+    /// Whether this host can run VMs; what is missing otherwise: the accelerator, then what a backend lacks
+    /// (`Backends::check_available`). Free space and the tools are `doctor` lines only.
     pub fn availability(&self) -> std::result::Result<(), Unavailable> {
         accelerator_check(self.host)
             .outcome
-            .err()
-            .or_else(|| {
-                self.backends()
-                    .checks(Detail::Brief)
-                    .into_iter()
-                    .find_map(|check| check.outcome.err())
-            })
-            .map_or(Ok(()), |missing| Err(Unavailable { missing }))
+            .map_err(|missing| Unavailable { missing })?;
+        self.backends().check_available().map_err(|e| Unavailable {
+            missing: e.message().to_owned(),
+        })
     }
 }
 

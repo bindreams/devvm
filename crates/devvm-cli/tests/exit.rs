@@ -226,6 +226,25 @@ fn a_missing_recipe_file_exits_125_with_one_error_line_and_a_status_file() {
     );
 }
 
+/// Configures a QEMU of empty files for a command that [`isolate`] points at `home`: a build is refused where devvm has
+/// no QEMU to run, and devvm publishes none for some of the hosts the tests run on.
+fn configure_qemu(home: &Path) {
+    let qemu = home.join("qemu");
+    let exe = std::env::consts::EXE_SUFFIX;
+    let tools = ["qemu-img", "qemu-system-x86_64", "qemu-system-aarch64"].map(|tool| format!("bin/{tool}{exe}"));
+    let firmware = ["x86_64-code", "i386-vars", "aarch64-code", "arm-vars"].map(|name| format!("share/edk2-{name}.fd"));
+    for dir in ["bin", "share"] {
+        std::fs::create_dir_all(qemu.join(dir)).unwrap();
+    }
+    for file in tools.iter().chain(&firmware) {
+        std::fs::write(qemu.join(file), b"").unwrap();
+    }
+    let config = home.join("config").join("devvm");
+    std::fs::create_dir_all(&config).unwrap();
+    let bin = serde_json::to_string(qemu.join("bin").to_str().unwrap()).unwrap();
+    std::fs::write(config.join("config.yaml"), format!("qemu:\n  path: {bin}\n")).unwrap();
+}
+
 #[skuld::test]
 fn a_fault_injected_through_deps_reaches_the_engines_fetch() {
     let dir = temp();
@@ -237,6 +256,7 @@ fn a_fault_injected_through_deps_reaches_the_engines_fetch() {
         "from: ubuntu-24.04\nsteps:\n  - run: 'true'\n",
     )
     .unwrap();
+    configure_qemu(&home);
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .env(HELPER_VAR, "fault-in-dispatch")

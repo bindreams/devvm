@@ -557,6 +557,26 @@ pub(crate) fn current() -> &'static dyn Host {
     &CURRENT
 }
 
+/// `Unavailable` unless `version`, as [`Host::macos_version`] returns it, is macOS `min` or later. The message is `need`,
+/// the clause that says who needs which macOS, then what the host is; `mac` is what it calls a Mac.
+pub(crate) fn require_macos(
+    min: u32,
+    need: &str,
+    mac: &str,
+    version: &std::io::Result<Option<(u32, u32)>>,
+) -> crate::Result<(u32, u32)> {
+    let lacks = match version {
+        Ok(Some((major, minor))) if *major >= min => return Ok((*major, *minor)),
+        Ok(Some((major, minor))) => format!("{mac} runs macOS {major}.{minor}"),
+        Ok(None) => "this host is not macOS".to_owned(),
+        Err(e) => format!("cannot tell {mac}'s version: {e}"),
+    };
+    Err(crate::Error::new(
+        crate::ErrorKind::Unavailable,
+        format!("{need}; {lacks}"),
+    ))
+}
+
 /// How many bits of a guest exit code the host can pass on.
 pub fn host_exit_width() -> ExitWidth {
     current().exit_width()

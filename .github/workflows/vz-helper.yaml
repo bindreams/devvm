@@ -25,6 +25,12 @@ on:
         description: "`<sha256>  <file name>` lines: the tested zip"
         value: ${{ jobs.test.outputs.sha256sums }}
 
+# When draft-release-vz-helper.yaml calls this, `github.*` is the caller's. `ci-` keeps this group apart from the
+# caller's own, and that caller runs on main only, so nothing is cancelled.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 permissions:
   contents: read
 

@@ -14,7 +14,7 @@ use super::storage::{DISK, VzStorage};
 use crate::backend::qemu::backend::{abandon_launch, log_length};
 use crate::backend::qemu::qmp::{QmpEndpoint, Reservation};
 use crate::backend::{
-    AwaitGoneOutcome, Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, MediaFormat, MediaKind,
+    AwaitGoneOutcome, Backend, Check, Endpoint, Machine, MachineRecord, MachineSpec, MediaFormat, MediaKind,
     SerialPort, Storage, check_machine_spec, directory_of,
 };
 use crate::contain::{VmCommand, VmProcess};
@@ -238,7 +238,7 @@ impl VzBackend {
     /// ([`wait_for_vm_end`]) so the helper's lock does not block unseen.
     fn launch_helper(&self, spec: &MachineSpec, mode: &Mode) -> Result<Launched> {
         check_vz_spec(spec)?;
-        macos_27(&self.host.macos_version()).map_err(|missing| Error::new(ErrorKind::Unavailable, missing))?;
+        macos_27(&self.host.macos_version())?;
         wait_for_vm_end(self.host, &*self.progress, &spec.serial_log)?;
         let run = self.run()?;
         QmpEndpoint::prepare_run_dir(self.host, run)?;
@@ -338,8 +338,13 @@ impl Backend for VzBackend {
     /// engine has it; the sweep covers both backends' launches, which are named alike). One sweep per reap.
     fn sweep(&self, _warn: &mut dyn FnMut(String)) {}
 
-    fn checks(&self, detail: Detail) -> Vec<Check> {
-        vz_checks(&self.helper, self.host, detail)
+    /// Always `Ok`: a Mac that cannot run macOS guests still runs Linux and Windows guests.
+    fn check_available(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn checks(&self) -> Vec<Check> {
+        vz_checks(&self.helper, self.host)
     }
 
     /// The helper does not save a running machine's memory.

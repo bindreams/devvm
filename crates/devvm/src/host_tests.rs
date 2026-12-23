@@ -4,8 +4,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::OtherHost;
 use super::{
     Comparison, FileId, HeldFile, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome, current, host_exit_width,
+    require_macos,
 };
-use crate::Arch;
 use crate::exit::ExitWidth;
 use crate::test_groups::{Group, PINNED_CHILD, acp_1252, symlinks};
 use crate::test_support::file_mode;
@@ -14,6 +14,7 @@ use crate::test_support::helper;
 use crate::test_support::host::TestHost;
 use crate::test_support::other_account::a_directory_of_another_account;
 use crate::test_support::symlink::symlink;
+use crate::{Arch, ErrorKind};
 #[cfg(windows)]
 use skuld::env;
 
@@ -32,6 +33,32 @@ fn unsupported_host_names_itself_in_unavailable() {
             std::env::consts::OS
         )
     );
+}
+
+#[skuld::test]
+fn a_mac_has_the_macos_it_needs_from_the_required_major_version_on() {
+    type Version = std::io::Result<Option<(u32, u32)>>;
+    type Outcome = Result<(u32, u32), &'static str>;
+    let cases: [(Version, Outcome); 7] = [
+        (Ok(Some((15, 6))), Err("it needs macOS 26; this Mac runs macOS 15.6")),
+        (Ok(Some((25, 9))), Err("it needs macOS 26; this Mac runs macOS 25.9")),
+        (Ok(Some((26, 0))), Ok((26, 0))),
+        (Ok(Some((26, 4))), Ok((26, 4))),
+        (Ok(Some((27, 3))), Ok((27, 3))),
+        (Ok(None), Err("it needs macOS 26; this host is not macOS")),
+        (
+            Err(std::io::Error::other("sysctl said no")),
+            Err("it needs macOS 26; cannot tell this Mac's version: sysctl said no"),
+        ),
+    ];
+    for (version, expected) in cases {
+        let found = require_macos(26, "it needs macOS 26", "this Mac", &version);
+        assert_eq!(
+            found.map_err(|e| (e.kind(), e.message().to_owned())),
+            expected.map_err(|why| (ErrorKind::Unavailable, why.to_owned())),
+            "{version:?}"
+        );
+    }
 }
 
 /// What the `console-window` helper says about its own console: whether it has a window, and whether it has a console
