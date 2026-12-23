@@ -5,11 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::backend::fake::{FakeBackend, fake_spec};
-use crate::backend::qemu::backend::QemuBackend;
 use crate::backend::qemu::sidecar::sidecar_tests::{make_firmware, make_tools};
 use crate::backend::qemu::sidecar::{Download, LazyInstall, ManifestEntry, Source as SidecarSource, manifest_entry};
-use crate::backend::qemu::storage::QemuStorage;
-use crate::backend::qemu::{QemuParts, by_guest, qemu_parts};
+use crate::backend::qemu::{QemuParts, parts_over, qemu_parts};
 use crate::backend::{Backend, Backends};
 use crate::config::{Config, ConfigFile};
 use crate::contain::Lifetime;
@@ -17,8 +15,6 @@ use crate::engine::engine_tests::{EngineFixture, engine_fixture, engine_with, in
 use crate::engine::{Engine, ListFilter};
 use crate::error::ErrorKind;
 use crate::guest::fake::FakeGuests;
-use crate::guest::linux::{LinuxBuilder, QemuGuests};
-use crate::guest::windows::builder::{Bounds, WindowsBuilder};
 use crate::host::{Host, symlink_metadata_if_present};
 use crate::iso::{IsoMemo, key_iso};
 use crate::recipe::{Recipe, Source};
@@ -54,35 +50,32 @@ impl QemuEngine {
 
     /// An engine on a Mac that runs macOS `version`, for which devvm publishes a QEMU that needs macOS 26.
     fn on_macos(home: &Path, version: (u32, u32)) -> QemuEngine {
-        let host: &'static RecordingHost = Box::leak(Box::new(RecordingHost::on_macos(version.0, version.1)));
+        let entry = ManifestEntry {
+            qemu_version: "11.1.2".to_owned(),
+            url: "https://example.test/qemu.zip".to_owned(),
+            sha256: Sha256::from_bytes([1; 32]),
+            min_macos: Some(26),
+        };
+        let host = Box::leak(Box::new(RecordingHost::on_macos(version.0, version.1)));
+        QemuEngine::pinning(home, host, Ok(entry))
+    }
+
+    /// An engine on `host`, for which the manifest pins `entry`.
+    fn pinning(home: &Path, host: &'static dyn Host, entry: Result<ManifestEntry>) -> QemuEngine {
         QemuEngine::with_parts(home, Dirs::under(home), host, |dirs, fetcher, progress| {
-            let install = Arc::new(LazyInstall::from_source(SidecarSource::new(
+            let install = LazyInstall::from_source(SidecarSource::new(
                 host,
                 dirs.clone(),
                 Arc::new(ConfigFile::new(dirs)),
                 fetcher.clone(),
                 progress.clone(),
                 Download {
-                    entry: Ok(ManifestEntry {
-                        qemu_version: "11.1.2".to_owned(),
-                        url: "https://example.test/qemu.zip".to_owned(),
-                        sha256: Sha256::from_bytes([1; 32]),
-                        min_macos: Some(26),
-                    }),
+                    entry,
                     verify: Arc::new(|_, _| panic!("the transport gives no QEMU to run")),
                     client: Ok(std::env::current_exe().unwrap()),
                 },
-            )));
-            let storage = Arc::new(QemuStorage::new(install.clone(), host));
-            let run = dirs.run().map(Path::to_path_buf);
-            let backend = Arc::new(QemuBackend::new(install, storage.clone(), host, run, progress));
-            QemuParts {
-                by_guest: by_guest(backend.clone()),
-                guests: QemuGuests::new(
-                    Arc::new(LinuxBuilder::new(fetcher.clone(), storage)),
-                    Arc::new(WindowsBuilder::new(fetcher, backend, host, Bounds::default())),
-                ),
-            }
+            ));
+            parts_over(install, dirs, fetcher, host, progress)
         })
     }
 
