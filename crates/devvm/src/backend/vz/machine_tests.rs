@@ -10,7 +10,7 @@ use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::host;
 use crate::store::lock::{FileLock, Mode};
-use crate::test_support::fixtures::{ChannelProgress, MemoryProgress, unicode_home};
+use crate::test_support::fixtures::{ChannelProgress, MemoryProgress, non_unicode_name, unicode_home};
 use crate::test_support::manual_exit::ManualExit;
 use crate::test_support::qemu::Sock;
 
@@ -48,13 +48,9 @@ fn the_end_of_a_vm_that_holds_its_serial_log_is_waited_for_saying_so(#[fixture(u
     });
 }
 
-/// A connect can fail while the helper runs (here its claim file is gone): the error is the connect's own, and the
-/// attach does not wait for the helper to exit. The recorded process is gone, so an attach that does wait returns, with
-/// an error that says the helper exited, which the watch denies.
-#[skuld::test]
-fn an_attach_that_cannot_reach_a_live_helper_fails_without_waiting_for_its_exit(#[fixture(unicode_home)] home: &Path) {
-    let sock = Sock::new();
-    let _listener = sock.listen();
+/// A machine controlled through `sock`, whose claim file is gone, so no connect reaches the helper. The recorded process
+/// is gone too, while its watch, `live`, says it runs.
+fn unreachable_machine(home: &Path, sock: &Sock, live: &ManualExit) -> VzMachine {
     std::fs::remove_file(&sock.claim.path).unwrap();
     let sleeper = Sleeper::spawn();
     let record = MachineRecord {
@@ -68,8 +64,7 @@ fn an_attach_that_cannot_reach_a_live_helper_fails_without_waiting_for_its_exit(
     };
     let vm = VmProcess::attach(&record.process).unwrap().expect("the sleeper runs");
     sleeper.finish();
-    let live = ManualExit::new();
-    let mut machine = VzMachine::attached(
+    VzMachine::attached(
         vm,
         live.watch(),
         record,
@@ -77,7 +72,18 @@ fn an_attach_that_cannot_reach_a_live_helper_fails_without_waiting_for_its_exit(
         host::current(),
         Arc::new(MemoryProgress::default()),
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// A connect can fail while the helper runs: the error is the connect's own, and the attach does not wait for the
+/// helper to exit. The recorded process is gone while the watch says it runs, so an attach that did wait would return at
+/// once, saying the helper exited.
+#[skuld::test]
+fn an_attach_that_cannot_reach_a_live_helper_fails_without_waiting_for_its_exit(#[fixture(unicode_home)] home: &Path) {
+    let sock = Sock::new();
+    let _listener = sock.listen();
+    let live = ManualExit::new();
+    let mut machine = unreachable_machine(home, &sock, &live);
 
     let error = machine
         .attach_usb(&home.join("disk.img"))
@@ -86,4 +92,20 @@ fn an_attach_that_cannot_reach_a_live_helper_fails_without_waiting_for_its_exit(
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert!(error.message().contains("claim file"), "{error}");
     assert!(!error.to_string().contains("exited"), "{error}");
+}
+
+/// An attach that asked the helper first would fail as `ConnectionLost`: the helper cannot be reached.
+#[skuld::test]
+fn an_attach_of_a_path_that_is_not_unicode_is_refused_before_the_helper_is_asked(#[fixture(unicode_home)] home: &Path) {
+    let sock = Sock::new();
+    let _listener = sock.listen();
+    let live = ManualExit::new();
+    let mut machine = unreachable_machine(home, &sock, &live);
+
+    let error = machine
+        .attach_usb(&home.join(non_unicode_name()))
+        .expect_err("the protocol carries text");
+
+    assert_eq!(error.kind(), ErrorKind::NotSupported, "{error}");
+    assert!(error.message().contains("UTF-8"), "{error}");
 }
