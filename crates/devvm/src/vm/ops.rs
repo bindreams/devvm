@@ -310,15 +310,83 @@ impl RequestError {
     }
 }
 
+/// The mark [`shutdown_requested`](crate::instance::record::RecordedMachine::shutdown_requested) of a machine while its
+/// guest is asked to shut down. It is `true` in the record from just before an attempt to send the request, and goes back
+/// to what it was when that attempt is known to have sent nothing, or was refused. A write that fails is a warning, each
+/// given once, and the request goes on.
+struct Mark<'a> {
+    dir: &'a InstanceDir,
+    op: &'a OpExclusive,
+    warn: &'a mut dyn FnMut(String),
+    /// The mark when the stop began.
+    found: bool,
+    /// The mark the record holds.
+    recorded: bool,
+    /// Whether an attempt is under way or ended without saying that it sent nothing.
+    open: bool,
+    warned: Vec<Unwritten>,
+}
+
+/// Which write of a [`Mark`] failed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unwritten {
+    BeforeSend,
+    Asked,
+    NotAsked,
+}
+
+impl Mark<'_> {
+    fn before_send(&mut self) {
+        self.open = true;
+        self.write(true, Unwritten::BeforeSend);
+    }
+
+    /// The guest was not asked, or refused.
+    fn not_asked(&mut self) {
+        self.open = false;
+        self.write(self.found, Unwritten::NotAsked);
+    }
+
+    /// Leaves the mark that the end of the request asks for.
+    fn settle(&mut self, asked: &std::result::Result<(), RequestError>) {
+        match asked {
+            Ok(()) | Err(RequestError::Unanswered(_)) if self.open => self.write(true, Unwritten::Asked),
+            _ => self.not_asked(),
+        }
+    }
+
+    fn write(&mut self, requested: bool, unwritten: Unwritten) {
+        if self.recorded == requested {
+            return;
+        }
+        match self.dir.set_shutdown_requested(self.op, requested) {
+            Ok(()) => self.recorded = requested,
+            Err(e) if !self.warned.contains(&unwritten) => {
+                self.warned.push(unwritten);
+                let e = e.message();
+                (self.warn)(match unwritten {
+                    Unwritten::BeforeSend => format!(
+                        "cannot record that the guest is asked to shut down ({e}); a `start` after an interrupted \
+                         `stop` will not know"
+                    ),
+                    Unwritten::Asked => {
+                        format!("cannot record that the guest was asked to shut down ({e}); `start` will not know")
+                    }
+                    Unwritten::NotAsked => format!(
+                        "cannot record that the guest is not shutting down ({e}); `start` will wait for a power-off \
+                         that does not come"
+                    ),
+                });
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 /// Asks the guest of `machine`, the machine of `dir`, to shut down, as `guest` is ([`GuestOs::shutdown`]): by the power
 /// button, or by the guest's own command, run over a new connection. `Ok` once the request was sent and answered, or the
-/// time for the answer ran out. A machine whose process has exited needs no asking.
-///
-/// The machine is marked as asked ([`RecordedMachine::shutdown_requested`]) from before the first attempt to send. The
-/// mark goes back to `found`, its value in the record, when the guest was not asked or refused. A mark that cannot be
-/// written is a warning, and the request goes on.
-///
-/// [`RecordedMachine::shutdown_requested`]: crate::instance::record::RecordedMachine::shutdown_requested
+/// time for the answer ran out. A machine whose process has exited needs no asking. `found` is the machine's mark in the
+/// record; [`Mark`] says what the record holds during and after the request.
 fn request_shutdown(
     engine: &Engine,
     dir: &InstanceDir,
@@ -329,47 +397,22 @@ fn request_shutdown(
     found: bool,
 ) -> std::result::Result<(), RequestError> {
     let mut warn = warn_for(engine, dir);
-    // The mark in the record, once an attempt was made.
-    let mut marked = None;
-    let asked = send_request(engine, dir, op, guest, machine, bounds, &mut || {
-        if marked.is_some() {
-            return;
-        }
-        let written = if found {
-            Ok(())
-        } else {
-            dir.set_shutdown_requested(op, true)
-        };
-        marked = Some(written.is_ok());
-        if let Err(e) = written {
-            warn(format!(
-                "cannot record that the guest is asked to shut down ({}); a `start` after an interrupted `stop` will \
-                 not know",
-                e.message()
-            ));
-        }
-    });
-    let settled = match &asked {
-        Err(RequestError::NotAsked(_) | RequestError::Refused(_)) => found,
-        Ok(()) | Err(RequestError::Unanswered(_)) => true,
+    let mut mark = Mark {
+        dir,
+        op,
+        warn: &mut warn,
+        found,
+        recorded: found,
+        open: false,
+        warned: Vec::new(),
     };
-    if marked.is_some_and(|marked| marked != settled)
-        && let Err(e) = dir.set_shutdown_requested(op, settled)
-    {
-        let e = e.message();
-        warn(if settled {
-            format!("cannot record that the guest was asked to shut down ({e}); `start` will not know")
-        } else {
-            format!(
-                "cannot record that the guest is not shutting down ({e}); `start` will wait for a power-off that does \
-                 not come"
-            )
-        });
-    }
+    let asked = send_request(engine, dir, op, guest, machine, bounds, &mut mark);
+    mark.settle(&asked);
     asked
 }
 
-/// [`request_shutdown`] without the mark. Calls `before_send` before each attempt to send.
+/// Sends the request of [`request_shutdown`], keeping `mark` for each attempt; how the last one ends is the caller's to
+/// settle.
 ///
 /// A session that ends before the command is sent is tried again as a failed connect is, until the bound of sending
 /// passes: a guest that is going down may still accept connections.
@@ -380,11 +423,11 @@ fn send_request(
     guest: &dyn GuestOs,
     machine: &mut dyn Machine,
     bounds: &StopBounds,
-    before_send: &mut dyn FnMut(),
+    mark: &mut Mark<'_>,
 ) -> std::result::Result<(), RequestError> {
     let command = match guest.shutdown() {
         Shutdown::PowerButton => {
-            before_send();
+            mark.before_send();
             return machine
                 .request_shutdown(RequestBounds {
                     sent: bounds.send.deadline(),
@@ -417,10 +460,13 @@ fn send_request(
             return Ok(());
         };
         session.bound_by(Some(bounds.send));
-        before_send();
+        mark.before_send();
         let line = guest.wrap(&command).map_err(|e| not_asked(e, lost.as_ref()))?;
         match run_shutdown_command(&session, &command, &line, bounds.answer).map_err(RequestError::of) {
-            Err(RequestError::NotAsked(e)) if !no_wait && !is_bound_passed(&e) => lost = Some(e),
+            Err(RequestError::NotAsked(e)) if !no_wait && !is_bound_passed(&e) => {
+                mark.not_asked();
+                lost = Some(e);
+            }
             Err(RequestError::NotAsked(e)) => return Err(not_asked(e, lost.as_ref())),
             asked => return asked,
         }

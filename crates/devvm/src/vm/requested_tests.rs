@@ -71,6 +71,27 @@ fn a_stop_marks_the_machine_before_the_power_button_is_pressed(#[fixture(unicode
     assert_eq!(*seen.lock().unwrap(), [true, true]);
 }
 
+/// A stop that is interrupted while it reconnects has sent nothing, and leaves the mark it found.
+#[skuld::test]
+fn a_stop_that_reconnects_after_sending_nothing_has_the_mark_it_found(#[fixture(unicode_home)] home: &Path) {
+    let (fx, _stub, instance) = shut_down_by(home, "exit 0");
+    fx.server.drop_on_channel_opens(1);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (logins, record) = (seen.clone(), instance.dir().path().join("record.json"));
+    fx.server.on_login(move || {
+        let text = std::fs::read_to_string(&record).unwrap();
+        logins
+            .lock()
+            .unwrap()
+            .push(text.contains("\"shutdown_requested\": true"));
+    });
+
+    instance.stop(&within(5000, false)).unwrap();
+
+    assert_eq!(*seen.lock().unwrap(), [false, false], "the record at each login");
+    assert_eq!(fx.server.commands(), ["exit 0"]);
+}
+
 #[skuld::test]
 fn a_stop_marks_the_machine_before_the_shutdown_command_runs(#[fixture(unicode_home)] home: &Path) {
     let (fx, stub, instance) = shut_down_by(home, "hold");
@@ -91,6 +112,8 @@ enum End {
     NotSent,
     /// The guest's command, or QEMU, answers with a failure.
     Refused,
+    /// The SSH server refuses to run the command.
+    ExecRefused,
     Answered,
     /// An error of the connection that is neither its loss nor an answer.
     SentThenIo,
@@ -175,6 +198,7 @@ fn left_by(home: &Path, way: Way, end: End, found: bool, first_write: bool, last
     let script = match end {
         End::NotSent | End::Answered => "exit 0",
         End::Refused => "exit 3",
+        End::ExecRefused => "refuse-exec",
         End::SentThenIo => "extended-data-and-hold 5",
         End::SentThenNoStatus => "close-no-status",
         End::SentThenBound => "hold",
@@ -245,13 +269,14 @@ fn left_by(home: &Path, way: Way, end: End, found: bool, first_write: bool, last
 }
 
 /// The rule: a guest that was not asked, or refused, has the mark it had; any other is marked. A write that fails
-/// changes neither the request nor its error, and says what follows.
+/// changes neither the request nor its error, and says what follows, once however many attempts it fails for.
 #[skuld::test]
 fn a_request_leaves_the_mark_that_its_end_asks_for(#[fixture(unicode_home)] home: &Path) {
-    use End::{Answered, NotSent, Refused, SentThenBound, SentThenIo, SentThenNoStatus};
+    use End::{Answered, ExecRefused, NotSent, Refused, SentThenBound, SentThenIo, SentThenNoStatus};
     let by_command = [
         (NotSent, Some(("not asked", ErrorKind::ConnectionLost))),
         (Refused, Some(("refused", ErrorKind::Unavailable))),
+        (ExecRefused, Some(("refused", ErrorKind::Io))),
         (Answered, None),
         (SentThenIo, Some(("unanswered", ErrorKind::Io))),
         (SentThenNoStatus, Some(("unanswered", ErrorKind::NoExitStatus))),
@@ -277,15 +302,21 @@ fn a_request_leaves_the_mark_that_its_end_asks_for(#[fixture(unicode_home)] home
 
             let left = left_by(home, way, end, found, first_write, last_write);
 
-            let rule = found || !matches!(end, NotSent | Refused);
+            let rule = found || !matches!(end, NotSent | Refused | ExecRefused);
             let before = found || first_write;
             let settled = before == rule || last_write;
             let mut warnings = Vec::new();
             if !before {
                 warnings.push(Warns::Interrupted);
             }
-            if !settled {
-                warnings.push(if rule { Warns::Unmarked } else { Warns::Marked });
+            // The mark cannot be put back after the lost session either. That is said even when a later attempt then
+            // asks the guest.
+            let kept = way == Way::CommandAfterRetry && !found && first_write && !last_write;
+            if kept || (!settled && !rule) {
+                warnings.push(Warns::Marked);
+            }
+            if !settled && rule {
+                warnings.push(Warns::Unmarked);
             }
             let expected = Left {
                 marked: if settled { rule } else { before },

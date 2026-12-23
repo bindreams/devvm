@@ -7,7 +7,7 @@ use russh::{Channel, ChannelMsg, Sig};
 use tokio::sync::mpsc;
 
 use crate::access::runtime;
-use crate::access::session::{BootBound, Inner, Watch, is_bound_passed, not_started};
+use crate::access::session::{BootBound, Inner, Watch, is_bound_passed, not_started, refused};
 use crate::exit::ExitStatus;
 use crate::{Error, ErrorKind, Result};
 
@@ -321,7 +321,7 @@ async fn pump(
                 );
                 if arrived.status().is_none() {
                     let _ = channel.close().await;
-                    return Err(lost);
+                    return Err(refused(lost));
                 }
                 arrived.lose(lost);
                 continue;

@@ -9,6 +9,7 @@
 //! | `signal NAME [core]` | ends with `exit-signal NAME` |
 //! | `close-no-status` | closes the channel with no status |
 //! | `drop-connection` | writes a line, then drops the TCP connection |
+//! | `refuse-exec` | refuses to run the command (`channel_failure`) |
 //! | `freeze` | stops reading and writing altogether (a frozen peer) |
 //! | `pattern MiB` | writes MiB MiB of the 256-byte-value pattern to stdout, the same reversed to stderr, then exits 0 |
 //! | `stdout-mib MiB` | writes MiB MiB of the pattern to stdout, then exits 0 |
@@ -214,6 +215,8 @@ pub(crate) struct State {
     refuse_channels: AtomicUsize,
     /// How many more channel opens end their connection.
     drop_on_channels: AtomicUsize,
+    /// What [`TestSshd::on_login`] set.
+    on_login: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// Fired to end every connection with a reset (`RST`) instead of an orderly close.
     reset: Notify,
     /// How many requests are held (see [`SshdOptions::hold_realpath`], [`SshdOptions::hold_channel_opens`] and the
@@ -295,6 +298,7 @@ impl TestSshd {
             kill: Notify::new(),
             refuse_channels: AtomicUsize::new(0),
             drop_on_channels: AtomicUsize::new(0),
+            on_login: Mutex::default(),
             reset: Notify::new(),
             held: AtomicUsize::new(0),
             held_notify: Notify::new(),
@@ -429,6 +433,11 @@ impl TestSshd {
     /// is sent over it. Each counts as a held request ([`TestSshd::wait_for_held_request`]).
     pub fn drop_on_channel_opens(&self, count: usize) {
         self.state.drop_on_channels.store(count, Ordering::SeqCst);
+    }
+
+    /// Runs `hook` at each public key login, before it is answered: the client's connect is then in flight.
+    pub fn on_login(&self, hook: impl FnMut() + Send + 'static) {
+        *self.state.on_login.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Drops every open connection without a word.
@@ -675,6 +684,9 @@ impl Handler for Connection {
     }
 
     async fn auth_publickey(&mut self, _user: &str, key: VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+        if let Some(hook) = self.state.on_login.lock().unwrap().as_mut() {
+            hook();
+        }
         let accepted = self.index >= self.state.options.rejected_key_connections
             && key.public_key.key_data() == self.client.key_data();
         Ok(if accepted { Auth::Accept } else { Auth::reject() })
@@ -782,8 +794,12 @@ impl Handler for Connection {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        session.channel_success(channel)?;
         let command = String::from_utf8_lossy(data).into_owned();
+        if command == "refuse-exec" {
+            session.channel_failure(channel)?;
+        } else {
+            session.channel_success(channel)?;
+        }
         self.state
             .commands
             .lock()
@@ -798,6 +814,7 @@ impl Handler for Connection {
         match words.as_slice() {
             // Stops this connection's loop: nothing is read or written from now on.
             ["freeze"] => std::future::pending::<()>().await,
+            ["refuse-exec"] => {}
             ["drop-connection"] => {
                 let _ = handle.data(channel, b"about to drop\n".to_vec()).await;
                 self.drop_now.notify_one();
