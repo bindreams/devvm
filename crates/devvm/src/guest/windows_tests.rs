@@ -42,6 +42,15 @@ fn shell_argv_for_pwsh_writes_the_output_as_utf8_first_and_keeps_the_script_its_
 }
 
 #[skuld::test]
+fn an_error_of_a_pwsh_script_quotes_the_script_without_what_devvm_adds_to_it() {
+    let argv = WindowsGuest.shell_argv(None, "choco install git").unwrap();
+    assert_eq!(
+        WindowsGuest.command_line(&Command::new(argv)).unwrap().to_string(),
+        "pwsh -NoProfile -NonInteractive -Command 'choco install git'"
+    );
+}
+
+#[skuld::test]
 fn shell_argv_for_cmd_is_a_c_command() {
     assert_eq!(
         WindowsGuest

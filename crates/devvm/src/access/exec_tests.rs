@@ -10,7 +10,7 @@ use crate::exit::{ExitStatus, ExitWidth, Report, status_json};
 use crate::progress::NullProgress;
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::sshd::Rig;
-use crate::{Command, Error, ErrorKind};
+use crate::{Error, ErrorKind};
 
 /// A keepalive that cannot fire during a test: the stalled server answers nothing, and a connection the keepalive had
 /// ended would fail the close at once instead of leaving it waiting.
@@ -281,11 +281,13 @@ fn an_error_quotes_the_command_that_was_asked_for_and_not_the_line_its_guest_run
     #[fixture(unicode_home)] home: &Path,
 ) {
     let rig = Rig::new(home);
-    let command = Command::new(["pwsh", "-c", "Restart-Computer"]);
 
     let error = rig
         .connect()
-        .exec_collect(CommandLine::wrapping(&command, "drop-connection".to_owned()))
+        .exec_collect(CommandLine::wrapping(
+            &["pwsh", "-c", "Restart-Computer"],
+            "drop-connection".to_owned(),
+        ))
         .unwrap_err();
 
     assert!(

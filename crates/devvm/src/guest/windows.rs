@@ -34,6 +34,9 @@ mod windows_tests;
 /// script block of its own, so that a first statement that must come first (`using`, `param`) still does.
 const UTF8_OUTPUT: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)";
 
+/// What stands before and after the user's script, a literal, in the argument after [`UTF8_OUTPUT`].
+const SCRIPT_BLOCK: (&str, &str) = ("; & ([scriptblock]::Create(", "))");
+
 /// The boot task's fresh random id of this boot, written before sshd starts.
 const BOOT_ID_FILE: &str = r"C:\ProgramData\devvm\boot-id";
 
@@ -68,6 +71,12 @@ impl GuestOs for WindowsGuest {
 
     fn wrap(&self, cmd: &Command) -> Result<String> {
         wrap::wrap(cmd)
+    }
+
+    fn asked_for<'a>(&self, word: &'a str) -> &'a str {
+        word.strip_prefix(UTF8_OUTPUT)
+            .and_then(|word| word.strip_prefix(SCRIPT_BLOCK.0)?.strip_suffix(SCRIPT_BLOCK.1))
+            .unwrap_or(word)
     }
 
     fn sftp_path(&self, guest_path: &str, home: &str) -> String {
@@ -113,8 +122,10 @@ impl GuestOs for WindowsGuest {
                 .iter()
                 .map(|part| (*part).to_owned())
                 .chain([format!(
-                    "{UTF8_OUTPUT}; & ([scriptblock]::Create({}))",
-                    wrap::literal(script)
+                    "{UTF8_OUTPUT}{}{}{}",
+                    SCRIPT_BLOCK.0,
+                    wrap::literal(script),
+                    SCRIPT_BLOCK.1
                 )])
                 .collect(),
             Some(Shell::Cmd) => {

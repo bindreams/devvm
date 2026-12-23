@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use crate::access::runtime;
 use crate::access::session::{Inner, Watch};
 use crate::exit::ExitStatus;
-use crate::{Command, Error, ErrorKind, Result};
+use crate::{Error, ErrorKind, Result};
 
 #[cfg(test)]
 #[path = "exec_tests.rs"]
@@ -26,11 +26,12 @@ pub(crate) struct CommandLine {
 }
 
 impl CommandLine {
-    /// `line` is the guest's wrapping of `cmd`, often a long script. An error quotes what was asked for instead.
-    pub(crate) fn wrapping(cmd: &Command, line: String) -> CommandLine {
+    /// `line` is the guest's wrapping of a command, often a long script. An error quotes `asked_for`, the command's
+    /// words, instead.
+    pub(crate) fn wrapping(asked_for: &[&str], line: String) -> CommandLine {
         CommandLine {
             line,
-            name: name_of(&cmd.argv.join(" ")),
+            name: name_of(&asked_for.join(" ")),
         }
     }
 }

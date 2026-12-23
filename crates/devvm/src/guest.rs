@@ -45,7 +45,12 @@ pub(crate) trait GuestOs: Send + Sync {
     fn wrap(&self, cmd: &Command) -> Result<String>;
     /// `cmd` as [`GuestOs::wrap`] gives it, for a session to run.
     fn command_line(&self, cmd: &Command) -> Result<CommandLine> {
-        Ok(CommandLine::wrapping(cmd, self.wrap(cmd)?))
+        let asked_for: Vec<&str> = cmd.argv.iter().map(|word| self.asked_for(word)).collect();
+        Ok(CommandLine::wrapping(&asked_for, self.wrap(cmd)?))
+    }
+    /// The part of `word`, a word of a command, that was asked for: without what [`GuestOs::shell_argv`] adds to a script.
+    fn asked_for<'a>(&self, word: &'a str) -> &'a str {
+        word
     }
     /// `guest_path` as the guest's SFTP server expects it.
     fn sftp_path(&self, guest_path: &str, home: &str) -> String;
