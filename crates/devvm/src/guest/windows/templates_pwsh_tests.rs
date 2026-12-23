@@ -7,12 +7,20 @@ use std::process::Output;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
+use tar::EntryType;
+
 use super::{AnswerInputs, NATIVE_DLL, NATIVE_SOURCE, TEMPLATES, answer_disk_files, answer_file, disk_files};
 use crate::backend::VIRTIO_SERIAL_PORT;
+use crate::guest::GuestOs;
+use crate::guest::windows::WindowsGuest;
+use crate::guest::windows::seed::seed_files;
+use crate::guest::windows::seed::seed_tests::spec;
 use crate::guest::windows::templates::templates_tests::{arm64_inputs, inputs};
 use crate::guest::windows::wrap::literal;
 use crate::guest::windows::wrap::wrap_pwsh_tests::{HOSTILE, Search, run, run_with, shown};
+use crate::media::archive::MARKER;
 use crate::test_groups::{Group, ntfs_names, pwsh_wrap, symlinks};
+use crate::test_support::host::RecordingHost;
 
 /// `script` in Windows PowerShell 5.1 (`powershell.exe`), the PowerShell the guest's first-logon command and bootstrap
 /// run in.
@@ -360,11 +368,11 @@ fn a_failed_install_that_says_why_on_stderr_fails_with_that_line(#[fixture(pwsh_
 
 // The boot task's decisions ===========================================================================================
 
-/// What the boot task's rename decision starts from: the computer's name, the seed's `meta.json` (absent: no disk file),
+/// What the boot task's rename decision starts from: the computer's name, the seed's `meta.json`,
 /// the name the last boot restarted for, and the statuses `shutdown.exe` answers with, one for each request.
 struct Rename<'a> {
     computer: &'a str,
-    meta: Option<&'a str>,
+    meta: &'a str,
     marker: Option<&'a str>,
     statuses: &'a [i32],
     /// Every replaced function also writes a line to its output stream, as a real command might.
@@ -377,7 +385,7 @@ impl Default for Rename<'_> {
     fn default() -> Self {
         Rename {
             computer: "DEVVM",
-            meta: Some(r#"{"local-hostname": "devvm-0a1b2c3d"}"#),
+            meta: r#"{"local-hostname": "devvm-0a1b2c3d"}"#,
             marker: None,
             statuses: &[0],
             noisy: false,
@@ -389,16 +397,11 @@ impl Default for Rename<'_> {
 /// `Set-ComputerNameFromSeed` and the removal of leftover requests), with everything that changes the system replaced
 /// by a function that logs its call: `Rename-Computer`, the flush of the name, `Write-Whole`, `Send-Line`,
 /// `Start-Sleep` and `shutdown.exe` (a function outranks the application of that name). Returns the log, one entry per
-/// call, then `call`'s own entries; an error of `call` is the entry `threw:<message>`. `$disk` and `$marker` are the
-/// paths the script reads.
+/// call, then `call`'s own entries; an error of `call` is the entry `threw:<message>`. `$meta` is the seed's `meta.json`,
+/// `$marker` the path of the name the last boot restarted for, and `$dir` the test's directory that holds it.
 fn boot_task(start: &Rename, call: &str) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let task = write_shipped(dir.path(), "boot-task.ps1");
-    let disk = dir.path().join("disk");
-    std::fs::create_dir(&disk).unwrap();
-    if let Some(meta) = start.meta {
-        std::fs::write(disk.join("meta.json"), meta).unwrap();
-    }
     let marker = dir.path().join("renamed-to");
     if let Some(name) = start.marker {
         std::fs::write(&marker, name).unwrap();
@@ -426,7 +429,8 @@ function shutdown.exe {
     $global:LASTEXITCODE = $statuses.Dequeue()
 }
 $env:COMPUTERNAME = @@COMPUTER@@
-$disk = @@DISK@@
+$dir = @@DIR@@
+$meta = [Text.Encoding]::UTF8.GetBytes(@@META@@)
 $marker = @@MARKER@@
 try { @@CALL@@ } catch { $log.Add("threw:$($_.Exception.Message)") }
 $log
@@ -434,7 +438,8 @@ $log
     .replace("@@STATUSES@@", &statuses)
     .replace("@@NOISY@@", if start.noisy { "$true" } else { "$false" })
     .replace("@@COMPUTER@@", &literal(start.computer))
-    .replace("@@DISK@@", &literal(&disk.display().to_string()))
+    .replace("@@DIR@@", &literal(&dir.path().display().to_string()))
+    .replace("@@META@@", &literal(start.meta))
     .replace("@@MARKER@@", &literal(&marker.display().to_string()))
     .replace(
         "@@SHIPPED@@",
@@ -462,7 +467,7 @@ $log
         .collect()
 }
 
-const DECIDE: &str = r#"$log.Add("returned:$(Set-ComputerNameFromSeed $disk $marker)")"#;
+const DECIDE: &str = r#"$log.Add("returned:$(Set-ComputerNameFromSeed $meta $marker)")"#;
 const RESTART: &str = "Restart-Now; $log.Add('returned')";
 
 #[skuld::test]
@@ -497,7 +502,7 @@ fn the_decision_is_one_bool_whatever_the_commands_it_runs_write_to_their_output(
             noisy: true,
             ..Rename::default()
         },
-        r#"$result = @(Set-ComputerNameFromSeed $disk $marker); $log.Add("count:$($result.Count) $($result[0] -is [bool]) $($result[0])")"#,
+        r#"$result = @(Set-ComputerNameFromSeed $meta $marker); $log.Add("count:$($result.Count) $($result[0] -is [bool]) $($result[0])")"#,
     );
     assert_eq!(log.last().map(String::as_str), Some("count:1 True True"), "{log:?}");
 }
@@ -552,7 +557,7 @@ fn a_seed_without_a_local_hostname_fails_naming_it(#[fixture(pwsh_wrap)] _group:
     for meta in ["{}", r#"{"local-hostname": ""}"#] {
         let log = boot_task(
             &Rename {
-                meta: Some(meta),
+                meta,
                 ..Rename::default()
             },
             DECIDE,
@@ -637,7 +642,7 @@ fn any_other_refusal_of_the_restart_ends_the_boot_naming_the_status(#[fixture(pw
 /// A root under the test's directory with the requests `a` and `b`, each holding `script.ps1`, `stdout`, `caller` and
 /// `claim`; `Show-Left`, which logs the files left under the root as `left:<request>/<file> ...`; and `Show-Root`, which
 /// logs the names in the root as `root:<name> ...`.
-const STALE_REQUESTS: &str = r#"$root = Join-Path (Split-Path -Parent $disk) 'eb'
+const STALE_REQUESTS: &str = r#"$root = Join-Path $dir 'eb'
 foreach ($name in 'a', 'b') {
     $d = Join-Path $root $name
     [void][IO.Directory]::CreateDirectory($d)
@@ -826,7 +831,7 @@ fn a_directory_that_gets_a_child_after_it_was_emptied_is_removed_on_the_retry(#[
     let log = boot_task(
         &Rename::default(),
         &format!(
-            r#"$root = Join-Path (Split-Path -Parent $disk) 'eb'
+            r#"$root = Join-Path $dir 'eb'
 {LATE_CHILD}
 Remove-Request $a
 $log.Add('returned'); Show-Root"#
@@ -842,7 +847,7 @@ fn a_request_whose_claim_is_held_loses_its_caller_first_and_is_removed_when_the_
     // The pause is where the hold ends, so the retry is the second try and nothing is timed.
     let log = boot_task(
         &Rename::default(),
-        r#"$root = Join-Path (Split-Path -Parent $disk) 'eb'
+        r#"$root = Join-Path $dir 'eb'
 $a = Join-Path $root 'a'
 [void][IO.Directory]::CreateDirectory($a)
 foreach ($file in 'caller', 'claim', 'stdout') { [IO.File]::WriteAllText((Join-Path $a $file), '') }
@@ -864,7 +869,7 @@ fn a_directory_that_gets_a_child_after_it_was_emptied_is_left_for_the_next_sweep
     let log = boot_task(
         &Rename::default(),
         &format!(
-            r#"$root = Join-Path (Split-Path -Parent $disk) 'eb'
+            r#"$root = Join-Path $dir 'eb'
 {LATE_CHILD}
 Remove-Request $a -Once
 $log.Add('returned'); Show-Root"#
@@ -925,7 +930,7 @@ Show-Root"#
 
 /// A request `a` holding `caller` and entries whose names Win32 changes (a trailing dot or space, a device name), made
 /// under `\\?\`, where they exist. `Clean` removes them the same way; `Start-Sleep` fails the test: nothing here pauses.
-const NORMALIZED: &str = r#"$root = Join-Path (Split-Path -Parent $disk) 'eb'
+const NORMALIZED: &str = r#"$root = Join-Path $dir 'eb'
 $a = '\\?\' + (Join-Path $root 'a')
 [void][IO.Directory]::CreateDirectory($a)
 foreach ($name in 'caller', 'foo.', 'bar ', 'con', 'nul') { [IO.File]::WriteAllText("$a\$name", '') }
@@ -1043,6 +1048,308 @@ $log.Add('not found: ' + (Test-RemovalPending ([IO.FileNotFoundException]::new('
             "not found: True True",
         ]
     );
+}
+
+// The boot task's seed ================================================================================================
+
+/// A disk as the boot task's `Get-Disk` lists it.
+fn disk_object(path: &std::path::Path, size: usize, sector: usize) -> String {
+    format!(
+        "[pscustomobject]@{{ Path = {}; Size = [uint64]{size}; LogicalSectorSize = [uint32]{sector} }}",
+        literal(&path.display().to_string())
+    )
+}
+
+/// A disk the boot task's `Get-Disk` lists: a file of the test's holding `bytes`, with sectors of 512 bytes.
+fn disk_of(dir: &std::path::Path, number: usize, bytes: &[u8]) -> String {
+    let path = dir.join(format!("disk{number}"));
+    std::fs::write(&path, bytes).unwrap();
+    disk_object(&path, bytes.len(), 512)
+}
+
+/// [`read_seed_polled`] with `Get-Disk` listing files that hold `disks`, in order.
+fn read_seed(disks: &[&[u8]]) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let listed: Vec<String> = disks
+        .iter()
+        .enumerate()
+        .map(|(number, bytes)| disk_of(dir.path(), number, bytes))
+        .collect();
+    read_seed_polled(dir.path(), &listed.join("; "), "")
+}
+
+/// `Read-Seed` of the boot task as shipped, polled twice for the seed's file names, with `get_disk` as the body of
+/// `Get-Disk` and `between` run between the polls. Returns each line it sent as `sent:<line>`, then what the second
+/// poll gave: `none`, or each file as `<name>=<hex>`; or `threw:<message>`.
+fn read_seed_polled(dir: &std::path::Path, get_disk: &str, between: &str) -> Vec<String> {
+    let task = write_shipped(dir, "boot-task.ps1");
+    let names: Vec<String> = seed_members().iter().map(|(name, _)| literal(name)).collect();
+    let script = r#"$ErrorActionPreference = 'Stop'
+@@SHIPPED@@function Get-Disk { @@GET_DISK@@ }
+function Send-Line([string]$Text) { [Console]::Out.WriteLine("sent:$Text") }
+try {
+    $unread = [Collections.Generic.HashSet[string]]::new()
+    $files = Read-Seed @(@@NAMES@@) $unread
+    @@BETWEEN@@
+    $files = Read-Seed @(@@NAMES@@) $unread
+    if ($null -eq $files) { 'none' } else { foreach ($name in $files.Keys) { "$name=$([Convert]::ToHexString($files[$name]).ToLowerInvariant())" } }
+} catch { "threw:$($_.Exception.Message)" }
+"#
+    .replace("@@NAMES@@", &names.join(", "))
+    .replace("@@GET_DISK@@", get_disk)
+    .replace("@@BETWEEN@@", between)
+    .replace(
+        "@@SHIPPED@@",
+        &shipped_functions(&task, &["Read-SeedArchive", "Read-Seed"]),
+    );
+    let output = run(&script, "none", None);
+    assert_eq!(output.status.code(), Some(0), "{}", shown(&output));
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The lines `read` sent, and the rest of it.
+fn sent_and_read(read: Vec<String>) -> (Vec<String>, Vec<String>) {
+    read.into_iter().partition(|line| line.starts_with("sent:"))
+}
+
+/// The image of the seed devvm writes for an instance.
+fn seed_image() -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let media = WindowsGuest
+        .instance_seed(&RecordingHost::new(), &spec(dir.path(), 1))
+        .unwrap()
+        .media;
+    std::fs::read(media.path).unwrap()
+}
+
+/// The files of the seed devvm writes, after its marker, in order.
+fn seed_members() -> Vec<(String, Vec<u8>)> {
+    seed_files(&spec(std::path::Path::new(""), 1))
+        .unwrap()
+        .into_iter()
+        .map(|file| (file.name, file.bytes))
+        .collect()
+}
+
+/// What [`read_seed`] prints for the seed devvm writes.
+fn seed_read() -> Vec<String> {
+    seed_members()
+        .into_iter()
+        .map(|(name, bytes)| format!("{name}={}", hex::encode(bytes)))
+        .collect()
+}
+
+/// A ustar archive of `members`, padded as devvm's is, for archives devvm does not write.
+fn archive(members: &[(&str, EntryType, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, kind, bytes) in members {
+        let mut header = tar::Header::new_ustar();
+        header.set_path(name).unwrap();
+        header.set_entry_type(*kind);
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o600);
+        header.set_cksum();
+        builder.append(&header, *bytes).unwrap();
+    }
+    let mut image = builder.into_inner().unwrap();
+    image.resize(image.len().next_multiple_of(1 << 20), 0);
+    image
+}
+
+/// A member of an archive written by hand.
+type Member = (String, EntryType, Vec<u8>);
+
+/// [`archive`] of `marker`, a member named [`MARKER`], then `rest`.
+fn archive_after(marker: (EntryType, &[u8]), rest: &[Member]) -> Vec<u8> {
+    let mut members = vec![(MARKER, marker.0, marker.1)];
+    members.extend(
+        rest.iter()
+            .map(|(name, kind, bytes)| (name.as_str(), *kind, bytes.as_slice())),
+    );
+    archive(&members)
+}
+
+#[skuld::test]
+fn a_disk_that_cannot_be_opened_or_read_is_passed_over(#[fixture(pwsh_wrap)] _group: &Group) {
+    let dir = tempfile::tempdir().unwrap();
+    // Opening a directory as a file is refused as an access denial.
+    let refused = dir.path().join("refused");
+    std::fs::create_dir(&refused).unwrap();
+    let no_sectors = dir.path().join("no-sectors");
+    std::fs::write(&no_sectors, [0; 512]).unwrap();
+    let listed = [
+        disk_object(&dir.path().join("absent"), 1 << 20, 512),
+        disk_object(&refused, 1 << 20, 512),
+        disk_of(dir.path(), 1, b""),
+        disk_object(&no_sectors, 512, 0),
+        disk_of(dir.path(), 2, &seed_image()),
+    ];
+    let (sent, files) = sent_and_read(read_seed_polled(dir.path(), &listed.join("; "), ""));
+    assert_eq!(files, seed_read());
+    // Each unreadable disk is named once, though both polls fail on it.
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    for (disk, line) in ["absent", "refused", "disk1", "no-sectors"].iter().zip(&sent) {
+        assert!(
+            line.starts_with("sent:DEVVM-WARNING=the disk ") && line.contains(disk),
+            "{sent:?}"
+        );
+    }
+}
+
+#[skuld::test]
+fn a_seed_disk_that_cannot_be_opened_at_one_poll_is_read_at_the_next(#[fixture(pwsh_wrap)] _group: &Group) {
+    let dir = tempfile::tempdir().unwrap();
+    let image = seed_image();
+    let early = dir.path().join("early");
+    std::fs::write(&early, &image).unwrap();
+    let late = dir.path().join("late");
+    let appear = format!(
+        "[IO.File]::Move({}, {})",
+        literal(&early.display().to_string()),
+        literal(&late.display().to_string())
+    );
+    let listed = disk_object(&late, image.len(), 512);
+    let (sent, files) = sent_and_read(read_seed_polled(dir.path(), &listed, &appear));
+    assert_eq!(files, seed_read());
+    assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
+#[skuld::test]
+fn disks_of_the_seed_that_cannot_be_listed_at_one_poll_are_read_at_the_next(#[fixture(pwsh_wrap)] _group: &Group) {
+    let dir = tempfile::tempdir().unwrap();
+    let get_disk = format!(
+        "if (-not $listable) {{ throw 'the provider failed' }}; {}",
+        disk_of(dir.path(), 0, &seed_image())
+    );
+    let (sent, files) = sent_and_read(read_seed_polled(dir.path(), &get_disk, "$listable = $true"));
+    assert_eq!(files, seed_read());
+    assert_eq!(
+        sent,
+        ["sent:DEVVM-WARNING=the disks cannot be listed: the provider failed"]
+    );
+}
+
+/// The archive is whole in the part that can be read, but the disk is not.
+#[skuld::test]
+fn a_seed_disk_read_only_in_part_gives_nothing(#[fixture(pwsh_wrap)] _group: &Group) {
+    let dir = tempfile::tempdir().unwrap();
+    let image = seed_image();
+    let path = dir.path().join("short");
+    std::fs::write(&path, &image).unwrap();
+    let listed = disk_object(&path, image.len() * 2, 512);
+    let (sent, files) = sent_and_read(read_seed_polled(dir.path(), &listed, ""));
+    assert_eq!(files, ["none"]);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
+#[skuld::test]
+fn the_boot_task_reads_back_each_file_of_the_seed_devvm_writes(#[fixture(pwsh_wrap)] _group: &Group) {
+    assert_eq!(read_seed(&[&seed_image()]), seed_read());
+}
+
+/// The system disk and any other disk are passed over by their first sector.
+#[skuld::test]
+fn the_seed_is_the_disk_whose_archive_starts_with_the_marker(#[fixture(pwsh_wrap)] _group: &Group) {
+    let other = archive(&[("other-archive", EntryType::Regular, b"")]);
+    let mut prefixed = b"devvm-seed-not".to_vec();
+    prefixed.resize(1 << 20, 0);
+    assert_eq!(
+        read_seed(&[&vec![0; 1 << 20], &other, &prefixed, &seed_image()]),
+        seed_read()
+    );
+}
+
+#[skuld::test]
+fn without_a_disk_that_starts_with_the_marker_there_is_no_seed(#[fixture(pwsh_wrap)] _group: &Group) {
+    let mut prefixed = b"devvm-seed-not".to_vec();
+    prefixed.resize(4096, 0);
+    assert_eq!(read_seed(&[&[0; 4096], &prefixed]), ["none"]);
+    assert_eq!(read_seed(&[]), ["none"]);
+}
+
+/// A seed disk whose archive is not what devvm writes is an error: no part of it is applied.
+#[skuld::test]
+fn a_seed_whose_members_are_not_the_ones_devvm_writes_is_refused_naming_why(#[fixture(pwsh_wrap)] _group: &Group) {
+    let members = seed_members();
+    let regular: Vec<Member> = members
+        .iter()
+        .map(|(name, bytes)| (name.clone(), EntryType::Regular, bytes.clone()))
+        .collect();
+    let changed = |change: &dyn Fn(&mut Vec<Member>)| {
+        let mut rest = regular.clone();
+        change(&mut rest);
+        archive_after((EntryType::Regular, b""), &rest)
+    };
+    let empty_marker = format!("threw:the seed's first member, {MARKER}, is not an empty file");
+    let cases: [(&str, Vec<u8>, String); 7] = [
+        (
+            "a marker with contents",
+            archive_after((EntryType::Regular, b"x"), &regular),
+            empty_marker.clone(),
+        ),
+        (
+            "a marker that is a directory",
+            archive_after((EntryType::Directory, b""), &regular),
+            empty_marker,
+        ),
+        (
+            "a member devvm does not write",
+            changed(&|rest| rest.push(("extra".to_owned(), EntryType::Regular, b"x".to_vec()))),
+            "threw:the seed holds a member devvm does not write: extra".to_owned(),
+        ),
+        (
+            "a member twice",
+            changed(&|rest| rest.push(rest[1].clone())),
+            format!("threw:the seed holds {} twice", members[1].0),
+        ),
+        (
+            "a directory",
+            changed(&|rest| {
+                rest[0].1 = EntryType::Directory;
+                rest[0].2.clear();
+            }),
+            format!("threw:the seed's member {} is not a file", members[0].0),
+        ),
+        (
+            "a link",
+            changed(&|rest| {
+                rest[2].1 = EntryType::Symlink;
+                rest[2].2.clear();
+            }),
+            format!("threw:the seed's member {} is not a file", members[2].0),
+        ),
+        (
+            "a missing member",
+            changed(&|rest| {
+                rest.remove(0);
+            }),
+            format!("threw:the seed has no {}", members[0].0),
+        ),
+    ];
+    for (what, image, said) in cases {
+        assert_eq!(read_seed(&[&image]), [said], "{what}");
+    }
+}
+
+/// An archive cut short, or with a member longer than the disk, is refused by the archive's reader.
+#[skuld::test]
+fn a_seed_whose_archive_is_damaged_is_refused(#[fixture(pwsh_wrap)] _group: &Group) {
+    let mut long = seed_image();
+    // The second member's size, 1 MiB in octal, and its header's checksum to match.
+    long[512 + 124..512 + 136].copy_from_slice(b"00004000000\0");
+    let mut header = tar::Header::new_old();
+    header.as_mut_bytes().copy_from_slice(&long[512..1024]);
+    header.set_cksum();
+    long[512..1024].copy_from_slice(header.as_bytes());
+    let mut cut = seed_image()[..1024].to_vec();
+    cut.resize(4096, 0xff);
+    for (what, image) in [("a member longer than the disk", long), ("a cut archive", cut)] {
+        let read = read_seed(&[&image]);
+        assert!(read.len() == 1 && read[0].starts_with("threw:"), "{what}: {read:?}");
+    }
 }
 
 // The elevated helper's runner ========================================================================================

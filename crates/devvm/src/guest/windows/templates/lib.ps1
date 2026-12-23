@@ -42,14 +42,6 @@ function Send-Line {
     }
 }
 
-# The root of the volume with this label, or nothing. DriveInfo, not the storage cmdlets: the user's token cannot query
-# storage through CIM.
-function Find-VolumeRoot([string]$Label) {
-    foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
-        if ($drive.IsReady -and $drive.VolumeLabel -eq $Label) { return $drive.RootDirectory.FullName }
-    }
-}
-
 # A file security descriptor that inherits nothing, as sshd demands: SYSTEM and Administrators get full control, the
 # SIDs in $ReadSids may read. It names no owner.
 function New-ProtectedFileSecurity([string[]]$ReadSids = @()) {
