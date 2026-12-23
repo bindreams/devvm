@@ -350,7 +350,8 @@ Limits:
   `~/Desktop`, `~/Documents`, `~/Downloads` and `~/Library/Autosave Information`: `ls` there fails with
   `Operation not permitted`, `find ~` reports the same error, and `devvm cp` cannot copy one of these folders out whole.
   Do not keep files in these folders: after `devvm stop` and `devvm start`, macOS can refuse to open, change or delete
-  files made there earlier. Keep projects elsewhere, such as `~/proj`. macOS 27 guests do not have this limit.
+  files made there earlier. `sudo` does not help: root cannot read, copy, move or delete them either. Keep projects
+  elsewhere, such as `~/proj`. macOS 27 guests do not have this limit.
 - All instances built from one `macos-27` base share the password of the account `user`, and any program in such a guest
   can read it. devvm's SSH accepts no passwords. Do not turn on a service that does, such as Screen Sharing or File
   Sharing, where something you do not trust can reach the guest: whoever has the password can log in.
