@@ -200,6 +200,8 @@ pub(crate) struct State {
     pub(crate) kill: Notify,
     /// How many more channel opens the server refuses.
     refuse_channels: AtomicUsize,
+    /// How many more commands the server refuses to run.
+    refuse_execs: AtomicUsize,
     /// Fired to end every connection with a reset (`RST`) instead of an orderly close.
     reset: Notify,
     /// How many requests are held (see [`SshdOptions::hold_realpath`] and the `stall-on-data` script).
@@ -279,6 +281,7 @@ impl TestSshd {
             unshown_modes: Mutex::default(),
             kill: Notify::new(),
             refuse_channels: AtomicUsize::new(0),
+            refuse_execs: AtomicUsize::new(0),
             reset: Notify::new(),
             held: AtomicUsize::new(0),
             held_notify: Notify::new(),
@@ -406,6 +409,11 @@ impl TestSshd {
     /// Refuses the next `count` channel opens, on any connection; the connections stay up.
     pub fn refuse_channel_opens(&self, count: usize) {
         self.state.refuse_channels.store(count, Ordering::SeqCst);
+    }
+
+    /// Refuses to run the next `count` commands, on any connection; the connections stay up.
+    pub fn refuse_execs(&self, count: usize) {
+        self.state.refuse_execs.store(count, Ordering::SeqCst);
     }
 
     /// Drops every open connection without a word.
@@ -660,17 +668,7 @@ impl Handler for Connection {
         reply: russh::server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let refuse = &self.state.refuse_channels;
-        let mut left = refuse.load(Ordering::SeqCst);
-        let refused = loop {
-            if left == 0 {
-                break false;
-            }
-            match refuse.compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => break true,
-                Err(now) => left = now,
-            }
-        };
+        let refused = take_one(&self.state.refuse_channels);
         if refused {
             // A reply dropped unanswered sends `AdministrativelyProhibited`.
             return Ok(());
@@ -754,6 +752,10 @@ impl Handler for Connection {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if take_one(&self.state.refuse_execs) {
+            session.channel_failure(channel)?;
+            return Ok(());
+        }
         session.channel_success(channel)?;
         let command = String::from_utf8_lossy(data).into_owned();
         self.state
@@ -791,6 +793,18 @@ impl Handler for Connection {
         }
         Ok(())
     }
+}
+
+/// Takes one from `left`; false when nothing is left.
+fn take_one(left: &AtomicUsize) -> bool {
+    let mut now = left.load(Ordering::SeqCst);
+    while now > 0 {
+        match left.compare_exchange(now, now - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(other) => now = other,
+        }
+    }
+    false
 }
 
 /// Counts a script as returned when dropped, or records that it panicked, so a waiter fails instead of hanging.

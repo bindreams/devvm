@@ -12,12 +12,12 @@ use crate::engine::Engine;
 use crate::engine::keys::read_record;
 use crate::exit::{ExitStatus, Output};
 use crate::guest::GuestOs;
-use crate::host::{Unavailable, look_failed, symlink_metadata_if_present};
+use crate::host::Unavailable;
 use crate::instance::dir::{OpExclusive, OpHeld, OpShared};
 use crate::instance::name::InstanceName;
 use crate::instance::record::InstanceRecord;
 use crate::instance::registry::{NewInstance, Owned};
-use crate::progress::keep_copy;
+use crate::progress::{extend_copy, keep_copy};
 use crate::recipe::{Flattened, Recipe};
 use crate::store::fetch::LazyHttp;
 use crate::store::layers::{ChainLease, Clock};
@@ -67,8 +67,9 @@ pub(crate) fn keep_serial_log(
 /// to the copy. A copy that fails is told in the error, which keeps its first failure. The error for a log that is not
 /// there is returned as it is, and no file is made.
 ///
-/// `last` is the copy an earlier call for `serial` made, or `None`, and is set to the one the error names. A copy as long
-/// as the log is of the same log, since a log only grows: it is named again and no other is made.
+/// `last` is the copy an earlier call for `serial` made, or `None`, and is set to the one the error names. It is extended
+/// while the log still begins with it ([`extend_copy`]), so the failures of one launch share a copy. A launch empties the
+/// log, whose copy is then a new one.
 ///
 /// Call it while no one can remove or replace `serial`: for an instance's log, under its op lock.
 fn copy_serial_log(
@@ -80,7 +81,7 @@ fn copy_serial_log(
     error: Error,
 ) -> Error {
     let copy = match last.take() {
-        Some(copy) => same_length(&copy, serial).and_then(|same| match same {
+        Some(copy) => extend_copy(&copy, serial).and_then(|extended| match extended {
             true => Ok(Some(copy)),
             false => keep_copy(logs, clock, serial, warn),
         }),
@@ -98,16 +99,6 @@ fn copy_serial_log(
 
 /// [`keep_serial_log`] or [`copy_serial_log`].
 type KeepLog = fn(&Path, &dyn Clock, &Path, &mut Option<PathBuf>, &mut dyn FnMut(&str), Error) -> Error;
-
-/// Whether both files are there and equally long.
-fn same_length(a: &Path, b: &Path) -> std::io::Result<bool> {
-    let length = |path: &Path| -> std::io::Result<Option<u64>> {
-        symlink_metadata_if_present(path)
-            .map(|meta| meta.map(|meta| meta.len()))
-            .map_err(|e| look_failed(path, e))
-    };
-    Ok(matches!((length(a)?, length(b)?), (Some(a), Some(b)) if a == b))
-}
 
 /// A built image: the layers a VM starts from. While the handle lives, garbage collection keeps those layers.
 pub struct Image {

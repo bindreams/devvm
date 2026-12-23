@@ -3,8 +3,6 @@
 
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::mpsc::TryRecvError;
-use std::time::Duration;
 
 use super::fixture::{SharedGuest, Up, VmEngine, guest_options, run_ok, shared_guest, small_options, vm_engine};
 use super::waits::{ANSWER_BOUND, awaiting};
@@ -144,15 +142,7 @@ fn vm_a_first_up_whose_guest_dies_leaves_a_copy_of_the_serial_log(#[fixture(vm_e
     let (killed, up) = std::thread::scope(|scope| {
         let up = scope.spawn(|| Up::new(&image, "dies-booting", &guest_options()));
         let watch = awaiting("the machine resuming", ANSWER_BOUND);
-        // An `up` that ended before it was looked at is read after it ended, so a record sent before the end is found.
-        let record = loop {
-            let ended = up.is_finished();
-            match held.records.try_recv() {
-                Ok(record) => break Some(record),
-                Err(TryRecvError::Empty) if !ended => std::thread::sleep(Duration::from_millis(200)),
-                Err(_) => break None,
-            }
-        };
+        let record = held.next_record(|| up.is_finished());
         let killed = record.map(|record| backend.attach(&record).and_then(|mut machine| machine.kill()));
         drop(held);
         drop(watch);

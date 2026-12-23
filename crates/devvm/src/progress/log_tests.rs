@@ -435,7 +435,7 @@ fn owner_of_a_kept_copy_is_this_process(#[fixture(unicode_home)] home: &Path) {
 }
 
 #[skuld::test]
-fn keeping_a_copy_prunes_old_copies_and_the_old_logs_of_processes_that_are_gone(#[fixture(unicode_home)] home: &Path) {
+fn keeping_a_copy_prunes_the_old_logs_and_copies_of_processes_that_are_gone(#[fixture(unicode_home)] home: &Path) {
     let dir = home.join("logs");
     std::fs::create_dir_all(&dir).unwrap();
     let put = |name: &str, days: u64| -> PathBuf {
@@ -456,13 +456,10 @@ fn keeping_a_copy_prunes_old_copies_and_the_old_logs_of_processes_that_are_gone(
         .expect("the source is there");
 
     assert!(
-        running_log.exists(),
-        "the process 7 is running, and may still write its log"
+        running_log.exists() && running_copy.exists(),
+        "the process 7 is running, and may still write its log and extend its copy"
     );
-    assert!(
-        !running_copy.exists() && !gone_log.exists() && !gone_copy.exists(),
-        "a copy is complete when made, whoever made it; the process 8 is gone"
-    );
+    assert!(!gone_log.exists() && !gone_copy.exists(), "the process 8 is gone");
     assert!(recent_copy.exists() && copy.exists());
 }
 

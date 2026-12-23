@@ -294,6 +294,28 @@ fn a_boot_id_that_stayed_unreadable_names_the_last_failed_read_the_bound_and_the
 }
 
 #[skuld::test]
+fn a_read_of_the_boot_id_that_the_guest_refuses_to_run_names_the_serial_log(#[fixture(unicode_home)] home: &Path) {
+    let fx = engine_fixture(home, memory());
+    let target = target_at(&fx, home);
+    fx.server.refuse_execs(1);
+
+    let error = reconnect_after_reset(
+        &fx.engine,
+        &*linux(&fx),
+        &name(),
+        &target,
+        &running_machine(home, fx.server.addr()),
+        "boot-0",
+    )
+    .err()
+    .expect("the guest refuses the read");
+
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    assert!(error.message().contains("refused to run"), "{error}");
+    assert_eq!(error.serial_log(), Some(target.serial_log.as_path()), "{error}");
+}
+
+#[skuld::test]
 fn a_failed_read_that_names_the_serial_log_is_embedded_without_it(#[fixture(unicode_home)] home: &Path) {
     let fx = engine_fixture(home, memory());
     let target = target_at(&fx, home);

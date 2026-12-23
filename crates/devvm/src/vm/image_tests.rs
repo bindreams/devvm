@@ -782,7 +782,7 @@ fn a_serial_log_that_was_never_made_adds_nothing_to_the_error(#[fixture(unicode_
 }
 
 #[skuld::test]
-fn the_failures_of_a_vm_share_one_copy_until_its_serial_log_grows(#[fixture(unicode_home)] home: &Path) {
+fn the_failures_of_a_vm_share_one_copy_that_grows_with_its_serial_log(#[fixture(unicode_home)] home: &Path) {
     let (fx, _, vm) = probed_vm(home);
     let logs = fx.env.dirs.logs();
     let serial = vm.instance().dir().serial_log();
@@ -797,17 +797,37 @@ fn the_failures_of_a_vm_share_one_copy_until_its_serial_log_grows(#[fixture(unic
     assert_eq!(text_of_copy(&fx, &first), "boot\n");
     assert_eq!(second.serial_log(), first.serial_log());
     assert_eq!(second.message(), first.message(), "the same tail");
-    assert_eq!(files_in(&logs).len(), 1, "{:?}", files_in(&logs));
 
     std::fs::write(&serial, "boot\nlogin:\n").unwrap();
     let third = fail();
+    assert_eq!(third.serial_log(), first.serial_log());
     assert_eq!(text_of_copy(&fx, &third), "boot\nlogin:\n");
-    assert_eq!(text_of_copy(&fx, &first), "boot\n", "the first error's copy stays");
-    assert_eq!(files_in(&logs).len(), 2, "{:?}", files_in(&logs));
+    assert!(third.message().ends_with("login:"), "{third}");
+    assert_eq!(files_in(&logs).len(), 1, "{:?}", files_in(&logs));
 
     // A copy that was removed is made again.
     std::fs::remove_file(third.serial_log().unwrap()).unwrap();
     assert_eq!(text_of_copy(&fx, &fail()), "boot\nlogin:\n");
+}
+
+/// Each launch empties the serial log, and another command can stop and start the instance of a live `Vm`.
+#[skuld::test]
+fn a_serial_log_that_was_started_anew_gets_a_copy_of_its_own_whatever_its_length(#[fixture(unicode_home)] home: &Path) {
+    let (fx, _, vm) = probed_vm(home);
+    let serial = vm.instance().dir().serial_log();
+    let fail = || {
+        vm.run(&Command::new(["close-no-status"]))
+            .expect_err("the channel closes with no status")
+    };
+    std::fs::write(&serial, "boot one\n").unwrap();
+    let first = fail();
+
+    for anew in ["boot two\n", "boot\n", "boot three\nlogin:\n"] {
+        std::fs::write(&serial, anew).unwrap();
+        assert_eq!(text_of_copy(&fx, &fail()), anew);
+    }
+
+    assert_eq!(text_of_copy(&fx, &first), "boot one\n", "the first boot's copy stays");
 }
 
 /// The system clock, which a copy is named by. Once the logs directory of `engine` exists, which a copy makes first, each

@@ -1,8 +1,8 @@
 //! The log file: every event of one run, for reading afterwards.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -212,6 +212,57 @@ pub(crate) fn keep_copy_with(
     Ok(Some(path))
 }
 
+/// Brings `copy`, which [`keep_copy`] made, up to date with `source`: when `source` begins with all that `copy` holds,
+/// the rest is appended and the answer is true. False, with nothing changed, when it does not (`source` is another log
+/// by now) or when either file is not there. An append that fails leaves `copy` a shorter beginning of `source`.
+pub(crate) fn extend_copy(copy: &Path, source: &Path) -> std::io::Result<bool> {
+    let open = |path: &Path, options: &OpenOptions| match options.open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if is_absent(&e) => Ok(None),
+        Err(e) => Err(failed(format_args!("cannot open {}", path.display()), e)),
+    };
+    let (Some(to), Some(from)) = (
+        open(copy, File::options().read(true).append(true))?,
+        open(source, File::options().read(true))?,
+    ) else {
+        return Ok(false);
+    };
+    let mut from = BufReader::new(from);
+    let extended = begins_with(&mut from, &mut BufReader::new(&to)).and_then(|same| {
+        if same {
+            std::io::copy(&mut from, &mut &to)?;
+            // An error the file system reports only at flush is a failed copy too.
+            to.sync_all()?;
+        }
+        Ok(same)
+    });
+    extended.map_err(|e| {
+        failed(
+            format_args!("cannot bring {} up to date with {}", copy.display(), source.display()),
+            e,
+        )
+    })
+}
+
+/// Whether `whole` begins with all of `beginning`; `whole` is then read up to there.
+fn begins_with(whole: &mut impl Read, beginning: &mut impl BufRead) -> std::io::Result<bool> {
+    let mut read = Vec::new();
+    loop {
+        let expected = beginning.fill_buf()?;
+        if expected.is_empty() {
+            return Ok(true);
+        }
+        read.resize(expected.len(), 0);
+        match whole.read_exact(&mut read) {
+            Ok(()) if read == expected => {}
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        beginning.consume(read.len());
+    }
+}
+
 /// Makes a uniquely named file ending in `suffix` in `dir`, the user's alone, holding `first`; returns it open. The name
 /// is redrawn while another run holds it. A failure carries the path it could not write.
 fn create_named(
@@ -262,7 +313,7 @@ fn owner_of(name: &str) -> Option<u32> {
     rest.rsplit('-').nth(1)?.parse().ok()
 }
 
-/// Removes the logs in `dir` that are older than [`KEEP`] by `now`, except the run logs of a process that `alive` says is
+/// Removes the logs in `dir` that are older than [`KEEP`] by `now`, except those of a process that `alive` says is
 /// running; returns what went wrong. Works from one listing of the directory.
 fn prune(dir: &Path, now: SystemTime, alive: &dyn Fn(u32) -> bool) -> Vec<String> {
     let mut warnings = Vec::new();
@@ -304,8 +355,8 @@ fn prune_one(
 ) {
     match modified {
         Ok(modified) if now.duration_since(modified).is_ok_and(|age| age > KEEP) => {
-            // A kept copy is complete when made; a run log may still be written.
-            if !name.ends_with(SERIAL_COPY) && owner_of(name).is_some_and(alive) {
+            // A live run may still write its log, and extend its copies.
+            if owner_of(name).is_some_and(alive) {
                 return;
             }
             if let Err(e) = remove_if_present(path) {
