@@ -74,7 +74,7 @@ impl Devvm {
                 self.extractions.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             },
-            &|_| Ok(()),
+            &|_, _| Ok(()),
         )
     }
 

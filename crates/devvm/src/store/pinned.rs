@@ -151,14 +151,14 @@ impl Cache<'_> {
     /// An install that is there, whole and not being looked at by a cleanup is returned without waiting for anybody
     /// who extracts.
     ///
-    /// An install that is there and cannot be made whole, for whatever reason, is asked about with `usable`: it is
-    /// returned with a warning when it holds what a launch needs, and is otherwise an error naming what it lacks. The
-    /// next call tries to make it whole again.
+    /// An install that is there and cannot be made whole, for whatever reason, is asked about with `usable`, which is
+    /// also given the files that are known to be missing: it is returned with a warning when it holds what a launch
+    /// needs, and is otherwise an error naming what it lacks. The next call tries to make it whole again.
     pub(crate) fn install(
         &self,
         zip: &PinnedZip,
         check: &dyn Fn(&Path) -> Result<()>,
-        usable: &dyn Fn(&Path) -> Result<()>,
+        usable: &dyn Fn(&Path, &[PathBuf]) -> Result<()>,
     ) -> Result<Install> {
         let published = zip.published(self.root);
         self.install_whole(zip, &published, check)
@@ -201,11 +201,19 @@ impl Cache<'_> {
                 )
             })?;
         let files = extract(self.host, &file, staging.path())?;
-        let checked = check(staging.path());
+        // A tool that lost a library is not to be run ([`Cache::install`]'s `check` does).
+        let checked = files::all_there(staging.path(), &files).and_then(|()| check(staging.path()));
         files::write_list(staging.path(), &files)?;
         if files::is_published(published)? {
             // A refused extraction is of the same zip as the build, so the files it has are good.
-            files::repair(self.host, staging.path(), published, &files).and(checked)?;
+            files::repair(self.host, staging.path(), published, &files)?;
+            if let Err(refused) = checked {
+                self.progress.warn(&format!(
+                    "{} is whole again, but its new extraction was refused: {}",
+                    published.display(),
+                    refused.message()
+                ));
+            }
             self.register(published);
         } else {
             checked?;
@@ -226,7 +234,7 @@ impl Cache<'_> {
         &self,
         zip: &PinnedZip,
         published: &Path,
-        usable: &dyn Fn(&Path) -> Result<()>,
+        usable: &dyn Fn(&Path, &[PathBuf]) -> Result<()>,
         reason: Error,
     ) -> Result<Install> {
         let failed = |reason: Error| {
@@ -239,13 +247,22 @@ impl Cache<'_> {
             );
             reason.with_context(kind, what)
         };
-        let held = self.lock(zip).and_then(|lock| {
-            files::is_published(published)?
-                .then(|| self.hold_locked(published, &lock))
-                .transpose()
+        // Under the lock nobody repairs the build while it is looked at.
+        let found = self.lock(zip).and_then(|lock| {
+            if !files::is_published(published)? {
+                return Ok(None);
+            }
+            let install = self.hold_locked(published, &lock)?;
+            // A list that is not there, or that cannot be read, does not say what is missing.
+            let missing = files::missing_from(published).ok().flatten();
+            // Another devvm may have made it whole meanwhile.
+            let whole = missing.as_ref().is_some_and(Vec::is_empty);
+            let missing = missing.unwrap_or_default();
+            let lacks = (!whole).then(|| usable(published, &missing));
+            Ok(Some((install, lacks, missing)))
         });
-        let install = match held {
-            Ok(Some(install)) => install,
+        let (install, lacks, missing) = match found {
+            Ok(Some(found)) => found,
             Ok(None) => return Err(failed(reason)),
             Err(e) => {
                 self.progress.debug(&format!(
@@ -256,18 +273,25 @@ impl Cache<'_> {
                 return Err(failed(reason));
             }
         };
-        // Another devvm may have made it whole meanwhile. A list that cannot be read does not say so.
-        if !matches!(files::is_complete(published), Ok(true)) {
-            if let Err(lacks) = usable(published) {
+        match lacks {
+            None => {}
+            Some(Err(lacks)) => {
                 return Err(failed(reason).with_step_naming(&lacks, |lacks| {
                     format!("the build that is there cannot be used as it is ({lacks})")
                 }));
             }
-            self.progress.warn(&format!(
-                "{} cannot be made whole and is used as it is: {}",
-                published.display(),
-                reason.message()
-            ));
+            Some(Ok(())) => {
+                let without: Vec<String> = missing.iter().map(|file| file.display().to_string()).collect();
+                let without = match without.is_empty() {
+                    true => String::new(),
+                    false => format!(", without {}", without.join(", ")),
+                };
+                self.progress.warn(&format!(
+                    "{} cannot be made whole and is used as it is{without}: {}",
+                    published.display(),
+                    reason.message()
+                ));
+            }
         }
         self.register(published);
         Ok(install)

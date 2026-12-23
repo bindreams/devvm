@@ -70,7 +70,7 @@ impl World {
                 self.extractions.fetch_add(1, Ordering::SeqCst);
                 (self.check)(extracted)
             },
-            &|published| match published.join(NEEDED).is_file() {
+            &|published, _| match published.join(NEEDED).is_file() {
                 true => Ok(()),
                 false => Err(Error::new(ErrorKind::Store, format!("a launch needs {NEEDED}"))),
             },
@@ -299,6 +299,37 @@ fn an_extraction_that_is_refused_still_gives_the_build_the_files_it_has(#[fixtur
     assert!(warning.contains("b.fd is missing and cannot be put back"), "{warning}");
 }
 
+/// Its files are those of the zip, so the build is as good as one that was never damaged; what was wrong with the
+/// extraction may be wrong with it too.
+#[skuld::test]
+fn a_build_made_whole_from_a_refused_extraction_is_used_and_the_refusal_is_a_warning(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let mut world = world(home);
+    let published = world.install().unwrap();
+    std::fs::remove_file(published.join(NEEDED)).unwrap();
+    world.check = Box::new(|_| Err(Error::new(ErrorKind::Store, "its tool does not start")));
+
+    assert_eq!(world.install().unwrap(), published);
+
+    assert_whole(&published, None);
+    let warning = world.warning(&published);
+    assert!(warning.contains("its tool does not start"), "{warning}");
+}
+
+/// Such an extraction is refused before `check` runs a tool of it.
+#[skuld::test]
+fn an_extraction_that_lost_a_file_is_an_error_naming_it(#[fixture(unicode_home)] home: &Path) {
+    let files = ["bin/tool", "share/b.fd"].map(PathBuf::from);
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    std::fs::write(home.join("bin/tool"), "").unwrap();
+
+    let error = super::files::all_there(home, &files).unwrap_err();
+    assert!(error.message().contains("b.fd is gone from its extraction"), "{error}");
+
+    super::files::all_there(home, &files[..1]).unwrap();
+}
+
 /// A build of a devvm before the list, on a PC that cannot have the zip again.
 #[skuld::test]
 fn a_build_with_no_list_is_used_with_a_warning_when_its_zip_cannot_be_had(#[fixture(unicode_home)] home: &Path) {
@@ -311,6 +342,38 @@ fn a_build_with_no_list_is_used_with_a_warning_when_its_zip_cannot_be_had(#[fixt
 
     let warning = world.warning(&published);
     assert!(warning.contains("no network in this test"), "{warning}");
+}
+
+#[skuld::test]
+fn the_warning_for_a_build_that_is_used_as_it_is_names_what_it_lacks(#[fixture(unicode_home)] home: &Path) {
+    let mut world = world(home);
+    let published = world.install().unwrap();
+    std::fs::remove_file(published.join("share/b.fd")).unwrap();
+    world.go_offline();
+
+    world.install().unwrap();
+
+    let warning = world.warning(&published);
+    assert!(warning.contains("b.fd"), "{warning}");
+    assert!(warning.contains("no network in this test"), "{warning}");
+}
+
+/// A build of a devvm before the list, which lost a file that cannot be put back.
+#[skuld::test]
+fn a_repair_that_fails_leaves_a_list_that_says_what_is_missing(#[fixture(unicode_home)] home: &Path) {
+    let mut world = world(home);
+    let published = world.install().unwrap();
+    std::fs::remove_file(published.join(super::files::LIST)).unwrap();
+    std::fs::remove_file(published.join("share/b.fd")).unwrap();
+    world.lose_from_extractions("share/b.fd");
+
+    world.install().unwrap();
+
+    let warning = world.warning(&published);
+    assert!(
+        warning.contains(", without ") && warning.contains("b.fd: "),
+        "{warning}"
+    );
 }
 
 #[skuld::test]

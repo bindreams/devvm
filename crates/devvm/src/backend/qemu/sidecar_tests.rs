@@ -11,7 +11,7 @@ use super::{
     Download, LazyInstall, ManifestEntry, QemuInstall, Source, Verify, client_at, configured, manifest_entry,
     run_version,
 };
-use crate::backend::qemu::args::{ArchFiles, DEVICE_ROMS};
+use crate::backend::qemu::args::{ArchFiles, device_roms};
 use crate::config::{Config, ConfigFile};
 use crate::host::{self, SystemDirs};
 use crate::progress::{Event, Outcome as TaskOutcome};
@@ -23,7 +23,13 @@ use crate::{Arch, Dirs, Error, ErrorKind, Result, Sha256};
 const VERSION: &str = "11.1.2";
 const URL: &str = "https://example.test/qemu.zip";
 
-/// Every file a sidecar zip must hold, with a marker as content.
+/// Libraries as the builds hold them: beside the tools on Windows, in `lib` on macOS.
+const LIBRARIES: [&str; 2] = ["bin/libglib-2.0-0.dll", "lib/libglib-2.0.0.dylib"];
+
+/// The ROMs of every device that devvm knows; no guest has an `e1000`.
+const ROMS: [&str; 3] = ["efi-virtio.rom", "efi-e1000.rom", "vgabios-stdvga.bin"];
+
+/// The files of a sidecar zip that devvm looks for, with a marker as content.
 fn files() -> Vec<(String, Vec<u8>)> {
     let suffix = std::env::consts::EXE_SUFFIX;
     let mut files: Vec<(String, Vec<u8>)> = ["qemu-img", "qemu-system-x86_64", "qemu-system-aarch64"]
@@ -38,9 +44,10 @@ fn files() -> Vec<(String, Vec<u8>)> {
             "edk2-arm-vars.fd",
         ]
         .iter()
-        .chain(DEVICE_ROMS)
+        .chain(&ROMS)
         .map(|name| (format!("share/{name}"), b"firmware".to_vec())),
     );
+    files.extend(LIBRARIES.map(|name| (name.to_owned(), b"library".to_vec())));
     files
 }
 
@@ -377,14 +384,13 @@ fn resolve_without(home: &Path, lost: &str, verify: Verify) -> (World, PathBuf, 
 }
 
 #[skuld::test]
-fn a_build_that_cannot_be_repaired_is_used_when_only_the_other_architecture_needs_the_file(
-    #[fixture(unicode_home)] home: &Path,
-) {
+fn a_build_that_cannot_be_repaired_is_used_when_no_guest_here_needs_the_file(#[fixture(unicode_home)] home: &Path) {
     let files = ArchFiles::of(other_arch());
     let lost = [
         in_bin(&files.system),
         format!("share/{}", files.code),
         format!("share/{}", files.vars),
+        "share/efi-e1000.rom".to_owned(),
     ];
     for (index, lost) in lost.iter().enumerate() {
         let (world, bin, resolved) = resolve_without(&home.join(index.to_string()), lost, prints(VERSION));
@@ -416,8 +422,14 @@ fn a_build_that_cannot_be_repaired_is_an_error_naming_the_file_when_a_launch_her
 ) {
     let files = ArchFiles::of(Arch::host());
     let mut needed = vec![in_bin("qemu-img"), in_bin(&files.system)];
+    needed.extend(LIBRARIES.map(str::to_owned));
     let share = [files.code.as_str(), files.vars];
-    needed.extend(share.iter().chain(DEVICE_ROMS).map(|name| format!("share/{name}")));
+    needed.extend(
+        share
+            .iter()
+            .chain(device_roms(Arch::host()))
+            .map(|name| format!("share/{name}")),
+    );
     for (index, lost) in needed.iter().enumerate() {
         let (world, _, resolved) = resolve_without(&home.join(index.to_string()), lost, prints(VERSION));
 
@@ -428,26 +440,6 @@ fn a_build_that_cannot_be_repaired_is_an_error_naming_the_file_when_a_launch_her
         );
         assert!(!error.message().contains(".extract-"), "{error}");
         assert!(world.progress.warnings().is_empty(), "{:?}", world.progress.warnings());
-    }
-}
-
-/// A tool that lost a library it is linked with does not start.
-#[skuld::test]
-fn a_build_that_cannot_be_repaired_is_an_error_when_a_tool_of_a_launch_here_does_not_start(
-    #[fixture(unicode_home)] home: &Path,
-) {
-    let lost = in_bin(&ArchFiles::of(other_arch()).system);
-    for tool in ["qemu-img".to_owned(), ArchFiles::of(Arch::host()).system] {
-        let broken = tool.clone();
-        let verify: Verify = Arc::new(move |_, name| match name == broken {
-            true => Err(Error::new(ErrorKind::Store, format!("{name} --version failed"))),
-            false => Ok(format!("QEMU emulator version {VERSION}")),
-        });
-
-        let (_, _, resolved) = resolve_without(&home.join(&tool), &lost, verify);
-
-        let error = resolved.expect_err(&tool);
-        assert!(lacks(&error).contains(&format!("{tool} --version failed")), "{error}");
     }
 }
 

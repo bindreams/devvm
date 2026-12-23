@@ -155,7 +155,7 @@ impl LazyHelper {
         let install = cache.install(
             &entry.pinned(),
             &|extracted| check(extracted, &entry.url),
-            &|published| check(published, &published.display().to_string()),
+            &|published, _| check(published, &published.display().to_string()),
         )?;
         Ok(executable(&install.root))
     }

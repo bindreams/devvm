@@ -33,9 +33,29 @@ fn read_list(dir: &Path) -> Result<Option<Vec<PathBuf>>> {
 /// Whether the install `dir` has its list and every file on it. No directory there, or one without a list, is not
 /// complete.
 pub(super) fn is_complete(dir: &Path) -> Result<bool> {
-    match read_list(dir)? {
-        Some(files) => Ok(missing(dir, &files)?.is_empty()),
-        None => Ok(false),
+    Ok(missing_from(dir)?.is_some_and(|missing| missing.is_empty()))
+}
+
+/// The files on the list of the install `dir` that are not there; `None` when it has no list that can be read as one.
+pub(super) fn missing_from(dir: &Path) -> Result<Option<Vec<PathBuf>>> {
+    let Some(files) = read_list(dir)? else {
+        return Ok(None);
+    };
+    let missing = missing(dir, &files)?;
+    Ok(Some(missing.into_iter().map(Path::to_owned).collect()))
+}
+
+/// An error naming the first of `files` that is not in `dir`, an extraction that had them all.
+pub(super) fn all_there(dir: &Path, files: &[PathBuf]) -> Result<()> {
+    match missing(dir, files)?.first() {
+        None => Ok(()),
+        Some(file) => Err(Error::new(
+            ErrorKind::Store,
+            format!(
+                "{} is gone from its extraction: another program removes it",
+                file.display()
+            ),
+        )),
     }
 }
 
@@ -70,7 +90,7 @@ fn missing<'a>(dir: &Path, files: &'a [PathBuf]) -> Result<Vec<&'a Path>> {
 
 /// Makes the install `published` complete from `staging`, an extraction of the same zip with its list, whose
 /// files are `files`: the missing ones are moved in, and those that are there are not touched, so a program that runs
-/// from the install keeps running. The list goes last: an install whose repair was cut short is not complete.
+/// from the install keeps running. The list goes first, so an install whose repair fails says what it lacks.
 /// A file that cannot be moved in does not keep the others from it; the error is the first one's.
 ///
 /// The caller holds the extraction lock and says in which install a file that an error names is.
@@ -87,7 +107,13 @@ pub(super) fn repair(host: &dyn Host, staging: &Path, published: &Path, files: &
                 )
             })
     };
-    let mut failed = None;
+    let listed = read_list(published).and_then(|list| match list {
+        Some(_) => Ok(()),
+        None => host
+            .replace_file(&staging.join(LIST), &published.join(LIST))
+            .map_err(|e| Error::io(ErrorKind::Io, format!("cannot write {LIST}"), e)),
+    });
+    let mut failed = listed.err();
     for file in missing(published, files)? {
         if let Err(e) = put_back(file) {
             failed.get_or_insert(e);
@@ -95,11 +121,6 @@ pub(super) fn repair(host: &dyn Host, staging: &Path, published: &Path, files: &
     }
     if let Some(e) = failed {
         return Err(e);
-    }
-    if read_list(published)?.is_none() {
-        let list = published.join(LIST);
-        host.replace_file(&staging.join(LIST), &list)
-            .map_err(|e| Error::io(ErrorKind::Io, format!("cannot write {LIST}"), e))?;
     }
     match missing(published, files)?.first() {
         None => Ok(()),

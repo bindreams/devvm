@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use super::args::{ArchFiles, DEVICE_ROMS};
+use super::args::{ArchFiles, device_roms};
 use crate::config::{Config, ConfigFile};
 use crate::host::{HeldFile, Host, SystemDirs, canonical_or_raw};
 use crate::lazy::Lazy;
@@ -262,17 +262,24 @@ impl Source {
             }
             Ok(())
         };
-        let usable = |published: &Path| {
+        let usable = |published: &Path, missing: &[PathBuf]| {
             let share = require_for_launch(&published.join("bin"), &[published.join("share")], Arch::host())?;
-            if let Some(rom) = first_missing(&share, DEVICE_ROMS) {
+            if let Some(rom) = first_missing(&share, device_roms(Arch::host())) {
                 return Err(incomplete(format!("{} is missing", rom.display())));
             }
-            // A tool that lost a library does not start.
-            let install = self.install_at(published, entry, None);
-            for tool in ["qemu-img", &ArchFiles::of(Arch::host()).system] {
-                (self.download.verify)(&install, tool)?;
+            // The rest of these directories is the libraries the tools are linked with. The tools are not run to find
+            // out: Windows shows a dialog for a lost DLL, and the tool then waits for somebody to close it.
+            let others: Vec<PathBuf> = ARCHIVE_TOOLS
+                .iter()
+                .map(|tool| Path::new("bin").join(executable(tool)))
+                .collect();
+            let library = missing
+                .iter()
+                .find(|file| (file.starts_with("bin") || file.starts_with("lib")) && !others.contains(file));
+            match library {
+                Some(library) => Err(incomplete(format!("{} is missing", library.display()))),
+                None => Ok(()),
             }
-            Ok(())
         };
         let found = cache.install(&entry.pinned(), &check, &usable)?;
         Ok(self.install_at(&found.root, entry, found.hold))
