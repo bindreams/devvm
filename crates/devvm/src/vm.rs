@@ -165,9 +165,10 @@ impl Instance {
     /// A guest that is not down in time is `timed-out`, and a guest that cannot be asked is the error of that. The VM
     /// is then left running, and a guest that is only slow still powers off; the next [`Instance::start`] waits for a
     /// guest that was asked, or that an interrupted `stop` may have asked, and boots it. With [`StopOptions::kill`] it
-    /// has been killed instead, and the error says so. A guest that was sent the request and whose answer was lost may be
-    /// shutting down, and gets the same time; with [`StopWait::NoWait`](crate::StopWait::NoWait) the lost answer is the
-    /// error, unless the guest is down already. A VM that has ended in time while macOS's process for it has not
+    /// has been killed instead, and the error says so. A guest that was sent the request and whose answer was lost, or
+    /// that refuses it after an earlier `stop` asked, may be shutting down, and gets the same time; with
+    /// [`StopWait::NoWait`](crate::StopWait::NoWait) the lost answer or the refusal is the error, unless the guest is
+    /// down already. A VM that has ended in time while macOS's process for it has not
     /// is `timed-out` too: nothing is killed, and the next [`Instance::start`] waits for that process. With
     /// [`StopWait::NoWait`](crate::StopWait::NoWait) that holds for a VM that had ended before this stop; one that ends
     /// after this stop asked its guest is `Ok`, whatever its process does.

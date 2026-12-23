@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 
 use crate::access::failure::{RequestError, WaitError};
 use crate::access::runtime;
-use crate::access::session::{Deadline, Inner, Watch};
+use crate::access::session::{Deadline, Inner, Watch, is_vm_exited};
 use crate::exit::{ExitStatus, Output};
 use crate::{Error, ErrorKind};
 
@@ -271,12 +271,12 @@ fn awaiting(command: &str) -> String {
     format!("the command `{command}`")
 }
 
-/// The failure of a command that `why` ended before it was sent. A VM that has ended is not `NotSent`: there is nobody
-/// left to send it to again.
+/// The failure of a command that `why` ended before it was sent. A VM that has exited is not `NotSent`: there is nobody
+/// left to send it to again. One that can no longer be watched may still run.
 fn before_sent(why: WaitError) -> RequestError {
-    match why {
-        WaitError::OutOfTime(_) => RequestError::NotSent(why),
-        WaitError::Failed(_) => RequestError::Unanswered(why),
+    match &why {
+        WaitError::Failed(e) if is_vm_exited(e) => RequestError::Unanswered(why),
+        WaitError::Failed(_) | WaitError::OutOfTime(_) => RequestError::NotSent(why),
     }
 }
 

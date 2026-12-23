@@ -29,7 +29,7 @@ fn is_marked(dir: &InstanceDir) -> bool {
         .shutdown_requested
 }
 
-fn mark(dir: &InstanceDir, requested: bool) {
+pub(super) fn mark(dir: &InstanceDir, requested: bool) {
     let op = dir.op_exclusive().unwrap();
     dir.update(&op, &mut |record| {
         record.machine.as_mut().unwrap().shutdown_requested = requested;

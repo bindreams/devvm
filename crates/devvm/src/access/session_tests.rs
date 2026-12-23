@@ -688,27 +688,46 @@ fn a_command_whose_bound_passes_once_its_channel_is_open_is_not_sent(#[fixture(u
     assert_eq!(rig.sshd.commands(), ["exit 1"]);
 }
 
-/// A VM that ends between the two halves of an exec ends the command as one that ends during either.
+/// A VM that ends between the two halves of an exec leaves nobody to send the command to again. One that can no longer be
+/// watched may still run.
 #[skuld::test]
-fn a_command_whose_vm_ends_once_its_channel_is_open_is_not_sent(#[fixture(unicode_home)] home: &Path) {
-    let rig = Rig::new(home);
-    let (fire, wait) = mpsc::channel::<()>();
-    let vm = VmExit::when(move || wait.recv().map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))).unwrap();
-    let session = rig.connect_with(vm, None).expect("connects");
-    let channel = session.open_exec("exit 0").unwrap();
-    fire.send(()).unwrap();
-    let inner = session.inner.clone();
-    runtime::run("the end of the VM", async move { inner.vm.gone().await }).unwrap();
+fn a_command_whose_vm_ends_or_is_lost_sight_of_once_its_channel_is_open_is_not_sent(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    for exits in [true, false] {
+        let home = &home.join(exits.to_string());
+        std::fs::create_dir_all(home).unwrap();
+        let rig = Rig::new(home);
+        let (fire, wait) = mpsc::channel::<()>();
+        let vm = VmExit::when(move || {
+            wait.recv().unwrap();
+            if exits {
+                Ok(())
+            } else {
+                Err(Error::new(ErrorKind::Io, "the VM process cannot be waited on"))
+            }
+        })
+        .unwrap();
+        let session = rig.connect_with(vm, None).expect("connects");
+        let channel = session.open_exec("exit 0").unwrap();
+        fire.send(()).unwrap();
+        let inner = session.inner.clone();
+        runtime::run("the end of the watch", async move { inner.vm.gone().await }).unwrap();
 
-    let error = channel.collect_answered_by(None).unwrap_err();
+        let error = channel.collect_answered_by(None).unwrap_err();
 
-    let RequestError::Unanswered(WaitError::Failed(error)) = error else {
-        panic!("{error:?}");
-    };
-    assert!(is_vm_exited(&error), "{error}");
-    drop(session);
-    rig.sshd.channels_closed_by_the_end();
-    assert!(rig.sshd.commands().is_empty(), "{:?}", rig.sshd.commands());
+        match (&error, exits) {
+            (RequestError::Unanswered(WaitError::Failed(error)), true) => assert!(is_vm_exited(error), "{error}"),
+            (RequestError::NotSent(WaitError::Failed(error)), false) => {
+                assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
+                assert!(!is_vm_exited(error), "{error}");
+            }
+            _ => panic!("exits {exits}: {error:?}"),
+        }
+        drop(session);
+        rig.sshd.channels_closed_by_the_end();
+        assert!(rig.sshd.commands().is_empty(), "{:?}", rig.sshd.commands());
+    }
 }
 
 #[skuld::test]

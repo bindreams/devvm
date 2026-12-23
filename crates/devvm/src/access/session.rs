@@ -648,7 +648,7 @@ impl Attempts {
         boot.map_or_else(|| Attempts::once(ka), |deadline| Ok(Attempts::UntilUp(deadline)))
     }
 
-    fn deadline(&self) -> &Deadline {
+    pub(crate) fn deadline(&self) -> &Deadline {
         match self {
             Attempts::Once(deadline) | Attempts::UntilUp(deadline) => deadline,
         }
@@ -760,7 +760,7 @@ impl Connect {
         }
     }
 
-    /// Attempts until one succeeds, the VM exits or the deadline passes.
+    /// Attempts until one succeeds, the VM exits or the deadline passes. None starts once it has passed.
     async fn until_up(
         self,
         deadline: Deadline,
@@ -773,7 +773,7 @@ impl Connect {
             tokio::select! {
                 biased;
                 end = self.vm.gone() => return Err(self.ctx.vm_ended(&awaiting, &end).into()),
-                outcome = self.attempt(&config) => match outcome {
+                outcome = self.attempt(&config), if !deadline.has_passed() => match outcome {
                     Ok(parts) => return Ok(self.session(parts)),
                     Err(failure) => {
                         if last.is_none() {

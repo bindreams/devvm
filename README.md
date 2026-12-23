@@ -114,7 +114,8 @@ devvm rm dev
   off, the instance counts as running and `start` does nothing.
 - `stop --kill` kills the VM when the time runs out, and still exits 124. It also kills a VM whose guest cannot be asked
   to shut down; when that is for another reason than the time, `stop` exits 125. A guest that was sent the request but
-  whose answer was lost may be shutting down: `stop`, with or without `--kill`, gives it the rest of the time.
+  whose answer was lost, or that refuses it after an earlier `stop` asked, may be shutting down: `stop`, with or without
+  `--kill`, gives it the rest of the time.
 - `stop --timeout 0` sends the request and exits 0 without waiting for the guest; with `--kill` it sends the request,
   kills the VM at once and exits 124. Sending the request and getting its answer may take up to 20 seconds; a request
   that cannot be sent by then, or whose answer is lost while the guest is still up, exits 125, or 124 with `--kill`.

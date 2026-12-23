@@ -7,14 +7,15 @@ use std::time::{Duration, Instant};
 
 use secrecy::ExposeSecret;
 
-use super::ops_tests::{shut_down_by, shut_down_by_telling, stop_within};
-use super::{StopBounds, StopOutcome, request_shutdown, send_request, shut_down};
+use super::ops_tests::shut_down_by;
+use super::requested_tests::mark;
+use super::{StopBounds, request_shutdown, send_request, shut_down};
 use crate::access::session::session_tests::{deadline_on_demand, wait_until_passed};
 use crate::access::{Keepalive, RequestError, VmExit, WaitError};
 use crate::backend::table::table_tests::as_qemu;
 use crate::backend::{AwaitEndOutcome, AwaitGoneOutcome, Backend, KillOutcome, MachineRecord, NOT_ASKED};
 use crate::engine::engine_tests::{
-    EngineFixture, dead_machine, engine_with_bound, instance_in, memory, record_machine, running_machine, stub_fixture,
+    EngineFixture, dead_machine, engine_with_bound, instance_in, record_machine, running_machine, stub_fixture,
     watch_with,
 };
 use crate::engine::keys::ensure_keys;
@@ -24,7 +25,7 @@ use crate::instance::dir::InstanceDir;
 use crate::instance::record::record_tests::unfinished;
 use crate::test_support::fixtures::{ChannelProgress, unicode_home};
 use crate::test_support::host::TestHost;
-use crate::test_support::sshd::{SshdOptions, TestSshd};
+use crate::test_support::sshd::{SshdOptions, TestSshd, refused_addr};
 use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
 use crate::vm::vm_tests::queued;
 use crate::{Error, ErrorKind, Instance, StopOptions, StopWait};
@@ -39,22 +40,6 @@ const HOUR: Duration = Duration::from_secs(3600);
 const TIMEOUT: StopWait = StopWait::Within(HOUR);
 const ZERO: StopWait = StopWait::NoWait;
 const NO_TIMEOUT: StopWait = StopWait::Unbounded;
-
-/// The one phase whose bound passes.
-#[derive(Clone, Copy, Debug)]
-enum Stall {
-    /// The machine no longer runs, and macOS's process for it does.
-    Find,
-    /// As `Find`, for a machine whose launch did not finish.
-    FindUnfinished,
-    /// The request cannot be sent.
-    Send,
-    /// The request was sent, and the guest still runs. An answer that does not come is the same to a stop
-    /// ([`crate::backend::Machine::request_shutdown`]).
-    PowerOff,
-    /// The VM ends, and macOS's process for it does not.
-    Process,
-}
 
 /// What a killed machine leaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,36 +64,18 @@ enum Says {
     KilledAndProcessRemains,
 }
 
-/// The instance `foo` over a stub that stalls as `stall` and `kill` say.
-fn stalling(home: &Path, stall: Stall, kill: Kill) -> (EngineFixture, Arc<StubBackend>, Instance) {
-    let attach = match stall {
-        Stall::Find | Stall::FindUnfinished => Attach::Gone,
-        Stall::Send | Stall::PowerOff | Stall::Process => Attach::Running,
-    };
-    let (fx, stub, _) = stub_fixture(home, attach);
-    let dir = instance_in(&fx, "foo", home);
-    let mut machine = dead_machine(Vec::new());
-    machine.serial_log = home.join("serial.log");
-    if let Stall::FindUnfinished = stall {
-        record_unfinished(&dir, machine);
-    } else {
-        record_machine(&dir, &machine);
+impl Says {
+    fn of(text: &str) -> Says {
+        let remains = text.contains(PROCESS_HOLDS) && text.contains("the next `start` waits for it");
+        match (text.contains("--kill"), text.contains("the VM was killed"), remains) {
+            (false, false, false) => Says::Nothing,
+            (true, false, false) => Says::SuggestKill,
+            (false, true, false) => Says::Killed,
+            (false, false, true) => Says::ProcessRemains,
+            (false, true, true) => Says::KilledAndProcessRemains,
+            other => panic!("{other:?}: {text}"),
+        }
     }
-    stub.gone_as(AwaitGoneOutcome::ProcessRemains);
-    match stall {
-        Stall::Find | Stall::FindUnfinished => {}
-        Stall::Send => stub.fail_request(RequestError::NotSent(WaitError::OutOfTime(Error::new(
-            ErrorKind::Unavailable,
-            "no answer in time",
-        )))),
-        Stall::PowerOff => stub.end_as(AwaitEndOutcome::StillRunning),
-        Stall::Process => stub.end_as(AwaitEndOutcome::ProcessRemains),
-    }
-    if kill == Kill::ProcessRemains {
-        stub.kill_as(KillOutcome::ProcessRemains);
-    }
-    let instance = Instance::open_in(&fx.engine, "foo").unwrap();
-    (fx, stub, instance)
 }
 
 pub(super) fn record_unfinished(dir: &InstanceDir, machine: crate::backend::MachineRecord) {
@@ -117,243 +84,343 @@ pub(super) fn record_unfinished(dir: &InstanceDir, machine: crate::backend::Mach
         .unwrap();
 }
 
-#[skuld::test]
-fn a_stop_that_stalls_reports_and_kills_by_the_phase_and_the_flags(#[fixture(unicode_home)] home: &Path) {
-    use Stall::{Find, FindUnfinished, PowerOff, Process, Send};
-    let no = Kill::No;
-    let clean = Kill::Clean;
-    let table = [
-        // stall, timeout, kill, exit code, says
-        (Find, TIMEOUT, no, 124, Says::ProcessRemains),
-        (Find, TIMEOUT, clean, 124, Says::ProcessRemains),
-        (Find, ZERO, no, 124, Says::ProcessRemains),
-        (Find, ZERO, clean, 124, Says::ProcessRemains),
-        (FindUnfinished, TIMEOUT, no, 124, Says::ProcessRemains),
-        (FindUnfinished, TIMEOUT, clean, 124, Says::ProcessRemains),
-        (FindUnfinished, ZERO, no, 124, Says::ProcessRemains),
-        (FindUnfinished, ZERO, clean, 124, Says::ProcessRemains),
-        (Send, TIMEOUT, no, 124, Says::SuggestKill),
-        (Send, TIMEOUT, clean, 124, Says::Killed),
-        (Send, TIMEOUT, Kill::ProcessRemains, 124, Says::KilledAndProcessRemains),
-        (Send, ZERO, no, 125, Says::Nothing),
-        (Send, ZERO, clean, 124, Says::Killed),
-        (Send, ZERO, Kill::ProcessRemains, 124, Says::KilledAndProcessRemains),
-        (Send, NO_TIMEOUT, no, 125, Says::Nothing),
-        (Send, NO_TIMEOUT, clean, 125, Says::Killed),
-        (
-            Send,
-            NO_TIMEOUT,
-            Kill::ProcessRemains,
-            125,
-            Says::KilledAndProcessRemains,
-        ),
-        (PowerOff, TIMEOUT, no, 124, Says::SuggestKill),
-        (PowerOff, TIMEOUT, clean, 124, Says::Killed),
-        (
-            PowerOff,
-            TIMEOUT,
-            Kill::ProcessRemains,
-            124,
-            Says::KilledAndProcessRemains,
-        ),
-        (PowerOff, ZERO, no, 0, Says::Nothing),
-        (PowerOff, ZERO, clean, 124, Says::Killed),
-        (PowerOff, ZERO, Kill::ProcessRemains, 124, Says::KilledAndProcessRemains),
-        (Process, TIMEOUT, no, 124, Says::ProcessRemains),
-        (Process, TIMEOUT, clean, 124, Says::ProcessRemains),
-        (Process, ZERO, no, 0, Says::Nothing),
-        (Process, ZERO, clean, 124, Says::ProcessRemains),
-    ];
-    let mut wrong = Vec::new();
-    for (n, (stall, wait, kill, exit, says)) in table.into_iter().enumerate() {
-        let home = &home.join(n.to_string());
-        std::fs::create_dir_all(home).unwrap();
-        let (_fx, stub, instance) = stalling(home, stall, kill);
-
-        let stopped = instance.stop(&StopOptions {
-            wait,
-            kill: kill != Kill::No,
-        });
-
-        let text = stopped.as_ref().err().map_or(String::new(), |e| e.message().to_owned());
-        let log = home.join("serial.log").display().to_string();
-        let seen = (
-            conclude(None, &stopped.map(|()| ExitStatus::Code(0)), ExitWidth::LowByte).exit,
-            match (
-                text.contains("--kill"),
-                text.contains("the VM was killed"),
-                text.contains(PROCESS_HOLDS)
-                    && text.matches(&log).count() == 1
-                    && text.contains("the next `start` waits for it"),
-            ) {
-                (false, false, false) => Says::Nothing,
-                (true, false, false) => Says::SuggestKill,
-                (false, true, false) => Says::Killed,
-                (false, false, true) => Says::ProcessRemains,
-                (false, true, true) => Says::KilledAndProcessRemains,
-                other => panic!("{other:?}: {text}"),
-            },
-            text.contains(NOT_ASKED),
-            stub.calls().contains(&"kill".to_owned()),
-            instance.dir().record().unwrap().machine.is_some(),
-        );
-        let killed = matches!(says, Says::Killed | Says::KilledAndProcessRemains);
-        let expected = (exit, says, matches!(stall, Send), killed, says != Says::Killed);
-        if seen != expected {
-            wrong.push(format!(
-                "{stall:?} {wait:?} {kill:?}:\n  expected {expected:?}\n  seen     {seen:?}\n  {text}"
-            ));
-        }
-    }
-    assert!(
-        wrong.is_empty(),
-        "(exit, says, not asked, killed, still recorded)\n{}",
-        wrong.join("\n")
-    );
+/// How the request phase of a stop ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Request {
+    Answered,
+    /// It was sent, and an error of the connection took the answer.
+    Unanswered,
+    /// The guest, or QEMU, answers with a failure.
+    Refused,
+    /// An error kept it from being sent.
+    NotSent,
+    /// The time for sending it ran out.
+    OutOfTime,
 }
 
-/// How the answer to a request that was sent is lost.
-#[derive(Clone, Copy, Debug)]
-enum Lost {
-    /// The SSH server closes the shutdown command's channel without a status.
-    NoStatus,
-    /// The control socket fails after `system_powerdown` was written.
-    ControlSocket,
-}
-
-/// What the guest does once its answer was lost.
+/// What becomes of the VM once the request has ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Then {
     PowersOff,
+    /// It runs at every look with a deadline. A wait without one sees the end.
     StaysUp,
+    /// The VM ends, and macOS's process for it does not until a wait without a deadline.
+    ProcessRemains,
     /// QEMU stops the VM, so the wait for the power-off fails.
     VmStops,
 }
 
-/// How a stop ended, by the kind of its error.
+/// How a stop without `--kill` ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stopped {
-    Ended,
-    Fails(ErrorKind),
-    Killed(ErrorKind),
+enum Ending {
+    /// 0: the VM has ended.
+    Stopped,
+    /// 0: the guest was asked and may still run.
+    Requested,
+    /// This exit code, and the VM is left running.
+    Fails(i32),
+    /// 124: the VM has ended, and macOS's process for it has not.
+    ProcessLeft,
 }
 
-/// A guest whose answer was lost may be shutting down: it gets the time of any guest that was asked, and stays marked.
-/// A wait without a bound may not end, so a warning names the lost answer before it.
+/// A wait for the machine's end, by the deadline it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Given {
+    /// One look: the deadline had passed when the stop returned.
+    Look,
+    Time,
+    NoLimit,
+}
+
+/// What a stop does after its request ended, over every combination. The table states how it ends without `--kill`.
+///
+/// With `--kill`, a stop that would fail kills the VM and keeps its exit code, or exits 124 when it does not wait. One
+/// that would leave the guest to its shutdown kills it and exits 124; when the VM has ended, nothing is killed, and it
+/// exits 124 for the process that remains. The other endings are the same.
+///
+/// A guest that answered, whose answer was lost, or that refuses after an earlier stop had asked it may be shutting down:
+/// it gets the time of the wait. One that the request did not reach gets one look, and the time only for macOS's process
+/// of a VM that has ended. One that refuses and was not asked before gets none.
 #[skuld::test]
-fn a_guest_whose_answer_was_lost_is_given_its_time_to_power_off(#[fixture(unicode_home)] home: &Path) {
-    let mut wrong = Vec::new();
-    let vm_stopped = "the VM stopped (io-error) while it was shutting down";
-    for n in 0..12 {
-        let then = [Then::PowersOff, Then::StaysUp, Then::VmStops][n / 4];
-        let kill = n & 1 != 0;
-        let (lost, cause, why) = if n & 2 == 0 {
-            (Lost::NoStatus, ErrorKind::NoExitStatus, "closed without an exit status")
-        } else {
-            (Lost::ControlSocket, ErrorKind::Io, "the control socket failed")
-        };
-        for wait in [TIMEOUT, NO_TIMEOUT, ZERO] {
-            let row = format!("{lost:?} {wait:?}, {then:?}, kill {kill}");
-            let home = &home.join(format!(
-                "{n}-{}",
-                ["t", "none", "zero"][match wait {
-                    StopWait::Within(_) => 0,
-                    StopWait::Unbounded => 1,
-                    StopWait::NoWait => 2,
-                }]
-            ));
-            std::fs::create_dir_all(home).unwrap();
-            let progress = memory();
-            let (fx, stub, instance) = shut_down_by_telling(home, "close-no-status", progress.clone());
-            // The warnings given by the time of each call that the machine records.
-            let warned_by: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
-            stub.on_stop({
-                let (progress, warned_by) = (progress.clone(), warned_by.clone());
-                move || warned_by.lock().unwrap().push(progress.warnings())
-            });
-            if let Lost::ControlSocket = lost {
-                fx.guests.shuts_down_by_power_button();
-                stub.fail_request(RequestError::unanswered(Error::new(cause, why)));
-            }
-            match then {
-                Then::PowersOff => {}
-                Then::StaysUp => stub.never_end(),
-                Then::VmStops => stub.fail_with("await_end", Error::new(ErrorKind::Unavailable, vm_stopped)),
-            }
-            let (deadline, _still) = deadline_on_demand();
-            let at = deadline.at();
-            let bounds = match wait {
-                StopWait::Within(_) => StopBounds::Within(deadline),
-                StopWait::NoWait => StopBounds::NoWait(deadline),
-                StopWait::Unbounded => StopBounds::Unbounded {
-                    connect: deadline,
-                    send: None,
-                },
-            };
-
-            let before = Instant::now();
-            let result = stop_within(&fx, &stub, &instance, &bounds, kill);
-            let after = Instant::now();
-
-            let (stopped, text) = match result {
-                Ok(StopOutcome::Ended) => (Stopped::Ended, String::new()),
-                Ok(StopOutcome::Killed(e)) => (Stopped::Killed(e.kind()), e.to_string()),
-                Ok(StopOutcome::Requested) => panic!("{row}: the lost answer is not reported"),
-                Err(e) => (Stopped::Fails(e.kind()), e.to_string()),
-            };
-            let expected = match (then, wait, kill) {
-                (Then::VmStops, _, false) => Stopped::Fails(ErrorKind::Unavailable),
-                (Then::VmStops, StopWait::NoWait, true) => Stopped::Killed(ErrorKind::TimedOut),
-                (Then::VmStops, _, true) => Stopped::Killed(ErrorKind::Unavailable),
-                // A wait without a bound ends when the guest powers off, and the stub's guest then does.
-                (Then::PowersOff, _, _) | (Then::StaysUp, StopWait::Unbounded, _) => Stopped::Ended,
-                (Then::StaysUp, _, true) => Stopped::Killed(ErrorKind::TimedOut),
-                (Then::StaysUp, StopWait::Within(_), false) => Stopped::Fails(ErrorKind::TimedOut),
-                (Then::StaysUp, StopWait::NoWait, false) => Stopped::Fails(cause),
-            };
-            let mut ends = stub.deadlines();
-            ends.retain(|(wait, _)| *wait == WaitKind::End);
-            let given_its_time = match (wait, &ends[..]) {
-                (StopWait::Within(_), [(_, Some(end))]) => *end == at,
-                (StopWait::Unbounded, [(_, None)]) => true,
-                (StopWait::NoWait, [(_, Some(look))]) => (before..=after).contains(look),
-                _ => false,
-            };
-            let explained = expected == Stopped::Ended
-                || (text.contains(why)
-                    && !text.contains(NOT_ASKED)
-                    && text.contains(vm_stopped) == (then == Then::VmStops)
-                    && text.contains("did not power off within 1h") == (then == Then::StaysUp && wait == TIMEOUT));
-            let killed = stub.calls().contains(&"kill".to_owned());
-            let marked = instance.dir().record().unwrap().machine.unwrap().shutdown_requested;
-            let losses = |warnings: &[String]| {
-                let lost = "the answer to the request to shut down was lost";
-                warnings.iter().filter(|w| w.contains(lost) && w.contains(why)).count()
-            };
-            let calls = stub.calls();
-            let wait_call = calls
-                .iter()
-                .filter(|call| *call != "attach")
-                .position(|call| call == "await_end");
-            let warned_before = wait_call.map(|n| losses(&warned_by.lock().unwrap()[n]));
-            let warned = (warned_before, losses(&progress.warnings()));
-            let warnings = usize::from(wait == NO_TIMEOUT);
-            println!("{row}: {stopped:?} {text}");
-            if stopped != expected
-                || warned != (Some(warnings), warnings)
-                || !given_its_time
-                || !explained
-                || !marked
-                || killed != matches!(expected, Stopped::Killed(_))
-            {
-                wrong.push(format!(
-                    "{row}: expected {expected:?}, seen {stopped:?}, given its time {given_its_time}, marked {marked}, \
-                     killed {killed}, warned (before the wait, in all) {warned:?}\n  {text}"
-                ));
+fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path) {
+    use Ending::{Fails, ProcessLeft, Requested, Stopped};
+    use Request::{Answered, NotSent, OutOfTime, Refused, Unanswered};
+    let either: &[bool] = &[false, true];
+    let (first, second): (&[bool], &[bool]) = (&[false], &[true]);
+    let table = [
+        // request, whether an earlier stop had asked, wait, [powers off, stays up, process remains, VM stops]
+        (
+            Answered,
+            either,
+            TIMEOUT,
+            [Stopped, Fails(124), ProcessLeft, Fails(125)],
+        ),
+        (Answered, either, ZERO, [Stopped, Requested, Requested, Fails(125)]),
+        (Answered, either, NO_TIMEOUT, [Stopped, Stopped, Stopped, Fails(125)]),
+        (
+            Unanswered,
+            either,
+            TIMEOUT,
+            [Stopped, Fails(124), ProcessLeft, Fails(125)],
+        ),
+        (Unanswered, either, ZERO, [Stopped, Fails(125), Requested, Fails(125)]),
+        (Unanswered, either, NO_TIMEOUT, [Stopped, Stopped, Stopped, Fails(125)]),
+        (Refused, second, TIMEOUT, [Stopped, Fails(124), ProcessLeft, Fails(125)]),
+        (Refused, second, ZERO, [Stopped, Fails(125), Requested, Fails(125)]),
+        (Refused, second, NO_TIMEOUT, [Stopped, Stopped, Stopped, Fails(125)]),
+        (Refused, first, TIMEOUT, [Fails(125); 4]),
+        (Refused, first, ZERO, [Fails(125); 4]),
+        (Refused, first, NO_TIMEOUT, [Fails(125); 4]),
+        (NotSent, either, TIMEOUT, [Stopped, Fails(125), ProcessLeft, Fails(125)]),
+        (NotSent, either, ZERO, [Stopped, Fails(125), ProcessLeft, Fails(125)]),
+        (NotSent, either, NO_TIMEOUT, [Stopped, Fails(125), Stopped, Fails(125)]),
+        (
+            OutOfTime,
+            either,
+            TIMEOUT,
+            [Stopped, Fails(124), ProcessLeft, Fails(124)],
+        ),
+        (OutOfTime, either, ZERO, [Stopped, Fails(125), ProcessLeft, Fails(125)]),
+        (
+            OutOfTime,
+            either,
+            NO_TIMEOUT,
+            [Stopped, Fails(125), Stopped, Fails(125)],
+        ),
+    ];
+    let thens = [Then::PowersOff, Then::StaysUp, Then::ProcessRemains, Then::VmStops];
+    let kills = [Kill::No, Kill::Clean, Kill::ProcessRemains];
+    let mut rows = Vec::new();
+    for (request, founds, wait, endings) in table {
+        for &found in founds {
+            for (then, ending) in thens.into_iter().zip(endings) {
+                rows.extend(kills.map(|kill| (request, found, wait, then, kill, ending)));
             }
         }
     }
+    assert_eq!(rows.len(), 5 * 2 * 3 * 4 * 3, "every combination once");
+    let mut wrong = Vec::new();
+    for (n, (request, found, wait, then, kill, ending)) in rows.into_iter().enumerate() {
+        let row = format!("{request:?}, asked before {found}, {wait:?}, {then:?}, kill {kill:?}");
+        let home = &home.join(n.to_string());
+        std::fs::create_dir_all(home).unwrap();
+
+        let (seen, text) = stop_after(home, request, found, wait, then, kill);
+
+        let (exit, killed) = match (ending, kill) {
+            (Stopped, _) | (Requested, Kill::No) => (0, false),
+            (ProcessLeft, _) => (124, false),
+            (Requested, _) => (124, then != Then::ProcessRemains),
+            (Fails(exit), Kill::No) => (exit, false),
+            (Fails(exit), _) => (if wait == ZERO { 124 } else { exit }, true),
+        };
+        let only_process = ending == ProcessLeft || (ending == Requested && exit != 0 && !killed);
+        let failed = exit != 0 && !only_process;
+        let may_go_down = matches!(request, Answered | Unanswered) || (request == Refused && found);
+        let still_recorded = ending != Stopped && !(killed && kill == Kill::Clean);
+        let of_wait = match wait {
+            StopWait::Within(_) => Given::Time,
+            StopWait::NoWait => Given::Look,
+            StopWait::Unbounded => Given::NoLimit,
+        };
+        let expected = Seen {
+            exit,
+            says: match (killed, kill) {
+                (true, Kill::ProcessRemains) => Says::KilledAndProcessRemains,
+                (true, _) => Says::Killed,
+                (false, _) if only_process => Says::ProcessRemains,
+                (false, _) if exit == 124 => Says::SuggestKill,
+                (false, _) => Says::Nothing,
+            },
+            killed,
+            marked: still_recorded.then_some(found || matches!(request, Answered | Unanswered)),
+            not_asked: failed && matches!(request, NotSent | OutOfTime),
+            names_request: failed && request != Answered,
+            names_vm_stop: failed && then == Then::VmStops && (may_go_down || request != Refused),
+            names_timeout: failed && then == Then::StaysUp && may_go_down && wait == TIMEOUT,
+            warned: if may_go_down && request != Answered && wait == NO_TIMEOUT {
+                (1, 1)
+            } else {
+                (0, 0)
+            },
+            given: match (may_go_down, request, then) {
+                (true, _, _) => vec![of_wait],
+                (false, Refused, _) => vec![],
+                (false, _, Then::ProcessRemains) if wait == NO_TIMEOUT => vec![Given::Look, Given::NoLimit],
+                (false, _, Then::ProcessRemains) => vec![Given::Look, Given::Time],
+                (false, _, _) => vec![Given::Look],
+            },
+        };
+        println!("{row}: {seen:?} {text}");
+        if seen != expected {
+            wrong.push(format!(
+                "{row}:\n  expected {expected:?}\n  seen     {seen:?}\n  {text}"
+            ));
+        }
+    }
     assert!(wrong.is_empty(), "{} rows are wrong\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// What a row of [`what_a_stop_does_after_its_request_ended`] shows.
+#[derive(Debug, PartialEq, Eq)]
+struct Seen {
+    exit: i32,
+    says: Says,
+    killed: bool,
+    /// The mark of the machine, if it is still recorded.
+    marked: Option<bool>,
+    /// Whether the error says that this stop asked nothing.
+    not_asked: bool,
+    /// Whether the error names what the request ended with.
+    names_request: bool,
+    /// Whether the error names what the wait for the end failed with.
+    names_vm_stop: bool,
+    /// Whether the error says that the guest had its time.
+    names_timeout: bool,
+    /// The warnings that name what the request ended with: before the wait for the end, and in all.
+    warned: (usize, usize),
+    given: Vec<Given>,
+}
+
+/// Stops a machine whose request ends as `request`; what that shows, and the text of the error.
+fn stop_after(home: &Path, request: Request, found: bool, wait: StopWait, then: Then, kill: Kill) -> (Seen, String) {
+    let request_error = "the request went wrong";
+    let vm_stopped = "the VM stopped (io-error) while it was shutting down";
+    let (fx, stub, progress) = stub_fixture(home, Attach::Running);
+    let dir = instance_in(&fx, "foo", home);
+    record_machine(&dir, &running_machine(home, refused_addr()));
+    mark(&dir, found);
+    let error = Error::new(ErrorKind::Io, request_error);
+    match request {
+        Request::Answered => {}
+        Request::Unanswered => stub.fail_request(RequestError::unanswered(error)),
+        Request::Refused => stub.fail_request(RequestError::Refused(error)),
+        Request::NotSent => stub.fail_request(RequestError::not_sent(error)),
+        Request::OutOfTime => stub.fail_request(RequestError::NotSent(WaitError::OutOfTime(error))),
+    }
+    match then {
+        Then::PowersOff => {}
+        Then::StaysUp => stub.never_end(),
+        Then::ProcessRemains => stub.end_as(AwaitEndOutcome::ProcessRemains),
+        Then::VmStops => stub.fail_with("await_end", Error::new(ErrorKind::Unavailable, vm_stopped)),
+    }
+    if kill == Kill::ProcessRemains {
+        stub.kill_as(KillOutcome::ProcessRemains);
+    }
+    let losses = move || {
+        let warnings = progress.warnings();
+        warnings.iter().filter(|w| w.contains(request_error)).count()
+    };
+    // The warnings given by the time the machine's end is first waited for.
+    let warned_before: Arc<Mutex<Option<usize>>> = Arc::default();
+    stub.on_stop({
+        let (stub, losses, warned_before) = (Arc::downgrade(&stub), losses.clone(), warned_before.clone());
+        move || {
+            if stub.upgrade().unwrap().calls().last().unwrap() == "await_end" {
+                warned_before.lock().unwrap().get_or_insert_with(&losses);
+            }
+        }
+    });
+    let instance = Instance::open_in(&fx.engine, "foo").unwrap();
+
+    let stopped = instance.stop(&StopOptions {
+        wait,
+        kill: kill != Kill::No,
+    });
+
+    let after = Instant::now();
+    let text = stopped.as_ref().err().map_or(String::new(), |e| e.message().to_owned());
+    let log = home.join("serial.log").display().to_string();
+    assert!(text.is_empty() || text.matches(&log).count() == 1, "{text}");
+    let warned_before = warned_before.lock().unwrap().unwrap_or(0);
+    let seen = Seen {
+        exit: conclude(None, &stopped.map(|()| ExitStatus::Code(0)), ExitWidth::LowByte).exit,
+        says: Says::of(&text),
+        killed: stub.calls().contains(&"kill".to_owned()),
+        marked: dir.record().unwrap().machine.map(|machine| machine.shutdown_requested),
+        not_asked: text.contains(NOT_ASKED),
+        names_request: text.contains(request_error),
+        names_vm_stop: text.contains(vm_stopped),
+        names_timeout: text.contains("did not power off within 1h"),
+        warned: (warned_before, losses()),
+        given: stub
+            .deadlines()
+            .into_iter()
+            .filter(|(wait, _)| *wait == WaitKind::End)
+            .map(|(_, deadline)| match deadline {
+                None => Given::NoLimit,
+                Some(deadline) if deadline <= after => Given::Look,
+                Some(_) => Given::Time,
+            })
+            .collect(),
+    };
+    (seen, text)
+}
+
+/// When only macOS's process for the VM is left as the stop begins, there is no guest to ask and nothing to kill.
+#[skuld::test]
+fn a_stop_of_a_vm_that_had_ended_reports_the_process_that_remains(#[fixture(unicode_home)] home: &Path) {
+    for n in 0..8 {
+        let [unfinished, waits, kill] = [n & 1 != 0, n & 2 != 0, n & 4 != 0];
+        let row = format!("unfinished {unfinished}, waits {waits}, kill {kill}");
+        let home = &home.join(n.to_string());
+        std::fs::create_dir_all(home).unwrap();
+        let (fx, stub, _) = stub_fixture(home, Attach::Gone);
+        stub.gone_as(AwaitGoneOutcome::ProcessRemains);
+        let dir = instance_in(&fx, "foo", home);
+        let mut machine = dead_machine(Vec::new());
+        machine.serial_log = home.join("serial.log");
+        if unfinished {
+            record_unfinished(&dir, machine);
+        } else {
+            record_machine(&dir, &machine);
+        }
+
+        let error = Instance::open_in(&fx.engine, "foo")
+            .unwrap()
+            .stop(&StopOptions {
+                wait: if waits { TIMEOUT } else { ZERO },
+                kill,
+            })
+            .expect_err("the process remains");
+
+        assert_eq!(error.kind(), ErrorKind::TimedOut, "{row}: {error}");
+        assert_eq!(Says::of(error.message()), Says::ProcessRemains, "{row}: {error}");
+        let log = home.join("serial.log").display().to_string();
+        assert_eq!(error.message().matches(&log).count(), 1, "{row}: {error}");
+        assert!(!stub.calls().contains(&"kill".to_owned()), "{row}: {:?}", stub.calls());
+        assert!(dir.record().unwrap().machine.is_some(), "{row}: still recorded");
+    }
+}
+
+/// A VM whose end cannot be observed may still run, and nothing was sent to its guest.
+#[skuld::test]
+fn a_stop_whose_watch_of_the_vm_fails_before_the_command_is_sent_asks_again(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, instance) = shut_down_by(home, "exit 0");
+    let (fails, failure) = std::sync::mpsc::channel::<()>();
+    let watch = VmExit::when(move || {
+        let _ = failure.recv();
+        Err(Error::new(ErrorKind::Io, "the VM process cannot be waited on"))
+    })
+    .unwrap();
+    let process = instance.dir().record().unwrap().machine.unwrap().machine.process;
+    watch_with(&fx.engine, process, watch.clone());
+    // The session is up by the time the command is wrapped, and its channel is not asked for yet.
+    fx.guests.on_wrap(move || {
+        let _ = fails.send(());
+        crate::access::runtime::wait(watch.gone());
+    });
+
+    instance
+        .stop(&StopOptions {
+            wait: TIMEOUT,
+            kill: false,
+        })
+        .unwrap();
+
+    assert_eq!(fx.server.commands(), ["exit 0"]);
+    assert_eq!(fx.server.connections(), 2);
+    assert_eq!(stub.calls(), ["attach", "await_end"]);
 }
 
 /// The machine of a launch that did not finish is killed, and macOS's process for it outlasts the time.
