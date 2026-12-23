@@ -659,7 +659,7 @@ fn run_shutdown_command(
     answer: Option<Deadline>,
 ) -> std::result::Result<(), RequestError> {
     match channel.collect_answered_by(answer) {
-        Ok(output) if output.status == ExitStatus::Code(0) || is_going_down(&output.status) => Ok(()),
+        Ok(output) if output.status == ExitStatus::Code(0) || output.status.is_going_down() => Ok(()),
         Ok(output) => Err(RequestError::Refused(Error::new(
             ErrorKind::Unavailable,
             format!(
@@ -679,12 +679,6 @@ fn silence_is_going_down(asked: std::result::Result<(), RequestError>) -> std::r
         Err(RequestError::Unanswered(e)) if e.is_silence() => Ok(()),
         asked => asked,
     }
-}
-
-/// Whether `status` is a signal a guest sends its processes as it goes down. A crash (another signal, a core dump) is
-/// not.
-fn is_going_down(status: &ExitStatus) -> bool {
-    matches!(status, ExitStatus::Signal { name, core_dumped: false } if name == "TERM" || name == "HUP")
 }
 
 /// The machine of `dir`, named by its `record` (read under `op`), and a new connection to it ([`connect_once`]).

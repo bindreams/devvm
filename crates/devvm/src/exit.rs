@@ -37,6 +37,12 @@ impl ExitStatus {
             ExitStatus::Signal { name, .. } => format!("signal {name}"),
         }
     }
+
+    /// Whether this is a signal a guest sends its processes as it goes down. A crash (another signal, a core dump) is
+    /// not.
+    pub(crate) fn is_going_down(&self) -> bool {
+        matches!(self, ExitStatus::Signal { name, core_dumped: false } if name == "TERM" || name == "HUP")
+    }
 }
 
 /// A finished guest command.

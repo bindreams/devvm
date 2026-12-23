@@ -26,7 +26,7 @@ use crate::store::layers::Built;
 use crate::store::layers::layers_tests::{self, env, key, request};
 use crate::test_support::fixtures::{build_ctx, unicode_home};
 use crate::test_support::host::RecordingHost;
-use crate::test_support::sshd::{ProbeReply, Rig};
+use crate::test_support::sshd::{ProbeReply, ReplyEnd, Rig};
 use crate::test_support::transport::RefusingTransport;
 use crate::test_support::vz::backend_over;
 use crate::{Arch, ContentHash, Dirs, Error, ErrorKind};
@@ -203,32 +203,74 @@ fn an_editor_guest_that_drops_the_connection_while_it_boots_is_connected_to_agai
     assert_eq!(rig.sshd.connections(), 2);
 }
 
+/// The build's session as the account of a provisioned guest whose first commands answer `replies`, after `arrange`.
+fn first_login(home: &Path, replies: Vec<ProbeReply>, arrange: impl FnOnce(&Rig)) -> (Rig, crate::Result<SshSession>) {
+    let rig = Rig::with(home, |options| {
+        options.password = Some(PASSWORD.to_owned());
+        options.exec_replies = replies;
+    });
+    arrange(&rig);
+    let (builder, _) = builder(home, 27);
+    let ctx = build_ctx(home, Arch::Arm64);
+    let session = Build::new(&builder, &ctx).unwrap().account_session(
+        &running_machine(home, rig.sshd.addr()),
+        &SecretString::from(PASSWORD),
+        FirstBoot::Provisioned,
+    );
+    (rig, session)
+}
+
 /// The wait for the first login goes on over a new connection.
 #[skuld::test]
 fn a_provisioned_guest_that_drops_the_connection_before_its_first_login_is_connected_to_again(
     #[fixture(unicode_home)] home: &Path,
 ) {
-    let rig = Rig::with(home, |options| {
-        options.password = Some(PASSWORD.to_owned());
-        options.exec_replies = vec![ProbeReply::new(0, "", "")];
+    let (rig, session) = first_login(home, vec![ProbeReply::new(0, "", "")], |rig| {
+        rig.sshd.drop_on_channel_opens(1);
     });
-    rig.sshd.drop_on_channel_opens(1);
-    let (builder, _) = builder(home, 27);
-    let ctx = build_ctx(home, Arch::Arm64);
-    let build = Build::new(&builder, &ctx).unwrap();
 
-    build
-        .account_session(
-            &running_machine(home, rig.sshd.addr()),
-            &SecretString::from(PASSWORD),
-            FirstBoot::Provisioned,
-        )
-        .unwrap();
-
+    session.unwrap();
     assert_eq!(rig.sshd.connections(), 2);
     let commands = rig.sshd.commands();
     assert_eq!(commands.len(), 1, "{commands:?}");
     assert!(commands[0].contains("Finder"), "{commands:?}");
+}
+
+/// A guest that goes down ends its processes before its connections.
+#[skuld::test]
+fn a_provisioned_guest_that_goes_down_during_the_wait_for_its_first_login_is_connected_to_again(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    for end in [ReplyEnd::Signal("TERM"), ReplyEnd::Signal("HUP"), ReplyEnd::NoStatus] {
+        let home = home.join(format!("{end:?}").replace('"', ""));
+        std::fs::create_dir(&home).unwrap();
+
+        let (rig, session) = first_login(&home, vec![ProbeReply::ending(end), ProbeReply::new(0, "", "")], |_| {});
+
+        assert!(session.is_ok(), "{end:?}: {:?}", session.err());
+        assert_eq!(rig.sshd.connections(), 2, "{end:?}");
+        assert_eq!(rig.sshd.commands().len(), 2, "{end:?}");
+    }
+}
+
+#[skuld::test]
+fn a_wait_for_the_first_login_that_fails_in_a_guest_that_stays_up_fails_the_build(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    for (end, says) in [
+        (ReplyEnd::Status(3), "exit code 3"),
+        (ReplyEnd::Signal("KILL"), "signal KILL"),
+    ] {
+        let home = home.join(says);
+        std::fs::create_dir(&home).unwrap();
+
+        let (rig, session) = first_login(&home, vec![ProbeReply::ending(end), ProbeReply::new(0, "", "")], |_| {});
+
+        let error = session.err().expect(says);
+        assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+        assert!(error.message().contains(says), "{error}");
+        assert_eq!(rig.sshd.commands().len(), 1, "{says}: it was asked again");
+    }
 }
 
 /// The person asked for another release than the one of the guest that fails.
