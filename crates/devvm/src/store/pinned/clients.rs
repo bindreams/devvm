@@ -1,7 +1,7 @@
 //! The programs that use a cache of pinned builds, and the build each one needs: one file per program in `.clients/`,
 //! named by a hash of the program's path. A cleanup keeps every build one of them names.
 //!
-//! `.clients/.lock` is held to write a file and to read them all. Nobody waits for another lock while holding it.
+//! `.clients/.lock` is held to read, write or remove any of the files. Nobody waits for another lock while holding it.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -45,7 +45,7 @@ fn lock(dir: &Path, progress: &dyn Progress) -> Result<FileLock> {
 }
 
 /// Records that `program` needs `build`, a directory in `root`, instead of whatever it needed before. The caller holds
-/// the build, so no cleanup removes it meanwhile. A program that is recorded so already takes no lock.
+/// the build, so no cleanup removes it meanwhile.
 pub(super) fn register(
     host: &dyn Host,
     progress: &dyn Progress,
@@ -59,7 +59,9 @@ pub(super) fn register(
     };
     let dir = root.join(DIR);
     let name = file_name(program);
-    // A file is replaced whole, so this reads one record or another. One that cannot be read is written again.
+    // Without the lock, the record found here could be one that a cleanup is about to remove.
+    let _lock = lock(&dir, progress)?;
+    // One that cannot be read is written again.
     let recorded = std::fs::read(dir.join(&name))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
@@ -67,7 +69,6 @@ pub(super) fn register(
         return Ok(());
     }
     let text = serde_json::to_string(&client).map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))?;
-    let _lock = lock(&dir, progress)?;
     write_file(host, &dir, &name, &text)
 }
 

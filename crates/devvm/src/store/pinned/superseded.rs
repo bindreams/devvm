@@ -12,6 +12,10 @@ use crate::{Error, ErrorKind, Result};
 #[path = "superseded_tests.rs"]
 mod superseded_tests;
 
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "superseded_non_unicode_tests.rs"]
+mod superseded_non_unicode_tests;
+
 /// A build nobody uses, and the hold that keeps it so. `None` when the build has no lock file: a devvm that would use it
 /// makes one, which takes the extraction lock.
 struct Unused {

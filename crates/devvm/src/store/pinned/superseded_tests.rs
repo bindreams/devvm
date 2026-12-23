@@ -9,13 +9,15 @@ use crate::host::{self, HoldOutcome};
 use crate::store::fetch::Fetcher;
 use crate::store::lock::{FileLock, Mode};
 use crate::store::pinned::{Cache, Install, PinnedZip, Superseded, lock_file};
+use crate::test_groups::{Group, symlinks};
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
+use crate::test_support::symlink::symlink;
 use crate::{Error, ErrorKind, Result};
 
 const FILES: [&str; 2] = ["bin/tool", "share/a.fd"];
 
 /// One devvm: the program it runs in and the version it pins.
-struct Devvm {
+pub(super) struct Devvm {
     home: PathBuf,
     client: Result<PathBuf>,
     version: &'static str,
@@ -26,7 +28,7 @@ struct Devvm {
 }
 
 /// The devvm at `version` in the program `name`, which exists.
-fn devvm(home: &Path, name: &str, version: &'static str) -> Devvm {
+pub(super) fn devvm(home: &Path, name: impl AsRef<Path>, version: &'static str) -> Devvm {
     let program = home.join(name);
     std::fs::write(&program, b"a program").unwrap();
     let files: Vec<(String, Vec<u8>)> = FILES
@@ -85,11 +87,11 @@ impl Devvm {
     }
 
     /// Installs, uses the build and exits.
-    fn run(&self) -> PathBuf {
+    pub(super) fn run(&self) -> PathBuf {
         self.install().root
     }
 
-    fn assert_whole(&self, build: &Path) {
+    pub(super) fn assert_whole(&self, build: &Path) {
         for name in FILES {
             assert_eq!(
                 std::fs::read_to_string(build.join(name)).unwrap(),
@@ -264,7 +266,8 @@ fn a_devvm_that_meets_a_cleanup_uses_the_build_when_it_was_kept_and_downloads_no
     assert_eq!(devvm.transport.gets(), 1);
 }
 
-/// Such a program is not devvm (a backup agent, an antivirus): no cleanup runs, so the build is there to be used.
+/// A program that is not devvm (a backup agent, an antivirus) has the lock file: no cleanup runs, so the build is there
+/// to be used.
 #[skuld::test]
 fn a_devvm_waits_until_another_program_closes_the_lock_file_of_its_build(#[fixture(unicode_home)] home: &Path) {
     let devvm = devvm(home, "devvm", "1.0");
@@ -297,7 +300,7 @@ fn a_client_file_that_cannot_be_read_keeps_every_build_and_is_named_in_a_warning
     );
 }
 
-/// A devvm that is older than the lock files leaves its build without one; nothing says that it is in use.
+/// Nothing says that a build without a lock file is in use.
 #[skuld::test]
 fn a_build_without_a_lock_file_that_no_program_names_is_removed(#[fixture(unicode_home)] home: &Path) {
     let devvm = devvm(home, "devvm", "2.0");
@@ -331,6 +334,41 @@ fn only_directories_named_like_a_build_are_removed(#[fixture(unicode_home)] home
         assert!(devvm.root().join(name).is_dir(), "{name}");
     }
     assert!(file.is_file());
+}
+
+#[skuld::test]
+fn a_link_named_like_a_build_stays_and_so_does_what_it_leads_to(
+    #[fixture(unicode_home)] home: &Path,
+    #[fixture(symlinks)] _group: &Group,
+) {
+    let devvm = devvm(home, "devvm", "2.0");
+    let target = home.join("theirs");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("file"), b"theirs").unwrap();
+    std::fs::create_dir_all(devvm.root()).unwrap();
+    let link = devvm.root().join("1.0-0123456789ab");
+    symlink(&target, &link);
+
+    devvm.run();
+
+    assert!(link.is_symlink());
+    assert!(target.join("file").is_file());
+}
+
+/// Here a directory has the name of the build's lock file, so no hold can be tried.
+#[skuld::test]
+fn a_build_whose_use_cannot_be_told_stays_and_is_named_in_a_warning(#[fixture(unicode_home)] home: &Path) {
+    let old = devvm(home, "devvm", "1.0").run();
+    std::fs::remove_file(lock_file(&old)).unwrap();
+    std::fs::create_dir(lock_file(&old)).unwrap();
+    let devvm = devvm(home, "devvm", "2.0");
+
+    devvm.run();
+
+    assert!(old.is_dir());
+    let named = format!("{} stays: cannot tell whether it is in use", old.display());
+    let warnings = devvm.progress.warnings();
+    assert!(warnings.iter().any(|warning| warning.contains(&named)), "{warnings:?}");
 }
 
 /// On Windows a file that is held cannot be deleted, as a file of a running program cannot.
@@ -374,6 +412,61 @@ fn a_program_that_found_its_build_in_the_cache_keeps_it_too(#[fixture(unicode_ho
     devvm(home, "first", "2.0").run();
 
     second.assert_whole(&first);
+}
+
+/// Such a program may be there: on a share that is away, or behind a directory that is closed to this user. Here its path
+/// holds a NUL, so that every look fails.
+#[skuld::test]
+fn a_program_that_cannot_be_looked_at_keeps_its_build(#[fixture(unicode_home)] home: &Path) {
+    let mut unseen = devvm(home, "unseen", "1.0");
+    unseen.client = Ok(home.join("a\0b"));
+    let build = unseen.run();
+
+    let other = devvm(home, "other", "2.0");
+    other.run();
+
+    unseen.assert_whole(&build);
+    assert_eq!(other.client_files(), 2);
+}
+
+#[skuld::test]
+fn a_program_that_repaired_a_build_keeps_it(#[fixture(unicode_home)] home: &Path) {
+    let build = devvm(home, "first", "1.0").run();
+    std::fs::remove_file(build.join(FILES[0])).unwrap();
+    let second = devvm(home, "second", "1.0");
+    second.run();
+    assert_eq!(second.extractions(), 1, "the build was repaired");
+
+    devvm(home, "first", "2.0").run();
+
+    second.assert_whole(&build);
+}
+
+/// A program is installed again while a cleanup that saw it gone is about to drop its client file.
+#[skuld::test]
+fn a_program_whose_client_file_a_cleanup_drops_as_it_starts_is_recorded_again(#[fixture(unicode_home)] home: &Path) {
+    let program = devvm(home, "devvm", "1.0");
+    let build = program.run();
+    let clients = program.root().join(".clients");
+    let mut cleanup = FileLock::open(&clients.join(".lock")).unwrap();
+    assert!(cleanup.try_lock(Mode::Exclusive).unwrap());
+
+    installed_once(
+        &program,
+        "waiting for another devvm process to finish with the list of programs",
+        || {
+            for entry in std::fs::read_dir(&clients).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "json") {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            drop(cleanup);
+        },
+    );
+
+    devvm(home, "other", "2.0").run();
+    program.assert_whole(&build);
 }
 
 /// Leaves `build` without its list, and `devvm` without a way to have its zip again.
