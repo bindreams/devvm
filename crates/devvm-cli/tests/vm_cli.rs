@@ -584,7 +584,7 @@ fn up_ssh_true_cp_both_ways_stop_start_rm(#[fixture(cli_guests)] cli: &Cli) {
     cp_names_the_destination_takes_for_one(&instance, cli);
 
     // The disk is kept across a stop.
-    instance.devvm_ok(&["stop", "--no-timeout", "cli-life"]);
+    instance.devvm_ok(&["stop", "cli-life"]);
     let listed = cli.devvm_ok(&["ls", "--json"]);
     let state = listed
         .lines()
@@ -595,6 +595,13 @@ fn up_ssh_true_cp_both_ways_stop_start_rm(#[fixture(cli_guests)] cli: &Cli) {
     assert_eq!(state, "stopped");
     instance.devvm_ok(&["start", "cli-life"]);
     assert_eq!(instance.ssh_ok(&["sh", "-c", "cat ~/tree/top.txt"]), "top");
+
+    // A start after a stop that did not wait boots the guest anew, once it is off.
+    let boot_id = || instance.ssh_ok(&["cat", "/proc/sys/kernel/random/boot_id"]);
+    let before = boot_id();
+    instance.devvm_ok(&["stop", "--timeout", "0", "cli-life"]);
+    instance.devvm_ok(&["start", "cli-life"]);
+    assert_ne!(boot_id(), before);
 
     instance.devvm_ok(&["rm", "cli-life"]);
     assert!(!cli.devvm_ok(&["ls", "--all", "--json"]).contains("cli-life"));

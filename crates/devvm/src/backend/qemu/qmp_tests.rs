@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -1299,6 +1299,42 @@ fn system_reset_of_a_no_reboot_qemu_is_an_error_naming_no_reboot() {
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert!(error.message().contains("no-reboot"), "{error}");
     server.join().unwrap();
+}
+
+/// QEMU acts on an object once it is whole, with or without its newline.
+#[skuld::test]
+fn a_powerdown_whose_write_fails_was_sent_only_if_its_whole_object_is_out() {
+    let powerdown = qapi::Execute::<qapi::qmp::system_powerdown>::from(qapi::qmp::system_powerdown {});
+    let object = serde_json::to_string(&powerdown).unwrap().len();
+    for (written, sent) in [(0, false), (object - 1, false), (object, true)] {
+        let sock = sock();
+        let (server, _) = serve(sock.listen(), 1, |session, _| {
+            let _ = session.link.read_to_end(&mut Vec::new());
+        });
+        let process = ManualExit::new();
+        let watch = Refusing::new(process.watch());
+        let mut qmp = Qmp::connect(
+            host::current(),
+            &sock.endpoint,
+            &sock.claim,
+            &watch.watch(),
+            &MemoryProgress::default(),
+        )
+        .unwrap();
+        watch.fail_writes_after(written, std::io::ErrorKind::PermissionDenied);
+
+        let error = qmp.system_powerdown(None).unwrap_err();
+        drop(qmp);
+
+        server.join().unwrap();
+        let error = match (error, sent) {
+            (RequestError::Unanswered(WaitError::Failed(error)), true)
+            | (RequestError::NotSent(WaitError::Failed(error)), false) => error,
+            (other, _) => panic!("{written} bytes: {other:?}"),
+        };
+        let source = std::error::Error::source(&error).expect("the failed write");
+        assert_eq!(source.to_string(), std::io::ErrorKind::PermissionDenied.to_string());
+    }
 }
 
 /// Only QEMU's own error is a refusal: a reply that cannot be read says nothing of whether the button was pressed.

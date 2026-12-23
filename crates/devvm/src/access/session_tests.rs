@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use russh::keys::{HashAlg, PrivateKey, PublicKey};
 use secrecy::{ExposeSecret, SecretString};
 
@@ -627,6 +628,12 @@ pub(crate) fn deadline_on_demand() -> (Deadline, LetsPass) {
     deadline_at(hour, Instant::now() + hour)
 }
 
+/// Returns once the sessions' timers have seen `deadline` pass: a wait on it that starts now ends at its first poll,
+/// before anything a peer answers.
+pub(crate) fn wait_until_passed(deadline: Deadline) {
+    crate::access::runtime::run("waiting for the deadline", async move { deadline.passes().await }).unwrap();
+}
+
 /// Starts the boot bound of `session` now, as the engine does when it resumes the VM. The tests start it after the
 /// connect, so how long the connect took cannot matter.
 pub(crate) fn arm_boot_bound(session: &SshSession, limit: Duration) -> Deadline {
@@ -653,6 +660,28 @@ fn a_command_whose_bound_passes_before_its_channel_is_open_has_not_started(#[fix
     };
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     assert!(rig.sshd.commands().is_empty(), "{:?}", rig.sshd.commands());
+}
+
+/// What a request is sent under until its sender says otherwise: a session without it could wait for ever on a server
+/// that opens no channel.
+#[skuld::test]
+fn a_session_is_under_the_deadline_of_the_attempts_that_made_it(#[fixture(unicode_home)] home: &Path) {
+    let rig = Rig::new(home);
+    for attempts in [Attempts::Once, Attempts::UntilUp] {
+        let (deadline, _still) = deadline_on_demand();
+        let attempts = attempts(deadline.clone());
+
+        let session = SshSession::connect_by(&rig.target(), FAST, VmExit::never(), attempts.clone(), &NullProgress)
+            .unwrap_or_else(|e| panic!("{attempts:?}: {e:?}"));
+
+        let kept = session.inner.deadline.0.borrow().as_ref().map(Deadline::at);
+        assert_eq!(kept, Some(deadline.at()), "{attempts:?}");
+    }
+    let running = rig.connect();
+    assert!(
+        running.inner.deadline.0.borrow().is_none(),
+        "one attempt at a guest that is up leaves no deadline"
+    );
 }
 
 /// The session's bound covers sending the command, and the answer's covers its status: the command below never ends, and
@@ -912,6 +941,51 @@ fn the_deadline_gate_follows_changes_while_a_wait_is_in_flight() {
             armed.elapsed()
         );
     });
+}
+
+#[skuld::test]
+fn a_deadline_that_was_replaced_ends_nothing_though_it_has_passed_since() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let after = |seconds| {
+        let limit = Duration::from_secs(seconds);
+        deadline_at(limit, (tokio::time::Instant::now() + limit).into_std()).0
+    };
+    runtime.block_on(async {
+        // A `select!` with no order picks at random among what is ready: each round is a chance to pick wrong.
+        for round in 0..64 {
+            let gate = DeadlineGate::new(Some(after(10)));
+            let mut passed = std::pin::pin!(gate.passed());
+            assert!(passed.as_mut().now_or_never().is_none(), "round {round}: early");
+
+            gate.set(Some(after(3600)));
+            tokio::time::advance(Duration::from_secs(20)).await;
+
+            let ended = passed.as_mut().now_or_never().map(|deadline| deadline.limit);
+            assert_eq!(ended, None, "round {round}: ended by the deadline that was replaced");
+        }
+    });
+}
+
+#[skuld::test]
+fn a_refused_connect_keeps_the_error_of_the_connection_as_its_source() {
+    let refused = Failure::Tcp(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+    let ctx = Context {
+        addr: refused_addr(),
+        user: "user".to_owned(),
+        serial_log: std::path::PathBuf::from("serial.log"),
+    };
+
+    let error = Error::from(RequestError::not_sent(refused.into_error(&ctx, None)));
+
+    let source = std::error::Error::source(&error).expect("a source");
+    let source = source
+        .downcast_ref::<std::io::Error>()
+        .expect("the error of the connection");
+    assert_eq!(source.kind(), std::io::ErrorKind::ConnectionRefused);
 }
 
 #[skuld::test]

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use super::ops_tests::{running_instance, shut_down_by, shut_down_by_telling, within, without_waiting};
+use super::ops_tests::{running_instance, shut_down_by, shut_down_by_telling, without_waiting};
 use super::stop_tests::{assert_bounded, record_unfinished};
 use super::{StopBounds, request_shutdown};
 use crate::access::RequestError;
@@ -17,7 +17,7 @@ use crate::engine::engine_tests::{
 };
 use crate::exit::{ExitStatus, ExitWidth, conclude};
 use crate::instance::dir::InstanceDir;
-use crate::test_support::fixtures::{MemoryProgress, unicode_home};
+use crate::test_support::fixtures::{MemoryProgress, TO_THE_END, unicode_home};
 use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
 use crate::{Error, ErrorKind, Guest, Instance};
 
@@ -87,7 +87,7 @@ fn a_stop_that_reconnects_after_sending_nothing_has_the_mark_it_found(#[fixture(
             .push(text.contains("\"shutdown_requested\": true"));
     });
 
-    instance.stop(&within(5000, false)).unwrap();
+    instance.stop(&TO_THE_END).unwrap();
 
     assert_eq!(*seen.lock().unwrap(), [false, false], "the record at each login");
     assert_eq!(fx.server.commands(), ["exit 0"]);
@@ -95,14 +95,15 @@ fn a_stop_that_reconnects_after_sending_nothing_has_the_mark_it_found(#[fixture(
 
 #[skuld::test]
 fn a_stop_marks_the_machine_before_the_shutdown_command_runs(#[fixture(unicode_home)] home: &Path) {
-    let (fx, stub, instance) = shut_down_by(home, "hold");
-    stub.never_end();
+    let (fx, _stub, instance) = shut_down_by(home, "hold");
 
     std::thread::scope(|scope| {
-        let stop = scope.spawn(|| instance.stop(&within(5000, false)));
+        let stop = scope.spawn(|| instance.stop(&TO_THE_END));
         fx.server.wait_for_commands(1);
         let marked = is_marked(instance.dir());
-        stop.join().unwrap().expect_err("the command hangs");
+        // The guest goes down under its command.
+        fx.server.drop_connections();
+        stop.join().unwrap().unwrap();
         assert!(marked, "the command ran and the machine was not marked");
     });
 }

@@ -22,8 +22,8 @@ pub struct Refusing {
     link: AtomicBool,
     /// Reads on every link fail with this kind of error.
     read_error: Arc<Mutex<Option<std::io::ErrorKind>>>,
-    /// Writes on every link fail with this kind of error.
-    write_error: Arc<Mutex<Option<std::io::ErrorKind>>>,
+    /// Writes on every link fail with this kind of error once this many more bytes are out.
+    write_error: Arc<Mutex<Option<(usize, std::io::ErrorKind)>>>,
     /// The deadlines its links were given.
     deadlines: Arc<Mutex<Vec<Option<Instant>>>>,
 }
@@ -72,7 +72,12 @@ impl Refusing {
     /// Makes every write, on links made already too, fail with an error of `kind`.
     #[cfg(any(windows, target_os = "macos"))]
     pub fn fail_writes_with(&self, kind: std::io::ErrorKind) {
-        *self.write_error.lock().unwrap() = Some(kind);
+        self.fail_writes_after(0, kind);
+    }
+
+    /// [`Refusing::fail_writes_with`] once `bytes` more bytes are out.
+    pub fn fail_writes_after(&self, bytes: usize, kind: std::io::ErrorKind) {
+        *self.write_error.lock().unwrap() = Some((bytes, kind));
     }
 }
 
@@ -112,7 +117,7 @@ impl ProcessWatch for Refusing {
 struct FailingLink {
     link: Box<dyn Link>,
     read_error: Arc<Mutex<Option<std::io::ErrorKind>>>,
-    write_error: Arc<Mutex<Option<std::io::ErrorKind>>>,
+    write_error: Arc<Mutex<Option<(usize, std::io::ErrorKind)>>>,
     deadlines: Arc<Mutex<Vec<Option<Instant>>>>,
 }
 
@@ -138,7 +143,12 @@ impl Write for FailingLink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let failure = *self.write_error.lock().unwrap();
         match failure {
-            Some(kind) => Err(kind.into()),
+            Some((0, kind)) => Err(kind.into()),
+            Some((left, kind)) => {
+                let written = self.link.write(&buf[..buf.len().min(left)])?;
+                *self.write_error.lock().unwrap() = Some((left - written, kind));
+                Ok(written)
+            }
             None => self.link.write(buf),
         }
     }

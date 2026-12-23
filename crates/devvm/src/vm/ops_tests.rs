@@ -9,9 +9,11 @@ use std::time::Duration;
 use cosca::identity::{ProcessId, ProcessIdRecord};
 use secrecy::ExposeSecret;
 
+use super::{StopBounds, StopOutcome};
 use crate::access::VmExit;
+use crate::access::session::session_tests::deadline_on_demand;
 use crate::backend::table::table_tests::as_qemu;
-use crate::backend::{MachineRecord, NOT_ASKED};
+use crate::backend::{Backend, MachineRecord, NOT_ASKED};
 use crate::engine::engine_tests::{
     EngineFixture, engine_fixture, engine_with_bound, gone_process, instance_in, is_there, memory, record_machine,
     running_machine, stub_fixture, watch_with, watched, write_conf,
@@ -540,6 +542,21 @@ fn stop_with_kill_of_a_guest_that_takes_the_command_and_stays_up_kills_the_machi
     );
 }
 
+/// Stops the machine of `instance`, found as `stub` finds it, within `bounds` and without a kill.
+fn stop_within(
+    fx: &EngineFixture,
+    stub: &StubBackend,
+    instance: &Instance,
+    bounds: &StopBounds,
+) -> crate::Result<StopOutcome> {
+    let dir = instance.dir();
+    let op = dir.op_exclusive().unwrap();
+    let record = dir.record().unwrap();
+    let guest = fx.engine.guests().os(record.guest).unwrap();
+    let mut machine = stub.attach(&record.machine.unwrap().machine).unwrap();
+    super::stop(&fx.engine, dir, &op, &*guest, &mut *machine, bounds, false, false)
+}
+
 /// The command reached the guest, so a timeout that passes under it is a guest that stayed up.
 #[skuld::test]
 fn stop_whose_command_hangs_ends_at_the_timeout_and_does_not_say_the_guest_was_never_asked(
@@ -547,15 +564,22 @@ fn stop_whose_command_hangs_ends_at_the_timeout_and_does_not_say_the_guest_was_n
 ) {
     let (fx, stub, instance) = shut_down_by(home, "hold");
     stub.never_end();
+    let (deadline, lets_pass) = deadline_on_demand();
 
-    // Long enough to connect on any machine: a timeout that passed before is the other message.
-    let error = instance.stop(&within(5000, false)).expect_err("the command hangs");
+    let stopped = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            fx.server.wait_for_commands(1);
+            lets_pass.now();
+        });
+        stop_within(&fx, &stub, &instance, &StopBounds::Within(deadline))
+    });
 
+    let error = stopped.err().expect("the command hangs");
     assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
-    assert!(error.message().contains("did not power off within 5s"), "{error}");
+    assert!(error.message().contains("did not power off within 1h"), "{error}");
     assert!(!error.message().contains(NOT_ASKED), "{error}");
     assert_eq!(fx.server.commands(), ["hold"]);
-    assert!(recorded(&instance).is_some(), "the machine is still recorded");
+    assert_eq!(stub.calls(), ["attach", "await_end"]);
 }
 
 /// A guest that goes down accepts connections and drops them: there is time left, so a kill would come too early.
@@ -589,10 +613,18 @@ fn stop_whose_sessions_all_end_before_the_command_is_sent_fails_at_the_timeout(#
     let (fx, stub, instance) = shut_down_by(home, "exit 0");
     fx.server.drop_on_channel_opens(usize::MAX);
 
-    // Long enough to connect twice on any machine.
-    let error = instance
-        .stop(&within(5000, false))
-        .expect_err("the command cannot be sent");
+    let (deadline, lets_pass) = deadline_on_demand();
+    let mut logins = 0;
+    fx.server.on_login(move || {
+        logins += 1;
+        if logins == 2 {
+            lets_pass.now();
+        }
+    });
+
+    let error = stop_within(&fx, &stub, &instance, &StopBounds::Within(deadline))
+        .err()
+        .expect("the command cannot be sent");
 
     assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
     assert!(error.message().contains(NOT_ASKED), "{error}");
@@ -600,7 +632,7 @@ fn stop_whose_sessions_all_end_before_the_command_is_sent_fails_at_the_timeout(#
         error.message().contains("the channel could not be opened"),
         "names how the sessions ended: {error}"
     );
-    assert!(fx.server.connections() > 1, "one attempt");
+    assert_eq!(fx.server.connections(), 2);
     assert_eq!(stub.calls(), ["attach"], "nothing is awaited or killed");
 }
 
@@ -786,7 +818,12 @@ fn stop_with_kill_and_without_a_timeout_kills_a_guest_that_cannot_be_reached(#[f
 fn a_second_stop_that_cannot_reach_the_guest_speaks_only_of_itself(#[fixture(unicode_home)] home: &Path) {
     let (fx, stub, instance) = shut_down_by(home, "exit 0");
     stub.never_end();
-    instance.stop(&within(5000, false)).expect_err("the guest stays up");
+    instance
+        .stop(&StopOptions {
+            wait: StopWait::Within(Duration::from_secs(3600)),
+            kill: false,
+        })
+        .expect_err("the guest stays up");
     assert_eq!(fx.server.commands(), ["exit 0"]);
     // Its sshd has gone with the shutdown under way.
     record_machine(instance.dir(), &running_machine(home, refused_addr()));

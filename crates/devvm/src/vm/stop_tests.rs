@@ -5,22 +5,30 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{StopBounds, send_request, shut_down};
-use crate::access::session::session_tests::deadline_on_demand;
+use secrecy::ExposeSecret;
+
+use super::ops_tests::shut_down_by;
+use super::{StopBounds, request_shutdown, send_request, shut_down};
+use crate::access::session::session_tests::{deadline_on_demand, wait_until_passed};
 use crate::access::{Keepalive, RequestError, VmExit, WaitError};
-use crate::backend::{AwaitEndOutcome, AwaitGoneOutcome, Backend, KillOutcome, NOT_ASKED, process_remains_text};
-use crate::engine::DEFAULT_BOOT_BOUND;
+use crate::backend::table::table_tests::as_qemu;
+use crate::backend::{
+    AwaitEndOutcome, AwaitGoneOutcome, Backend, KillOutcome, MachineRecord, NOT_ASKED, process_remains_text,
+};
 use crate::engine::engine_tests::{
-    EngineFixture, dead_machine, instance_in, record_machine, running_machine, stub_fixture, watch_with,
+    EngineFixture, dead_machine, engine_with_bound, instance_in, record_machine, running_machine, stub_fixture,
+    watch_with,
 };
 use crate::engine::keys::ensure_keys;
+use crate::engine::{DEFAULT_BOOT_BOUND, NoHooks};
 use crate::exit::{ExitStatus, ExitWidth, conclude};
 use crate::instance::dir::InstanceDir;
-use crate::instance::record::record_tests::{launched, unfinished};
-use crate::test_support::fixtures::unicode_home;
+use crate::instance::record::record_tests::unfinished;
+use crate::test_support::fixtures::{ChannelProgress, unicode_home};
 use crate::test_support::host::TestHost;
 use crate::test_support::sshd::{SshdOptions, TestSshd};
 use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
+use crate::vm::vm_tests::queued;
 use crate::{Error, ErrorKind, Instance, StopOptions, StopWait};
 
 /// No wait in these tests lasts: the stub says at once that its deadline has passed.
@@ -316,17 +324,85 @@ fn a_build_presses_the_power_button_and_waits_without_a_bound(#[fixture(unicode_
     );
 }
 
-/// The deadline of connecting ends no part of a build's request. The server never confirms the channel, so what the wait
-/// ends with is the VM's exit, which comes only once the channel is asked for.
+/// The time of a stop is the guest's: the wait for other commands on the instance is not taken from it.
 #[skuld::test]
-fn the_deadline_of_connecting_does_not_end_the_request_of_a_build(#[fixture(unicode_home)] home: &Path) {
-    use secrecy::ExposeSecret;
+fn the_time_of_a_stop_starts_once_it_holds_the_instance(#[fixture(unicode_home)] home: &Path) {
+    let handshake = Keepalive::STANDARD.handshake_bound().unwrap();
+    for (name, wait, bound) in [
+        ("t", TIMEOUT, HOUR),
+        ("zero", ZERO, handshake),
+        ("none", NO_TIMEOUT, DEFAULT_BOOT_BOUND),
+    ] {
+        let home = &home.join(name);
+        std::fs::create_dir_all(home).unwrap();
+        let (mut fx, stub, _) = stub_fixture(home, Attach::Running);
+        let dir = instance_in(&fx, "foo", home);
+        record_machine(&dir, &dead_machine(Vec::new()));
+        let (progress, messages) = ChannelProgress::new();
+        fx.engine = engine_with_bound(
+            fx.env.dirs.clone(),
+            &TestHost,
+            as_qemu(stub.clone()),
+            fx.guests.clone(),
+            progress,
+            DEFAULT_BOOT_BOUND,
+            Arc::new(NoHooks),
+        );
+        let instance = Instance::open_in(&fx.engine, "foo").unwrap();
+        let other = dir.op_exclusive().unwrap();
 
+        let released = std::thread::scope(|scope| {
+            let stop = scope.spawn(|| instance.stop(&StopOptions { wait, kill: false }));
+            queued(&messages, 1);
+            let released = Instant::now();
+            drop(other);
+            stop.join().unwrap().unwrap();
+            released
+        });
+
+        let deadlines = stub.deadlines();
+        let Some((WaitKind::Sent, Some(sent))) = deadlines.first() else {
+            panic!("{name}: {deadlines:?}");
+        };
+        assert!(*sent >= released + bound, "{name}: the wait for the instance counted");
+    }
+}
+
+/// A build's guest that drops the session before the command is sent is asked again, as a stop's is.
+#[skuld::test]
+fn a_build_asks_again_after_a_session_that_ended_before_the_command_was_sent(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, instance) = shut_down_by(home, "exit 0");
+    fx.server.drop_on_channel_opens(1);
+    let dir = instance.dir();
+    let op = dir.op_exclusive().unwrap();
+    let record = dir.record().unwrap();
+    let guest = fx.engine.guests().os(record.guest).unwrap();
+    let mut machine = stub.attach(&record.machine.unwrap().machine).unwrap();
+
+    shut_down(&fx.engine, dir, &op, &*guest, &mut *machine).unwrap();
+
+    assert_eq!(fx.server.connections(), 2);
+    assert_eq!(fx.server.commands(), ["exit 0"]);
+    assert_eq!(stub.deadlines(), [(WaitKind::End, None)]);
+}
+
+/// The instance `foo` whose guest is shut down by a command, over an SSH server that never confirms a channel.
+struct HeldChannel {
+    fx: EngineFixture,
+    stub: Arc<StubBackend>,
+    dir: InstanceDir,
+    sshd: Arc<TestSshd>,
+    record: MachineRecord,
+}
+
+fn held_channel(home: &Path) -> HeldChannel {
     let (fx, stub, _) = stub_fixture(home, Attach::Running);
     fx.guests.shuts_down_by("exit 0");
     let dir = instance_in(&fx, "foo", home);
-    let op = dir.op_exclusive().unwrap();
-    let keys = ensure_keys(&dir, &op, &TestHost, &mut |_| {}).unwrap();
+    let keys = {
+        let op = dir.op_exclusive().unwrap();
+        ensure_keys(&dir, &op, &TestHost, &mut |_| {}).unwrap()
+    };
     let sshd = Arc::new(TestSshd::start(SshdOptions {
         client_public: keys.client_public.clone(),
         hold_channel_opens: true,
@@ -334,27 +410,69 @@ fn the_deadline_of_connecting_does_not_end_the_request_of_a_build(#[fixture(unic
     }));
     sshd.install(&keys.client_public, keys.host_private.expose_secret());
     let record = running_machine(home, sshd.addr());
-    let held = sshd.clone();
+    record_machine(&dir, &record);
+    HeldChannel {
+        fx,
+        stub,
+        dir,
+        sshd,
+        record,
+    }
+}
+
+#[skuld::test]
+fn a_stop_that_does_not_wait_gives_up_on_a_server_that_opens_no_channel(#[fixture(unicode_home)] home: &Path) {
+    let held = held_channel(home);
+    let op = held.dir.op_exclusive().unwrap();
+    let mut machine = held.stub.attach(&held.record).unwrap();
+    let guest = held.fx.engine.guests().os(held.dir.record().unwrap().guest).unwrap();
+    let (deadline, lets_pass) = deadline_on_demand();
+    let bounds = StopBounds::NoWait(deadline);
+
+    let asked = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            held.sshd.wait_for_held_request();
+            lets_pass.now();
+        });
+        request_shutdown(&held.fx.engine, &held.dir, &op, &*guest, &mut *machine, &bounds, false)
+    });
+
+    assert!(
+        matches!(asked, Err(RequestError::NotSent(WaitError::OutOfTime(_)))),
+        "{asked:?}"
+    );
+    assert!(held.sshd.commands().is_empty(), "{:?}", held.sshd.commands());
+}
+
+/// The deadline of connecting ends no part of a build's request. The server never confirms the channel, so what the wait
+/// ends with is the VM's exit, which comes only once the channel is asked for.
+#[skuld::test]
+fn the_deadline_of_connecting_does_not_end_the_request_of_a_build(#[fixture(unicode_home)] home: &Path) {
+    let held = held_channel(home);
+    let sshd = held.sshd.clone();
     watch_with(
-        &fx.engine,
-        record.process.clone(),
+        &held.fx.engine,
+        held.record.process.clone(),
         VmExit::when(move || {
-            held.wait_for_held_request();
+            sshd.wait_for_held_request();
             Ok(())
         })
         .unwrap(),
     );
-    dir.update(&op, &mut |r| r.machine = Some(launched(record.clone())))
-        .unwrap();
-    let mut machine = stub.attach(&record).unwrap();
-    let guest = fx.engine.guests().os(dir.record().unwrap().guest).unwrap();
+    let op = held.dir.op_exclusive().unwrap();
+    let mut machine = held.stub.attach(&held.record).unwrap();
+    let guest = held.fx.engine.guests().os(held.dir.record().unwrap().guest).unwrap();
     let (connect, lets_pass) = deadline_on_demand();
     // The session is up by the time the command is wrapped, and its channel is not asked for yet.
-    fx.guests.on_wrap(move || lets_pass.now());
+    let passing = connect.clone();
+    held.fx.guests.on_wrap(move || {
+        lets_pass.now();
+        wait_until_passed(passing.clone());
+    });
     let bounds = StopBounds::Unbounded { connect, send: None };
 
-    let asked = send_request(&fx.engine, &dir, &op, &*guest, &mut *machine, &bounds, None);
+    let asked = send_request(&held.fx.engine, &held.dir, &op, &*guest, &mut *machine, &bounds, None);
 
     asked.expect("a VM that has exited needs no asking");
-    assert!(sshd.commands().is_empty(), "{:?}", sshd.commands());
+    assert!(held.sshd.commands().is_empty(), "{:?}", held.sshd.commands());
 }
