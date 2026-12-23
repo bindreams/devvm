@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::access::session::RETRY_PAUSE;
 use crate::access::{
@@ -11,7 +11,8 @@ use crate::access::{
     humanly, is_vm_exited,
 };
 use crate::backend::{
-    AwaitEndOutcome, KillOutcome, MACOS_PROCESS_END_BOUND, Machine, NOT_ASKED, RequestBounds, process_remains_text,
+    AwaitEndOutcome, KillOutcome, MACOS_PROCESS_END_BOUND, Machine, MachineRecord, NOT_ASKED, RequestBounds,
+    process_remains_text,
 };
 use crate::contain::VmProcess;
 use crate::engine::Engine;
@@ -33,7 +34,7 @@ pub(crate) mod ops_tests;
 mod requested_tests;
 #[cfg(test)]
 #[path = "stop_tests.rs"]
-mod stop_tests;
+pub(crate) mod stop_tests;
 
 pub(super) fn run(guest: &dyn GuestOs, session: &SshSession, cmd: &Command) -> Result<Output> {
     session.exec_collect(guest.command_line(cmd)?)
@@ -98,56 +99,30 @@ pub(super) fn copy_out(
         .copy_out(src, dest, engine.host(), guest, engine.progress().as_ref())
 }
 
-/// Ends `machine`, the machine of `dir`, gracefully, as `guest` is shut down ([`GuestOs::shutdown`]), and returns once
-/// its process has exited, however long the guest takes: a stop within [`StopBounds::of_build`]. A guest that cannot be
-/// asked is the error, and the machine is left running. Any failure names the serial log.
-pub(super) fn shut_down(
-    engine: &Engine,
-    dir: &InstanceDir,
-    op: &impl OpHeld,
-    guest: &dyn GuestOs,
-    machine: &mut dyn Machine,
-) -> Result<()> {
-    let serial_log = machine.record().serial_log;
-    end_by_guest(engine, dir, op, guest, machine).map_err(|e| e.of_guest(&serial_log))
-}
-
-fn end_by_guest(
-    engine: &Engine,
-    dir: &InstanceDir,
-    op: &impl OpHeld,
-    guest: &dyn GuestOs,
-    machine: &mut dyn Machine,
-) -> Result<()> {
-    let bounds = StopBounds::of_build(engine)?;
-    send_request(engine, dir, op, guest, machine, &bounds, None)?;
-    machine.await_end()
-}
-
 /// Until when each phase of [`Instance::stop`](crate::Instance::stop) may go on once it holds the op lock: [`StopWait`]
-/// resolved. D is one deadline, made here: the timeout from now, or the handshake bound for a stop that does not wait.
+/// resolved. D is one deadline, made here: the timeout from now, or the handshake bound for a stop that does not wait. The
+/// timeout is both deadlines of `Within`; the shutdown of a build's VM has two ([`shut_down`]).
 ///
 /// | phase | `Within` | `NoWait` | `Unbounded` |
 /// |---|---|---|---|
-/// | find: the end of a machine that no longer runs | D | D | none |
-/// | connect | D | D, one attempt | the engine's boot bound |
-/// | send: until the request is sent | D | D | `send` |
-/// | answer: the answer to the request | D | D | none |
-/// | end: the power-off | D | one look | none |
+/// | find: the end of a machine that no longer runs | `ended` | D | none |
+/// | connect | `sent` | D, one attempt | the engine's boot bound |
+/// | send: until the request is sent | `sent` | D | the deadline of connect |
+/// | answer: the answer to the request | `ended` | D | none |
+/// | end: the power-off | `ended` | one look | none |
 ///
-/// How the request ended decides whether the end phase comes ([`after_request`]). A build has none after a request that
-/// failed: it ends with that error.
+/// How the request ended decides whether the end phase comes ([`after_request`]).
 ///
 /// The wait for the op lock comes before these and has none. A kill comes after them, with a bound of its own
 /// ([`Machine::kill`]).
 pub(super) enum StopBounds {
-    Within(Deadline),
-    NoWait(Deadline),
-    Unbounded {
-        connect: Deadline,
-        /// `connect` for a stop, and `None` for a build.
-        send: Option<Deadline>,
+    Within {
+        sent: Deadline,
+        ended: Deadline,
     },
+    NoWait(Deadline),
+    /// The deadline of connecting and sending.
+    Unbounded(Deadline),
 }
 
 impl StopBounds {
@@ -157,25 +132,19 @@ impl StopBounds {
                 Keepalive::STANDARD.handshake_bound()?,
             )?)),
             StopWait::Within(timeout) => match Deadline::start(timeout) {
-                Ok(deadline) => Ok(StopBounds::Within(deadline)),
+                Ok(deadline) => Ok(StopBounds::within(deadline)),
                 Err(_too_long) => StopBounds::start(engine, StopWait::Unbounded),
             },
-            StopWait::Unbounded => {
-                let connect = Deadline::start(engine.boot_bound())?;
-                Ok(StopBounds::Unbounded {
-                    send: Some(connect.clone()),
-                    connect,
-                })
-            }
+            StopWait::Unbounded => Ok(StopBounds::Unbounded(Deadline::start(engine.boot_bound())?)),
         }
     }
 
-    /// The bounds of a guest that a build shuts down: only connecting to it has one.
-    fn of_build(engine: &Engine) -> Result<StopBounds> {
-        Ok(StopBounds::Unbounded {
-            connect: Deadline::start(engine.boot_bound())?,
-            send: None,
-        })
+    /// One deadline for every phase.
+    pub(super) fn within(deadline: Deadline) -> StopBounds {
+        StopBounds::Within {
+            sent: deadline.clone(),
+            ended: deadline,
+        }
     }
 
     pub(super) fn find(&self) -> Option<Instant> {
@@ -186,40 +155,59 @@ impl StopBounds {
     fn connect(&self) -> Attempts {
         match self {
             StopBounds::NoWait(deadline) => Attempts::Once(deadline.clone()),
-            StopBounds::Within(deadline) | StopBounds::Unbounded { connect: deadline, .. } => {
+            StopBounds::Within { sent: deadline, .. } | StopBounds::Unbounded(deadline) => {
                 Attempts::UntilUp(deadline.clone().into())
             }
         }
     }
 
-    fn send(&self) -> Option<Deadline> {
+    fn send(&self) -> &Deadline {
         match self {
-            StopBounds::Within(deadline) | StopBounds::NoWait(deadline) => Some(deadline.clone()),
-            StopBounds::Unbounded { send, .. } => send.clone(),
+            StopBounds::Within { sent: deadline, .. }
+            | StopBounds::NoWait(deadline)
+            | StopBounds::Unbounded(deadline) => deadline,
         }
     }
 
     fn answer(&self) -> Option<Deadline> {
         match self {
-            StopBounds::Within(deadline) | StopBounds::NoWait(deadline) => Some(deadline.clone()),
-            StopBounds::Unbounded { .. } => None,
+            StopBounds::Within { ended: deadline, .. } | StopBounds::NoWait(deadline) => Some(deadline.clone()),
+            StopBounds::Unbounded(_) => None,
         }
     }
 }
 
-/// How [`stop`] went.
+/// Who ends a machine.
+#[derive(Clone, Copy)]
+enum Stopper {
+    /// [`Instance::stop`](crate::Instance::stop).
+    Command { kill: bool, no_wait: bool },
+    /// A build. It kills a VM that fails to shut down.
+    Build,
+}
+
+impl Stopper {
+    /// `error`, which names a process that remains, with what becomes of that process.
+    fn naming_who_waits(self, error: Error) -> Error {
+        match self {
+            Stopper::Command { .. } => error.with_step(START_WAITS),
+            Stopper::Build => error,
+        }
+    }
+}
+
+/// How [`stop`] or [`shut_down`] ended a machine, which no longer runs.
 pub(super) enum StopOutcome {
     Ended,
-    /// The guest was asked to shut down and not waited for.
-    Requested,
-    /// The machine was killed; what the stop reports.
-    Killed(Error),
+    /// The stop fails with this error.
+    Failed(Error),
 }
 
 pub(super) const POWERING_OFF: &str = "waiting for the guest to power off";
 
-/// Stops `machine`, the machine of `dir`, within `bounds`, and with `kill` kills it when that fails. An error leaves the
-/// machine recorded: it still runs, or macOS's process for it does. Any failure names the serial log. `found` is its
+/// Stops `machine`, the machine of `dir`, within `bounds`, and with `kill` kills it when that fails. `None` is a guest
+/// that was asked to shut down and not waited for. An error leaves the machine recorded: it still runs, or macOS's
+/// process for it does. Any failure names the serial log. `found` is the machine's
 /// [`shutdown_requested`](crate::instance::record::RecordedMachine::shutdown_requested), read under `op`.
 #[allow(clippy::too_many_arguments, reason = "one caller, which has each of them")]
 pub(super) fn stop(
@@ -231,30 +219,90 @@ pub(super) fn stop(
     bounds: &StopBounds,
     found: bool,
     kill: bool,
-) -> Result<StopOutcome> {
+) -> Result<Option<StopOutcome>> {
     let task = engine
         .progress()
         .task(format!("stopping {}", dir.name()), Total::Unknown);
+    show_request(guest, &task);
+    let request = request_shutdown(engine, dir, op, guest, machine, bounds, found);
+    let warn = &mut warn_for(engine, dir);
+    let Some(after) = after_request(request, found, bounds, kill, machine, &task, warn) else {
+        task.finish();
+        return Ok(None);
+    };
+    let no_wait = matches!(bounds, StopBounds::NoWait(_));
+    let outcome = end(after, Stopper::Command { kill, no_wait }, machine, &task)?;
+    if let StopOutcome::Ended = outcome {
+        task.finish();
+    }
+    Ok(Some(outcome))
+}
+
+/// How long the guest of a build's step gets to power off before its VM is killed: a failure bound for a guest that
+/// hangs, past any healthy shutdown. A Windows guest that installs updates is the slowest: Windows gives its servicing
+/// service (`TrustedInstaller`) an hour, and waits about 1.6 times that while the service reports progress.
+const BUILD_SHUTDOWN_BOUND: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Shuts down `machine`, the machine of `dir` and the VM of a build's step, as [`stop`] does with `kill`. The guest has
+/// to be asked within the engine's boot bound and off within [`BUILD_SHUTDOWN_BOUND`], both from now. A failed request is
+/// final: the step fails even if the VM has ended by itself, and a VM that still runs is killed at once. A VM that is
+/// gone without a failed request counts as shut down. The record keeps no mark of the request: no `start` follows.
+/// `task` is the step's, which shows what is waited for.
+pub(super) fn shut_down(
+    engine: &Engine,
+    dir: &InstanceDir,
+    op: &OpExclusive,
+    guest: &dyn GuestOs,
+    machine: &mut dyn Machine,
+    task: &Task,
+) -> Result<StopOutcome> {
+    let ended = Deadline::start(BUILD_SHUTDOWN_BOUND)?;
+    let bounds = StopBounds::Within {
+        sent: Deadline::start(engine.boot_bound())?,
+        ended: ended.clone(),
+    };
+    show_request(guest, task);
+    let after = match send_request(engine, dir, op, guest, machine, &bounds, None) {
+        Ok(()) => await_power_off(&ended, None, machine, task),
+        Err(request) => {
+            // The disk would become a layer, and a VM that is gone after a failed request may have crashed.
+            const BY_ITSELF: &str = "the VM ended by itself";
+            let serial_log = machine.record().serial_log;
+            let error = Unconfirmed::of(request, &bounds, false)
+                .into_error()
+                .of_guest(&serial_log);
+            match machine.await_end_by(Instant::now()) {
+                Ok(AwaitEndOutcome::Ended) => return Ok(StopOutcome::Failed(error.with_step(BY_ITSELF))),
+                Ok(AwaitEndOutcome::ProcessRemains) => {
+                    return Err(naming_process(error.with_step(BY_ITSELF), &serial_log));
+                }
+                Ok(AwaitEndOutcome::StillRunning) => AfterRequest::Fails(error),
+                Err(look) => AfterRequest::Fails(naming_look(error, &look)),
+            }
+        }
+    };
+    end(after, Stopper::Build, machine, task)
+}
+
+/// Shows in `task` what asking `guest` to shut down waits for.
+fn show_request(guest: &dyn GuestOs, task: &Task) {
     if let Shutdown::Command(_) = guest.shutdown() {
         task.status(WAITING_FOR_SSH);
     }
-    let no_wait = matches!(bounds, StopBounds::NoWait(_));
+}
+
+/// Ends `machine` as `stopper` does once its request has ended as `after` says, under the `task` of the caller, who
+/// finishes it.
+fn end(after: AfterRequest, stopper: Stopper, machine: &mut dyn Machine, task: &Task) -> Result<StopOutcome> {
     let serial_log = machine.record().serial_log;
-    let request = request_shutdown(engine, dir, op, guest, machine, bounds, found);
-    let warn = &mut warn_for(engine, dir);
-    let error = match after_request(request, found, bounds, kill, machine, &task, warn) {
-        AfterRequest::Ended => {
-            task.finish();
-            return Ok(StopOutcome::Ended);
+    let error = match after {
+        AfterRequest::Ended => return Ok(StopOutcome::Ended),
+        AfterRequest::ProcessRemains => {
+            return Err(stopper.naming_who_waits(process_remains_in_time(&serial_log)));
         }
-        AfterRequest::Requested => {
-            task.finish();
-            return Ok(StopOutcome::Requested);
-        }
-        AfterRequest::ProcessRemains => return Err(process_remains_in_time(&serial_log)),
         AfterRequest::Fails(error) => error.of_guest(&serial_log),
     };
-    if !kill {
+    if let Stopper::Command { kill: false, .. } = stopper {
         return Err(match error.kind() {
             ErrorKind::TimedOut => error.with_step("the VM is still running, and --kill would end it"),
             _ => error,
@@ -266,17 +314,39 @@ pub(super) fn stop(
         .map_err(|failed| {
             failed.with_step_naming(&error, |error| format!("the VM was to be killed because of {error}"))
         })?;
-    let error = if no_wait && error.kind() != ErrorKind::TimedOut {
-        error.with_context(ErrorKind::TimedOut, "the VM was killed without waiting for the guest")
-    } else {
-        error.with_step("the VM was killed")
+    let error = match stopper {
+        Stopper::Command { no_wait: true, .. } if error.kind() != ErrorKind::TimedOut => {
+            error.with_context(ErrorKind::TimedOut, "the VM was killed without waiting for the guest")
+        }
+        Stopper::Command { .. } | Stopper::Build => error.with_step("the VM was killed"),
     };
     match killed {
-        KillOutcome::Ended => Ok(StopOutcome::Killed(error)),
-        KillOutcome::ProcessRemains => {
-            let remains = process_remains_text(&serial_log, error.serial_log());
-            Err(error.with_step(remains).with_step(START_WAITS))
-        }
+        KillOutcome::Ended => Ok(StopOutcome::Failed(error)),
+        KillOutcome::ProcessRemains => Err(stopper.naming_who_waits(naming_process(error, &serial_log))),
+    }
+}
+
+/// `error` of a VM that has ended, naming macOS's process for it, which still holds `serial_log`.
+fn naming_process(error: Error, serial_log: &Path) -> Error {
+    let remains = process_remains_text(serial_log, error.serial_log());
+    error.with_step(remains)
+}
+
+/// `outcome` once `machine`, the machine of `dir`, is no longer recorded. A failure is its error.
+pub(super) fn retire(
+    engine: &Engine,
+    dir: &InstanceDir,
+    op: &OpExclusive,
+    machine: &MachineRecord,
+    outcome: StopOutcome,
+) -> Result<StopOutcome> {
+    let retired = dir.retire_machine(op, machine, engine.host(), &mut warn_for(engine, dir));
+    match outcome {
+        StopOutcome::Failed(error) => Err(match retired {
+            Ok(()) => error,
+            Err(e) => error.with_step_naming(&e, |e| format!("the machine is still recorded ({e})")),
+        }),
+        StopOutcome::Ended => retired.map(|()| outcome),
     }
 }
 
@@ -284,8 +354,6 @@ pub(super) fn stop(
 enum AfterRequest {
     /// It succeeds: the VM has ended.
     Ended,
-    /// It succeeds: the guest was asked, and the stop does not wait for it.
-    Requested,
     /// It fails and kills nothing: the VM has ended, and macOS's process for it has not.
     ProcessRemains,
     /// It fails with this error, and with `kill` kills the VM first.
@@ -298,7 +366,38 @@ struct Unconfirmed {
     error: Error,
 }
 
-/// Waits for the end of `machine` once the `request` to its guest has ended, and says what the stop does then.
+impl Unconfirmed {
+    /// `gets_time` says whether the guest is given the end phase of `bounds` all the same.
+    fn of(request: RequestError, bounds: &StopBounds, gets_time: bool) -> Unconfirmed {
+        match request {
+            RequestError::Unanswered(e) => Unconfirmed {
+                what: "the answer to the request to shut down was lost",
+                error: e.into(),
+            },
+            RequestError::Refused(error) => Unconfirmed {
+                what: "the request to shut down was refused",
+                error,
+            },
+            RequestError::NotSent(e) => Unconfirmed {
+                what: "the request to shut down could not be sent",
+                error: match (e.map(|e| e.with_step(NOT_ASKED)), bounds) {
+                    (WaitError::OutOfTime(e), StopBounds::Within { sent, .. }) if !gets_time => e.with_context(
+                        ErrorKind::TimedOut,
+                        format!("the guest did not shut down within {}", humanly(sent.limit())),
+                    ),
+                    (WaitError::OutOfTime(e) | WaitError::Failed(e), _) => e,
+                },
+            },
+        }
+    }
+
+    fn into_error(self) -> Error {
+        self.error.with_step(self.what)
+    }
+}
+
+/// Waits for the end of `machine` once the `request` to its guest has ended, and says what the stop does then. `None`: it
+/// succeeds, as the guest was asked and the stop does not wait for it.
 ///
 /// A guest that an earlier stop asked (`found`), or that this request may have reached without a refusal, gets the end
 /// phase of `bounds`. Any other gets one look, and then the stop fails with what became of the request.
@@ -310,48 +409,16 @@ fn after_request(
     machine: &mut dyn Machine,
     task: &Task,
     warn: &mut dyn FnMut(String),
-) -> AfterRequest {
+) -> Option<AfterRequest> {
     let gets_time = match &request {
         Ok(()) | Err(RequestError::Unanswered(_)) => true,
         Err(RequestError::Refused(_) | RequestError::NotSent(_)) => found,
     };
     let sent = !matches!(request, Err(RequestError::NotSent(_)));
-    let unconfirmed = match request {
-        Ok(()) => None,
-        Err(RequestError::Unanswered(e)) => Some(Unconfirmed {
-            what: "the answer to the request to shut down was lost",
-            error: e.into(),
-        }),
-        Err(RequestError::Refused(error)) => Some(Unconfirmed {
-            what: "the request to shut down was refused",
-            error,
-        }),
-        Err(RequestError::NotSent(e)) => Some(Unconfirmed {
-            what: "the request to shut down could not be sent",
-            error: match (e.map(|e| e.with_step(NOT_ASKED)), bounds) {
-                (WaitError::OutOfTime(e), StopBounds::Within(deadline)) if !gets_time => e.with_context(
-                    ErrorKind::TimedOut,
-                    format!("the guest did not shut down within {}", humanly(deadline.limit())),
-                ),
-                (WaitError::OutOfTime(e) | WaitError::Failed(e), _) => e,
-            },
-        }),
-    };
-    match (bounds, gets_time) {
-        (StopBounds::Within(deadline), true) => {
-            task.status(POWERING_OFF);
-            match machine.await_end_by(deadline.at()) {
-                Ok(AwaitEndOutcome::Ended) => AfterRequest::Ended,
-                Ok(AwaitEndOutcome::StillRunning) => {
-                    let text = format!("the guest did not power off within {}", humanly(deadline.limit()));
-                    let error = Error::new(ErrorKind::TimedOut, text).with_serial_log(machine.serial_log());
-                    AfterRequest::Fails(naming_unconfirmed(error, unconfirmed))
-                }
-                Ok(AwaitEndOutcome::ProcessRemains) => AfterRequest::ProcessRemains,
-                Err(e) => AfterRequest::Fails(naming_unconfirmed(e, unconfirmed)),
-            }
-        }
-        (StopBounds::Unbounded { .. }, true) => {
+    let unconfirmed = request.err().map(|request| Unconfirmed::of(request, bounds, gets_time));
+    Some(match (bounds, gets_time) {
+        (StopBounds::Within { ended, .. }, true) => await_power_off(ended, unconfirmed, machine, task),
+        (StopBounds::Unbounded(_), true) => {
             // This wait may not end, and then no error names it.
             if let Some(Unconfirmed { what, error }) = &unconfirmed {
                 warn(format!("{what} ({})", error.message()));
@@ -362,29 +429,51 @@ fn after_request(
                 Err(e) => AfterRequest::Fails(naming_unconfirmed(e, unconfirmed)),
             }
         }
-        (StopBounds::NoWait(_), _) | (StopBounds::Within(_) | StopBounds::Unbounded { .. }, false) => {
+        (StopBounds::NoWait(_), _) | (StopBounds::Within { .. } | StopBounds::Unbounded(_), false) => {
             match (machine.await_end_by(Instant::now()), unconfirmed) {
                 (Ok(AwaitEndOutcome::Ended), _) => AfterRequest::Ended,
                 (Ok(AwaitEndOutcome::StillRunning), Some(unconfirmed)) => AfterRequest::Fails(unconfirmed.error),
                 (Ok(AwaitEndOutcome::StillRunning), None) if kill => {
                     AfterRequest::Fails(Error::new(ErrorKind::TimedOut, "the guest was asked to shut down"))
                 }
-                (Ok(AwaitEndOutcome::StillRunning), None) => AfterRequest::Requested,
+                (Ok(AwaitEndOutcome::StillRunning), None) => return None,
                 // The VM ended without this stop, as one that is found ended does.
                 (Ok(AwaitEndOutcome::ProcessRemains), _) if !(sent && gets_time) => {
                     await_process_end(machine, bounds.find())
                 }
                 (Ok(AwaitEndOutcome::ProcessRemains), _) if kill => AfterRequest::ProcessRemains,
-                (Ok(AwaitEndOutcome::ProcessRemains), _) => AfterRequest::Requested,
-                (Err(look), Some(unconfirmed)) => {
-                    AfterRequest::Fails(unconfirmed.error.with_step_naming(&look, |look| {
-                        format!("looking whether the VM has ended failed ({look})")
-                    }))
-                }
+                (Ok(AwaitEndOutcome::ProcessRemains), _) => return None,
+                (Err(look), Some(unconfirmed)) => AfterRequest::Fails(naming_look(unconfirmed.error, &look)),
                 (Err(e), None) => AfterRequest::Fails(e),
             }
         }
+    })
+}
+
+/// Waits until `deadline` for the guest of `machine`, which may have been asked, to power off. `unconfirmed` is what
+/// became of a request that it did not confirm.
+fn await_power_off(
+    deadline: &Deadline,
+    unconfirmed: Option<Unconfirmed>,
+    machine: &mut dyn Machine,
+    task: &Task,
+) -> AfterRequest {
+    task.status(POWERING_OFF);
+    match machine.await_end_by(deadline.at()) {
+        Ok(AwaitEndOutcome::Ended) => AfterRequest::Ended,
+        Ok(AwaitEndOutcome::StillRunning) => {
+            let text = format!("the guest did not power off within {}", humanly(deadline.limit()));
+            let error = Error::new(ErrorKind::TimedOut, text).with_serial_log(machine.serial_log());
+            AfterRequest::Fails(naming_unconfirmed(error, unconfirmed))
+        }
+        Ok(AwaitEndOutcome::ProcessRemains) => AfterRequest::ProcessRemains,
+        Err(e) => AfterRequest::Fails(naming_unconfirmed(e, unconfirmed)),
     }
+}
+
+/// `error`, naming the failed `look` whether the VM has ended.
+fn naming_look(error: Error, look: &Error) -> Error {
+    error.with_step_naming(look, |look| format!("looking whether the VM has ended failed ({look})"))
 }
 
 /// Waits until `deadline` (`None` is no limit) for macOS's process for the VM of `machine`, which has ended.
@@ -411,11 +500,10 @@ fn naming_unconfirmed(error: Error, unconfirmed: Option<Unconfirmed>) -> Error {
 /// What becomes of a process that [`process_remains_text`] names.
 pub(super) const START_WAITS: &str = "the next `start` waits for it";
 
-/// The error of a stop whose time ran out when the VM had ended and macOS's process for it had not.
+/// The `timed-out` error for a VM that has ended while macOS's process for it has not. What becomes of the process is the
+/// caller's to say ([`START_WAITS`]).
 pub(super) fn process_remains_in_time(serial_log: &Path) -> Error {
-    Error::new(ErrorKind::TimedOut, process_remains_text(serial_log, Some(serial_log)))
-        .with_step(START_WAITS)
-        .with_serial_log(serial_log)
+    Error::new(ErrorKind::TimedOut, process_remains_text(serial_log, Some(serial_log))).with_serial_log(serial_log)
 }
 
 /// Keeps [`shutdown_requested`](crate::instance::record::RecordedMachine::shutdown_requested), by the field's contract,
@@ -537,7 +625,7 @@ fn send_request(
     let command = match guest.shutdown() {
         Shutdown::PowerButton => {
             let bounds = RequestBounds {
-                sent: bounds.send().map(|deadline| deadline.at()),
+                sent: Some(bounds.send().at()),
                 answered: bounds.answer().map(|deadline| deadline.at()),
             };
             return machine.request_shutdown(bounds, &mut || {
@@ -565,7 +653,7 @@ fn send_request(
         let Some(session) = connected else {
             return Ok(());
         };
-        session.set_deadline(bounds.send());
+        session.set_deadline(Some(bounds.send().clone()));
         let line = guest
             .command_line(&command)
             .map_err(|e| not_sent(e.into(), lost.as_ref()))?;

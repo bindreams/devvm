@@ -181,7 +181,7 @@ impl Instance {
     /// [`StopWait::NoWait`](crate::StopWait::NoWait) that holds for a VM that had ended before this stop; one that ends
     /// after this stop asked its guest is `Ok`, whatever its process does.
     pub fn stop(&self, options: &StopOptions) -> Result<()> {
-        if let StopOutcome::Requested = self.stop_machine(options)? {
+        if self.stop_machine(options)?.is_none() {
             self.engine
                 .progress()
                 .message(&format!("instance {}: shutdown requested", self.dir().name()));
@@ -193,13 +193,14 @@ impl Instance {
         Ok(())
     }
 
-    /// `Ended` for an instance that is not running, too. A machine that has ended or was killed is no longer recorded.
-    fn stop_machine(&self, options: &StopOptions) -> Result<StopOutcome> {
+    /// `Ended` for an instance that is not running, too, and `None` for a guest that was asked and not waited for. A
+    /// machine that has ended or was killed is no longer recorded.
+    fn stop_machine(&self, options: &StopOptions) -> Result<Option<StopOutcome>> {
         let dir = self.dir();
         let op = dir.op_exclusive()?;
         let record = dir.record()?;
         let Some(recorded) = &record.machine else {
-            return Ok(StopOutcome::Ended);
+            return Ok(Some(StopOutcome::Ended));
         };
         let backend = self.engine.backends().for_guest(record.guest)?;
         let warn = &mut warn_for(&self.engine, dir);
@@ -208,9 +209,9 @@ impl Instance {
             // The mark is cleared only under this lock, so its launcher died: the machine was never handed over.
             let host = self.engine.host();
             return match dir.end_machine(&op, &**backend, &recorded.machine, host, bounds.find(), warn) {
-                Ok(()) => Ok(StopOutcome::Ended),
+                Ok(()) => Ok(Some(StopOutcome::Ended)),
                 Err(EndMachineError::End(EndError::Remains(_))) => {
-                    Err(ops::process_remains_in_time(&recorded.machine.serial_log))
+                    Err(ops::process_remains_in_time(&recorded.machine.serial_log).with_step(ops::START_WAITS))
                 }
                 Err(e) => Err(e.into_error()),
             };
@@ -218,7 +219,7 @@ impl Instance {
         let outcome = match dir.find_or_await_gone(&op, &**backend, machine, bounds.find())? {
             FindOrAwaitGoneOutcome::Running(mut running) => {
                 let guest = self.engine.guests().os(record.guest)?;
-                ops::stop(
+                let stopped = ops::stop(
                     &self.engine,
                     dir,
                     &op,
@@ -227,25 +228,19 @@ impl Instance {
                     &bounds,
                     recorded.shutdown_requested,
                     options.kill,
-                )?
+                )?;
+                let Some(outcome) = stopped else {
+                    return Ok(None);
+                };
+                outcome
             }
             // The record is stale.
             FindOrAwaitGoneOutcome::Gone => StopOutcome::Ended,
             FindOrAwaitGoneOutcome::ProcessRemains => {
-                return Err(ops::process_remains_in_time(&machine.serial_log));
+                return Err(ops::process_remains_in_time(&machine.serial_log).with_step(ops::START_WAITS));
             }
         };
-        if let StopOutcome::Requested = outcome {
-            return Ok(outcome);
-        }
-        let retired = dir.retire_machine(&op, machine, self.engine.host(), warn);
-        match outcome {
-            StopOutcome::Killed(error) => Err(match retired {
-                Ok(()) => error,
-                Err(e) => error.with_step_naming(&e, |e| format!("the machine is still recorded ({e})")),
-            }),
-            StopOutcome::Ended | StopOutcome::Requested => retired.map(|()| outcome),
-        }
+        ops::retire(&self.engine, dir, &op, machine, outcome).map(Some)
     }
 
     /// Kills the VM by its recorded identity and deletes the instance. Waits for other commands working on it; if

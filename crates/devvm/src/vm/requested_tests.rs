@@ -91,7 +91,7 @@ fn a_stop_whose_channel_is_not_open_has_the_mark_it_found(#[fixture(unicode_home
     let mut machine = held.stub.attach(&held.record).unwrap();
     let guest = held.fx.engine.guests().os(held.dir.record().unwrap().guest).unwrap();
     let (deadline, lets_pass) = deadline_on_demand();
-    let bounds = StopBounds::Within(deadline);
+    let bounds = StopBounds::within(deadline);
 
     let (marked, asked) = std::thread::scope(|scope| {
         let waiting = scope.spawn(|| {
@@ -253,7 +253,7 @@ fn left_by(home: &Path, way: Way, end: End, found: bool, first_write: bool, last
     let record = Record::of(dir);
     mark(dir, found);
     let (deadline, lets_pass) = deadline_on_demand();
-    let mut bounds = StopBounds::Within(deadline.clone());
+    let mut bounds = StopBounds::within(deadline.clone());
     match (way, end) {
         (Way::PowerButton, _) => fx.guests.shuts_down_by_power_button(),
         (Way::Command, End::NotSent) => {

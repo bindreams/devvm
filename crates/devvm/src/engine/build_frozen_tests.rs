@@ -5,8 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::build_tests::{
-    Fixture, assert_a_failed_phase_commits_nothing, chained_recipe, fixture, fixture_for, fixture_over, keys_of,
-    no_instance_or_build_is_left, ran, recipe, recipe_in,
+    Fixture, assert_a_failed_phase_commits_nothing, assert_a_failed_phase_publishes_nothing, chained_recipe, fixture,
+    fixture_for, fixture_over, keys_of, no_instance_or_build_is_left, ran, recipe, recipe_in,
 };
 use crate::backend::fake::{FakeBackend, GuestScript};
 use crate::copy::copy_tests::{add_all, new_repo, put};
@@ -173,7 +173,11 @@ fn a_build_nests_its_steps_under_one_building_task(#[fixture(unicode_home)] home
             })
             .collect()
     };
-    assert_eq!(statuses_of(&|id| steps.contains(&id)), ["echo one", "echo two"]);
+    let (off, commit) = ("waiting for the guest to power off", "committing the step's layer");
+    assert_eq!(
+        statuses_of(&|id| steps.contains(&id)),
+        ["echo one", off, commit, "echo two", off, commit]
+    );
     // Each step has a task of its own below it for the wait for the guest.
     for step in &steps {
         let waits: Vec<TaskId> = events
@@ -392,13 +396,61 @@ fn a_shell_the_guest_does_not_have_names_the_step_and_its_command(#[fixture(unic
 
 #[skuld::test]
 fn a_shutdown_that_fails_commits_nothing_and_says_so(#[fixture(unicode_home)] home: &Path) {
-    let fx = assert_a_failed_phase_commits_nothing(
+    let (fx, error) = assert_a_failed_phase_commits_nothing(
         home,
         FakeBackend::new(&TestHost).with_failing_shutdown(),
         "shutting the guest down",
         "does not power down",
     );
     assert_eq!(fx.fake.launches(), 1);
+    assert!(error.message().contains("the VM was killed"), "{error}");
+}
+
+#[skuld::test]
+fn a_step_whose_guest_does_not_shut_down_in_time_is_killed_and_commits_nothing(#[fixture(unicode_home)] home: &Path) {
+    let console: GuestScript = Arc::new(|_, spec, _| std::fs::write(&spec.serial_log, "going down\n").unwrap());
+    let (fx, error) = assert_a_failed_phase_commits_nothing(
+        home,
+        FakeBackend::new(&TestHost)
+            .with_guests_that_stay_up()
+            .with_guest(console),
+        "shutting the guest down",
+        "the guest did not power off within 2h",
+    );
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    let message = error.message();
+    assert!(message.contains("the VM was killed"), "{message}");
+    for of_stop in ["--kill", "--timeout", "devvm stop", "`stop`", "`start`"] {
+        assert!(!message.contains(of_stop), "a build has no {of_stop}: {message}");
+    }
+    let copy = error.serial_log().expect("the error names the serial log");
+    assert_eq!(copy.parent(), Some(fx.dirs.logs().as_path()), "{error}");
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "going down\n");
+    assert_eq!(fx.progress.warnings(), [""; 0], "the killed VM is cleaned up");
+}
+
+/// The kill of the shutdown fails, and so does the one of the drop, which leaves the instance to the next command.
+#[skuld::test]
+fn a_step_whose_guest_can_be_neither_shut_down_nor_killed_commits_nothing(#[fixture(unicode_home)] home: &Path) {
+    let (fx, error) = assert_a_failed_phase_publishes_nothing(
+        home,
+        FakeBackend::new(&TestHost)
+            .with_guests_that_stay_up()
+            .with_failing_kill(),
+        "shutting the guest down",
+        "the fake machine's kill fails",
+    );
+
+    let message = error.message();
+    assert!(message.contains("the guest did not power off within 2h"), "{message}");
+    assert!(!message.contains("the VM was killed"), "{message}");
+    let warnings = fx.progress.warnings();
+    let of_the_drop = "its VM could not be killed (the fake machine's kill fails)";
+    assert!(
+        warnings.iter().any(|warning| warning.contains(of_the_drop)),
+        "the drop tries again: {warnings:?}"
+    );
 }
 
 #[skuld::test]

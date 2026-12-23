@@ -3,12 +3,13 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use cosca::identity::ProcessIdRecord;
 
 use crate::access::sftp::Sftp;
 use crate::access::{SshSession, is_not_started};
-use crate::backend::{KillOutcome, Machine, process_remains_text};
+use crate::backend::{KillOutcome, MACOS_PROCESS_END_BOUND, Machine, process_remains_text};
 use crate::contain::Lifetime;
 use crate::engine::Engine;
 use crate::engine::keys::read_record;
@@ -19,7 +20,7 @@ use crate::instance::dir::{OpExclusive, OpHeld, OpShared};
 use crate::instance::name::InstanceName;
 use crate::instance::record::InstanceRecord;
 use crate::instance::registry::{NewInstance, Owned};
-use crate::progress::{KeepLog, copy_serial_log, keep_serial_log};
+use crate::progress::{KeepLog, Task, copy_serial_log, keep_serial_log};
 use crate::recipe::{Flattened, Recipe};
 use crate::store::fetch::LazyHttp;
 use crate::store::layers::ChainLease;
@@ -256,8 +257,8 @@ impl Vm {
 }
 
 impl Drop for Vm {
-    /// Kills the machine and removes the instance. It waits for macOS's process for the VM, which may outlive the
-    /// helper, however long that takes ([`Machine::kill`]).
+    /// Kills the machine and removes the instance. It waits up to [`MACOS_PROCESS_END_BOUND`] for macOS's process for
+    /// the VM, which may outlive the helper, and then leaves the instance to the next devvm command.
     fn drop(&mut self) {
         let Some(instance) = self.instance.as_ref() else {
             return;
@@ -267,7 +268,7 @@ impl Drop for Vm {
         let machine = self.machine.get_mut().unwrap_or_else(PoisonError::into_inner).take();
         let dead = match machine {
             Some(mut machine) => {
-                let why = match machine.kill(None) {
+                let why = match machine.kill(Some(Instant::now() + MACOS_PROCESS_END_BOUND)) {
                     Ok(KillOutcome::Ended) => None,
                     Ok(KillOutcome::ProcessRemains) => Some(process_remains_text(machine.serial_log(), None)),
                     Err(e) => Some(format!("its VM could not be killed ({})", e.message())),
@@ -344,15 +345,16 @@ impl Vm {
         )
     }
 
-    /// Shuts the guest down ([`ops::shut_down`]) and returns once its process has exited, under the exclusive op lock.
-    /// The VM is not running afterwards, and the handle can no longer run anything. A shutdown that fails leaves the
-    /// machine for the drop to kill: it is never forced here.
-    pub(crate) fn shutdown(&self) -> Result<()> {
+    /// Shuts the guest down ([`ops::shut_down`]) and returns once its process has exited, under the exclusive op lock,
+    /// showing in `task` what it waits for. The handle can no longer run anything afterwards. `Ok` is a VM that
+    /// ended in time after a request that did not fail; how it ended is not checked. Otherwise a VM that still runs is
+    /// killed, and its disk may lack writes; a machine that remains is left for the drop.
+    pub(crate) fn shutdown(&self, task: &Task) -> Result<()> {
         let op = self.instance().dir().op_exclusive()?;
-        self.kept(&op, self.shut_down(&op))
+        self.kept(&op, self.shut_down(&op, task))
     }
 
-    fn shut_down(&self, op: &OpExclusive) -> Result<()> {
+    fn shut_down(&self, op: &OpExclusive, task: &Task) -> Result<()> {
         let instance = self.instance();
         let dir = instance.dir();
         let mut slot = self.machine.lock().unwrap_or_else(PoisonError::into_inner);
@@ -363,9 +365,9 @@ impl Vm {
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let record = read_record(&instance.engine, dir, op)?;
         let guest = instance.engine.guests().os(record.guest)?;
-        ops::shut_down(&instance.engine, dir, op, &*guest, &mut **machine)?;
-        let dead = slot.take().expect("the machine was just shut down").record();
-        dir.retire_machine(op, &dead, instance.engine.host(), &mut warn_for(&instance.engine, dir))
+        let outcome = ops::shut_down(&instance.engine, dir, op, &*guest, &mut **machine, task)?;
+        let dead = slot.take().expect("the machine has just ended").record();
+        ops::retire(&instance.engine, dir, op, &dead, outcome).map(drop)
     }
 
     fn rebooted(&self, op: &OpExclusive) -> Result<()> {

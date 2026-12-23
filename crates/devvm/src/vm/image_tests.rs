@@ -1,11 +1,11 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use crate::access::keys::InstanceKeys;
 use crate::access::{Keepalive, SshSession, VmExit, runtime};
 use crate::backend::table::table_tests::as_qemu;
-use crate::backend::{Backend, Machine};
+use crate::backend::{AwaitEndOutcome, Backend, KillOutcome, MACOS_PROCESS_END_BOUND, Machine};
 use crate::engine::engine_tests::{
     EngineFixture, dead_machine, engine_fixture, engine_fixture_for, image_for, image_of, image_with, is_there,
     record_machine, running_machine, stub_fixture, write_conf,
@@ -14,13 +14,16 @@ use crate::engine::keys::{ensure_keys, read_target};
 use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, NoHooks};
 use crate::instance::expiry::expiry_tests::running_expiring;
 use crate::instance::record::{MarkerRead, Owner, RECORD_FILE, read_marker};
+use crate::progress::Total;
 use crate::recipe::Resources;
 use crate::store::layers::layers_tests::{days, names, t0};
 use crate::store::layers::{Clock, SystemClock};
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::host::TestHost;
-use crate::test_support::stub_backend::{Attach, StubBackend};
+use crate::test_support::sshd::refused_addr;
+use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
 use crate::vm::ops::ops_tests::{Tell, running_instance, short_bound_instance};
+use crate::vm::ops::stop_tests::assert_bounded;
 use crate::vm::{Guest, Handle, ops};
 use crate::{
     Command, Dirs, Error, ErrorKind, GuestKind, Image, Instance, InstanceState, ListFilter, StartOptions, Vm,
@@ -258,6 +261,54 @@ fn dropping_a_vm_whose_machine_cannot_be_killed_leaves_the_instance_and_says_so(
             .any(|m| m.contains(&name) && m.contains("could not be killed")),
         "{messages:?}"
     );
+}
+
+/// macOS's process for a step's VM outlasts the shutdown, with or without a kill, and then the drop's time too.
+#[skuld::test]
+fn dropping_a_vm_whose_shutdown_left_macos_process_gives_up_on_it_in_time(#[fixture(unicode_home)] home: &Path) {
+    for (name, end, calls) in [
+        (
+            "ended",
+            AwaitEndOutcome::ProcessRemains,
+            &["attach", "request_shutdown", "await_end", "kill"][..],
+        ),
+        (
+            "killed",
+            AwaitEndOutcome::StillRunning,
+            &["attach", "request_shutdown", "await_end", "kill", "kill"][..],
+        ),
+    ] {
+        let home = &home.join(name);
+        std::fs::create_dir_all(home).unwrap();
+        let (fx, stub, progress) = stub_fixture(home, Attach::Running);
+        stub.end_as(end);
+        stub.kill_as(KillOutcome::ProcessRemains);
+        let machine = running_machine(home, refused_addr());
+        std::fs::write(&machine.serial_log, "going down\n").unwrap();
+        let vm = vm_with_machine(&fx, Some(stub.attach(&machine).unwrap()));
+        let instance = vm.name().to_owned();
+        let task = fx.engine.progress().task("the step", Total::Unknown);
+
+        let error = vm.shutdown(&task).expect_err("macOS's process remains");
+        let before = Instant::now();
+        drop(vm);
+        let during = [before, Instant::now()];
+
+        assert_eq!(error.kind(), ErrorKind::TimedOut, "{name}: {error}");
+        assert_eq!(stub.calls(), calls, "{name}");
+        let Some(&(WaitKind::Kill, deadline)) = stub.deadlines().last() else {
+            panic!("{name}: {:?}", stub.deadlines());
+        };
+        assert_bounded("the kill of the drop", deadline, MACOS_PROCESS_END_BOUND, during);
+        assert_eq!(names(&fx.env.dirs.instances()), [instance.as_str()], "{name}");
+        let [warning] = &progress.warnings()[..] else {
+            panic!("{name}: {:?}", progress.warnings());
+        };
+        assert!(
+            warning.contains(&instance) && warning.contains("macOS's process for it still holds"),
+            "{name}: {warning}"
+        );
+    }
 }
 
 #[skuld::test]
@@ -807,7 +858,7 @@ impl Clock for LockProbe {
     }
 }
 
-/// A `Vm` over the running instance `foo`, whose machine is the stub's and whose errors name the instance's serial log;
+/// A `Vm` over the running instance `foo`, whose machine is the stub's and stays up, and whose errors name its serial log;
 /// the fixture its server belongs to, and the probe that is its engine's clock.
 fn probed_vm(home: &Path) -> (EngineFixture, Arc<LockProbe>, Vm) {
     let (fx, probe, _, vm) = probed_vm_telling(home);
@@ -834,6 +885,7 @@ fn probed_vm_telling(home: &Path) -> (EngineFixture, Arc<LockProbe>, Arc<MemoryP
     });
     let instance = Instance::open_in(&engine, "foo").unwrap();
     let vm = vm_over(reached(&instance), instance);
+    stub.never_end();
     *vm.machine.lock().unwrap() = Some(stub.attach(&machine).unwrap());
     (fx, probe, progress, vm)
 }
@@ -866,7 +918,9 @@ fn every_operation_of_a_vm_that_fails_keeps_its_serial_log_before_another_comman
         ("copy_out", &|vm| vm.copy_out("/file.txt", &home.join("back.txt"))),
         ("with_sftp", &|vm| vm.with_sftp(|sftp| sftp.home()).map(drop)),
         ("reboot", &|vm| vm.reboot()),
-        ("shutdown", &|vm| vm.shutdown()),
+        ("shutdown", &|vm| {
+            vm.shutdown(&vm.instance().engine.progress().task("the step", Total::Unknown))
+        }),
     ];
     for (name, operation) in operations {
         let console = format!("the console at {name}\n");

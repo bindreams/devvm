@@ -44,7 +44,9 @@ impl Engine {
     ///
     /// A step runs in a fresh guest of the layer before it. When the step succeeds the guest flushes its disk
     /// (`GuestOs::flush_command`) and shuts down gracefully, and the disk is committed as the step's layer; nothing is
-    /// committed or published for a step that fails, whose flush fails, or whose guest does not shut down. The flush
+    /// committed or published for a step that fails, whose flush fails, or whose guest does not shut down. A guest that
+    /// cannot be asked to shut down within the boot bound, or is not off within two hours, has its VM killed, and the
+    /// build is `timed-out`. The flush
     /// runs elevated in a Linux guest, so each step's commit there needs the guest's passwordless `sudo`. The disk of
     /// every guest is the recipe's `resources.disk`. A base builder may have the image of an embedded recipe built first
     /// and leased for its build ([`BuildCtx::base`]).
@@ -346,14 +348,16 @@ impl StepRun<'_> {
             Step::Set(setting) => self.run_command(&vm, step, &format!("`{}`", setting.name()))?,
         }
         self.flush(&vm)?;
-        vm.shutdown().during("shutting the guest down")?;
+        vm.shutdown(&task).during("shutting the guest down")?;
+        let commit = "committing the step's layer";
+        task.status(commit);
         engine
             .backends()
             .for_guest(self.flat.guest)
-            .during("committing the step's layer")?
+            .during(commit)?
             .storage()
             .commit_layer(&vm.instance().dir().disk(), staging.dir)
-            .during("committing the step's layer")?;
+            .during(commit)?;
         task.finish();
         Ok(Built::default())
     }

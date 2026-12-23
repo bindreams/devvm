@@ -29,7 +29,8 @@ pub enum ErrorKind {
     StatusFile,
     NoExitStatus,
     ConnectionLost,
-    /// A wait of `stop` ran out of the time it was given, or `stop` killed the VM without waiting.
+    /// A wait of `stop`, or of a build's shutdown of a step's VM, ran out of time; or `stop` killed the VM without
+    /// waiting.
     TimedOut,
     /// The guest presented a host key other than the pinned one.
     HostKey,

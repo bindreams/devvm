@@ -78,6 +78,7 @@ pub(crate) struct FakeBackend {
     ssh_endpoint: Option<SocketAddr>,
     shutdown_fails: bool,
     shutdown_ignored: bool,
+    stays_up: bool,
     launch_fails: bool,
     try_wait_fails: bool,
     kill_fails: bool,
@@ -153,6 +154,7 @@ impl FakeBackend {
             ssh_endpoint: None,
             shutdown_fails: false,
             shutdown_ignored: false,
+            stays_up: false,
             launch_fails: false,
             try_wait_fails: false,
             kill_fails: false,
@@ -178,6 +180,15 @@ impl FakeBackend {
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn with_ignored_shutdown(mut self) -> FakeBackend {
         self.shutdown_ignored = true;
+        self
+    }
+
+    /// A backend whose guests take the request to power off and stay up however long they get: a wait with a deadline
+    /// answers at once that it has passed, and one without, which would never end, fails.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn with_guests_that_stay_up(mut self) -> FakeBackend {
+        self.shutdown_ignored = true;
+        self.stays_up = true;
         self
     }
 
@@ -390,6 +401,7 @@ impl Backend for FakeBackend {
             ssh_endpoint: self.ssh_endpoint,
             shutdown_fails: self.shutdown_fails,
             shutdown_ignored: self.shutdown_ignored,
+            stays_up: self.stays_up,
             try_wait_fails: self.try_wait_fails,
             kill_fails: self.kill_fails,
             resume_fails: self.resume_fails,
@@ -418,6 +430,7 @@ impl Backend for FakeBackend {
             ssh_endpoint: self.ssh_endpoint,
             shutdown_fails: self.shutdown_fails,
             shutdown_ignored: self.shutdown_ignored,
+            stays_up: self.stays_up,
             try_wait_fails: self.try_wait_fails,
             kill_fails: self.kill_fails,
             resume_fails: self.resume_fails,
@@ -488,6 +501,8 @@ struct FakeMachine {
     shutdown_fails: bool,
     /// See [`FakeBackend::with_ignored_shutdown`].
     shutdown_ignored: bool,
+    /// See [`FakeBackend::with_guests_that_stay_up`].
+    stays_up: bool,
     /// See [`FakeBackend::with_failing_try_wait`].
     try_wait_fails: bool,
     /// See [`FakeBackend::with_failing_kill`].
@@ -582,7 +597,7 @@ impl Machine for FakeMachine {
     ) -> std::result::Result<(), RequestError> {
         before_send();
         if self.shutdown_fails {
-            return Err(RequestError::unanswered(Error::new(
+            return Err(RequestError::Refused(Error::new(
                 ErrorKind::Io,
                 "the fake machine's guest does not power down",
             )));
@@ -594,11 +609,17 @@ impl Machine for FakeMachine {
     }
 
     fn await_end(&mut self) -> Result<()> {
+        if self.stays_up {
+            return Err(Error::new(ErrorKind::Internal, "the fake guest never powers off"));
+        }
         self.vm.wait()?;
         self.remove_leftovers()
     }
 
     fn await_end_by(&mut self, deadline: Instant) -> Result<AwaitEndOutcome> {
+        if self.stays_up {
+            return Ok(AwaitEndOutcome::StillRunning);
+        }
         if !self.vm.wait_until(deadline)? {
             return Ok(AwaitEndOutcome::StillRunning);
         }

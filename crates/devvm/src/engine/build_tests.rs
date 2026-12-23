@@ -165,14 +165,26 @@ pub(super) fn no_instance_or_build_is_left(fx: &Fixture) {
 
 // Steps ===============================================================================================================
 
-/// A one-step build over `backend` fails with an error that names the step, `context` (the phase it was in) and
-/// `cause`; the step's layer is not in the store and no instance or build directory is left.
+/// [`assert_a_failed_phase_publishes_nothing`], and no instance or build directory is left.
 pub(super) fn assert_a_failed_phase_commits_nothing(
     home: &Path,
     backend: FakeBackend,
     context: &str,
     cause: &str,
-) -> Fixture {
+) -> (Fixture, Error) {
+    let (fx, error) = assert_a_failed_phase_publishes_nothing(home, backend, context, cause);
+    no_instance_or_build_is_left(&fx);
+    (fx, error)
+}
+
+/// A one-step build over `backend` fails with an error that names the step, `context` (the phase it was in) and
+/// `cause`, and is returned; the step's layer is not in the store.
+pub(super) fn assert_a_failed_phase_publishes_nothing(
+    home: &Path,
+    backend: FakeBackend,
+    context: &str,
+    cause: &str,
+) -> (Fixture, Error) {
     let fx = fixture_over(home, backend);
     let recipe = recipe(home, &["run: echo one"]);
     let keys = keys_of(&recipe);
@@ -187,8 +199,7 @@ pub(super) fn assert_a_failed_phase_commits_nothing(
         fx.engine.store().unwrap().lookup(&keys[1]).unwrap().is_none(),
         "the step's layer was published"
     );
-    no_instance_or_build_is_left(&fx);
-    fx
+    (fx, error)
 }
 
 #[skuld::test]

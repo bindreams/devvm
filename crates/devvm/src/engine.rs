@@ -43,7 +43,7 @@ pub(crate) mod engine_tests;
 mod engine_qemu_tests;
 
 /// How long a guest gets to boot and answer before a start fails: a failure bound on an event outside devvm. Read by
-/// every start, which waits for the guest to answer.
+/// every start, which waits for the guest to answer, and by a shutdown that has to reach the guest to ask it.
 pub(crate) const DEFAULT_BOOT_BOUND: Duration = Duration::from_secs(10 * 60);
 
 /// A new watcher of the VM process `machine` names. A process that is already gone is `connection-lost`.
@@ -374,7 +374,8 @@ impl Engine {
         &self.hooks
     }
 
-    /// How long a started guest gets to answer before the start fails: the failure bound of the readiness wait.
+    /// How long a guest gets to answer when it is started, or when it has to be asked to shut down:
+    /// [`DEFAULT_BOOT_BOUND`] outside tests.
     pub(crate) fn boot_bound(&self) -> Duration {
         self.boot_bound
     }

@@ -565,7 +565,7 @@ pub(super) fn stop_within(
     instance: &Instance,
     bounds: &StopBounds,
     kill: bool,
-) -> crate::Result<StopOutcome> {
+) -> crate::Result<Option<StopOutcome>> {
     let dir = instance.dir();
     let op = dir.op_exclusive().unwrap();
     let record = dir.record().unwrap();
@@ -588,7 +588,7 @@ fn stop_whose_command_hangs_ends_at_the_timeout_and_does_not_say_the_guest_was_n
             fx.server.wait_for_commands(1);
             lets_pass.now();
         });
-        stop_within(&fx, &stub, &instance, &StopBounds::Within(deadline), false)
+        stop_within(&fx, &stub, &instance, &StopBounds::within(deadline), false)
     });
 
     let error = stopped.err().expect("the command hangs");
@@ -648,7 +648,7 @@ fn stop_whose_sessions_all_fail_before_the_command_is_sent_fails_at_the_timeout(
             }
         });
 
-        let error = stop_within(&fx, &stub, &instance, &StopBounds::Within(deadline), false)
+        let error = stop_within(&fx, &stub, &instance, &StopBounds::within(deadline), false)
             .err()
             .expect("the command cannot be sent");
 
@@ -684,7 +684,7 @@ fn stop_whose_session_fails_once_the_time_has_passed_does_not_connect_again(#[fi
         lets_pass.now();
     });
 
-    let error = stop_within(&fx, &stub, &instance, &StopBounds::Within(deadline), false)
+    let error = stop_within(&fx, &stub, &instance, &StopBounds::within(deadline), false)
         .err()
         .expect("the command cannot be sent");
 
