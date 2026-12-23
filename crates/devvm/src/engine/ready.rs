@@ -110,8 +110,8 @@ impl ReadBootIdOutcome {
 /// The boot id of the guest `session` is connected to. An error is a read that could not run (`connection-lost`,
 /// `no-exit-status`, `io`).
 pub(crate) fn read_boot_id(guest: &dyn GuestOs, session: &SshSession) -> Result<ReadBootIdOutcome> {
-    let command = guest.wrap(&guest.boot_id_command())?;
-    let output = session.exec_collect(&command)?;
+    let command = guest.command_line(&guest.boot_id_command())?;
+    let output = session.exec_collect(command.clone())?;
     if output.status != ExitStatus::Code(0) {
         return Ok(ReadBootIdOutcome::CommandFailed(Error::new(
             ErrorKind::Io,

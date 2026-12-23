@@ -419,7 +419,7 @@ fn install_files(
             return Err(e.with_step_naming(&left, |left| format!("cleaning up failed as well: {left}")));
         }
     };
-    let output = session.exec_collect(&MacosGuest.wrap(&Command::new(argv))?)?;
+    let output = session.exec_collect(MacosGuest.command_line(&Command::new(argv))?)?;
     if output.status == ExitStatus::Code(0) {
         return Ok(());
     }

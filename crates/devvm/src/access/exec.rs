@@ -10,11 +10,60 @@ use crate::access::failure::{RequestError, WaitError};
 use crate::access::runtime;
 use crate::access::session::{Deadline, Inner, Watch, is_vm_exited};
 use crate::exit::{ExitStatus, Output};
-use crate::{Error, ErrorKind};
+use crate::{Command, Error, ErrorKind};
 
 #[cfg(test)]
 #[path = "exec_tests.rs"]
 mod exec_tests;
+
+/// The most characters of a command that an error quotes.
+const LONGEST_NAME: usize = 100;
+
+/// A line for the guest's shell, and what an error calls it.
+#[derive(Clone, Debug)]
+pub(crate) struct CommandLine {
+    line: String,
+    name: String,
+}
+
+impl CommandLine {
+    /// `line` is the guest's wrapping of `cmd`, often a long script.
+    pub(crate) fn wrapping(cmd: &Command, line: String) -> CommandLine {
+        let words: Vec<&str> = cmd.argv.iter().map(|word| word.trim()).collect();
+        CommandLine {
+            line,
+            name: name_of(&words.join(" ")),
+        }
+    }
+}
+
+/// A line that nothing wraps, which an error quotes. Not from a `String`, which is what a guest's wrapping is.
+impl From<&str> for CommandLine {
+    fn from(line: &str) -> CommandLine {
+        CommandLine {
+            line: line.to_owned(),
+            name: name_of(line.trim()),
+        }
+    }
+}
+
+/// Writes the name, never the line.
+impl std::fmt::Display for CommandLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+/// The first line of `text`, cut to [`LONGEST_NAME`] characters; `...` stands for what is left out.
+fn name_of(text: &str) -> String {
+    let first = text.lines().next().unwrap_or_default();
+    let name: String = first.chars().take(LONGEST_NAME).collect();
+    if name.len() == text.len() {
+        name
+    } else {
+        format!("{name}...")
+    }
+}
 
 /// How `SshSession::exec` ended.
 #[derive(Debug)]
@@ -174,12 +223,12 @@ pub(crate) struct ExecChannel {
     inner: Arc<Inner>,
     /// `None` once the command's task has it.
     channel: Option<Channel<Msg>>,
-    command: String,
+    command: CommandLine,
 }
 
 impl ExecChannel {
     /// Opens a channel for `command`, until the VM ends or the session's deadline passes.
-    pub(super) async fn open(inner: Arc<Inner>, command: String) -> Result<ExecChannel, RequestError> {
+    pub(super) async fn open(inner: Arc<Inner>, command: CommandLine) -> Result<ExecChannel, RequestError> {
         let awaiting = awaiting(&command);
         let channel = tokio::select! {
             biased;
@@ -212,7 +261,7 @@ impl ExecChannel {
         runtime::spawn(run_exec(
             self.inner.clone(),
             channel,
-            std::mem::take(&mut self.command),
+            self.command.clone(),
             once_sent,
             sender,
             arrived.clone(),
@@ -267,7 +316,7 @@ impl Drop for ExecChannel {
 }
 
 /// `command` as the errors name it.
-fn awaiting(command: &str) -> String {
+fn awaiting(command: &CommandLine) -> String {
     format!("the command `{command}`")
 }
 
@@ -300,7 +349,7 @@ async fn close(inner: &Inner, channel: &Channel<Msg>, awaiting: &str) {
 pub(super) async fn run_exec(
     inner: Arc<Inner>,
     mut channel: Channel<Msg>,
-    command: String,
+    command: CommandLine,
     once_sent: OnceSent,
     events: mpsc::Sender<Event>,
     arrived: Arc<Arrived>,
@@ -312,7 +361,7 @@ pub(super) async fn run_exec(
         biased;
         why = inner.interrupted(&awaiting, Watch::VmAndDeadline) => Err(before_sent(why)),
         // It fails only when the connection's task is gone and did not take the command.
-        sent = channel.exec(true, command.as_bytes()) => {
+        sent = channel.exec(true, command.line.as_bytes()) => {
             sent.map_err(|e| RequestError::not_sent(inner.connection_ended(&awaiting).with_source(e)))
         }
     };

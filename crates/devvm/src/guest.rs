@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::access::SshSession;
+use crate::access::{CommandLine, SshSession};
 use crate::backend::{DeviceProfile, Media};
 use crate::host::Host;
 use crate::instance::record::InstanceId;
@@ -43,6 +43,10 @@ pub(crate) trait GuestOs: Send + Sync {
     /// The final string the guest's shell executes for `cmd`. A command no shell string can carry is a `usage` error
     /// naming the cause: an empty argv or working directory, a NUL byte, or a string longer than the guest takes.
     fn wrap(&self, cmd: &Command) -> Result<String>;
+    /// `cmd` as [`GuestOs::wrap`] gives it; an error quotes the words of `cmd`.
+    fn command_line(&self, cmd: &Command) -> Result<CommandLine> {
+        Ok(CommandLine::wrapping(cmd, self.wrap(cmd)?))
+    }
     /// `guest_path` as the guest's SFTP server expects it.
     fn sftp_path(&self, guest_path: &str, home: &str) -> String;
     /// The guest path that `sftp_path` turned into `sftp_path`, for a message that names the path as the user wrote it.

@@ -539,7 +539,7 @@ impl Served {
             self.ready_command.lock().unwrap().clone()
         };
         drop(dropped);
-        let output = ssh.exec_collect(&command)?;
+        let output = ssh.exec_collect(command.as_str())?;
         if output.status != ExitStatus::Code(0) {
             return Err(Error::new(
                 ErrorKind::Internal,
