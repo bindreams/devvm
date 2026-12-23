@@ -37,6 +37,9 @@ mod socket_path;
 mod socket_path;
 use home::{Home, stdout_lines};
 use socket_path::SOCKET_PATH_MAX;
+#[path = "../../devvm/src/test_support/http.rs"]
+#[allow(dead_code, reason = "the server's gates and records, which only the lib's tests use")]
+mod http;
 #[path = "../../devvm/src/test_support/name_folding.rs"]
 mod name_folding;
 #[path = "../../devvm/src/test_support/qemu_dir.rs"]
@@ -601,6 +604,62 @@ fn up_ssh_true_cp_both_ways_stop_start_rm(#[fixture(cli_guests)] cli: &Cli) {
     let gone = cli.devvm(&["ssh", "cli-life", "--", "true"]);
     assert_eq!(gone.status.code(), Some(125));
     assert!(String::from_utf8_lossy(&gone.stderr).contains("devvm-error: not-found: "));
+}
+
+/// The size of the blank disk image, and the SHA-256 of that many zeros.
+const BLANK_SIZE: usize = 1 << 20;
+const BLANK_SHA256: &str = "30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58";
+
+/// A first `up` of a disk with nothing to boot ends at the UEFI shell's prompt. The instance goes with the failure, and
+/// the serial log its error names outlives the process.
+#[skuld::test]
+fn cli_a_first_up_of_a_blank_disk_fails_at_the_firmware_shell_and_keeps_the_serial_log(
+    #[fixture(cli_guests)] cli: &Cli,
+) {
+    let server = http::TestServer::start(vec![0; BLANK_SIZE], "\"blank\"");
+    std::fs::write(
+        cli.project.join("blank.devvm.yaml"),
+        format!(
+            "from: {{ url: '{}', sha256: {BLANK_SHA256} }}\nsteps: []\n",
+            server.url("/blank.img")
+        ),
+    )
+    .unwrap();
+
+    let output = {
+        let _watch = answer_to("devvm up of a blank disk, which fails");
+        cli.devvm(&[
+            "up",
+            "blank.devvm.yaml",
+            "--name",
+            "cli-blank",
+            "--cpus",
+            "1",
+            "--memory",
+            "1GiB",
+        ])
+    };
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(125), "{stderr}");
+    let error = stderr
+        .lines()
+        .find(|line| line.starts_with("devvm-error: connection-lost: "))
+        .unwrap_or_else(|| panic!("no devvm-error line: {stderr}"));
+    assert!(error.contains("stopped at the UEFI shell"), "{error}");
+    let log = error
+        .split_once(" (serial log: ")
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .map(Path::new)
+        .unwrap_or_else(|| panic!("the error names no serial log: {error}"));
+    assert_eq!(log.parent(), Some(cli.home.state().join("logs").as_path()), "{error}");
+    let console = std::fs::read(log).unwrap_or_else(|e| panic!("the kept serial log cannot be read: {e}: {error}"));
+    assert!(
+        String::from_utf8_lossy(&console).contains("Shell>"),
+        "{}",
+        console.escape_ascii()
+    );
+    assert!(!cli.devvm_ok(&["ls", "--all", "--json"]).contains("cli-blank"));
 }
 
 // Doctor and the fixture environment ==================================================================================
