@@ -103,8 +103,8 @@ devvm rm dev
 - `stop` keeps the disk; `start` boots it again. The guest's `/tmp` is empty after a restart: keep files under `~`.
 - `stop` asks the guest to shut down and waits up to 30 seconds for it to power off. `--timeout 2m30s` (or a number of
   seconds, `--timeout 1.5`) sets another limit and `--no-timeout` none; a request that cannot be sent is then still given
-  up on after 10 minutes. A macOS guest is asked over SSH, so its limit covers connecting too. The time starts once other
-  devvm commands on the instance (a `run`, a `cp`) are done; waiting for them has no limit. A guest that is not off in
+  up on after 10 minutes. The time starts once other devvm commands on the instance (a `run`, a `cp`) are done; waiting
+  for them has no limit. Finding the VM and asking the guest, over SSH for a macOS guest, are part of it. A guest that is not off in
   time makes `stop` exit 124 and leaves the VM running: a guest that is only slow still powers off, and a second `stop`
   waits for it again.
 - After a `stop` that did not see the guest power off (exit 124, `--timeout 0`, or a `stop` that was interrupted), the
@@ -118,7 +118,8 @@ devvm rm dev
   kills the VM at once and exits 124. Sending the request and getting its answer may take up to 20 seconds; a request
   that cannot be sent by then exits 125, or 124 with `--kill`.
 - macOS runs a macOS guest in a process of its own, which can outlive the VM and still holds the instance's serial log.
-  When only that process is left as the time runs out, `stop` exits 124, says so and kills nothing. After a kill, macOS
+  When only that process is left as the time runs out, `stop` exits 124, says so and kills nothing. `stop --timeout 0`
+  does that only for a VM that had ended before: when the guest powers off after this `stop` asked it, it exits 0. After a kill, macOS
   gets up to 30 seconds to end it; `stop` then names it in its error, with the exit code it had. In both cases the next
   `start` waits for that process.
 - A command that waits for another process on the same instance says

@@ -92,7 +92,7 @@ fn record(created_from: PathBuf) -> InstanceRecord {
     }
 }
 
-/// The record a devvm with schema 2 writes. `devvm-cli`'s `ls` tests seed their instances from this text, so a change
+/// The record devvm writes. `devvm-cli`'s `ls` tests seed their instances from this text, so a change
 /// here is a format change.
 const GOLDEN: &str = r#"{
   "schema": 3,

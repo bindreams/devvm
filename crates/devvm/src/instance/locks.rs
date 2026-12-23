@@ -179,8 +179,8 @@ impl Locks {
         Ok(f())
     }
 
-    /// Runs `f`, which deletes a tree devvm owns (a `.dead-<id>` or `.new-<id>` directory), unless another process is
-    /// deleting one: then `None`, and the next devvm command's reaper covers this tree. Never waits. `f` must not take
+    /// Runs `f`, which deletes a tree devvm owns (a `.dead-<id>` or `.new-<id>` directory) or reads one that nothing may
+    /// delete meanwhile, unless another process is deleting one: then `None`, and the next devvm command's reaper covers this tree. Never waits. `f` must not take
     /// or wait for any other lock. The reaper uses this, since it has other work and runs again.
     ///
     /// Two processes deleting one tree make each other fail on Windows, and a lock on the tree's instance cannot

@@ -674,8 +674,8 @@ impl Qmp {
 }
 
 /// Connects to the control socket of the launch at `ep`, run by `program` (as messages name it), and holds the lock of
-/// its sessions: the connection [`Qmp::connect_until`] negotiates on, as it describes. Every wait and refusal there is
-/// this function's. The link has the `deadline` too.
+/// its sessions: the connection [`Qmp::connect_until`] negotiates on; its waits and refusals are the ones described
+/// there. `deadline` applies to the returned link too.
 pub(crate) fn connect_control(
     host: &dyn Host,
     ep: &QmpEndpoint,

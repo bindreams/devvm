@@ -31,8 +31,8 @@ pub(crate) struct Cli {
 pub struct StopFlags {
     /// How long the guest may take to power off (`10s`, `2m30s`, or seconds as `1.5`) [default: 30s].
     ///
-    /// The time starts once other devvm commands on the instance are done; waiting for them has no limit. For a macOS
-    /// guest, which is shut down over SSH, it covers connecting to it. 0 sends the request, which may take up to 20
+    /// The time starts once other devvm commands on the instance are done; waiting for them has no limit. Finding the VM
+    /// and asking the guest, over SSH for a macOS guest, are part of it. 0 sends the request, which may take up to 20
     /// seconds, and does not wait for the guest; the next `start` does.
     #[arg(long, value_name = "DURATION", value_parser = parse_timeout, allow_hyphen_values = true)]
     pub(crate) timeout: Option<Duration>,

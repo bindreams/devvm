@@ -110,10 +110,11 @@ impl Default for StopOptions {
 /// How long [`Instance::stop`](crate::Instance::stop) waits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopWait {
-    /// Send the request and do not wait for the guest; the request itself, and its answer, get 20 seconds.
+    /// Send the request and do not wait for the guest. Sending it and getting its answer may take 20 seconds.
     NoWait,
-    /// Counted from when the machine is found, which waits for other commands on the instance. A guest that is shut
-    /// down by a command over SSH is connected to within it. A time too long for the clock is `Unbounded`.
+    /// How long the guest may take to power off, counted once other commands on the instance are done; waiting for them
+    /// has no limit. Finding the machine and asking the guest, over SSH for a macOS guest, are part of it. A time too
+    /// long for the clock is `Unbounded`.
     Within(Duration),
     /// Until the guest powers off; a request that cannot be sent is still given up on after 10 minutes.
     Unbounded,

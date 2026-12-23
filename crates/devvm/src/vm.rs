@@ -160,13 +160,16 @@ impl Instance {
     }
 
     /// Asks the guest to shut down and waits for its VM to end, as long as `options` say. Does nothing to an instance
-    /// that is not running. With a timeout of zero, `Ok` also means that the guest was asked and still runs.
+    /// that is not running. With [`StopWait::NoWait`](crate::StopWait::NoWait), `Ok` also means that the guest was asked
+    /// and still runs.
     ///
     /// A guest that is not down in time is `timed-out`, and a guest that cannot be asked is the error of that. The VM
     /// is then left running, and a guest that is only slow still powers off; the next [`Instance::start`] waits for a
     /// guest that was asked, or that an interrupted `stop` may have asked, and boots it. With [`StopOptions::kill`] it
     /// has been killed instead, and the error says so. A VM that has ended in time while macOS's process for it has not
-    /// is `timed-out` too: nothing is killed, and the next [`Instance::start`] waits for that process.
+    /// is `timed-out` too: nothing is killed, and the next [`Instance::start`] waits for that process. With
+    /// [`StopWait::NoWait`](crate::StopWait::NoWait) that holds for a VM that had ended before this stop; one that ends
+    /// after this stop asked its guest is `Ok`, whatever its process does.
     pub fn stop(&self, options: &StopOptions) -> Result<()> {
         if let StopOutcome::Requested = self.stop_machine(options)? {
             self.engine

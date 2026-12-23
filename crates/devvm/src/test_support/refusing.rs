@@ -69,8 +69,7 @@ impl Refusing {
         self.deadlines.lock().unwrap().clone()
     }
 
-    /// Makes every write, on links made already too, fail with an error of `kind`. Only the frozen-spawn machine tests
-    /// use it.
+    /// Makes every write, on links made already too, fail with an error of `kind`.
     #[cfg(any(windows, target_os = "macos"))]
     pub fn fail_writes_with(&self, kind: std::io::ErrorKind) {
         *self.write_error.lock().unwrap() = Some(kind);

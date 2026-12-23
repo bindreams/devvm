@@ -553,3 +553,30 @@ fn a_dead_build_whose_process_record_cannot_be_checked_is_kept_with_the_step_by_
 
     assert_kept_with_the_step_by_hand(&engine, &progress, &hex, &dir);
 }
+
+/// Whoever holds `dead.lock` may be deleting the file, which is no reason to send a person to stop a VM.
+#[skuld::test]
+fn an_unreadable_machine_record_with_no_lock_file_is_warned_about_only_while_nothing_is_deleting(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let progress = memory();
+    let engine = engine_at(home, progress.clone());
+    let dir = Dirs::under(home).builds().join(hex());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("machine.json"), "{ torn").unwrap();
+
+    let deleting = engine.registry().locks().deleting(|| sweep(&engine, Instant::now()));
+    assert!(deleting.unwrap().is_some());
+    assert_eq!(progress.warnings(), [""; 0], "left to the next sweep");
+    assert!(is_there(&dir));
+
+    sweep(&engine, Instant::now());
+
+    let step = format!("; stop the VM by hand if it still runs, then delete {}", dir.display());
+    let warnings = progress.warnings();
+    assert!(
+        matches!(&warnings[..], [warning] if warning.starts_with("cannot check the VM of build ") && warning.ends_with(&step)),
+        "{warnings:?}"
+    );
+    assert!(is_there(&dir));
+}

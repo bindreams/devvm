@@ -227,7 +227,6 @@ pub(super) enum StopOutcome {
     Killed(Error),
 }
 
-/// The status of a wait for a guest that was asked to shut down.
 pub(super) const POWERING_OFF: &str = "waiting for the guest to power off";
 
 /// Stops `machine`, the machine of `dir`, within `bounds`, and with `kill` kills it when that fails. An error leaves the
@@ -314,10 +313,8 @@ pub(super) fn process_remains_in_time(serial_log: &Path) -> Error {
     Error::new(ErrorKind::TimedOut, process_remains_text(serial_log)).with_step(START_WAITS)
 }
 
-/// The mark [`shutdown_requested`](crate::instance::record::RecordedMachine::shutdown_requested) of a machine while its
-/// guest is asked to shut down. It is `true` in the record from just before an attempt to send the request, and goes back
-/// to what it was when that attempt is known to have sent nothing, or was refused. A write that fails is a warning, each
-/// given once, and the request goes on.
+/// Keeps [`shutdown_requested`](crate::instance::record::RecordedMachine::shutdown_requested), by the field's contract,
+/// while the guest is asked to shut down. A write that fails is a warning, each given once, and the request goes on.
 struct Mark<'a> {
     dir: &'a InstanceDir,
     op: &'a OpExclusive,
@@ -371,10 +368,13 @@ impl Mark<'_> {
                 (self.warn)(match unwritten {
                     Unwritten::BeforeSend => format!(
                         "cannot record that the guest is asked to shut down ({e}); a `start` after an interrupted \
-                         `stop` will not know"
+                         `stop` will not wait for the power-off"
                     ),
                     Unwritten::Asked => {
-                        format!("cannot record that the guest was asked to shut down ({e}); `start` will not know")
+                        format!(
+                            "cannot record that the guest was asked to shut down ({e}); `start` will not wait for the \
+                             power-off"
+                        )
                     }
                     Unwritten::NotAsked => format!(
                         "cannot record that the guest was not asked to shut down ({e}); `start` may wait for a \
@@ -589,9 +589,7 @@ fn connect_once(engine: &Engine, running: &Running) -> Result<SshSession> {
 /// caller holds the exclusive op lock. A failure after the reset leaves the machine running.
 ///
 /// A guest that a `stop` asked to shut down is `unavailable`, and nothing is reset: a press of the power button that it
-/// has not read would reach the new boot. QEMU 11.1.2 keeps one over a reset of its arm64 machine: the event stays set
-/// (`ged_reset_hold`), and so does its interrupt in macOS's interrupt controller, which QEMU resets by writing 0 to the
-/// registers that clear on 1 (`hvf_dist_putbmp`).
+/// has not read would reach the new boot. QEMU 11.1.2 keeps one over a reset of its arm64 machine.
 pub(super) fn reboot(engine: &Engine, dir: &InstanceDir, op: &OpExclusive) -> Result<SshSession> {
     let record = read_record(engine, dir, op)?;
     let guest = engine.guests().os(record.guest)?;

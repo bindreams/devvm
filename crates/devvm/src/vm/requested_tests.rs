@@ -138,7 +138,7 @@ enum Way {
 enum Warns {
     /// A stop that is interrupted leaves no mark.
     Interrupted,
-    /// `start` will not know that the guest was asked.
+    /// `start` will not wait for a guest that was asked.
     Unmarked,
     /// `start` will wait for a guest that is not going down.
     Marked,
@@ -147,8 +147,11 @@ enum Warns {
 impl Warns {
     fn of(warning: &str) -> Warns {
         let says = [
-            (Warns::Interrupted, "after an interrupted `stop` will not know"),
-            (Warns::Unmarked, "; `start` will not know"),
+            (
+                Warns::Interrupted,
+                "after an interrupted `stop` will not wait for the power-off",
+            ),
+            (Warns::Unmarked, "; `start` will not wait for the power-off"),
             (Warns::Marked, "; `start` may wait for a power-off that does not come"),
         ];
         let mut found = says.iter().filter(|(_, text)| warning.contains(text));
