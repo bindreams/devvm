@@ -2,7 +2,9 @@
 //! into a bundle, and the guest gets a build-only account with Remote Login on. macOS 27 and later get it from the first
 //! start's provisioning; older releases from an edit of the installed disk, plugged into a guest of the `macos-27` base.
 //! Over SSH as that account the build installs the seed daemon, passwordless `sudo` and an sshd that takes only the
-//! instance's keys. The guest then shuts itself down, and the bundle is the layer.
+//! instance's keys, and fills the home of an account that provisioning did not make. The guest then shuts itself down,
+//! and the bundle is the layer. The account keeps its random build password, which macOS 27 needs to log it in at the
+//! console: only root can read it from the base, and sshd takes no password.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -53,6 +55,9 @@ const EDITOR_BASE: &str = "macos-27";
 /// the build password and the account to make.
 const EDIT: &str = include_str!("edit.sh");
 
+/// Run as root in a guest whose disk [`EDIT`] edited, given the account: fills its home.
+const HOME: &str = include_str!("home.sh");
+
 /// The guest directory the edit's files and the build password are copied to.
 const GUEST_EDIT: &str = "~/.devvm-edit";
 
@@ -86,16 +91,13 @@ rm -rf "$d"
 exit "$status"
 "#;
 
-/// Run by `sudo` as root, given the staging directory, the account and [`SUDOERS_PATH`]: installs the file `$1/<n>` whole
+/// Run by `sudo` as root, given the staging directory and [`SUDOERS_PATH`]: installs the file `$1/<n>` whole
 /// at the `n`-th path after those (a file sshd or `sudo` reads appears at once, by rename), owned by root, with the mode
-/// after the path. The sudoers rule is checked by `visudo` before it is placed. Then it changes the account's password,
-/// which every instance of the base would share, to one nobody keeps: root may not remove the password of an account
-/// with a secure token (`eDSPermissionError`).
+/// after the path. The sudoers rule is checked by `visudo` before it is placed.
 const PROVISION: &str = r#"set -eu
 d=$1
-user=$2
-sudoers=$3
-shift 3
+sudoers=$2
+shift 2
 put() {
     mkdir -p "$(dirname "$2")"
     staged=$(mktemp "$2.XXXXXX")
@@ -115,11 +117,6 @@ while [ $# -gt 0 ]; do
     shift 2
     n=$((n + 1))
 done
-# Assigned first: `set -e` does not see a substitution inside dscl's arguments, and an empty one would set no password.
-new=$(head -c 16 /dev/urandom | xxd -p)
-[ "${#new}" -eq 32 ] || { echo "cannot make the account's new password" >&2; exit 1; }
-# dscl takes both passwords as arguments; the build guest runs nothing but this build to see them.
-dscl . -passwd "/Users/$user" "$(head -n 1 "$d/password")" "$new"
 "#;
 
 fn files() -> [(&'static str, &'static str, String); 4] {
@@ -195,7 +192,7 @@ impl BaseBuilder for MacosBuilder {
             .str("devvm macos base definition 1")
             .u32(MacosGuest.semantics_version())
             .u64(BASE_DISK);
-        framer.str(INSTALL).str(PROVISION).str(EDIT);
+        framer.str(INSTALL).str(PROVISION).str(EDIT).str(HOME);
         for (path, mode, text) in files() {
             framer.str(path).str(mode).str(&text);
         }
@@ -238,7 +235,8 @@ impl<'a> Build<'a> {
             url: pin.url.clone(),
             hash: pin.hash,
         })?;
-        let editor = match first_boot(restore_image_version(&ipsw)?) {
+        let first_boot = first_boot(restore_image_version(&ipsw)?);
+        let editor = match first_boot {
             FirstBoot::Provisioned => None,
             FirstBoot::EditedOffline => Some(self.ctx.base(EDITOR_BASE)?),
         };
@@ -263,7 +261,7 @@ impl<'a> Build<'a> {
                 self.builder.backend.launch(&set_up)?
             }
         };
-        self.set_up(machine, password)?;
+        self.set_up(machine, password, first_boot)?;
         self.builder.backend.storage().commit_layer(&disk, staging)?;
         self.task.finish();
         Ok(())
@@ -384,9 +382,9 @@ impl<'a> Build<'a> {
     }
 
     /// Boots `machine`, the installed disk, whose build-only account has `password`; installs the seed daemon,
-    /// passwordless `sudo` and devvm's sshd configuration over SSH as that account, and returns once the guest has shut
-    /// itself down.
-    fn set_up(&self, mut machine: Box<dyn Machine>, password: SecretString) -> Result<()> {
+    /// passwordless `sudo` and devvm's sshd configuration over SSH as that account, fills the account's home unless
+    /// `first_boot` made it, and returns once the guest has shut itself down.
+    fn set_up(&self, mut machine: Box<dyn Machine>, password: SecretString, first_boot: FirstBoot) -> Result<()> {
         let record = machine.record();
         let provisioned = self
             .record(&record)
@@ -401,6 +399,10 @@ impl<'a> Build<'a> {
                     &self.work.join("provision"),
                     &password,
                 )?;
+                match first_boot {
+                    FirstBoot::Provisioned => {}
+                    FirstBoot::EditedOffline => fill_home(&session)?,
+                }
                 self.task.status("shutting down");
                 shut_down_by_command(&MacosGuest, &session, &MacosGuest::shutdown_command(), &mut *machine)
             });
@@ -501,7 +503,6 @@ fn install_files(
         INSTALL.to_owned(),
         "devvm-install".to_owned(),
         guest_dir,
-        SSH_USER.to_owned(),
         SUDOERS_PATH.to_owned(),
     ];
     for (path, mode, _) in &files {
@@ -545,6 +546,15 @@ fn run_edit(
         ])
     };
     run_checked(session, &command, "the installed disk cannot be edited")
+}
+
+/// Runs [`HOME`] as root in the guest of `session`, whose `sudo` asks for no password any more.
+fn fill_home(session: &SshSession) -> Result<()> {
+    let command = Command {
+        run_as: RunAs::Elevated,
+        ..Command::new(["sh", "-c", HOME, "devvm-home", SSH_USER])
+    };
+    run_checked(session, &command, "the account's home cannot be filled")
 }
 
 /// Copies `files` (name, contents, whether private) to the guest directory `guest_dir`, as the guest's SFTP server
