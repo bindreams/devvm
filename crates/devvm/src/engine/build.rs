@@ -39,6 +39,9 @@ impl Engine {
     /// already built is reused, so a step runs only when it or an earlier step changed. A `copy` step's layer is
     /// keyed by the files it copies, so touching an untracked file reuses it too.
     ///
+    /// Without what the guest's backend needs to run a machine here (for a Linux or a Windows guest: a usable QEMU), the
+    /// build fails before it downloads anything, also when every layer is already built.
+    ///
     /// A step runs in a fresh guest of the layer before it. When the step succeeds the guest flushes its disk
     /// (`GuestOs::flush_command`) and shuts down gracefully, and the disk is committed as the step's layer; nothing is
     /// committed or published for a step that fails, whose flush fails, or whose guest does not shut down. The flush
