@@ -62,21 +62,6 @@ impl World {
         }
     }
 
-    /// Publishes to `published` an extraction that lost `name` before the check.
-    fn publish_without(&self, name: &str, published: &Path) -> Result<()> {
-        let staging = tempfile::tempdir_in(&self.root).unwrap();
-        let files = FILES.map(PathBuf::from);
-        for file in files.iter().filter(|file| *file != Path::new(name)) {
-            let path = staging.path().join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, "").unwrap();
-        }
-        self.cache().publish(staging.path(), published, &files, &|_| {
-            self.extractions.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        })
-    }
-
     fn install(&self) -> Result<PathBuf> {
         let install = self.cache().install(
             &PinnedZip {
@@ -299,7 +284,6 @@ fn a_build_whose_repair_fails_is_an_error_naming_the_file_when_a_launch_needs_it
     assert!(world.progress.warnings().is_empty(), "{:?}", world.progress.warnings());
 }
 
-/// All its files are there, so the refusal is about what is in them.
 #[skuld::test]
 fn an_extraction_that_is_refused_gives_a_build_nothing(#[fixture(unicode_home)] home: &Path) {
     let mut world = world(home);
@@ -319,43 +303,6 @@ fn an_extraction_that_is_refused_gives_a_build_nothing(#[fixture(unicode_home)] 
     assert!(!published.join(NEEDED).exists());
 }
 
-/// Another program took the file before `check` saw the extraction, in which a tool may now not start.
-#[skuld::test]
-fn an_extraction_that_lost_a_file_is_not_checked_and_gives_a_build_the_others(#[fixture(unicode_home)] home: &Path) {
-    let world = world(home);
-    let published = world.install().unwrap();
-    std::fs::remove_file(published.join(NEEDED)).unwrap();
-    std::fs::remove_file(published.join("share/b.fd")).unwrap();
-
-    let error = world.publish_without("share/b.fd", &published).unwrap_err();
-
-    assert!(
-        error.message().contains("b.fd is missing and cannot be put back"),
-        "{error}"
-    );
-    assert_eq!(world.extractions(), 1, "only the first one was checked");
-    assert!(published.join(NEEDED).is_file());
-}
-
-#[skuld::test]
-fn a_first_install_whose_extraction_lost_a_file_is_used_when_a_launch_does_not_need_it(
-    #[fixture(unicode_home)] home: &Path,
-) {
-    let mut world = world(home);
-    let published = world.install().unwrap();
-    std::fs::remove_dir_all(&published).unwrap();
-
-    let error = world.publish_without("share/b.fd", &published).unwrap_err();
-
-    assert!(error.message().contains("b.fd is gone from its extraction"), "{error}");
-    assert_eq!(world.extractions(), 1, "only the first one was checked");
-    // What `install` does with such an error, here for want of the zip.
-    world.go_offline();
-    assert_eq!(world.install().unwrap(), published);
-    let warning = world.warning(&published);
-    assert!(warning.contains("b.fd"), "{warning}");
-}
-
 /// A build of a devvm before the list, on a PC that cannot have the zip again.
 #[skuld::test]
 fn a_build_with_no_list_is_used_with_a_warning_when_its_zip_cannot_be_had(#[fixture(unicode_home)] home: &Path) {
@@ -368,6 +315,10 @@ fn a_build_with_no_list_is_used_with_a_warning_when_its_zip_cannot_be_had(#[fixt
 
     let warning = world.warning(&published);
     assert!(warning.contains("no network in this test"), "{warning}");
+    assert!(
+        warning.contains("no list to tell which of its files are missing"),
+        "{warning}"
+    );
 }
 
 #[skuld::test]

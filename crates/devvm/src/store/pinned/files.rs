@@ -33,30 +33,20 @@ fn read_list(dir: &Path) -> Result<Option<Vec<PathBuf>>> {
 /// Whether the install `dir` has its list and every file on it. No directory there, or one without a list, is not
 /// complete.
 pub(super) fn is_complete(dir: &Path) -> Result<bool> {
-    Ok(missing_from(dir)?.is_some_and(|missing| missing.is_empty()))
+    match read_list(dir)? {
+        Some(files) => Ok(missing(dir, &files)?.is_empty()),
+        None => Ok(false),
+    }
 }
 
-/// The files on the list of the install `dir` that are not there; `None` when it has no list that can be read as one.
-pub(super) fn missing_from(dir: &Path) -> Result<Option<Vec<PathBuf>>> {
-    let Some(files) = read_list(dir)? else {
+/// The files on the list of the install `dir` that are not there. `None`, not known, when it has no list that can be
+/// read; a failed look at a file is an error.
+pub(super) fn known_missing(dir: &Path) -> Result<Option<Vec<PathBuf>>> {
+    let Ok(Some(files)) = read_list(dir) else {
         return Ok(None);
     };
     let missing = missing(dir, &files)?;
     Ok(Some(missing.into_iter().map(Path::to_owned).collect()))
-}
-
-/// An error naming the first of `files` that is not in `dir`, an extraction that had them all.
-pub(super) fn all_there(dir: &Path, files: &[PathBuf]) -> Result<()> {
-    match missing(dir, files)?.first() {
-        None => Ok(()),
-        Some(file) => Err(Error::new(
-            ErrorKind::Store,
-            format!(
-                "{} is gone from its extraction: another program removes it",
-                file.display()
-            ),
-        )),
-    }
 }
 
 /// Whether an install is at `dir`, complete or not. A failed look is an error, never "no".
@@ -88,7 +78,7 @@ fn missing<'a>(dir: &Path, files: &'a [PathBuf]) -> Result<Vec<&'a Path>> {
     Ok(missing)
 }
 
-/// Makes the install `published` complete from `staging`, an extraction of the same zip with its list, whose
+/// Makes the install `published` complete from `staging`, a checked extraction of the same zip with its list, whose
 /// files are `files`: the missing ones are moved in, and those that are there are not touched, so a program that runs
 /// from the install keeps running. The list goes first, so an install whose repair fails says what it lacks.
 /// A file that cannot be moved in does not keep the others from it; the error is the first one's.

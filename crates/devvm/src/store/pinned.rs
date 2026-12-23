@@ -201,42 +201,21 @@ impl Cache<'_> {
                 )
             })?;
         let files = extract(self.host, &file, staging.path())?;
-        self.publish(staging.path(), published, &files, check)?;
+        check(staging.path())?;
+        files::write_list(staging.path(), &files)?;
+        if files::is_published(published)? {
+            files::repair(self.host, staging.path(), published, &files)?;
+            self.register(published);
+        } else {
+            std::fs::rename(staging.path(), published)
+                .map_err(|e| Error::io(ErrorKind::Io, "cannot rename the finished extraction", e))?;
+            self.register(published);
+            if let Superseded::Removed { .. } = self.superseded {
+                superseded::remove(self.host, self.progress, self.root, published);
+            }
+        }
         task.finish();
         Ok(install)
-    }
-
-    /// Makes the extraction `staging`, which had `files`, the install at `published`, or gives the install that is there
-    /// the files that it lacks. The caller holds the extraction lock.
-    ///
-    /// An extraction that `check` refuses changes nothing. One that has lost files to another program is not checked, as
-    /// a tool that lost a library is not to be run; what it still has is good. An install made of it is there, and the
-    /// error names what it lost.
-    fn publish(
-        &self,
-        staging: &Path,
-        published: &Path,
-        files: &[PathBuf],
-        check: &dyn Fn(&Path) -> Result<()>,
-    ) -> Result<()> {
-        let whole = files::all_there(staging, files);
-        if whole.is_ok() {
-            check(staging)?;
-        }
-        files::write_list(staging, files)?;
-        if files::is_published(published)? {
-            files::repair(self.host, staging, published, files)?;
-            self.register(published);
-            return Ok(());
-        }
-        std::fs::rename(staging, published)
-            .map_err(|e| Error::io(ErrorKind::Io, "cannot rename the finished extraction", e))?;
-        self.register(published);
-        whole?;
-        if let Superseded::Removed { .. } = self.superseded {
-            superseded::remove(self.host, self.progress, self.root, published);
-        }
-        Ok(())
     }
 
     /// The install at `published`, which could not be made whole for `reason`, if there is one that `usable` accepts;
@@ -264,12 +243,10 @@ impl Cache<'_> {
                 return Ok(None);
             }
             let install = self.hold_locked(published, &lock)?;
-            // A list that is not there, or that cannot be read, does not say what is missing.
-            let missing = files::missing_from(published).ok().flatten();
+            let missing = files::known_missing(published)?;
             // Another devvm may have made it whole meanwhile.
             let whole = missing.as_ref().is_some_and(Vec::is_empty);
-            let missing = missing.unwrap_or_default();
-            let lacks = (!whole).then(|| usable(published, &missing));
+            let lacks = (!whole).then(|| usable(published, missing.as_deref().unwrap_or_default()));
             Ok(Some((install, lacks, missing)))
         });
         let (install, lacks, missing) = match found {
@@ -292,10 +269,12 @@ impl Cache<'_> {
                 }));
             }
             Some(Ok(())) => {
-                let without: Vec<String> = missing.iter().map(|file| file.display().to_string()).collect();
-                let without = match without.is_empty() {
-                    true => String::new(),
-                    false => format!(", without {}", without.join(", ")),
+                let without = match &missing {
+                    Some(files) => {
+                        let files: Vec<String> = files.iter().map(|file| file.display().to_string()).collect();
+                        format!(", without {}", files.join(", "))
+                    }
+                    None => ", though it has no list to tell which of its files are missing".to_owned(),
                 };
                 self.progress.warn(&format!(
                     "{} cannot be made whole and is used as it is{without}: {}",
