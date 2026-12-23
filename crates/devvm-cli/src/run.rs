@@ -33,8 +33,7 @@ pub(crate) fn run(
 ) -> Result<ExitStatus> {
     let recipe = recipe(reference)?;
     let start = start_options(flags);
-    engine.check_start_options(&recipe, &start)?;
-    let image = engine.build(&recipe, &build_options(flags))?;
+    let image = engine.build_to_start(&recipe, &build_options(flags), &start)?;
     let vm = image.start(&start)?;
     let status = vm.run_to(
         &guest_command(argv, elevated),
@@ -49,8 +48,7 @@ pub(crate) fn run(
 pub(crate) fn up(engine: &Arc<Engine>, reference: &str, name: &str, flags: &VmFlags) -> Result<ExitStatus> {
     let recipe = recipe(reference)?;
     let start = start_options(flags);
-    engine.check_start_options(&recipe, &start)?;
-    let image = engine.build(&recipe, &build_options(flags))?;
+    let image = engine.build_to_start(&recipe, &build_options(flags), &start)?;
     let instance = image.up(name, &start)?;
     writeln!(std::io::stdout().lock(), "{}", instance.name()).map_err(crate::stdout_error)?;
     Ok(ExitStatus::Code(0))

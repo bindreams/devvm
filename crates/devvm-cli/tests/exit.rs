@@ -262,7 +262,6 @@ fn devvm_that_cannot_fetch(home: &Path, cwd: &Path, args: &[&str]) -> Output {
     command.output().unwrap()
 }
 
-/// `up` and `run` of `reference` with `--network none`.
 fn commands_with_no_network(reference: &str) -> [Vec<&str>; 2] {
     [
         vec!["up", reference, "--name", "box", "--network", "none"],
@@ -270,7 +269,6 @@ fn commands_with_no_network(reference: &str) -> [Vec<&str>; 2] {
     ]
 }
 
-/// A guest that can do without a network is not refused one: the command goes on to fetch it.
 #[skuld::test]
 fn up_and_run_of_a_linux_guest_with_no_network_go_on_to_the_download() {
     let dir = temp();

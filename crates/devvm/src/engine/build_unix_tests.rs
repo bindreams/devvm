@@ -1,12 +1,18 @@
-//! The extraction command of a `copy` step, wrapped as the guest wraps it and run by a real `sh` with a real `tar`.
+//! What needs files or programs that only Unix has: a `copy` step's extraction command, wrapped as the guest wraps it and
+//! run by a real `sh` with a real `tar`, and a recipe parent that is a FIFO.
 
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitStatus;
 
+use super::build_tests::fixture;
 use crate::guest::GuestOs;
 use crate::guest::linux::LinuxGuest;
 use crate::host::symlink_metadata_if_present;
+use crate::recipe::Recipe;
 use crate::test_support::fixtures::unicode_home;
+use crate::test_support::unix_files::make_fifo;
+use crate::{BuildOptions, StartOptions};
 
 /// A destination that does not exist yet and that a shell would split, expand or run if the command quoted it badly.
 const DESTINATION: &str = "sp ace;semi &amp 'quote' \"double\" $(dollar) `tick` *star";
@@ -65,4 +71,29 @@ fn extracting_a_corrupt_archive_removes_it_and_fails(#[fixture(unicode_home)] ho
         symlink_metadata_if_present(&archive).unwrap().is_none(),
         "a failed extraction leaves the archive"
     );
+}
+
+/// The parent is a FIFO that gives its text to one reader; by then its path holds a parent that cannot be built here.
+#[skuld::test]
+fn a_build_to_start_reads_a_parent_recipe_once(#[fixture(unicode_home)] home: &Path) {
+    let fx = fixture(home);
+    let parent = home.join("base.devvm.yaml");
+    make_fifo(&parent);
+    let writer = {
+        let parent = parent.clone();
+        std::thread::spawn(move || {
+            // Returns once a reader has the FIFO open, so every later open of the path finds the replacement.
+            let mut pipe = std::fs::OpenOptions::new().write(true).open(&parent).unwrap();
+            let replacement = parent.with_extension("replacement");
+            std::fs::write(&replacement, "from: macos-27\nsteps: []\n").unwrap();
+            std::fs::rename(&replacement, &parent).unwrap();
+            pipe.write_all(b"from: ubuntu-24.04\nsteps: []\n").unwrap();
+        })
+    };
+    let recipe = Recipe::parse("from: base.devvm.yaml\nsteps: []\n", &home.join("top.devvm.yaml")).unwrap();
+
+    fx.engine
+        .build_to_start(&recipe, &BuildOptions::default(), &StartOptions::default())
+        .expect("the parent's one reading is a Linux guest");
+    writer.join().unwrap();
 }

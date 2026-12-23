@@ -130,7 +130,7 @@ pub(super) struct Started {
     pub log_from: u64,
 }
 
-/// The networks a macOS guest can be given: `NotSupported` for another.
+/// `NotSupported` for a network a macOS guest cannot be given.
 fn check_vz_network(network: Network) -> Result<()> {
     if network == Network::None {
         return Err(Error::new(
