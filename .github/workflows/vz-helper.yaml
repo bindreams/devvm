@@ -25,6 +25,12 @@ on:
         description: "`<sha256>  <file name>` lines: the tested zip"
         value: ${{ jobs.test.outputs.sha256sums }}
 
+# Called by draft-release-vz-helper.yaml, `github.workflow` and `github.ref` are the caller's: a group apart from the
+# caller's own, on main, where nothing is cancelled.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 permissions:
   contents: read
 
