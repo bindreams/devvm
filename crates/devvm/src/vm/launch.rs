@@ -177,13 +177,7 @@ fn launch_machine(
     engine.hooks().reached(LaunchStep::Recorded, &machine_record);
     if let Err(e) = machine.resume() {
         let error = abandon(engine, dir, op, &mut *machine, e);
-        // The machine may have run all the same. If it did not, the log is an earlier launch's.
-        let log = state_of(&spec.serial_log);
-        return Err(if log.is_some() && log != previous_log {
-            error.of_guest(&spec.serial_log)
-        } else {
-            error
-        });
+        return Err(naming_a_written_log(error, &spec.serial_log, previous_log));
     }
     let running = machine.record();
     engine.hooks().reached(LaunchStep::Resumed, &running);
@@ -228,6 +222,17 @@ fn await_ready(
         warn_for(engine, dir)(format!("cannot write the ssh configuration: {}", e.message()));
     }
     connect_ready(engine, guest, dir.name(), &target, running)
+}
+
+/// `error` of a failed resume, after which the machine may have run all the same: it names `serial_log` if that changed
+/// since it was `previous`, and else no log, even if it named one, as what is there is an earlier launch's.
+fn naming_a_written_log(error: Error, serial_log: &Path, previous: Option<(u64, SystemTime)>) -> Error {
+    let log = state_of(serial_log);
+    if log.is_some() && log != previous {
+        error.of_guest(serial_log)
+    } else {
+        error.without_serial_log()
+    }
 }
 
 /// The length and time of a serial log, by which a launch's output is told from an earlier one's. `None` when there is
