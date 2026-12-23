@@ -243,17 +243,27 @@ impl QemuMachine {
     ///
     /// A machine found with `attach` that was not asked here was asked by another process, and its VM may be stopped
     /// already. A session that cannot be opened, for any reason, is no error: the caller's wait for the process is then
-    /// all there is, and a VM that QEMU has stopped goes unnoticed.
+    /// all there is, and a VM that QEMU has stopped goes unnoticed. A warning says so unless the opening ended in
+    /// silence ([`WaitError::is_silence`]).
     fn await_shutdown(&mut self, deadline: Option<Instant>) -> Result<()> {
         // The session, and with it the lock, is gone when this returns: the files are deleted after it.
         let end = if let Some(mut session) = self.powering_down.take() {
             session.set_deadline(deadline);
             session.wait_for_end()
         } else if self.attached {
-            let Ok(mut session) = self.open(deadline) else {
-                return Ok(());
-            };
-            session.wait_for_end_from_now()
+            match self.open(deadline) {
+                Ok(mut session) => session.wait_for_end_from_now(),
+                Err(e) => {
+                    if !e.is_silence() {
+                        let cause = Error::from(e);
+                        self.progress.warn(&format!(
+                            "cannot see whether QEMU has stopped the VM ({}); going by its process alone",
+                            cause.message()
+                        ));
+                    }
+                    return Ok(());
+                }
+            }
         } else {
             return Ok(());
         };

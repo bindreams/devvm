@@ -20,7 +20,7 @@ use crate::host::{self, ProcessWatch};
 use crate::test_support::fake_vm;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::qemu::Sock;
-use crate::test_support::refusing::Refusing;
+use crate::test_support::refusing::{REFUSED, Refusing};
 use crate::{Error, ErrorKind};
 
 /// A fake VM, a control socket for it and the record that names both.
@@ -77,6 +77,11 @@ impl World {
 
     /// `attached`, with the process watch `watch`.
     fn attached_watched(&self, watch: Arc<dyn ProcessWatch>) -> QemuMachine {
+        self.attached_reporting(watch, Arc::new(MemoryProgress::default()))
+    }
+
+    /// `attached_watched`, which reports to `progress`.
+    fn attached_reporting(&self, watch: Arc<dyn ProcessWatch>, progress: Arc<MemoryProgress>) -> QemuMachine {
         let host = host::current();
         QemuMachine::attached(
             self.handle(),
@@ -84,7 +89,7 @@ impl World {
             self.record.clone(),
             self.sock.claim.clone(),
             host,
-            Arc::new(MemoryProgress::default()),
+            progress,
         )
         .unwrap()
     }
@@ -438,15 +443,25 @@ fn the_end_of_a_vm_that_another_process_asked_to_shut_down_is_awaited(#[fixture(
     );
 }
 
+/// The warning of a wait on `world`'s machine that cannot watch its connection to QEMU.
+fn cannot_look(world: &World) -> String {
+    format!(
+        "cannot see whether QEMU has stopped the VM (cannot watch the connection to {}: {REFUSED}); going by its \
+         process alone",
+        world.sock.endpoint.path().display()
+    )
+}
+
 /// Runs `wait` on a machine that another process asked to shut down, whose control session cannot be opened: the
-/// connection to QEMU cannot be watched. QEMU ends once the machine has connected. Returns what `wait` returned, and
-/// whether QEMU's end had begun by then.
+/// connection to QEMU cannot be watched. QEMU ends once the machine has connected. Asserts that this is warned of once,
+/// and returns what `wait` returned and whether QEMU's end had begun by then.
 fn awaited_without_a_session<T>(home: &Path, wait: impl FnOnce(&mut QemuMachine) -> T) -> (T, bool) {
     let world = world(home);
     let listener = world.sock.listen();
     let watch = Refusing::new(world.watch());
     watch.refuse_link();
-    let mut machine = world.attached_watched(watch.watch());
+    let progress = Arc::new(MemoryProgress::default());
+    let mut machine = world.attached_reporting(watch.watch(), progress.clone());
     let qemu = world.qemu.clone();
     let ending = Arc::new(AtomicBool::new(false));
     let begun = ending.clone();
@@ -461,6 +476,7 @@ fn awaited_without_a_session<T>(home: &Path, wait: impl FnOnce(&mut QemuMachine)
 
     let ended = ending.load(Ordering::SeqCst);
     server.join().unwrap();
+    assert_eq!(progress.warnings(), [cannot_look(&world)]);
     (outcome, ended)
 }
 
@@ -490,16 +506,45 @@ fn a_vm_whose_control_session_cannot_be_opened_is_still_running_at_the_deadline(
     let _listener = world.sock.listen();
     let watch = Refusing::new(world.watch());
     watch.refuse_link();
-    let mut machine = world.attached_watched(watch.watch());
+    let progress = Arc::new(MemoryProgress::default());
+    let mut machine = world.attached_reporting(watch.watch(), progress.clone());
 
     let outcome = machine.await_end_by(Instant::now());
 
     assert_eq!(outcome.unwrap(), AwaitEndOutcome::StillRunning);
+    assert_eq!(progress.warnings(), [cannot_look(&world)]);
     assert!(
         host::symlink_metadata_if_present(&world.marker).unwrap().is_some(),
         "leftovers of a live machine were removed"
     );
     world.end_qemu();
+}
+
+/// The connection is never accepted, so no greeting comes before the deadline.
+#[skuld::test]
+fn a_session_that_does_not_open_in_time_is_passed_over_without_a_warning(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let _listener = world.sock.listen();
+    let progress = Arc::new(MemoryProgress::default());
+    let mut machine = world.attached_reporting(world.watch(), progress.clone());
+
+    let outcome = machine.await_end_by(Instant::now());
+
+    assert_eq!(outcome.unwrap(), AwaitEndOutcome::StillRunning);
+    assert_eq!(progress.warnings(), Vec::<String>::new());
+    world.end_qemu();
+}
+
+#[skuld::test]
+fn the_session_of_a_qemu_that_is_gone_is_passed_over_without_a_warning(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let progress = Arc::new(MemoryProgress::default());
+    let mut machine = world.attached_reporting(world.watch(), progress.clone());
+    world.end_qemu();
+
+    machine.await_end().unwrap();
+
+    assert_eq!(progress.warnings(), Vec::<String>::new());
 }
 
 /// Only a session that cannot be opened is passed over: what goes wrong on an open one is reported.
