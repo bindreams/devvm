@@ -209,12 +209,16 @@ pub(crate) fn started(next: &mut dyn FnMut() -> Result<Option<Event>>) -> Result
     }
 }
 
-/// Reads the answer to an `attach_usb` that was sent: `usb_attached`, or `error`. A connection that ends first is
-/// `ConnectionLost`.
+/// Reads the answer to an `attach_usb` that was sent: `usb_attached`, or `error`. A VM that stops first, or a connection
+/// that ends first, is `ConnectionLost`: the helper exits or has exited.
 pub(crate) fn usb_attached(next: &mut dyn FnMut() -> Result<Option<Event>>) -> Result<()> {
     match next()? {
         Some(Event::UsbAttached) => Ok(()),
         Some(Event::Error { vz_code, message }) => Err(error_of(vz_code, &message)),
+        Some(Event::Stopped) => Err(Error::new(
+            ErrorKind::ConnectionLost,
+            "the VM stopped before the disk was attached",
+        )),
         Some(other) => Err(Error::new(
             ErrorKind::Internal,
             format!("the {PROGRAM} answered attach_usb with {other:?}"),

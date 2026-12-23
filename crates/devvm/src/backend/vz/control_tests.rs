@@ -293,6 +293,12 @@ fn an_attach_that_does_not_reach_usb_attached_fails_as_what_ended_it() {
             "the disk image cannot be opened",
         ),
         (vec![], ErrorKind::ConnectionLost, "before the disk was attached"),
+        // The guest shut down meanwhile: the helper's last event goes to the connection it serves.
+        (
+            vec![Event::Stopped],
+            ErrorKind::ConnectionLost,
+            "the VM stopped before the disk was attached",
+        ),
         (vec![Event::Running], ErrorKind::Internal, "Running"),
     ];
     for (events, kind, says) in cases {
