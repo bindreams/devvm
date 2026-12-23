@@ -11,10 +11,9 @@ use crate::backend::{DeviceProfile, Media};
 use crate::host::Host;
 use crate::instance::record::InstanceId;
 use crate::iso::IsoRoot;
-use crate::progress::Progress;
+use crate::progress::{Progress, keep_serial_log};
 use crate::recipe::{Resources, Setting, Shell, Source};
 use crate::store::layers::{Clock, LayerDir, LayerMeta};
-use crate::vm::keep_serial_log;
 use crate::{Arch, Command, Dirs, Error, ErrorKind, GuestKind, Result};
 
 #[cfg(test)]

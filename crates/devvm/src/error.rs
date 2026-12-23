@@ -117,6 +117,13 @@ impl Error {
         self
     }
 
+    /// This error without its serial log, for one that was never made.
+    pub(crate) fn without_serial_log(mut self) -> Error {
+        self.serial_log = None;
+        self.render();
+        self
+    }
+
     /// The serial log of the guest this error is about, if any.
     pub fn serial_log(&self) -> Option<&Path> {
         self.serial_log.as_deref()

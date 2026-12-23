@@ -554,8 +554,8 @@ impl<'a> Build<'a> {
         after_kill(outcome, killed)
     }
 
-    /// `error` of a launch whose serial log is `log`, with a copy of that log kept, its end and, while no marker has been
-    /// written, what WinPE left on the answer disk.
+    /// `error` of a launch whose serial log is `log`: keeps a copy of the log, and adds the log's end and, while no marker
+    /// has been written, what WinPE left on the answer disk.
     fn fail(&self, error: Error, log: &Path) -> Error {
         self.with_winpe_logs(self.ctx.keep_serial_log(log, error))
     }

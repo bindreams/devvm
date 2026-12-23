@@ -15,7 +15,9 @@ use crate::progress::{Event, Level, Outcome, Progress, TaskId, Total, escape_con
 use crate::random;
 use crate::store::layers::Clock;
 
+mod serial;
 mod tail;
+pub(crate) use serial::{KeepLog, copy_serial_log, keep_serial_log};
 #[cfg(test)]
 pub(crate) use tail::log_tail;
 
@@ -167,9 +169,9 @@ impl FileLog {
 
 /// Copies `source` to a new `devvm-<UTC time>-<pid>-<4 hex>.serial.log` in `dir` (made if missing), pruning old logs
 /// first as [`FileLog::create`] does. Prune problems go to `warn`. The copy is the user's alone and streamed. An
-/// unreadable `source` makes no file; a copy that fails half way is removed. Returns the copy's path; `None`, with no
-/// file made, when `source` is not there ([`is_absent`]).
-pub(crate) fn keep_copy(
+/// unreadable `source` makes no file; a copy that fails half way is removed. Returns the copy's path; `None` when
+/// `source` is not there ([`is_absent`]).
+fn keep_copy(
     dir: &Path,
     clock: &dyn Clock,
     source: &Path,
@@ -179,7 +181,7 @@ pub(crate) fn keep_copy(
 }
 
 /// [`keep_copy`], with `alive` telling whether the process of a pid is running.
-pub(crate) fn keep_copy_with(
+fn keep_copy_with(
     dir: &Path,
     clock: &dyn Clock,
     source: &Path,
@@ -215,7 +217,7 @@ pub(crate) fn keep_copy_with(
 /// Brings `copy`, which [`keep_copy`] made, up to date with `source`: when `source` begins with all that `copy` holds,
 /// the rest is appended and the answer is true. False, with nothing changed, when it does not (`source` is another log
 /// by now) or when either file is not there. An append that fails leaves `copy` a shorter beginning of `source`.
-pub(crate) fn extend_copy(copy: &Path, source: &Path) -> std::io::Result<bool> {
+fn extend_copy(copy: &Path, source: &Path) -> std::io::Result<bool> {
     let open = |path: &Path, options: &OpenOptions| match options.open(path) {
         Ok(file) => Ok(Some(file)),
         Err(e) if is_absent(&e) => Ok(None),
@@ -248,7 +250,11 @@ pub(crate) fn extend_copy(copy: &Path, source: &Path) -> std::io::Result<bool> {
 fn begins_with(whole: &mut impl Read, beginning: &mut impl BufRead) -> std::io::Result<bool> {
     let mut read = Vec::new();
     loop {
-        let expected = beginning.fill_buf()?;
+        let expected = match beginning.fill_buf() {
+            Ok(expected) => expected,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if expected.is_empty() {
             return Ok(true);
         }

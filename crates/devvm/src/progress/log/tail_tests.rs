@@ -64,9 +64,18 @@ fn a_cut_line_of_a_log_starts_with_dots_and_whole_characters(#[fixture(unicode_h
 }
 
 /// A reader whose first fill is interrupted, as a read can be by a signal.
-struct InterruptedOnce {
+pub(in crate::progress::log) struct InterruptedOnce {
     inner: std::io::Cursor<Vec<u8>>,
     interrupted: bool,
+}
+
+impl InterruptedOnce {
+    pub(in crate::progress::log) fn over(bytes: &[u8]) -> InterruptedOnce {
+        InterruptedOnce {
+            inner: std::io::Cursor::new(bytes.to_vec()),
+            interrupted: false,
+        }
+    }
 }
 
 impl std::io::Read for InterruptedOnce {
@@ -91,11 +100,7 @@ impl std::io::BufRead for InterruptedOnce {
 
 #[skuld::test]
 fn an_interrupted_read_of_a_log_is_retried() {
-    let reader = InterruptedOnce {
-        inner: std::io::Cursor::new(b"one\ntwo\n".to_vec()),
-        interrupted: false,
-    };
-    assert_eq!(tail_of(reader).unwrap(), "one\ntwo");
+    assert_eq!(tail_of(InterruptedOnce::over(b"one\ntwo\n")).unwrap(), "one\ntwo");
 }
 
 #[skuld::test]

@@ -19,10 +19,10 @@ use crate::instance::dir::{OpExclusive, OpHeld, OpShared};
 use crate::instance::name::InstanceName;
 use crate::instance::record::InstanceRecord;
 use crate::instance::registry::{NewInstance, Owned};
-use crate::progress::{extend_copy, keep_copy};
+use crate::progress::{KeepLog, copy_serial_log, keep_serial_log};
 use crate::recipe::{Flattened, Recipe};
 use crate::store::fetch::LazyHttp;
-use crate::store::layers::{ChainLease, Clock};
+use crate::store::layers::ChainLease;
 use crate::vm::{Guest, Handle, Instance, Started, ops, remove_leftovers, remove_ssh_entry, warn_for};
 use crate::{Arch, BuildOptions, Command, Error, ErrorKind, GuestKind, Result, StartOptions};
 
@@ -49,56 +49,6 @@ mod image_linux_tests;
 /// The CPUs and memory of a guest whose recipe sets none: an instance's, and a Windows base build's.
 pub(crate) const DEFAULT_CPUS: u32 = 2;
 pub(crate) const DEFAULT_MEMORY: u64 = 4 << 30;
-
-/// [`copy_serial_log`], with the last lines of the copy added to the error, or those of the original when no copy was
-/// made of it.
-pub(crate) fn keep_serial_log(
-    logs: &Path,
-    clock: &dyn Clock,
-    serial: &Path,
-    last: &mut Option<PathBuf>,
-    warn: &mut dyn FnMut(&str),
-    error: Error,
-) -> Error {
-    let error = copy_serial_log(logs, clock, serial, last, warn, error);
-    let named = error.serial_log().unwrap_or(serial).to_owned();
-    error.with_log_tail("the serial log", &named)
-}
-
-/// `error` of the guest whose serial log is `serial`: the log copied to `logs` ([`keep_copy`]) and the error's path set
-/// to the copy. A copy that fails is told in the error, which keeps its first failure. The error for a log that is not
-/// there is returned as it is, and no file is made.
-///
-/// `last` is the copy an earlier call made of the log of the same launch, or `None`, and is set to the one the error
-/// names. It is brought up to date ([`extend_copy`]), so the failures of a launch share a copy; one that cannot be is
-/// left for a new one.
-///
-/// Call it while no one can remove or replace `serial`: for an instance's log, under its op lock.
-fn copy_serial_log(
-    logs: &Path,
-    clock: &dyn Clock,
-    serial: &Path,
-    last: &mut Option<PathBuf>,
-    warn: &mut dyn FnMut(&str),
-    error: Error,
-) -> Error {
-    let extended = last.take().filter(|copy| matches!(extend_copy(copy, serial), Ok(true)));
-    let copy = match extended {
-        Some(copy) => Ok(Some(copy)),
-        None => keep_copy(logs, clock, serial, warn),
-    };
-    match copy {
-        Ok(Some(copy)) => {
-            *last = Some(copy.clone());
-            error.with_serial_log(copy)
-        }
-        Ok(None) => error,
-        Err(e) => error.with_step(format_args!("the serial log was not kept: {e}")),
-    }
-}
-
-/// [`keep_serial_log`] or [`copy_serial_log`].
-type KeepLog = fn(&Path, &dyn Clock, &Path, &mut Option<PathBuf>, &mut dyn FnMut(&str), Error) -> Error;
 
 /// A built image: the layers a VM starts from. While the handle lives, garbage collection keeps those layers.
 pub struct Image {
@@ -240,8 +190,7 @@ pub struct Vm {
     /// connection may still look alive while it is to the old boot. An operation connects again for a session that is
     /// `None` or no longer alive, and once more when the session it found cannot open a channel (`on_session`).
     session: Mutex<Option<SshSession>>,
-    /// The copy of the serial log made last ([`keep_serial_log`]) and the process of the launch whose log it is; locked
-    /// while one is made.
+    /// The copy of the serial log made last ([`keep_serial_log`]) and the process of the launch whose log it is.
     kept: Mutex<Option<(ProcessIdRecord, PathBuf)>>,
 }
 
@@ -427,8 +376,8 @@ impl Vm {
         result.map_err(|error| self.keep_with(op, error, keep_serial_log))
     }
 
-    /// `error` of an operation that still holds `_op`, through `keep` when it names this VM's serial log: the log goes
-    /// with the instance, and the error is read after it. Under the lock no other command removes the instance or puts
+    /// `error` of an operation that still holds `_op`, through `keep` when it names this VM's serial log: the log is
+    /// removed with the instance, possibly before the error is read. Under the lock no other command removes the instance or puts
     /// another in its place.
     fn keep_with(&self, _op: &impl OpHeld, error: Error, keep: KeepLog) -> Error {
         let instance = self.instance();
@@ -439,8 +388,13 @@ impl Vm {
         }
         // Each launch empties the log, and another command can have launched the instance since the last copy. A launch
         // that is not known shares no copy.
-        let launch = instance.dir().record().ok().and_then(|record| record.machine);
-        let launch = launch.map(|recorded| recorded.machine.process);
+        let launch = match instance.dir().record() {
+            Ok(record) => record.machine.map(|recorded| recorded.machine.process),
+            Err(e) => {
+                engine.progress().warn(e.message());
+                None
+            }
+        };
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         let mut last = kept.take().and_then(|(of, copy)| (Some(of) == launch).then_some(copy));
         let error = keep(

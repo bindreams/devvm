@@ -5,7 +5,8 @@ use std::time::SystemTime;
 use crate::error::{Error, ErrorKind};
 use crate::exit::format_error_line;
 use crate::host::Host;
-use crate::progress::log::{FileLog, keep_copy, keep_copy_with, owner_of, prune_one};
+use crate::progress::log::tail::tail_tests::InterruptedOnce;
+use crate::progress::log::{FileLog, begins_with, keep_copy, keep_copy_with, owner_of, prune_one};
 use crate::progress::{Event, Progress, Task, Total};
 use crate::store::layers::Clock;
 use crate::test_support::file_mode;
@@ -385,6 +386,13 @@ fn a_kept_copy_has_the_content_and_a_serial_log_name(#[fixture(unicode_home)] ho
     );
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(source.exists(), "the original stays");
+}
+
+#[skuld::test]
+fn an_interrupted_read_of_a_copy_is_retried() {
+    let begins = |whole: &[u8]| begins_with(&mut &*whole, &mut InterruptedOnce::over(b"boot\n")).unwrap();
+    assert!(begins(b"boot\nlogin:\n"));
+    assert!(!begins(b"other\n"));
 }
 
 #[skuld::test]
