@@ -127,6 +127,7 @@ fn a_boot_id_that_cannot_be_read_yet_is_asked_again_after_the_retry_pause_each_t
         &target,
         &running_machine(home, fx.server.addr()),
         "boot-0",
+        Some(0),
     )
     .unwrap();
 
@@ -194,6 +195,7 @@ fn the_wait_for_a_reset_guest_is_a_task_that_names_the_instance(#[fixture(unicod
         &target,
         &running_machine(home, fx.server.addr()),
         "boot-0",
+        Some(0),
     )
     .unwrap();
 
@@ -303,6 +305,7 @@ fn a_read_of_the_boot_id_that_the_guest_refuses_to_run_names_the_serial_log(#[fi
         &target,
         &running_machine(home, fx.server.addr()),
         "boot-0",
+        Some(0),
     )
     .err()
     .expect("the guest refuses the read");
@@ -414,6 +417,7 @@ fn a_dead_end_of_the_boot_before_a_reset_does_not_end_the_wait_for_the_new_one(#
         &target,
         &running_machine(home, fx.server.addr()),
         "boot-0",
+        Some(PANIC.len() as u64),
     )
     .unwrap();
 
@@ -434,6 +438,32 @@ fn a_dead_end_of_the_boot_after_a_reset_ends_the_wait_for_it(#[fixture(unicode_h
         &target,
         &running_machine(home, fx.server.addr()),
         "boot-0",
+        Some(0),
+    )
+    .err()
+    .expect("the guest panicked");
+
+    assert!(is_dead_end(&error), "{error}");
+}
+
+#[skuld::test]
+fn a_dead_end_the_new_boot_wrote_before_the_wait_for_it_began_ends_the_wait(#[fixture(unicode_home)] home: &Path) {
+    let fx = engine_fixture(home, memory());
+    let target = target_at(&fx, home);
+    let old_boot = b"the old boot\n";
+    append(&target.serial_log, old_boot);
+    append(&target.serial_log, PANIC);
+    fx.fake.reset_counter().fetch_add(1, Ordering::SeqCst);
+    fx.guests.ready_when("hold");
+
+    let error = reconnect_after_reset(
+        &fx.engine,
+        &*linux(&fx),
+        &name(),
+        &target,
+        &running_machine(home, fx.server.addr()),
+        "boot-0",
+        Some(old_boot.len() as u64),
     )
     .err()
     .expect("the guest panicked");

@@ -95,7 +95,7 @@ impl Machine for Strict {
         self.inner.try_wait()
     }
 
-    fn reset(&mut self) -> crate::Result<()> {
+    fn reset(&mut self) -> crate::Result<Option<u64>> {
         self.inner.reset()
     }
 
@@ -260,7 +260,7 @@ impl Machine for Deleting {
         self.0.try_wait()
     }
 
-    fn reset(&mut self) -> crate::Result<()> {
+    fn reset(&mut self) -> crate::Result<Option<u64>> {
         self.0.reset()
     }
 

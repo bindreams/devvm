@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::backend::contract::ContractTarget;
+use crate::backend::qemu::backend::log_length;
 use crate::backend::{
     Backend, Check, Detail, DeviceProfile, DiskBus, Endpoint, FileClaim, Machine, MachineExit, MachineRecord,
     MachineSpec, NetModel, Patch, SerialPort, SshEndpoint, Storage, Video, check_blank_disk_size, check_machine_spec,
@@ -532,7 +533,7 @@ impl Machine for FakeMachine {
     }
 
     /// Counts the reset: the fake guest's boot id changes when the code around it reads the count.
-    fn reset(&mut self) -> Result<()> {
+    fn reset(&mut self) -> Result<Option<u64>> {
         if self.ssh.is_empty() {
             return Err(Error::new(
                 ErrorKind::Internal,
@@ -540,7 +541,7 @@ impl Machine for FakeMachine {
             ));
         }
         self.resets.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        log_length(&self.record.serial_log).map(Some)
     }
 
     /// Asks the VM over its endpoint to exit, like a guest asked to power off, and waits for the process to be gone.

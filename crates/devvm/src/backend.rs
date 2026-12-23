@@ -346,7 +346,10 @@ pub(crate) trait Machine: Send {
     /// Resets the running guest inside its VM process and returns once the reset has happened, not when the guest is
     /// up again. The process, the disk and the forwarded ports are untouched. `Unavailable` when this host or the VM's
     /// state cannot reset it (nothing is sent then); `NotSupported` for a machine that has no reset.
-    fn reset(&mut self) -> Result<()> {
+    ///
+    /// Returns the byte of the serial log at which the new boot begins: all that the old boot wrote is before it, and
+    /// all that the new one writes comes after. `None` when the log's length cannot be read.
+    fn reset(&mut self) -> Result<Option<u64>> {
         Err(crate::Error::new(
             ErrorKind::NotSupported,
             "this machine cannot be reset in place",

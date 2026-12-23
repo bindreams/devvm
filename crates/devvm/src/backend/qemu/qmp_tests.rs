@@ -85,7 +85,7 @@ impl Session {
         self.send(json!({ "return": value }));
     }
 
-    fn fail(&mut self, desc: &str) {
+    pub(crate) fn fail(&mut self, desc: &str) {
         self.send(json!({ "error": { "class": "GenericError", "desc": desc } }));
     }
 

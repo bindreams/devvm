@@ -256,9 +256,14 @@ impl Boot {
         }
     }
 
+    /// The boot of a guest that was reset, whose console begins at the byte `log_from` of the serial log
+    /// ([`Machine::reset`](crate::backend::Machine::reset)).
+    pub(crate) fn of_reset(bound: BootBound, log_from: Option<u64>) -> Boot {
+        Boot { bound, log_from }
+    }
+
     /// The boot of a machine that has run before: what `serial_log` already holds may be an earlier boot's, so only
-    /// what is written from now on counts. For a guest that was reset, call it after the reset: until then the old
-    /// boot can still write.
+    /// what is written from now on counts.
     pub(crate) fn from_now_on(bound: BootBound, serial_log: &Path, progress: &dyn Progress) -> Boot {
         let log_from = match std::fs::metadata(serial_log) {
             Ok(meta) => Some(meta.len()),

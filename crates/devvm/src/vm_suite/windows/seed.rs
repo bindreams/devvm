@@ -199,7 +199,7 @@ fn windows_a_hard_reset_right_after_the_seed_write_keeps_the_seeded_host_key(
     match reset {
         None => panic!("the start resumed no machine: {started:?}"),
         Some(Err(e)) => panic!("no reset at the seed write: {e}; the start: {started:?}"),
-        Some(Ok(())) => {}
+        Some(Ok(_)) => {}
     }
     started.unwrap_or_else(|e| panic!("the start after the reset failed: {e}"));
 

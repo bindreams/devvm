@@ -212,8 +212,16 @@ pub(super) fn reboot(engine: &Engine, dir: &InstanceDir, op: &OpExclusive) -> Re
     let guest = engine.guests().os(record.guest)?;
     let (mut running, before) = reach(engine, dir, &record, op)?;
     let old_id = read_boot_id(&*guest, &before)?.into_id()?;
-    running.machine.reset()?;
+    let log_from = running.machine.reset()?;
     // The connection to the old boot is no use to anyone now.
     drop(before);
-    reconnect_after_reset(engine, &*guest, dir.name(), &running.target, &running.record, &old_id)
+    reconnect_after_reset(
+        engine,
+        &*guest,
+        dir.name(),
+        &running.target,
+        &running.record,
+        &old_id,
+        log_from,
+    )
 }

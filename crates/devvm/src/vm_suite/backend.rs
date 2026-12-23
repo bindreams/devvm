@@ -13,7 +13,10 @@ use std::sync::{Arc, Mutex};
 
 use super::fixture::{VmEngine, vm_engine};
 use super::os::Watch;
+use super::waits::{ANSWER_BOUND, awaiting};
+use crate::access::boot_log::{BootLog, DeadEnd};
 use crate::access::keys::InstanceKeys;
+use crate::access::session::RETRY_PAUSE;
 use crate::backend::contract::{self, ContractTarget};
 use crate::backend::qemu::backend::QemuBackend;
 use crate::backend::qemu::qmp::{Qmp, QmpEndpoint};
@@ -970,6 +973,39 @@ fn vm_qemu_a_system_reset_without_no_reboot_keeps_the_process_and_its_forwards(
         "QEMU's forward is unchanged"
     );
     assert_eq!(run_state(&after), "running");
+    machine.kill().unwrap();
+}
+
+/// Waits until the boot that writes the log at `path` from its byte `from` on stands at the UEFI shell.
+fn await_the_shell(path: &Path, from: u64) {
+    let _watch = awaiting("the prompt of the UEFI shell", ANSWER_BOUND);
+    let mut log = BootLog::new(path, from);
+    loop {
+        if let Some(end) = log.poll().unwrap() {
+            assert_eq!(end, DeadEnd::FirmwareShell);
+            return;
+        }
+        std::thread::sleep(RETRY_PAUSE);
+    }
+}
+
+#[skuld::test]
+fn vm_qemu_a_reset_guest_boots_again_and_its_console_begins_at_the_byte_the_reset_returned(
+    #[fixture(qemu_sidecar)] install: &Arc<QemuInstall>,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let target = QemuTarget::new(install);
+    let (spec, _parent) = target.prepared(home, 0, |_| {});
+    let mut machine = target.backend().launch(&spec).unwrap();
+    machine.resume().unwrap();
+    await_the_shell(&spec.serial_log, 0);
+    // The shell waits for a key and writes nothing more.
+    let old_boot = std::fs::metadata(&spec.serial_log).unwrap().len();
+
+    let new_boot = machine.reset().unwrap();
+
+    assert_eq!(new_boot, Some(old_boot));
+    await_the_shell(&spec.serial_log, old_boot);
     machine.kill().unwrap();
 }
 

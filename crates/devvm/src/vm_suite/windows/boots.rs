@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::bounds::BOOT_BOUND;
 use super::{WindowsBase, elevated_facts, facts, printed, ran, user_facts, windows_base, windows_options};
+use crate::backend::qemu::backend::log_length;
 use crate::engine::Engine;
 use crate::engine::keys::{read_record, running_of};
 use crate::engine::ready::reconnect_after_reset;
@@ -93,6 +94,8 @@ fn restart_in_place(engine: &Arc<Engine>, instance: &Instance) {
     let op = dir.op_shared().unwrap();
     let record = read_record(engine, dir, &op).unwrap();
     let running = running_of(engine, dir, &record, &op).unwrap();
+    // The guest restarts itself, so no reset tells where its new boot begins.
+    let log_from = log_length(&running.target.serial_log).unwrap();
     reconnect_after_reset(
         engine,
         &WindowsGuest,
@@ -100,6 +103,7 @@ fn restart_in_place(engine: &Arc<Engine>, instance: &Instance) {
         &running.target,
         &running.record,
         &old,
+        Some(log_from),
     )
     .unwrap();
 }

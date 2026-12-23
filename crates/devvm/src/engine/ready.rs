@@ -143,8 +143,8 @@ pub(crate) fn read_boot_id(guest: &dyn GuestOs, session: &SshSession) -> Result<
 /// failed read fails the reboot at once.
 ///
 /// The wait ends as [`connect_ready`]'s does, and a failure also names the last failed read. Each unsuccessful read is
-/// followed by the connection retry's pause. What the serial log holds when this is called is the old boot's and ends
-/// nothing.
+/// followed by the connection retry's pause. The new boot's part of the serial log begins at the byte `log_from`; with
+/// `None` the log ends no wait.
 pub(crate) fn reconnect_after_reset(
     engine: &Engine,
     guest: &dyn GuestOs,
@@ -152,11 +152,12 @@ pub(crate) fn reconnect_after_reset(
     target: &SshTarget,
     machine: &MachineRecord,
     old_id: &str,
+    log_from: Option<u64>,
 ) -> Result<SshSession> {
     naming_the_serial_log(target, || {
         let task = waiting_for_ssh(engine, "restarting", name);
         let bound = BootBound::start(engine.boot_bound())?;
-        let boot = Boot::from_now_on(bound, &target.serial_log, engine.progress().as_ref());
+        let boot = Boot::of_reset(bound, log_from);
         let vm = engine.vm_exit(machine).map_err(|e| awaiting_ssh(e, target))?;
         let mut last_failed_read: Option<Error> = None;
         loop {
