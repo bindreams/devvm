@@ -29,6 +29,8 @@ pub enum ErrorKind {
     StatusFile,
     NoExitStatus,
     ConnectionLost,
+    /// A wait of `stop` ran out of the time it was given, or `stop` killed the VM without waiting.
+    TimedOut,
     /// The guest presented a host key other than the pinned one.
     HostKey,
     /// The VM's process record cannot be checked on this host; `InstanceDir::find_machine` adds the step by hand.
@@ -58,6 +60,7 @@ impl ErrorKind {
             ErrorKind::StatusFile => "status-file",
             ErrorKind::NoExitStatus => "no-exit-status",
             ErrorKind::ConnectionLost => "connection-lost",
+            ErrorKind::TimedOut => "timed-out",
             ErrorKind::HostKey => "host-key",
             ErrorKind::ProcessRecord => "process-record",
             ErrorKind::Unavailable => "unavailable",
@@ -117,7 +120,22 @@ impl Error {
         self
     }
 
-    /// The serial log of the guest this error is about, if any.
+    /// This error of a guest whose serial log is `path`; one that names a serial log already keeps it.
+    pub(crate) fn of_guest(self, path: &Path) -> Error {
+        match self.serial_log {
+            Some(_) => self,
+            None => self.with_serial_log(path),
+        }
+    }
+
+    /// This error without its serial log, for one that was never made.
+    pub(crate) fn without_serial_log(mut self) -> Error {
+        self.serial_log = None;
+        self.render();
+        self
+    }
+
+    /// The serial log of the guest this error is about, if any: the guest's own file, or a copy in the logs directory.
     pub fn serial_log(&self) -> Option<&Path> {
         self.serial_log.as_deref()
     }

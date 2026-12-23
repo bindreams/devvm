@@ -20,7 +20,7 @@ use crate::recipe::{Recipe, Source};
 use crate::store::fetch::{Artifact, Fetcher, HttpTransport};
 use crate::store::layers::SystemClock;
 use crate::test_groups::{Group, MACOS_15_IPSW_VAR, MACOS_26_IPSW_VAR, MACOS_IPSW_VAR, vz_group};
-use crate::test_support::fixtures::stderr_progress;
+use crate::test_support::fixtures::{TO_THE_END, stderr_progress};
 use crate::test_support::qemu::{socket_dir, write_config};
 use crate::vm_suite::fixture::{Roots, Up, run_ok, run_ok_as};
 use crate::{BuildOptions, Command, ErrorKind, Guest, Image, ListFilter, RunAs, StartOptions, host};
@@ -337,7 +337,7 @@ fn vm_stop_of_a_macos_instance_ends_its_helper_and_vm_and_start_boots_it_again(
     let machine = up.dir().record().unwrap().machine.expect("a running machine").machine;
     assert_eq!(vm_pids().len(), 1);
 
-    up.stop().unwrap();
+    up.stop(&TO_THE_END).unwrap();
 
     assert!(
         VmProcess::attach(&machine.process).unwrap().is_none(),
@@ -394,7 +394,7 @@ fn vm_macos_26_and_15_bases_build_and_answer_ssh_after_a_reboot(
         assert_eq!(run_ok(&*up, &["sw_vers", "-productVersion"]), release, "{recipe}");
         assert_eq!(run_ok(&*up, &["whoami"]), "user\n", "{recipe}");
         assert_eq!(run_ok_as(&*up, RunAs::Elevated, &["whoami"]), "root\n", "{recipe}");
-        up.stop().unwrap();
+        up.stop(&TO_THE_END).unwrap();
         up.start().unwrap();
         assert_eq!(run_ok(&*up, &["whoami"]), "user\n", "{recipe}");
         assert_eq!(run_ok_as(&*up, RunAs::Elevated, &["whoami"]), "root\n", "{recipe}");

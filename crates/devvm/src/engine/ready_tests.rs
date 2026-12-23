@@ -7,7 +7,7 @@ use secrecy::ExposeSecret;
 
 use crate::access::keys::InstanceKeys;
 use crate::access::session::RETRY_PAUSE;
-use crate::access::{BootBound, SshTarget};
+use crate::access::{Deadline, SshTarget};
 use crate::backend::MachineRecord;
 use crate::engine::engine_tests::{EngineFixture, engine_fixture, gone_process, memory, running_machine};
 use crate::engine::ready::{boot_id_unchanged, connect_failed, connect_ready, reconnect_after_reset};
@@ -268,29 +268,47 @@ fn a_vm_process_that_is_already_gone_is_connection_lost_naming_the_endpoint(#[fi
 }
 
 #[skuld::test]
-fn a_boot_id_that_stayed_unreadable_names_the_last_failed_read_the_bound_and_the_serial_log(
-    #[fixture(unicode_home)] home: &Path,
-) {
+fn a_boot_id_that_stayed_unreadable_names_the_last_failed_read_and_the_bound(#[fixture(unicode_home)] home: &Path) {
     let fx = engine_fixture(home, memory());
     let target = target_at(&fx, home);
     let read = Error::new(
         ErrorKind::Io,
         "reading the guest's boot id with `cat` ended with exit code 1",
     );
-    let bound = BootBound::start(Duration::from_secs(90)).unwrap();
+    let bound = Deadline::start(Duration::from_secs(90)).unwrap();
 
-    let error = boot_id_unchanged(&target, "boot-0", bound, Some(&read));
+    let error = boot_id_unchanged(&target, "boot-0", &bound, Some(&read));
 
     assert_eq!(error.kind(), ErrorKind::ConnectionLost, "{error}");
     for part in [
         "boot-0",
-        "boot bound of 1m 30s",
+        "it did not happen within 1m 30s",
         "; the last read failed (io: reading the guest's boot id with `cat` ended with exit code 1)",
     ] {
         assert!(error.message().contains(part), "{part}: {error}");
     }
+}
+
+#[skuld::test]
+fn a_read_of_the_boot_id_that_the_guest_refuses_to_run_names_the_serial_log(#[fixture(unicode_home)] home: &Path) {
+    let fx = engine_fixture(home, memory());
+    let target = target_at(&fx, home);
+    fx.server.refuse_execs(1);
+
+    let error = reconnect_after_reset(
+        &fx.engine,
+        &*linux(&fx),
+        &name(),
+        &target,
+        &running_machine(home, fx.server.addr()),
+        "boot-0",
+    )
+    .err()
+    .expect("the guest refuses the read");
+
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    assert!(error.message().contains("refused to run"), "{error}");
     assert_eq!(error.serial_log(), Some(target.serial_log.as_path()), "{error}");
-    assert_eq!(error.message().matches("serial log").count(), 1, "{error}");
 }
 
 #[skuld::test]
@@ -298,9 +316,9 @@ fn a_failed_read_that_names_the_serial_log_is_embedded_without_it(#[fixture(unic
     let fx = engine_fixture(home, memory());
     let target = target_at(&fx, home);
     let read = Error::new(ErrorKind::ConnectionLost, "reading the boot id").with_serial_log(&target.serial_log);
-    let bound = BootBound::start(Duration::from_secs(90)).unwrap();
+    let bound = Deadline::start(Duration::from_secs(90)).unwrap();
 
-    let error = boot_id_unchanged(&target, "boot-0", bound, Some(&read));
+    let error = boot_id_unchanged(&target, "boot-0", &bound, Some(&read));
 
     assert_eq!(error.message().matches("serial log:").count(), 1, "{error}");
     assert!(
@@ -333,10 +351,10 @@ fn a_connect_that_fails_after_a_failed_read_names_the_read_and_the_serial_log_on
 fn a_boot_id_that_stayed_the_old_one_names_no_failed_read(#[fixture(unicode_home)] home: &Path) {
     let fx = engine_fixture(home, memory());
     let target = target_at(&fx, home);
-    let bound = BootBound::start(Duration::from_secs(90)).unwrap();
+    let bound = Deadline::start(Duration::from_secs(90)).unwrap();
 
-    let error = boot_id_unchanged(&target, "boot-0", bound, None);
+    let error = boot_id_unchanged(&target, "boot-0", &bound, None);
 
     assert!(!error.message().contains("the last read failed"), "{error}");
-    assert!(error.message().contains("boot bound of 1m 30s"), "{error}");
+    assert!(error.message().contains("it did not happen within 1m 30s"), "{error}");
 }

@@ -1,21 +1,27 @@
 //! The instance's identity: the host key the seed gives it, which survives a stop and a hard reset and differs between
-//! instances, and the plain `ssh` that the generated configuration lets in.
+//! instances, the plain `ssh` that the generated configuration lets in, and the user's commands that cannot read it.
 
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::mpsc::TryRecvError;
 
 use super::bounds::BOOT_BOUND;
 use super::session::ssh_remote;
-use super::{PACE, SharedWindowsGuest, WindowsBase, shared_windows_guest, windows_base, windows_options};
-use crate::GuestKind;
+use super::{
+    PACE, SharedWindowsGuest, WindowsBase, facts, printed, printed_as, shared_windows_guest, user_facts, windows_base,
+    windows_options,
+};
 use crate::engine::Engine;
 use crate::engine::keys::{read_record, running_of};
+use crate::guest::windows::seed;
+use crate::guest::windows::wrap::literal;
 use crate::host::{self, is_absent, read_from};
+use crate::media::archive::MARKER;
+use crate::test_support::fixtures::TO_THE_END;
 use crate::vm_suite::fixture::Up;
 use crate::vm_suite::waits::{ANSWER_BOUND, awaiting, step};
+use crate::{GuestKind, RunAs};
 
 /// What a plain `ssh` to the instance's forwarded port learns of its sshd: the host key algorithms its key exchange
 /// offers, and the key it presents. `ssh-keyscan` does not do this: the Windows build of it cannot negotiate a key
@@ -114,7 +120,7 @@ fn windows_two_instances_have_different_host_keys(#[fixture(windows_base)] base:
     let one = the_one_key(&base.engine, &first);
     // One guest at a time: two of Windows' size would load a hosted runner.
     step("stopping it and booting the second");
-    first.stop().unwrap();
+    first.stop(&TO_THE_END).unwrap();
     let second = Up::new(&base.image, "w-keys-two", &windows_options()).unwrap();
     let two = the_one_key(&base.engine, &second);
 
@@ -128,7 +134,7 @@ fn windows_a_stopped_instance_keeps_its_host_key(#[fixture(windows_base)] base: 
     let key = the_one_key(&base.engine, &up);
 
     step("stopping and starting it");
-    up.stop().unwrap();
+    up.stop(&TO_THE_END).unwrap();
     up.start().unwrap();
 
     assert_eq!(the_one_key(&base.engine, &up), key);
@@ -166,16 +172,8 @@ fn windows_a_hard_reset_right_after_the_seed_write_keeps_the_seeded_host_key(
             "the machine resuming and the boot task writing the host key",
             BOOT_BOUND,
         );
-        // The machine's record, once it runs. A start that ended before it was looked at is read after it ended, so a
-        // record sent before the end is found; a start that ends without one has failed, and the join reports it.
-        let record = loop {
-            let ended = start.is_finished();
-            match held.records.try_recv() {
-                Ok(record) => break Some(record),
-                Err(TryRecvError::Empty) if !ended => std::thread::sleep(PACE),
-                Err(_) => break None,
-            }
-        };
+        // A start that ends without a record has failed, and the join reports it.
+        let record = held.next_record(|| start.is_finished());
         // The start waits on `held` here, so nothing but the guest moves until the reset.
         let reset = record.map(|record| {
             loop {
@@ -228,4 +226,66 @@ fn windows_plain_ssh_with_the_generated_config_connects_without_a_prompt(
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+}
+
+/// Prints `<number> <path> <partitions>` of each disk whose first member is the seed's marker: read raw, as the boot
+/// task reads it, so it runs elevated.
+const SEED_DISKS: &str = r#"foreach ($disk in Get-Disk) {
+    $stream = [IO.FileStream]::new($disk.Path, 'Open', 'Read', 'ReadWrite', 0)
+    try { $sector = [byte[]]::new($disk.LogicalSectorSize); $stream.ReadExactly($sector, 0, $sector.Length) } finally { $stream.Dispose() }
+    if ([Text.Encoding]::ASCII.GetString($sector, 0, 100).TrimEnd([char]0) -ceq '@@MARKER@@') {
+        "$($disk.Number) $($disk.Path) $(@(Get-Partition -ErrorAction Stop | Where-Object DiskNumber -eq $disk.Number).Count)"
+    }
+}"#;
+
+/// The private host key as the boot task writes it for sshd.
+const SSHD_KEY: &str = r"C:\ProgramData\ssh\ssh_host_ed25519_key";
+
+/// Prints, one line each, every path below a ready volume's root with a name in `@@NAMES@@`, then what opening each
+/// of `@@FILES@@` for reading ends in: `opened`, or the type of the exception.
+const USER_READS: &str = r#"foreach ($drive in [IO.DriveInfo]::GetDrives()) {
+    if (-not $drive.IsReady) { continue }
+    foreach ($name in @(@@NAMES@@)) {
+        $path = Join-Path $drive.RootDirectory.FullName $name
+        if (Test-Path -LiteralPath $path) { "on a volume: $path" }
+    }
+}
+foreach ($file in @(@@FILES@@)) {
+    try { [IO.File]::Open($file, 'Open', 'Read', 'ReadWrite').Dispose(); "$file opened" }
+    catch { "$file $($_.Exception.GetBaseException().GetType().FullName)" }
+}"#;
+
+/// The user's commands run at Medium integrity, as `devvm exec` runs them; none of them can read the private host key
+/// the seed carries: no volume holds the seed's files, and the seed disk, which an elevated command reads, refuses to
+/// open for them by either of its names, as does the copy of the key that sshd reads.
+#[skuld::test]
+fn windows_the_users_commands_cannot_read_the_seed(#[fixture(shared_windows_guest)] guest: &SharedWindowsGuest) {
+    assert_eq!(facts(&guest.vm, RunAs::User), user_facts());
+    let found = printed_as(&guest.vm, RunAs::Elevated, &SEED_DISKS.replace("@@MARKER@@", MARKER));
+    let fields: Vec<&str> = found.split_whitespace().collect();
+    let [number, path, partitions] = fields[..] else {
+        panic!("not one seed disk: {found:?}");
+    };
+    assert_eq!(partitions, "0", "the seed disk has partitions: {found}");
+
+    let raw = format!(r"\\.\PhysicalDrive{number}");
+    let listed = |texts: &[&str]| texts.iter().map(|text| literal(text)).collect::<Vec<_>>().join(", ");
+    // `Windows` is on C:, so a search that finds nothing at all fails.
+    let names: Vec<&str> = seed::names().chain(["Windows"]).collect();
+    let read = printed(
+        &guest.vm,
+        &USER_READS
+            .replace("@@NAMES@@", &listed(&names))
+            .replace("@@FILES@@", &listed(&[&raw, path, SSHD_KEY])),
+    );
+
+    assert_eq!(
+        read.lines().map(str::trim).collect::<Vec<_>>(),
+        [
+            r"on a volume: C:\Windows".to_owned(),
+            format!("{raw} System.UnauthorizedAccessException"),
+            format!("{path} System.UnauthorizedAccessException"),
+            format!("{SSHD_KEY} System.UnauthorizedAccessException"),
+        ]
+    );
 }

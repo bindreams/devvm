@@ -41,6 +41,18 @@ impl Rig {
             "{error}"
         );
     }
+
+    /// The error names the only file in the logs directory, which holds `text`, and no build file.
+    fn assert_keeps_the_serial_log(&self, error: &Error, text: &str) {
+        let logs = self.ctx.dirs.logs();
+        let copy = error
+            .serial_log()
+            .unwrap_or_else(|| panic!("no serial log is named: {error}"));
+        assert_eq!(copy.parent(), Some(logs.as_path()), "{error}");
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), text);
+        assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 1, "one copy");
+        self.assert_names_no_build_file(error);
+    }
 }
 
 // A license read whose grace is 90 days, as an evaluation Windows prints it.
@@ -599,6 +611,7 @@ fn a_serial_log_that_cannot_be_read_while_the_guest_runs_still_gets_the_tail_and
     );
     assert!(message.contains("the end of the serial log"), "{message}");
     assert!(message.contains("last winpe line"), "{message}");
+    assert!(message.contains("the serial log was not kept: "), "{message}");
     rig.assert_names_no_build_file(&error);
 }
 
@@ -616,6 +629,7 @@ fn a_serial_log_that_cannot_be_read_after_the_guest_exited_gets_the_same(#[fixtu
     let message = error.message();
     assert!(message.contains("cannot read the serial log"), "{message}");
     assert!(message.contains("last winpe line"), "{message}");
+    assert!(message.contains("the serial log was not kept: "), "{message}");
     rig.assert_names_no_build_file(&error);
 }
 
@@ -1063,4 +1077,47 @@ fn exited_1(message: &str) -> bool {
     ["exited with exit code: 1", "exited with exit status: 1"]
         .iter()
         .any(|text| message.contains(text))
+}
+
+#[skuld::test]
+fn a_failed_build_keeps_the_serial_log_of_the_launch_that_failed(#[fixture(unicode_home)] home: &Path) {
+    let second = "DEVVM-PROGRESS=specialize\r\nlast line\r\n";
+    let backend =
+        FakeBackend::new(&TestHost).with_guest(guest(vec![Launch::off("first\r\n"), Launch::crashing(second)]));
+    let (rig, _) = rig(home, "single-image.iso", backend, Bounds::default());
+
+    let error = rig.build(None).unwrap_err();
+
+    assert!(error.message().contains("launch 2"), "{error}");
+    rig.assert_keeps_the_serial_log(&error, second);
+}
+
+#[skuld::test]
+fn a_build_that_fails_after_its_last_launch_keeps_the_serial_log(#[fixture(unicode_home)] home: &Path) {
+    for (name, license) in [("unlicensed", UNLICENSED), ("no license line", "")] {
+        let home = home.join(name);
+        std::fs::create_dir(&home).unwrap();
+        let launch = finished(license);
+        let serial = launch.serial.clone();
+        let backend = FakeBackend::new(&TestHost).with_guest(guest(vec![launch]));
+        let (rig, _) = rig(&home, "single-image.iso", backend, Bounds::default());
+
+        let error = rig.build(None).unwrap_err();
+
+        rig.assert_keeps_the_serial_log(&error, &serial);
+    }
+}
+
+#[skuld::test]
+fn a_build_whose_machine_cannot_be_resumed_keeps_its_serial_log(#[fixture(unicode_home)] home: &Path) {
+    let backend = FakeBackend::new(&TestHost).with_failing_resume();
+    let (rig, _) = rig(home, "single-image.iso", backend, Bounds::default());
+    // What the VM wrote before the failed resume.
+    std::fs::create_dir_all(rig.work()).unwrap();
+    std::fs::write(rig.serial_log(1), "firmware line\r\n").unwrap();
+
+    let error = rig.build(None).unwrap_err();
+
+    assert!(error.message().contains("the fake machine's resume fails"), "{error}");
+    rig.assert_keeps_the_serial_log(&error, "firmware line\r\n");
 }

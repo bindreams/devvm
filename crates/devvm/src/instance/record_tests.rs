@@ -19,6 +19,7 @@ pub(crate) fn launched(machine: MachineRecord) -> RecordedMachine {
     RecordedMachine {
         machine,
         launch_unfinished: false,
+        shutdown_requested: false,
     }
 }
 
@@ -27,6 +28,7 @@ pub(crate) fn unfinished(machine: MachineRecord) -> RecordedMachine {
     RecordedMachine {
         machine,
         launch_unfinished: true,
+        shutdown_requested: false,
     }
 }
 
@@ -90,10 +92,10 @@ fn record(created_from: PathBuf) -> InstanceRecord {
     }
 }
 
-/// The record a devvm with schema 2 writes. `devvm-cli`'s `ls` tests seed their instances from this text, so a change
+/// The record devvm writes. `devvm-cli`'s `ls` tests seed their instances from this text, so a change
 /// here is a format change.
 const GOLDEN: &str = r#"{
-  "schema": 2,
+  "schema": 3,
   "id": "000102030405060708090a0b0c0d0e0f",
   "name": "foo",
   "created": "2023-11-14T22:13:20Z",
@@ -131,7 +133,8 @@ const GOLDEN: &str = r#"{
     "serial_log": "/state/serial.log",
     "leftovers": [],
     "no_reboot": false,
-    "launch_unfinished": false
+    "launch_unfinished": false,
+    "shutdown_requested": false
   }
 }"#;
 
@@ -153,6 +156,11 @@ fn record_round_trips_every_field(#[fixture(unicode_home)] home: &Path) {
     launching.machine.as_mut().unwrap().launch_unfinished = true;
     launching.write(home).unwrap();
     assert_eq!(read_valid(home), launching);
+
+    let mut stopping = original.clone();
+    stopping.machine.as_mut().unwrap().shutdown_requested = true;
+    stopping.write(home).unwrap();
+    assert_eq!(read_valid(home), stopping);
 
     let mut bare = original.clone();
     bare.expires = None;
@@ -243,8 +251,10 @@ fn garbage_truncated_empty_and_wrong_typed_records_are_corrupt_not_errors(#[fixt
     let bad_name = GOLDEN.replace("\"name\": \"foo\"", "\"name\": \"../x\"");
     let bad_id = GOLDEN.replace("000102030405060708090a0b0c0d0e0f", "zz");
     let no_chain = GOLDEN.replace("\"chain\": [", "\"chain_\": [");
-    let no_launch_mark = GOLDEN.replace(",\n    \"launch_unfinished\": false", "");
+    let no_launch_mark = GOLDEN.replace("    \"launch_unfinished\": false,\n", "");
     assert_ne!(no_launch_mark, GOLDEN);
+    let no_shutdown_mark = GOLDEN.replace(",\n    \"shutdown_requested\": false", "");
+    assert_ne!(no_shutdown_mark, GOLDEN);
     let cases: Vec<(&str, Vec<u8>)> = vec![
         ("garbage", b"\x00\x01 not json".to_vec()),
         ("truncated", GOLDEN.as_bytes()[..GOLDEN.len() / 2].to_vec()),
@@ -254,9 +264,10 @@ fn garbage_truncated_empty_and_wrong_typed_records_are_corrupt_not_errors(#[fixt
         ("bad id", bad_id.into_bytes()),
         ("missing chain", no_chain.into_bytes()),
         ("a machine without its launch mark", no_launch_mark.into_bytes()),
+        ("a machine without its shutdown mark", no_shutdown_mark.into_bytes()),
         (
             "an older schema",
-            GOLDEN.replace("\"schema\": 2", "\"schema\": 1").into_bytes(),
+            GOLDEN.replace("\"schema\": 3", "\"schema\": 2").into_bytes(),
         ),
         ("not utf-8", vec![0xff, 0xfe, 0xfd]),
     ];
@@ -278,7 +289,7 @@ fn an_absent_record_is_absent(#[fixture(unicode_home)] home: &Path) {
 #[skuld::test]
 fn a_newer_schema_is_a_store_error(#[fixture(unicode_home)] home: &Path) {
     // Whatever else it holds, a record from a newer devvm is recognized by its schema alone.
-    std::fs::write(home.join("record.json"), r#"{"schema": 3, "something": ["new"]}"#).unwrap();
+    std::fs::write(home.join("record.json"), r#"{"schema": 4, "something": ["new"]}"#).unwrap();
     let error = InstanceRecord::read(home).err().expect("a newer schema is refused");
     assert_eq!(error.kind(), ErrorKind::Store);
     assert!(error.message().contains("newer devvm"), "{}", error.message());
@@ -361,12 +372,12 @@ fn marker_round_trips_and_a_torn_marker_is_corrupt(#[fixture(unicode_home)] home
     let written = std::fs::read_to_string(home.join("owner.json")).unwrap();
     assert_eq!(
         written,
-        r#"{"schema":2,"owner":"none","id":"000102030405060708090a0b0c0d0e0f"}"#
+        r#"{"schema":3,"owner":"none","id":"000102030405060708090a0b0c0d0e0f"}"#
     );
     for torn in [
         &written[..written.len() / 2],
         "",
-        r#"{"schema":2,"owner":"somebody","id":"00"}"#,
+        r#"{"schema":3,"owner":"somebody","id":"00"}"#,
     ] {
         std::fs::write(home.join("owner.json"), torn).unwrap();
         assert!(matches!(read_marker(home).unwrap(), MarkerRead::Corrupt(_)), "{torn:?}");
@@ -375,7 +386,7 @@ fn marker_round_trips_and_a_torn_marker_is_corrupt(#[fixture(unicode_home)] home
 
 #[skuld::test]
 fn a_marker_from_a_newer_devvm_is_a_store_error(#[fixture(unicode_home)] home: &Path) {
-    std::fs::write(home.join("owner.json"), r#"{"schema":3,"owner":"cluster"}"#).unwrap();
+    std::fs::write(home.join("owner.json"), r#"{"schema":4,"owner":"cluster"}"#).unwrap();
     let error = read_marker(home).err().expect("a newer schema is refused");
     assert_eq!(error.kind(), ErrorKind::Store);
 }
@@ -409,11 +420,11 @@ fn a_holder_round_trips_and_goes_when_removed(#[fixture(unicode_home)] home: &Pa
 
 #[skuld::test]
 fn a_torn_holder_reads_as_none_and_one_from_a_newer_devvm_is_an_error(#[fixture(unicode_home)] home: &Path) {
-    for torn in ["", "{ torn", r#"{"schema":2,"program":"devvm"}"#, r#"{"schema":1}"#] {
+    for torn in ["", "{ torn", r#"{"schema":3,"program":"devvm"}"#, r#"{"schema":1}"#] {
         std::fs::write(home.join(HOLDER_FILE), torn).unwrap();
         assert!(read_holder(home).unwrap().is_none(), "{torn:?}");
     }
-    std::fs::write(home.join(HOLDER_FILE), r#"{"schema":3}"#).unwrap();
+    std::fs::write(home.join(HOLDER_FILE), r#"{"schema":4}"#).unwrap();
     assert_eq!(read_holder(home).unwrap_err().kind(), ErrorKind::Store);
 }
 

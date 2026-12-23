@@ -7,7 +7,8 @@ use crate::backend::{MediaFormat, MediaKind};
 use crate::guest::windows::WindowsGuest;
 use crate::guest::{GuestOs, SeedKeys, SeedSpec};
 use crate::instance::record::InstanceId;
-use crate::media::media_tests::read_image_file;
+use crate::media::archive::MARKER;
+use crate::media::archive::archive_tests::members;
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::host::RecordingHost;
 
@@ -18,7 +19,7 @@ fn id(byte: u8) -> InstanceId {
     hex::encode([byte; 16]).parse().unwrap()
 }
 
-fn spec(dir: &Path, instance: u8) -> SeedSpec {
+pub(crate) fn spec(dir: &Path, instance: u8) -> SeedSpec {
     SeedSpec {
         hostname: "dvm-test".to_owned(),
         dir: dir.to_path_buf(),
@@ -91,19 +92,31 @@ fn the_seed_is_identical_for_the_same_instance_and_differs_between_instances(#[f
     assert_ne!(image(&first, 1), image(&second, 2));
 }
 
+/// The boot task finds the seed by the archive's marker and reads it from the raw disk, which has no volume a user's
+/// process could open.
 #[skuld::test]
-fn the_seed_media_is_a_read_only_usb_disk_written_as_a_private_file(#[fixture(unicode_home)] home: &Path) {
+fn the_seed_is_the_archive_of_the_seed_files_on_a_read_only_disk_written_as_a_private_file(
+    #[fixture(unicode_home)] home: &Path,
+) {
     let host = RecordingHost::new();
     let media = WindowsGuest.instance_seed(&host, &spec(home, 1)).unwrap().media;
-    assert_eq!(media.kind, MediaKind::UsbDisk);
+    assert_eq!(media.kind, MediaKind::Disk);
     assert!(media.readonly);
     assert_eq!(media.format, MediaFormat::Raw);
     assert_eq!(media.path.parent(), Some(home));
     assert_eq!(host.private_writes(), std::slice::from_ref(&media.path));
-    assert_eq!(
-        read_image_file(&media.path, "ssh_host_ed25519_key"),
-        HOST_PRIVATE.as_bytes()
+    let read: Vec<(String, Vec<u8>)> = members(&std::fs::read(&media.path).unwrap())
+        .into_iter()
+        .map(|(name, _, _, bytes)| (name, bytes))
+        .collect();
+    let mut written = vec![(MARKER.to_owned(), Vec::new())];
+    written.extend(
+        seed_files(&spec(home, 1))
+            .unwrap()
+            .into_iter()
+            .map(|file| (file.name, file.bytes)),
     );
+    assert_eq!(read, written);
 }
 
 #[skuld::test]

@@ -4,9 +4,14 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use crate::access::RequestError;
 use crate::backend::fake::FakeStorage;
-use crate::backend::{Backend, Check, Detail, Endpoint, Machine, MachineExit, MachineRecord, MachineSpec, Storage};
+use crate::backend::{
+    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, Detail, Endpoint, KillOutcome, Machine, MachineExit,
+    MachineRecord, MachineSpec, RequestBounds, Storage,
+};
 use crate::{Error, ErrorKind, Result};
 
 /// What `attach` answers.
@@ -24,13 +29,36 @@ pub enum Attach {
     FailsWith(Error),
 }
 
+/// A wait of a stop that the stub was given a deadline for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitKind {
+    /// `await_gone`.
+    Gone,
+    /// `RequestBounds::sent` and `RequestBounds::answered` of `request_shutdown`.
+    Sent,
+    Answered,
+    /// `await_end`.
+    End,
+    /// `kill`.
+    Kill,
+}
+
+/// The deadlines given, in order.
+type Deadlines = Arc<Mutex<Vec<(WaitKind, Option<Instant>)>>>;
+
 /// Something a test does while a machine is being stopped.
 type OnStop = Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>;
 
 pub struct StubBackend {
     attach: Mutex<Attach>,
-    stop_fails: Mutex<bool>,
+    stop_fails: Mutex<Vec<(&'static str, Error)>>,
+    gone: Mutex<AwaitGoneOutcome>,
+    request: Mutex<std::result::Result<(), RequestError>>,
+    end: Mutex<AwaitEndOutcome>,
+    killed: Mutex<KillOutcome>,
+    deadlines: Deadlines,
     calls: Arc<Mutex<Vec<String>>>,
+    on_connect: OnStop,
     on_stop: OnStop,
     storage: FakeStorage,
 }
@@ -51,20 +79,27 @@ impl StubBackend {
     fn answering(attach: Attach, storage: FakeStorage) -> Arc<StubBackend> {
         Arc::new(StubBackend {
             attach: Mutex::new(attach),
-            stop_fails: Mutex::new(false),
+            stop_fails: Mutex::default(),
+            gone: Mutex::new(AwaitGoneOutcome::Gone),
+            request: Mutex::new(Ok(())),
+            end: Mutex::new(AwaitEndOutcome::Ended),
+            killed: Mutex::new(KillOutcome::Ended),
+            deadlines: Arc::default(),
             calls: Arc::new(Mutex::new(Vec::new())),
+            on_connect: OnStop::default(),
             on_stop: OnStop::default(),
             storage,
         })
     }
 
-    #[cfg_attr(
-        not(windows),
-        allow(dead_code, reason = "only a test that needs Windows file locking uses it")
-    )]
     /// Runs `hook` each time a machine found by `attach` is shut down or killed, once the machine is counted dead.
     pub fn on_stop(&self, hook: impl FnMut() + Send + 'static) {
         *self.on_stop.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Runs `hook` each time a machine found by `attach` is asked to shut down, before the request is sent.
+    pub fn on_connect(&self, hook: impl FnMut() + Send + 'static) {
+        *self.on_connect.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Changes what `attach` answers from now on.
@@ -72,12 +107,63 @@ impl StubBackend {
         *self.attach.lock().unwrap() = attach;
     }
 
-    /// From now on `shutdown`, `await_end` and `kill` of the machines found fail (and are still counted).
+    /// From now on `request_shutdown`, `await_end` and `kill` of the machines found fail (and are still counted).
     pub fn fail_stops(&self) {
-        *self.stop_fails.lock().unwrap() = true;
+        self.fail(&["request_shutdown", "await_end", "kill"]);
     }
 
-    /// `attach`, `await_gone`, `shutdown`, `await_end` and `kill` calls so far, in order.
+    /// From now on `calls` of the machines found fail (and are still counted).
+    pub fn fail(&self, calls: &[&'static str]) {
+        *self.stop_fails.lock().unwrap() = calls
+            .iter()
+            .map(|call| {
+                let error = Error::new(ErrorKind::Io, format!("the stub machine refuses to {call}"));
+                (*call, error)
+            })
+            .collect();
+    }
+
+    /// From now on `call` of the machines found fails with `error` too.
+    pub fn fail_with(&self, call: &'static str, error: Error) {
+        self.stop_fails.lock().unwrap().push((call, error));
+    }
+
+    /// From now on `await_end_by` of the machines found answers `StillRunning`.
+    pub fn never_end(&self) {
+        self.end_as(AwaitEndOutcome::StillRunning);
+    }
+
+    /// From now on `await_end_by` of the machines found answers `outcome`.
+    pub fn end_as(&self, outcome: AwaitEndOutcome) {
+        *self.end.lock().unwrap() = outcome;
+    }
+
+    /// From now on `await_gone_by` answers `outcome`.
+    pub fn gone_as(&self, outcome: AwaitGoneOutcome) {
+        *self.gone.lock().unwrap() = outcome;
+    }
+
+    /// From now on `kill` of the machines found, if it does not fail, answers `outcome`.
+    pub fn kill_as(&self, outcome: KillOutcome) {
+        *self.killed.lock().unwrap() = outcome;
+    }
+
+    /// From now on `request_shutdown` of the machines found, if it does not fail otherwise, fails with `error`.
+    pub fn fail_request(&self, error: RequestError) {
+        *self.request.lock().unwrap() = Err(error);
+    }
+
+    fn awaited_gone(&self, deadline: Option<Instant>) {
+        self.calls.lock().unwrap().push("await_gone".to_owned());
+        self.deadlines.lock().unwrap().push((WaitKind::Gone, deadline));
+    }
+
+    /// The deadlines the waits were given so far, in order.
+    pub fn deadlines(&self) -> Vec<(WaitKind, Option<Instant>)> {
+        self.deadlines.lock().unwrap().clone()
+    }
+
+    /// `attach`, `await_gone`, `request_shutdown`, `await_end` and `kill` calls so far, in order.
     pub fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
@@ -99,8 +185,13 @@ impl Backend for StubBackend {
         match answer {
             Attach::Running | Attach::RunningOnce => Ok(Box::new(StubMachine {
                 record: rec.clone(),
-                fails: *self.stop_fails.lock().unwrap(),
+                fails: self.stop_fails.lock().unwrap().clone(),
+                request: self.request.lock().unwrap().clone(),
+                end: *self.end.lock().unwrap(),
+                killed: *self.killed.lock().unwrap(),
+                deadlines: self.deadlines.clone(),
                 calls: self.calls.clone(),
+                on_connect: self.on_connect.clone(),
                 on_stop: self.on_stop.clone(),
             })),
             Attach::Gone => Err(Error::new(ErrorKind::NotFound, "the stub machine is gone")),
@@ -109,9 +200,15 @@ impl Backend for StubBackend {
         }
     }
 
-    /// Counted; the stub's machines are gone once `attach` says so.
+    /// Counted as an `await_gone`; answers as [`StubBackend::gone_as`] says, `Gone` by default.
+    fn await_gone_by(&self, _rec: &MachineRecord, deadline: Instant) -> Result<AwaitGoneOutcome> {
+        self.awaited_gone(Some(deadline));
+        Ok(*self.gone.lock().unwrap())
+    }
+
+    /// Counted; a wait without a bound sees the end, whatever [`StubBackend::gone_as`] says.
     fn await_gone(&self, _rec: &MachineRecord) -> Result<()> {
-        self.calls.lock().unwrap().push("await_gone".to_owned());
+        self.awaited_gone(None);
         Ok(())
     }
 
@@ -133,8 +230,13 @@ impl Backend for StubBackend {
 
 struct StubMachine {
     record: MachineRecord,
-    fails: bool,
+    fails: Vec<(&'static str, Error)>,
+    request: std::result::Result<(), RequestError>,
+    end: AwaitEndOutcome,
+    killed: KillOutcome,
+    deadlines: Deadlines,
     calls: Arc<Mutex<Vec<String>>>,
+    on_connect: OnStop,
     on_stop: OnStop,
 }
 
@@ -144,10 +246,9 @@ impl StubMachine {
         if let Some(hook) = self.on_stop.lock().unwrap().as_mut() {
             hook();
         }
-        if self.fails {
-            Err(Error::new(ErrorKind::Io, format!("the stub machine refuses to {call}")))
-        } else {
-            Ok(())
+        match self.fails.iter().find(|(failing, _)| *failing == call) {
+            Some((_, error)) => Err(error.clone()),
+            None => Ok(()),
         }
     }
 }
@@ -183,15 +284,39 @@ impl Machine for StubMachine {
         ))
     }
 
-    fn shutdown(&mut self) -> Result<()> {
-        self.stop("shutdown")
+    fn request_shutdown(
+        &mut self,
+        bounds: RequestBounds,
+        before_send: &mut dyn FnMut(),
+    ) -> std::result::Result<(), RequestError> {
+        self.deadlines
+            .lock()
+            .unwrap()
+            .extend([(WaitKind::Sent, bounds.sent), (WaitKind::Answered, bounds.answered)]);
+        if let Some(hook) = self.on_connect.lock().unwrap().as_mut() {
+            hook();
+        }
+        before_send();
+        self.stop("request_shutdown").map_err(RequestError::unanswered)?;
+        self.request.clone()
     }
 
+    /// Counted; a wait without a bound sees the end, whatever [`StubBackend::end_as`] says.
     fn await_end(&mut self) -> Result<()> {
+        self.deadlines.lock().unwrap().push((WaitKind::End, None));
         self.stop("await_end")
     }
 
-    fn kill(&mut self) -> Result<()> {
-        self.stop("kill")
+    /// Counted as an `await_end`.
+    fn await_end_by(&mut self, deadline: Instant) -> Result<AwaitEndOutcome> {
+        self.deadlines.lock().unwrap().push((WaitKind::End, Some(deadline)));
+        self.stop("await_end")?;
+        Ok(self.end)
+    }
+
+    fn kill(&mut self, deadline: Option<Instant>) -> Result<KillOutcome> {
+        self.deadlines.lock().unwrap().push((WaitKind::Kill, deadline));
+        self.stop("kill")?;
+        Ok(self.killed)
     }
 }

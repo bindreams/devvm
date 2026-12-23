@@ -10,12 +10,14 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use qapi::qmp::{self, QapiCapabilities};
 use qapi::{Command, Execute};
 
 use super::ports::{Forward, parse_usernet};
 use super::uds::UnixStream;
+use crate::access::{RequestError, WaitError};
 use crate::backend::FileClaim;
 use crate::host::{Comparison, Hold, Host, Link, ProcessWatch, symlink_metadata_if_present};
 use crate::progress::Progress;
@@ -322,7 +324,20 @@ impl Qmp {
         process: &Arc<dyn ProcessWatch>,
         progress: &dyn Progress,
     ) -> Result<Qmp> {
-        let (link, lock) = connect_control(host, ep, claim, process, progress, "QEMU")?;
+        Ok(Qmp::connect_until(host, ep, claim, process, progress, None)?)
+    }
+
+    /// [`Qmp::connect`] given up on at `deadline`: `None` is no limit. The session has the same deadline until
+    /// [`Qmp::set_deadline`].
+    pub(crate) fn connect_until(
+        host: &dyn Host,
+        ep: &QmpEndpoint,
+        claim: &FileClaim,
+        process: &Arc<dyn ProcessWatch>,
+        progress: &dyn Progress,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<Qmp, WaitError> {
+        let (link, lock) = connect_control(host, ep, claim, process, progress, "QEMU", deadline)?;
         let mut qmp = Qmp {
             reader: BufReader::new(link),
             events: VecDeque::new(),
@@ -332,6 +347,12 @@ impl Qmp {
         };
         qmp.negotiate()?;
         Ok(qmp)
+    }
+
+    /// From now on a command or a wait that has no answer by `deadline` fails as [`WaitError::OutOfTime`], after which the
+    /// session is good for nothing: a part of an answer may be lost with it.
+    pub(crate) fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.reader.get_mut().set_deadline(deadline);
     }
 
     fn lost(&self, what: &str) -> Error {
@@ -344,12 +365,22 @@ impl Qmp {
         )
     }
 
+    fn out_of_time(&self) -> WaitError {
+        WaitError::OutOfTime(Error::new(
+            ErrorKind::Unavailable,
+            format!(
+                "QEMU did not answer in time on its control socket {}",
+                self.endpoint.path().display()
+            ),
+        ))
+    }
+
     /// Whether the QEMU process is known to have exited.
     fn exited(&self) -> bool {
         matches!(self.process.has_exited(), Ok(true))
     }
 
-    fn negotiate(&mut self) -> Result<()> {
+    fn negotiate(&mut self) -> std::result::Result<(), WaitError> {
         let greeting = self.read_value()?.ok_or_else(|| self.lost("its greeting"))?;
         serde_json::from_value::<QapiCapabilities>(greeting.clone()).map_err(|e| {
             Error::new(
@@ -357,42 +388,45 @@ impl Qmp {
                 format!("QEMU's greeting is not a QMP greeting ({e}): {greeting}"),
             )
         })?;
-        self.execute(&qmp::qmp_capabilities { enable: None }).map(drop)
+        self.execute(&qmp::qmp_capabilities { enable: None })?;
+        Ok(())
     }
 
     // Wire ------------------------------------------------------------------------------------------------------------
 
-    fn read_value(&mut self) -> Result<Option<serde_json::Value>> {
+    fn read_value(&mut self) -> std::result::Result<Option<serde_json::Value>, WaitError> {
         let mut line = String::new();
         let read = match self.reader.read_line(&mut line) {
             Ok(read) => read,
             // A QEMU that exits resets the connection on Windows instead of closing it: nothing more comes. Any other
             // error, a corrupt line included, is reported as itself even when QEMU has exited since.
             Err(e) if is_closed(&e) || (self.exited() && e.kind() != std::io::ErrorKind::InvalidData) => 0,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(self.out_of_time()),
             Err(e) => {
-                return Err(Error::io(
+                return Err(WaitError::Failed(Error::io(
                     ErrorKind::Io,
                     format!(
                         "cannot read from the QEMU control socket {}",
                         self.endpoint.path().display()
                     ),
                     e,
-                ));
+                )));
             }
         };
         if !is_whole_line(read, &line) {
             return Ok(None);
         }
-        serde_json::from_str(&line).map(Some).map_err(|e| {
+        let value = serde_json::from_str(&line).map_err(|e| {
             Error::new(
                 ErrorKind::Internal,
                 format!("QEMU sent a line that is not JSON ({e}): {}", line.trim_end()),
             )
-        })
+        })?;
+        Ok(Some(value))
     }
 
     /// Reads one message. An event goes to the queue and `None` comes back; a response comes back as `Some`.
-    fn read_message(&mut self) -> Result<Option<Option<serde_json::Value>>> {
+    fn read_message(&mut self) -> std::result::Result<Option<Option<serde_json::Value>>, WaitError> {
         let Some(value) = self.read_value()? else {
             return Ok(None);
         };
@@ -405,19 +439,28 @@ impl Qmp {
         }
     }
 
-    fn execute<C: Command>(&mut self, command: &C) -> Result<C::Ok> {
-        let line = serde_json::to_string(&Execute::<&C>::from(command)).map_err(|e| {
-            Error::new(
+    fn execute<C: Command>(&mut self, command: &C) -> std::result::Result<C::Ok, RequestError> {
+        self.send(command)?;
+        self.receive::<C>()
+    }
+
+    /// Sends `command`. QEMU acts on a whole object, so one that went out in part was not sent; one that went out whole,
+    /// without its newline, is [`RequestError::Unanswered`].
+    fn send<C: Command>(&mut self, command: &C) -> std::result::Result<(), RequestError> {
+        let mut line = serde_json::to_string(&Execute::<&C>::from(command)).map_err(|e| {
+            RequestError::not_sent(Error::new(
                 ErrorKind::Internal,
                 format!("cannot encode the QMP command {}: {e}", C::NAME),
-            )
+            ))
         })?;
-        let link = self.reader.get_mut();
-        link.write_all(line.as_bytes())
-            .and_then(|()| link.write_all(b"\n"))
-            .and_then(|()| link.flush())
-            .map_err(|e| {
-                Error::io(
+        let object = line.len();
+        line.push('\n');
+        let (written, result) = write_counted(self.reader.get_mut(), line.as_bytes());
+        result.map_err(|e| {
+            let failure = if e.kind() == std::io::ErrorKind::TimedOut && !self.exited() {
+                self.out_of_time().map(|error| error.with_source(e))
+            } else {
+                WaitError::Failed(Error::io(
                     if is_closed(&e) || self.exited() {
                         ErrorKind::ConnectionLost
                     } else {
@@ -429,56 +472,73 @@ impl Qmp {
                         self.endpoint.path().display(),
                     ),
                     e,
-                )
-            })?;
+                ))
+            };
+            if written < object {
+                RequestError::NotSent(failure)
+            } else {
+                RequestError::Unanswered(failure)
+            }
+        })
+    }
+
+    /// The reply to the `C` that was sent last. Only an error that QEMU answers with is [`RequestError::Refused`].
+    fn receive<C: Command>(&mut self) -> std::result::Result<C::Ok, RequestError> {
         let what = format!("the reply to {}", C::NAME);
         let value = loop {
-            match self.read_message()? {
-                None => return Err(self.lost(&what)),
+            match self.read_message().map_err(RequestError::Unanswered)? {
+                None => return Err(RequestError::unanswered(self.lost(&what))),
                 Some(None) => continue,
                 Some(Some(value)) => break value,
             }
         };
         let message: qmp::QmpMessage<C::Ok> = serde_json::from_value(value.clone()).map_err(|e| {
-            Error::new(
+            RequestError::unanswered(Error::new(
                 ErrorKind::Internal,
                 format!(
                     "QEMU's reply to {} does not fit the qapi schema ({e}): {value}",
                     C::NAME
                 ),
-            )
+            ))
         })?;
         let qmp::QmpMessage::Response(response) = message else {
-            return Err(Error::new(
+            return Err(RequestError::unanswered(Error::new(
                 ErrorKind::Internal,
                 format!("QEMU's reply to {} is an event: {value}", C::NAME),
-            ));
+            )));
         };
-        response
-            .result()
-            .map_err(|e| Error::new(ErrorKind::Internal, format!("QEMU refused {}: {}", C::NAME, e.desc)))
+        response.result().map_err(|e| {
+            RequestError::Refused(Error::new(
+                ErrorKind::Internal,
+                format!("QEMU refused {}: {}", C::NAME, e.desc),
+            ))
+        })
     }
 
     // Commands --------------------------------------------------------------------------------------------------------
 
-    /// Asks the guest to power down (ACPI). `Ok` means QEMU acknowledged the request; the guest may or may not act on
-    /// it. An error says nothing of whether QEMU saw or acknowledged it: an acknowledgement may have been sent and
-    /// not read.
-    pub(crate) fn system_powerdown(&mut self) -> Result<()> {
-        self.execute(&qmp::system_powerdown {}).map(drop)
+    /// Asks the guest to power down (ACPI). The session's deadline covers sending the request, and `answered_by` takes its
+    /// place from then on. `Ok` means QEMU acknowledged the request; the guest may or may not act on it.
+    pub(crate) fn system_powerdown(&mut self, answered_by: Option<Instant>) -> std::result::Result<(), RequestError> {
+        self.send(&qmp::system_powerdown {})?;
+        self.set_deadline(answered_by);
+        self.receive::<qmp::system_powerdown>().map(drop)
     }
 
     /// Makes QEMU exit now. The socket closes after the reply.
     pub(crate) fn quit(&mut self) -> Result<()> {
-        self.execute(&qmp::quit {}).map(drop)
+        self.execute(&qmp::quit {})?;
+        Ok(())
     }
 
     pub(crate) fn stop(&mut self) -> Result<()> {
-        self.execute(&qmp::stop {}).map(drop)
+        self.execute(&qmp::stop {})?;
+        Ok(())
     }
 
     pub(crate) fn cont(&mut self) -> Result<()> {
-        self.execute(&qmp::cont {}).map(drop)
+        self.execute(&qmp::cont {})?;
+        Ok(())
     }
 
     /// Resets the guest inside this QEMU process and returns once QEMU has reported the `RESET` event this request
@@ -509,7 +569,7 @@ impl Qmp {
         }
     }
 
-    pub(crate) fn query_status(&mut self) -> Result<RunStatus> {
+    pub(crate) fn query_status(&mut self) -> std::result::Result<RunStatus, WaitError> {
         let status = self.execute(&qmp::query_status {})?;
         let state = serde_json::to_value(status.status)
             .ok()
@@ -549,20 +609,25 @@ impl Qmp {
 
     /// Fails with `Unavailable` unless the run state is one of `acceptable`: a paused VM ignores a powerdown and a reset,
     /// and a caller must not wait for either.
-    pub(crate) fn require_state(&mut self, acceptable: &[&str], action: &str, serial_log: &Path) -> Result<()> {
+    pub(crate) fn require_state(
+        &mut self,
+        acceptable: &[&str],
+        action: &str,
+        serial_log: &Path,
+    ) -> std::result::Result<(), WaitError> {
         let status = self.query_status()?;
         if acceptable.contains(&status.state.as_str()) {
             return Ok(());
         }
-        Err(Error::new(
+        let error = Error::new(
             ErrorKind::Unavailable,
             format!(
                 "cannot {action}: the VM is {}, not {}",
                 status.state,
                 acceptable.join(" or ")
             ),
-        )
-        .with_serial_log(serial_log))
+        );
+        Err(error.with_serial_log(serial_log).into())
     }
 
     /// The `hostfwd` rules and the ports QEMU bound for them (HMP `info usernet`, the only place a port-0 forward is
@@ -575,16 +640,30 @@ impl Qmp {
         parse_usernet(&text)
     }
 
+    /// [`Qmp::wait_for_end`] of a VM whose state is not known: one that is in a state other than a normal one already
+    /// is `Paused` at once.
+    pub(crate) fn wait_for_end_from_now(&mut self) -> std::result::Result<VmEnd, WaitError> {
+        match self.paused()? {
+            Some(paused) => Ok(paused),
+            None => self.wait_for_end(),
+        }
+    }
+
+    /// `Paused` when the VM is in a state other than a normal one.
+    fn paused(&mut self) -> std::result::Result<Option<VmEnd>, WaitError> {
+        let status = self.query_status()?;
+        Ok((!status.is_settled_for_powerdown()).then_some(VmEnd::Paused(status.state)))
+    }
+
     /// Blocks until the VM is over, reading the connection and nothing else (no timer, no polling): `Exited` when QEMU
     /// closes the socket, `Paused` when a `STOP` event leaves the VM in a state other than a normal one.
-    pub(crate) fn wait_for_end(&mut self) -> Result<VmEnd> {
+    pub(crate) fn wait_for_end(&mut self) -> std::result::Result<VmEnd, WaitError> {
         loop {
             while let Some(event) = self.events.pop_front() {
-                if event == QmpEvent::Stop {
-                    let status = self.query_status()?;
-                    if !status.is_settled_for_powerdown() {
-                        return Ok(VmEnd::Paused(status.state));
-                    }
+                if event == QmpEvent::Stop
+                    && let Some(paused) = self.paused()?
+                {
+                    return Ok(paused);
                 }
             }
             if self.read_message()?.is_none() {
@@ -595,8 +674,8 @@ impl Qmp {
 }
 
 /// Connects to the control socket of the launch at `ep`, run by `program` (as messages name it), and holds the lock of
-/// its sessions: the connection [`Qmp::connect`] negotiates on, as it describes. Every wait and refusal there is this
-/// function's.
+/// its sessions: the connection [`Qmp::connect_until`] negotiates on; its waits and refusals are the ones described
+/// there. `deadline` applies to the returned link too.
 pub(crate) fn connect_control(
     host: &dyn Host,
     ep: &QmpEndpoint,
@@ -604,15 +683,23 @@ pub(crate) fn connect_control(
     process: &Arc<dyn ProcessWatch>,
     progress: &dyn Progress,
     program: &str,
-) -> Result<(Box<dyn Link>, FileLock)> {
+    deadline: Option<Instant>,
+) -> std::result::Result<(Box<dyn Link>, FileLock), WaitError> {
+    let too_late = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+    let timed_out = |what: &str| {
+        WaitError::OutOfTime(Error::new(
+            ErrorKind::Unavailable,
+            format!("cannot reach {program} at {} in time: {what}", ep.path().display()),
+        ))
+    };
     let exited = |when: &str| {
-        Error::new(
+        WaitError::Failed(Error::new(
             ErrorKind::ConnectionLost,
             format!(
                 "cannot reach {program} at {}: the {program} process exited {when}",
                 ep.path().display()
             ),
-        )
+        ))
     };
     if process.has_exited()? {
         return Err(exited("before devvm connected"));
@@ -622,28 +709,37 @@ pub(crate) fn connect_control(
         "another devvm process to finish with the {program} control socket {}",
         ep.path().display()
     );
+    let mut gone = false;
     if !lock.lock_while(
         Mode::Exclusive,
         &what,
         &mut |m| progress.message(m),
-        Some(&mut || process.pause()),
+        Some(&mut || {
+            gone = process.pause()?;
+            Ok(gone || too_late())
+        }),
     )? {
-        return Err(exited("while another devvm process held the control socket"));
+        return Err(if gone {
+            exited("while another devvm process held the control socket")
+        } else {
+            timed_out("another devvm process holds the control socket")
+        });
     }
     let stream = loop {
         match UnixStream::connect(ep.path()) {
             Ok(stream) => break stream,
             Err(e) if is_not_listening(&e) => match process.pause() {
+                Ok(false) if too_late() => return Err(timed_out("nothing listens there")),
                 Ok(false) => {}
                 Ok(true) => return Err(exited("before its control socket accepted a connection")),
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             },
             Err(e) => {
-                return Err(Error::io(
+                return Err(WaitError::Failed(Error::io(
                     ErrorKind::Io,
                     format!("cannot connect to the {program} control socket {}", ep.path().display()),
                     e,
-                ));
+                )));
             }
         }
     };
@@ -658,7 +754,7 @@ pub(crate) fn connect_control(
     };
     if let Some(is) = is {
         // The stream and the lock go with this return, unread.
-        return Err(Error::new(
+        return Err(WaitError::Failed(Error::new(
             ErrorKind::ConnectionLost,
             format!(
                 "cannot reach {program} at {}: claim file {} is {is}: a running {program} holds its claim, so the \
@@ -666,16 +762,32 @@ pub(crate) fn connect_control(
                 ep.path().display(),
                 claim.path.display()
             ),
-        ));
+        )));
     }
-    let link = process.link(stream).map_err(|e| {
+    let mut link = process.link(stream).map_err(|e| {
         Error::io(
             ErrorKind::Io,
             format!("cannot watch the connection to {}", ep.path().display()),
             e,
         )
     })?;
+    link.set_deadline(deadline);
     Ok((link, lock))
+}
+
+/// `write_all` and `flush` that say how many of `bytes` went out, also when they fail: a failed write sent nothing of
+/// what it was given.
+fn write_counted(link: &mut impl Write, bytes: &[u8]) -> (usize, std::io::Result<()>) {
+    let mut written = 0;
+    while written < bytes.len() {
+        match link.write(&bytes[written..]) {
+            Ok(0) => return (written, Err(std::io::ErrorKind::WriteZero.into())),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return (written, Err(e)),
+        }
+    }
+    (written, link.flush())
 }
 
 /// Whether a read produced a message: nothing read is the end of the stream, and so is a line cut off before its

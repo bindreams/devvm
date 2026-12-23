@@ -2,21 +2,25 @@
 //! where QEMU exits, or the connection fails, at the wrong moment. Windows and macOS, like every test that freezes a process.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
 use super::QemuMachine;
 use crate::Arch;
+use crate::access::{RequestError, WaitError};
+use crate::backend::contract::shut_down;
 use crate::backend::fake::{ask_to_crash, ask_to_exit};
 use crate::backend::qemu::qmp::qmp_tests::{Log, Server, Session, serve};
-use crate::backend::{Machine, MachineRecord};
+use crate::backend::{AwaitEndOutcome, Machine, MachineRecord, RequestBounds};
 use crate::contain::{Lifetime, VmProcess};
 use crate::host::{self, ProcessWatch};
 use crate::test_support::fake_vm;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::qemu::Sock;
-use crate::test_support::refusing::Refusing;
+use crate::test_support::refusing::{REFUSED, Refusing};
 use crate::{Error, ErrorKind};
 
 /// A fake VM, a control socket for it and the record that names both.
@@ -73,6 +77,11 @@ impl World {
 
     /// `attached`, with the process watch `watch`.
     fn attached_watched(&self, watch: Arc<dyn ProcessWatch>) -> QemuMachine {
+        self.attached_reporting(watch, Arc::new(MemoryProgress::default()))
+    }
+
+    /// `attached_watched`, which reports to `progress`.
+    fn attached_reporting(&self, watch: Arc<dyn ProcessWatch>, progress: Arc<MemoryProgress>) -> QemuMachine {
         let host = host::current();
         QemuMachine::attached(
             self.handle(),
@@ -80,7 +89,7 @@ impl World {
             self.record.clone(),
             self.sock.claim.clone(),
             host,
-            Arc::new(MemoryProgress::default()),
+            progress,
         )
         .unwrap()
     }
@@ -134,7 +143,7 @@ fn shutdown_against(world: &World, script: impl Fn(&mut Session) + Send + 'stati
     let (server, _) = qemu_ends_after(world, script);
     let mut machine = world.attached();
 
-    machine.shutdown().unwrap();
+    shut_down(&mut machine).unwrap();
 
     server.join().unwrap();
     assert!(
@@ -165,6 +174,397 @@ fn qemu_that_exits_after_the_ack_is_a_shutdown(#[fixture(unicode_home)] home: &P
     });
 }
 
+/// A server for one session that acknowledges the powerdown and does nothing more.
+fn acknowledges_and_stays_up(world: &World) -> Server {
+    let (server, _) = serve(world.sock.listen(), 1, |session, _| {
+        answer_running(session);
+        session.answer(json!({}));
+        assert!(session.command().is_none());
+    });
+    server
+}
+
+/// The guest took the request and stays up: the wait ends at its deadline, and a kill still ends the machine.
+#[skuld::test]
+fn a_guest_that_stays_up_after_the_ack_is_still_running_at_the_deadline(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let server = acknowledges_and_stays_up(&world);
+    let mut machine = world.attached();
+    machine.request_shutdown(RequestBounds::NONE, &mut || {}).unwrap();
+
+    let outcome = machine.await_end_by(Instant::now()).unwrap();
+
+    assert_eq!(outcome, AwaitEndOutcome::StillRunning);
+    assert!(world.handle().is_alive().unwrap(), "the wait ended the VM");
+    machine.kill(None).unwrap();
+    server.join().unwrap();
+}
+
+#[skuld::test]
+fn a_kill_between_the_request_and_the_wait_removes_the_lock_file(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let server = acknowledges_and_stays_up(&world);
+    let mut machine = world.attached();
+    machine.request_shutdown(RequestBounds::NONE, &mut || {}).unwrap();
+
+    machine.kill(None).unwrap();
+
+    server.join().unwrap();
+    assert!(
+        host::symlink_metadata_if_present(&world.lock_file()).unwrap().is_none(),
+        "the lock file was not removed"
+    );
+}
+
+/// The bounds of a request that is sent by `deadline`, and whose answer may take for ever.
+fn sent_by(deadline: Instant) -> RequestBounds {
+    RequestBounds {
+        sent: Some(deadline),
+        answered: None,
+    }
+}
+
+/// `error` is of a request that ran out of time before it was sent. `TimedOut` is a stop's alone to report.
+fn assert_out_of_time_unasked(error: &RequestError) {
+    let RequestError::NotSent(WaitError::OutOfTime(error)) = error else {
+        panic!("{error:?}");
+    };
+    assert_ne!(error.kind(), ErrorKind::TimedOut, "{error}");
+}
+
+/// The bound of sending covers the session until the request is written, and no further.
+#[skuld::test]
+fn the_reply_to_the_request_is_under_the_bound_of_the_answer(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let watch = Refusing::new(world.watch());
+    let server = acknowledges_and_stays_up(&world);
+    let mut machine = world.attached_watched(watch.watch());
+    let sent = Instant::now() + Duration::from_secs(3600);
+
+    machine.request_shutdown(sent_by(sent), &mut || {}).unwrap();
+
+    assert_eq!(watch.deadlines(), [Some(sent), None]);
+    machine.kill(None).unwrap();
+    server.join().unwrap();
+}
+
+/// The caller hears of the request once the session is up and the VM's state is known, and before QEMU has the request.
+#[skuld::test]
+fn the_caller_is_told_between_connecting_and_the_request(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let told = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (at_server, commands) = (told.clone(), seen.clone());
+    let (server, _) = serve(world.sock.listen(), 1, move |session, _| {
+        for reply in [json!({ "status": "running", "running": true }), json!({})] {
+            let (name, _) = session.command().expect("a command was expected");
+            commands.lock().unwrap().push((name, at_server.load(Ordering::SeqCst)));
+            session.reply(reply);
+        }
+        assert!(session.command().is_none());
+    });
+    let mut machine = world.attached();
+
+    machine
+        .request_shutdown(RequestBounds::NONE, &mut || {
+            told.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+
+    machine.kill(None).unwrap();
+    server.join().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("query-status".to_owned(), 0), ("system_powerdown".to_owned(), 1)],
+        "how often the caller had been told at each command"
+    );
+}
+
+/// The request was sent, so a reply that does not come in time is no failure to ask.
+#[skuld::test]
+fn a_request_whose_reply_does_not_come_in_time_is_a_request(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let (server, _) = serve(world.sock.listen(), 1, |session, _| {
+        answer_running(session);
+        session.expect_command("system_powerdown");
+        assert!(session.command().is_none());
+    });
+    let mut machine = world.attached();
+
+    machine
+        .request_shutdown(
+            RequestBounds {
+                sent: None,
+                answered: Some(Instant::now()),
+            },
+            &mut || {},
+        )
+        .unwrap();
+
+    assert_eq!(
+        machine.await_end_by(Instant::now()).unwrap(),
+        AwaitEndOutcome::StillRunning
+    );
+    machine.kill(None).unwrap();
+    server.join().unwrap();
+}
+
+/// QEMU accepts the session and answers nothing: the request ends at its deadline, and the guest was not asked.
+#[skuld::test]
+fn a_request_that_qemu_does_not_answer_ends_at_the_deadline(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let _listener = world.sock.listen();
+    let mut machine = world.attached();
+
+    let error = machine
+        .request_shutdown(sent_by(Instant::now()), &mut || {})
+        .unwrap_err();
+
+    assert_out_of_time_unasked(&error);
+}
+
+/// Asks a machine whose QEMU stays alive to shut down, against a server that runs `script` with the link's `Refusing`
+/// to lose the session with before the request has been sent: the guest was not asked, and the request says so at its
+/// deadline.
+fn assert_request_fails_while_qemu_lives(home: &Path, script: impl Fn(&mut Session, &Refusing) + Send + 'static) {
+    let world = world(home);
+    let watch = Refusing::new(world.watch());
+    let seen_by_script = watch.clone();
+    let (server, _) = serve(world.sock.listen(), 1, move |session, _| {
+        script(session, &seen_by_script)
+    });
+    let mut machine = world.attached_watched(watch.watch());
+
+    let error = machine
+        .request_shutdown(sent_by(Instant::now() + Duration::from_secs(5)), &mut || {})
+        .expect_err("nothing was sent");
+
+    assert_out_of_time_unasked(&error);
+    drop(machine);
+    server.join().unwrap();
+    world.end_qemu();
+}
+
+#[skuld::test]
+fn a_session_lost_before_the_request_of_a_live_qemu_is_not_a_request(#[fixture(unicode_home)] home: &Path) {
+    assert_request_fails_while_qemu_lives(home, |session, watch| lost_after(session, watch, "query-status"));
+}
+
+#[skuld::test]
+fn a_request_that_cannot_be_written_to_a_live_qemu_is_not_a_request(#[fixture(unicode_home)] home: &Path) {
+    assert_request_fails_while_qemu_lives(home, |session, watch| {
+        session.expect_command("query-status");
+        watch.fail_writes_with(std::io::ErrorKind::BrokenPipe);
+        session.reply(json!({ "status": "running", "running": true }));
+    });
+}
+
+/// The request reached QEMU, so a session lost under its reply is no failure to ask: the wait for the end tells.
+#[skuld::test]
+fn a_session_lost_under_the_reply_to_the_request_is_a_request(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let watch = Refusing::new(world.watch());
+    let seen_by_script = watch.clone();
+    let (server, _) = serve(world.sock.listen(), 1, move |session, _| {
+        answer_running(session);
+        lost_after(session, &seen_by_script, "system_powerdown");
+    });
+    let mut machine = world.attached_watched(watch.watch());
+
+    machine.request_shutdown(RequestBounds::NONE, &mut || {}).unwrap();
+
+    assert_eq!(
+        machine.await_end_by(Instant::now()).unwrap(),
+        AwaitEndOutcome::StillRunning
+    );
+    machine.kill(None).unwrap();
+    server.join().unwrap();
+}
+
+/// Awaits the end of a machine that this process did not ask to shut down, as `start` does after a stop, against a
+/// server that runs `script` while QEMU stays alive: QEMU has stopped the VM, which ends the wait. The wait has a deadline so
+/// that one that sees nothing fails here.
+fn assert_a_stopped_vm_ends_the_wait(home: &Path, script: impl Fn(&mut Session) + Send + 'static) {
+    let world = world(home);
+    let (server, _) = serve(world.sock.listen(), 1, move |session, _| {
+        script(session);
+        // QEMU is alive: the connection stays up until the client drops it.
+        while session.command().is_some() {}
+    });
+    let mut machine = world.attached();
+
+    let outcome = machine.await_end_by(Instant::now() + Duration::from_secs(60));
+
+    drop(machine);
+    world.end_qemu();
+    let error = outcome.expect_err("the VM never ends");
+    server.join().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+    assert!(
+        error
+            .message()
+            .starts_with("the VM stopped (io-error) while it was shutting down"),
+        "{error}"
+    );
+    assert_eq!(error.serial_log(), Some(home.join("serial.log").as_path()), "{error}");
+}
+
+#[skuld::test]
+fn a_vm_that_was_stopped_before_the_wait_for_its_end_is_unavailable(#[fixture(unicode_home)] home: &Path) {
+    assert_a_stopped_vm_ends_the_wait(home, |session| {
+        session.answer(json!({ "status": "io-error", "running": false }));
+    });
+}
+
+#[skuld::test]
+fn a_vm_that_stops_during_the_wait_for_its_end_is_unavailable(#[fixture(unicode_home)] home: &Path) {
+    assert_a_stopped_vm_ends_the_wait(home, |session| {
+        answer_running(session);
+        session.event("STOP", None);
+        session.answer(json!({ "status": "io-error", "running": false }));
+    });
+}
+
+#[skuld::test]
+fn the_end_of_a_vm_that_another_process_asked_to_shut_down_is_awaited(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let (server, _) = qemu_ends_after(&world, answer_running);
+    let mut machine = world.attached();
+
+    // QEMU ends once it was asked for its state; the time is for a wait that does not ask.
+    let ended = machine.await_end_by(Instant::now() + Duration::from_secs(60));
+
+    assert_eq!(ended.unwrap(), AwaitEndOutcome::Ended);
+
+    server.join().unwrap();
+    assert!(
+        host::symlink_metadata_if_present(&world.lock_file()).unwrap().is_none(),
+        "the lock file was not removed"
+    );
+}
+
+/// The warning of a wait on `world`'s machine that cannot watch its connection to QEMU.
+fn cannot_look(world: &World) -> String {
+    format!(
+        "cannot see whether QEMU has stopped the VM (cannot watch the connection to {}: {REFUSED}); going by its \
+         process alone",
+        world.sock.endpoint.path().display()
+    )
+}
+
+/// Runs `wait` on a machine that another process asked to shut down, whose control session cannot be opened: the
+/// connection to QEMU cannot be watched. QEMU ends once the machine has connected. Asserts that this is warned of once,
+/// and returns what `wait` returned and whether QEMU's end had begun by then.
+fn awaited_without_a_session<T>(home: &Path, wait: impl FnOnce(&mut QemuMachine) -> T) -> (T, bool) {
+    let world = world(home);
+    let listener = world.sock.listen();
+    let watch = Refusing::new(world.watch());
+    watch.refuse_link();
+    let progress = Arc::new(MemoryProgress::default());
+    let mut machine = world.attached_reporting(watch.watch(), progress.clone());
+    let qemu = world.qemu.clone();
+    let ending = Arc::new(AtomicBool::new(false));
+    let begun = ending.clone();
+    let server = std::thread::spawn(move || {
+        let connection = listener.accept().unwrap();
+        begun.store(true, Ordering::SeqCst);
+        qemu.lock().unwrap().kill().unwrap();
+        (listener, connection)
+    });
+
+    let outcome = wait(&mut machine);
+
+    let ended = ending.load(Ordering::SeqCst);
+    server.join().unwrap();
+    assert_eq!(progress.warnings(), [cannot_look(&world)]);
+    (outcome, ended)
+}
+
+#[skuld::test]
+fn a_vm_whose_control_session_cannot_be_opened_is_awaited_by_its_process(#[fixture(unicode_home)] home: &Path) {
+    let (outcome, ended) = awaited_without_a_session(home, |machine| machine.await_end());
+
+    outcome.unwrap();
+    assert!(ended, "the wait returned while QEMU was alive");
+}
+
+#[skuld::test]
+fn a_vm_whose_control_session_cannot_be_opened_is_awaited_by_its_process_up_to_a_deadline(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (outcome, ended) = awaited_without_a_session(home, |machine| {
+        machine.await_end_by(Instant::now() + Duration::from_secs(3600))
+    });
+
+    assert_eq!(outcome.unwrap(), AwaitEndOutcome::Ended);
+    assert!(ended, "the wait returned while QEMU was alive");
+}
+
+#[skuld::test]
+fn a_vm_whose_control_session_cannot_be_opened_is_still_running_at_the_deadline(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let _listener = world.sock.listen();
+    let watch = Refusing::new(world.watch());
+    watch.refuse_link();
+    let progress = Arc::new(MemoryProgress::default());
+    let mut machine = world.attached_reporting(watch.watch(), progress.clone());
+
+    let outcome = machine.await_end_by(Instant::now());
+
+    assert_eq!(outcome.unwrap(), AwaitEndOutcome::StillRunning);
+    assert_eq!(progress.warnings(), [cannot_look(&world)]);
+    assert!(
+        host::symlink_metadata_if_present(&world.marker).unwrap().is_some(),
+        "leftovers of a live machine were removed"
+    );
+    world.end_qemu();
+}
+
+/// The connection is never accepted, so no greeting comes before the deadline.
+#[skuld::test]
+fn a_session_that_does_not_open_in_time_is_passed_over_without_a_warning(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let _listener = world.sock.listen();
+    let progress = Arc::new(MemoryProgress::default());
+    let mut machine = world.attached_reporting(world.watch(), progress.clone());
+
+    let outcome = machine.await_end_by(Instant::now());
+
+    assert_eq!(outcome.unwrap(), AwaitEndOutcome::StillRunning);
+    assert_eq!(progress.warnings(), Vec::<String>::new());
+    world.end_qemu();
+}
+
+#[skuld::test]
+fn the_session_of_a_qemu_that_is_gone_is_passed_over_without_a_warning(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    let progress = Arc::new(MemoryProgress::default());
+    let mut machine = world.attached_reporting(world.watch(), progress.clone());
+    world.end_qemu();
+
+    machine.await_end().unwrap();
+
+    assert_eq!(progress.warnings(), Vec::<String>::new());
+}
+
+/// Only a session that cannot be opened is passed over: what goes wrong on an open one is reported.
+#[skuld::test]
+fn an_error_of_an_open_session_ends_the_wait_as_an_error(#[fixture(unicode_home)] home: &Path) {
+    let world = world(home);
+    // QEMU ends behind the bad line, so a wait that passes over the error returns too.
+    let (server, _) = qemu_ends_after(&world, |session| {
+        answer_running(session);
+        session.send_raw(b"\xff\xfe\n");
+    });
+    let mut machine = world.attached();
+
+    let outcome = machine.await_end_by(Instant::now() + Duration::from_secs(3600));
+
+    server.join().unwrap();
+    let error = outcome.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+}
+
 #[skuld::test]
 fn a_failed_request_with_qemu_gone_is_a_shutdown(#[fixture(unicode_home)] home: &Path) {
     // The request arrives, QEMU exits without a reply: the lost session finds QEMU gone.
@@ -180,7 +580,7 @@ fn shutdown_of_a_machine_that_is_gone_removes_its_leftovers(#[fixture(unicode_ho
     let mut machine = world.attached();
     world.end_qemu();
 
-    machine.shutdown().unwrap();
+    shut_down(&mut machine).unwrap();
 
     assert!(
         host::symlink_metadata_if_present(&world.marker).unwrap().is_none(),
@@ -196,8 +596,6 @@ fn shutdown_of_a_machine_that_is_gone_removes_its_leftovers(#[fixture(unicode_ho
 /// client would wait for it for ever. The script makes the link fail, then sends an event so that a read that is
 /// blocked already returns.
 fn shutdown_waits_for_the_exit_after(home: &Path, script: impl Fn(&mut Session, &Refusing) + Send + 'static) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let world = world(home);
     let watch = Refusing::new(world.watch());
     let seen_by_script = watch.clone();
@@ -209,7 +607,7 @@ fn shutdown_waits_for_the_exit_after(home: &Path, script: impl Fn(&mut Session, 
 
     let (result, exited_before_it_returned) = std::thread::scope(|scope| {
         let shutdown = scope.spawn(|| {
-            let result = machine.shutdown();
+            let result = shut_down(&mut machine);
             (result, exited.load(Ordering::SeqCst))
         });
         server.wait().unwrap();
@@ -282,7 +680,7 @@ fn shutdown_fails_while_qemu_lives(
     });
     let mut machine = world.attached_watched(watch.watch());
 
-    let error = machine.shutdown().unwrap_err();
+    let error = shut_down(&mut machine).unwrap_err();
 
     assert_eq!(error.kind(), kind, "{error}");
     assert!(world.qemu.lock().unwrap().is_alive().unwrap(), "the VM was waited for");

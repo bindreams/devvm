@@ -3,11 +3,16 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use super::FakeTarget;
 use crate::ErrorKind;
+use crate::access::RequestError;
 use crate::backend::contract::{self, ContractTarget};
-use crate::backend::{Backend, Check, Detail, Endpoint, Machine, MachineRecord, MachineSpec, Storage};
+use crate::backend::{
+    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, Detail, Endpoint, KillOutcome, Machine, MachineRecord,
+    MachineSpec, RequestBounds, Storage,
+};
 use crate::contain::VmProcess;
 use crate::store::layers::{ChainLease, LayerStore};
 use crate::test_support::fake_vm::{STARTED, answer, connect_when_up};
@@ -39,6 +44,10 @@ impl Backend for EndpointsAfterResume {
 
     fn await_gone(&self, rec: &MachineRecord) -> crate::Result<()> {
         self.0.await_gone(rec)
+    }
+
+    fn await_gone_by(&self, rec: &MachineRecord, deadline: Instant) -> crate::Result<AwaitGoneOutcome> {
+        self.0.await_gone_by(rec, deadline)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -99,20 +108,28 @@ impl Machine for Strict {
         self.inner.reset()
     }
 
-    fn shutdown(&mut self) -> crate::Result<()> {
+    fn request_shutdown(
+        &mut self,
+        bounds: RequestBounds,
+        before_send: &mut dyn FnMut(),
+    ) -> std::result::Result<(), RequestError> {
         assert!(
             self.awaited.lock().unwrap().contains(&self.record().process.pid),
             "shutdown before the boot was awaited"
         );
-        self.inner.shutdown()
+        self.inner.request_shutdown(bounds, before_send)
     }
 
     fn await_end(&mut self) -> crate::Result<()> {
         self.inner.await_end()
     }
 
-    fn kill(&mut self) -> crate::Result<()> {
-        self.inner.kill()
+    fn await_end_by(&mut self, deadline: Instant) -> crate::Result<AwaitEndOutcome> {
+        self.inner.await_end_by(deadline)
+    }
+
+    fn kill(&mut self, deadline: Option<Instant>) -> crate::Result<KillOutcome> {
+        self.inner.kill(deadline)
     }
 }
 
@@ -214,6 +231,10 @@ impl Backend for DeletesLeftoversOnResume {
         self.0.await_gone(rec)
     }
 
+    fn await_gone_by(&self, rec: &MachineRecord, deadline: Instant) -> crate::Result<AwaitGoneOutcome> {
+        self.0.await_gone_by(rec, deadline)
+    }
+
     fn storage(&self) -> &dyn Storage {
         self.0.storage()
     }
@@ -264,16 +285,24 @@ impl Machine for Deleting {
         self.0.reset()
     }
 
-    fn shutdown(&mut self) -> crate::Result<()> {
-        self.0.shutdown()
+    fn request_shutdown(
+        &mut self,
+        bounds: RequestBounds,
+        before_send: &mut dyn FnMut(),
+    ) -> std::result::Result<(), RequestError> {
+        self.0.request_shutdown(bounds, before_send)
     }
 
     fn await_end(&mut self) -> crate::Result<()> {
         self.0.await_end()
     }
 
-    fn kill(&mut self) -> crate::Result<()> {
-        self.0.kill()
+    fn await_end_by(&mut self, deadline: Instant) -> crate::Result<AwaitEndOutcome> {
+        self.0.await_end_by(deadline)
+    }
+
+    fn kill(&mut self, deadline: Option<Instant>) -> crate::Result<KillOutcome> {
+        self.0.kill(deadline)
     }
 }
 
@@ -437,9 +466,9 @@ fn the_fake_shuts_down_by_asking_the_vm_and_kill_never_asks(#[fixture(unicode_ho
         let mut machine = target.backend().launch(&spec).unwrap();
         machine.resume().unwrap();
         if n == 0 {
-            machine.shutdown().unwrap();
+            contract::shut_down(&mut *machine).unwrap();
         } else {
-            machine.kill().unwrap();
+            machine.kill(None).unwrap();
         }
         specs.push(spec);
     }
@@ -461,7 +490,7 @@ fn a_fake_machine_that_exited_cleanly_gives_its_status_and_no_output(#[fixture(u
         .unwrap();
     let mut machine = target.backend().launch(&spec).unwrap();
     machine.resume().unwrap();
-    machine.shutdown().unwrap();
+    contract::shut_down(&mut *machine).unwrap();
 
     let exit = machine.try_wait().unwrap().expect("the VM has exited");
 
@@ -524,13 +553,13 @@ fn a_shutdown_before_the_boot_was_awaited_fails_the_strict_target(#[fixture(unic
     let mut machine = backend.launch(&spec).unwrap();
     machine.resume().unwrap();
 
-    let early = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| machine.shutdown()));
+    let early = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| contract::shut_down(&mut *machine)));
     assert!(
         early.is_err(),
         "the strict machine allowed a shutdown before await_booted"
     );
     target.await_booted(&*machine).unwrap();
-    machine.shutdown().expect("a shutdown after the wait is fine");
+    contract::shut_down(&mut *machine).expect("a shutdown after the wait is fine");
 }
 
 #[skuld::test]
@@ -561,7 +590,7 @@ fn fake_has_run_only_after_the_process_runs(#[fixture(unicode_home)] home: &Path
     target
         .await_booted(&*machine)
         .expect("a fake machine is booted once it runs");
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 }
 
 #[skuld::test]
@@ -637,7 +666,7 @@ fn a_relaunch_in_the_same_directory_reads_only_its_own_run(#[fixture(unicode_hom
         .unwrap();
     let mut first = target.backend().launch(&spec).unwrap();
     first.resume().unwrap();
-    first.kill().unwrap();
+    first.kill(None).unwrap();
 
     let mut second = target.backend().launch(&spec).unwrap();
     assert!(
@@ -648,7 +677,7 @@ fn a_relaunch_in_the_same_directory_reads_only_its_own_run(#[fixture(unicode_hom
 
     let pid = second.record().process.pid;
     assert!(answer(second.ssh_endpoints()[0].1.port()).starts_with(&format!("up pid={pid} ")));
-    second.kill().unwrap();
+    second.kill(None).unwrap();
 }
 
 #[skuld::test]
@@ -676,5 +705,5 @@ fn fake_reset_counts_and_needs_a_machine_that_has_run(#[fixture(unicode_home)] h
     machine.reset().unwrap();
     machine.reset().unwrap();
     assert_eq!(target.backend.resets(), 2);
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 }

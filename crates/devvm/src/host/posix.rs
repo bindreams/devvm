@@ -11,9 +11,10 @@ use cosca::identity::ProcessId;
 
 use super::names::{posix_problem, unix_run_dir};
 use super::{
-    Accel, ChangeDirModeError, Entry, FileId, Hold, HoldOutcome, Host, MakePrivateError, MakePrivateOutcome,
+    Accel, ChangeDirModeError, Entry, FileId, Hold, HoldOutcome, Host, Link, MakePrivateError, MakePrivateOutcome,
     ProcessWatch, SystemDirs, Unavailable, after_failed_write, create_new_with, look_failed, nearest_existing_dir,
 };
+use crate::backend::qemu::uds::UnixStream;
 use crate::exit::ExitWidth;
 use crate::{Arch, Result};
 
@@ -87,6 +88,11 @@ pub(super) trait UnixOs: Send + Sync {
 
     fn open_entry(&self, root: &Path, rel: &str) -> std::io::Result<Entry>;
 
+    /// A reader and writer of `stream`, a connection to another process, that can be given a deadline.
+    fn link(stream: UnixStream) -> std::io::Result<Box<dyn Link>>
+    where
+        Self: Sized;
+
     /// The bytes free to this user on the volume of `existing`, a path that is there.
     fn free_bytes(&self, existing: &Path) -> std::io::Result<u64>;
 
@@ -158,7 +164,7 @@ impl<M: UnixOs> Host for M {
     }
 
     fn watch_process(&self, id: ProcessId) -> Result<Arc<dyn ProcessWatch>> {
-        Ok(Arc::new(watch::UnixWatch::new(id)?))
+        Ok(Arc::new(watch::UnixWatch::new(id, M::link)?))
     }
 
     fn ansi_code_page(&self) -> Option<u32> {

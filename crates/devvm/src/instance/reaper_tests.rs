@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use crate::backend::fake::FakeBackend;
 use crate::backend::table::table_tests::{as_qemu, no_backends, routed, split};
-use crate::backend::{Backend, MachineRecord};
+use crate::backend::{AwaitGoneOutcome, Backend, MACOS_PROCESS_END_BOUND, MachineRecord};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
 use crate::engine::engine_tests::dead_machine;
@@ -19,7 +20,7 @@ use crate::store::layers::layers_tests::names;
 use crate::test_support::claimed::claimed;
 use crate::test_support::fixtures::unicode_home;
 use crate::test_support::host::TestHost;
-use crate::test_support::stub_backend::{Attach, StubBackend};
+use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
 use crate::{ErrorKind, GuestKind};
 
 fn machine(sleeper: &Sleeper) -> MachineRecord {
@@ -132,6 +133,43 @@ fn the_vm_of_a_dead_owner_is_killed_through_the_backend_of_its_guest_kind(#[fixt
         assert_eq!(report.reaped, ["foo"], "{}: {:?}", kind.as_str(), report.warnings);
         assert_eq!(stub.calls(), ["attach", "kill"], "{}", kind.as_str());
     }
+}
+
+/// Every devvm command reaps first: a process that never ends must not hold it for ever.
+#[skuld::test]
+fn an_instance_whose_vm_has_ended_but_not_its_process_is_left_for_the_next_pass(#[fixture(unicode_home)] home: &Path) {
+    let stub = StubBackend::new(Attach::Gone);
+    stub.gone_as(AwaitGoneOutcome::ProcessRemains);
+    let fx = fixture_with(home, as_qemu(stub.clone()));
+    let owned = create(&fx, Some("foo"));
+    set_machine(owned.dir(), dead_machine(Vec::new()));
+    drop(owned);
+
+    let before = Instant::now();
+    let report = fx.registry.reap();
+    let during = before..=Instant::now();
+
+    assert!(report.reaped.is_empty());
+    let [warning] = &report.warnings[..] else {
+        panic!("{:?}", report.warnings);
+    };
+    assert!(
+        warning.starts_with("cannot clean up after the VM of instance foo: the VM has ended, but macOS's process"),
+        "{warning}"
+    );
+    assert!(
+        warning.ends_with("; it is left for the next devvm command"),
+        "{warning}"
+    );
+    let [(WaitKind::Gone, Some(deadline))] = stub.deadlines()[..] else {
+        panic!("{:?}", stub.deadlines());
+    };
+    assert!(
+        during.contains(&(deadline - MACOS_PROCESS_END_BOUND)),
+        "the pass gives macOS another time than {MACOS_PROCESS_END_BOUND:?}"
+    );
+    stub.gone_as(AwaitGoneOutcome::Gone);
+    assert_eq!(fx.registry.reap().reaped, ["foo"]);
 }
 
 #[skuld::test]
@@ -328,7 +366,7 @@ fn a_launch_that_finished_before_the_reap_took_the_op_lock_keeps_its_machine(#[f
         })
         .unwrap();
     drop(op);
-    let mut report = ReapReport::default();
+    let mut report = ReapReport::start();
 
     fx.registry.end_unfinished_launch("foo", &seen, &mut report);
 
@@ -406,7 +444,7 @@ fn a_new_dir_placed_after_the_listing_keeps_its_lock_files(#[fixture(unicode_hom
     let dir = create(&fx, Some("foo")).make_ownerless(&mut || Ok(())).unwrap();
     let id = *dir.id();
     // The reaper listed `.new-<id>`, then the creator renamed it to `foo` and let go of its owner lock.
-    let mut report = ReapReport::default();
+    let mut report = ReapReport::start();
     fx.registry.reap_new(
         &id.to_string(),
         &format!(".new-{id}"),
@@ -480,7 +518,7 @@ fn the_lock_sweep_lists_the_instance_directories_once_however_many_locks_there_a
 
     let mut listings = 0;
     fx.registry
-        .sweep_locks_with(&mut ReapReport::default(), &mut || listings += 1);
+        .sweep_locks_with(&mut ReapReport::start(), &mut || listings += 1);
 
     assert_eq!(listings, 1);
     assert_eq!(lock_files(&fx).len(), 2, "only the instance's lock files are left");
@@ -554,7 +592,7 @@ fn a_record_or_marker_from_a_newer_devvm_is_left_alone_with_a_warning(#[fixture(
         set_machine(owned.dir(), machine(&sleeper));
         drop(owned);
         let path = root(&fx).join(name).join(file);
-        std::fs::write(&path, r#"{"schema": 3, "from": "the future"}"#).unwrap();
+        std::fs::write(&path, r#"{"schema": 4, "from": "the future"}"#).unwrap();
 
         let report = fx.registry.reap();
         assert_eq!(report.warnings.len(), 1, "{name}: {report:?}");
@@ -565,7 +603,7 @@ fn a_record_or_marker_from_a_newer_devvm_is_left_alone_with_a_warning(#[fixture(
         );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            r#"{"schema": 3, "from": "the future"}"#
+            r#"{"schema": 4, "from": "the future"}"#
         );
         assert!(root(&fx).join(name).join("disk.img").is_file());
         assert!(alive(&machine(&sleeper)), "{name}: nothing is killed");
@@ -794,7 +832,7 @@ fn an_entry_whose_type_cannot_be_read_is_warned_about_and_blocks_the_lock_sweep(
         root(&fx).join("foo"),
         Err(std::io::Error::other("the type is unreadable")),
     );
-    let mut report = ReapReport::default();
+    let mut report = ReapReport::start();
 
     fx.registry.reap_listed(entries, &mut report);
 
@@ -827,7 +865,7 @@ fn a_placed_directory_nobody_can_attribute_keeps_every_lock_file(#[fixture(unico
     std::fs::write(stray.join("owner.json"), "{ torn").unwrap();
 
     // The directory may well be the instance that owns the lock files: neither of its files says which it is.
-    let mut report = ReapReport::default();
+    let mut report = ReapReport::start();
     fx.registry.sweep_locks(&mut report);
     assert_eq!(lock_files(&fx).len(), 2, "{:?}", report.warnings);
 
@@ -846,7 +884,7 @@ fn an_instance_whose_record_turns_unreadable_after_the_op_lock_is_left_for_the_n
     let RecordRead::Valid(record) = InstanceRecord::read(&path).unwrap() else {
         panic!("the record should be readable before the reap");
     };
-    let mut report = ReapReport::default();
+    let mut report = ReapReport::start();
     let mut tear = || std::fs::write(path.join("record.json"), "{ torn").unwrap();
 
     fx.registry

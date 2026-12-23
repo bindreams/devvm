@@ -11,7 +11,7 @@ use super::{
     install_files, run_edit,
 };
 use crate::access::session::session_tests::arm_boot_bound;
-use crate::access::{BootBound, SshSession, VmExit};
+use crate::access::{Deadline, SshSession, VmExit};
 use crate::backend::vz::storage::DISK;
 use crate::copy::heap_tests::sha256_of;
 use crate::exit::{ExitStatus, Output};
@@ -278,7 +278,7 @@ fn installing_the_build_files_is_not_ended_by_a_boot_bound_that_has_passed(#[fix
     let session = rig
         .connect_with(
             VmExit::never(),
-            Some(BootBound::start(Duration::from_secs(3600)).unwrap()),
+            Some(Deadline::start(Duration::from_secs(3600)).unwrap()),
         )
         .expect("connects within the bound");
     arm_boot_bound(&session, Duration::ZERO);
@@ -303,7 +303,7 @@ fn a_boot_bound_that_passes_before_the_first_login_says_the_login_did_not_finish
     let session = rig
         .connect_with(
             VmExit::never(),
-            Some(BootBound::start(Duration::from_secs(3600)).unwrap()),
+            Some(Deadline::start(Duration::from_secs(3600)).unwrap()),
         )
         .expect("connects within the bound");
 
@@ -320,7 +320,7 @@ fn a_boot_bound_that_passes_before_the_first_login_says_the_login_did_not_finish
         message.starts_with("the account's first login did not finish"),
         "{error}"
     );
-    assert!(message.contains("within the boot bound"), "{error}");
+    assert!(message.contains("it did not happen within 0s"), "{error}");
 }
 
 /// The test server knows no `sudo`, so the flush ends with a failure status: the edit does not count as done.

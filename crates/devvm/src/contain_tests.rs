@@ -1,6 +1,7 @@
 use std::io::Read;
 use std::process::{Child, Stdio};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use cosca::error::RecordErrorKind;
 use cosca::identity::{Liveness, ProcessIdRecord};
@@ -105,6 +106,20 @@ fn kill_returns_only_after_the_process_has_exited() {
         "kill must not return before the process has exited"
     );
     vm.kill().expect("killing a dead process is Ok");
+}
+
+#[skuld::test]
+fn wait_until_a_deadline_leaves_a_running_process_and_sees_one_that_has_exited() {
+    let sleeper = Sleeper::spawn();
+    let mut vm = VmProcess::attach(&sleeper.record()).unwrap().unwrap();
+    let now = Instant::now();
+
+    assert!(!vm.wait_until(now).unwrap(), "a running process was reported gone");
+    assert!(!vm.wait_until(now + Duration::from_millis(50)).unwrap());
+    assert!(vm.is_alive().unwrap(), "the wait ended the process");
+
+    vm.kill().unwrap();
+    assert!(vm.wait_until(now).unwrap(), "a passed deadline still looks once");
 }
 
 #[skuld::test]

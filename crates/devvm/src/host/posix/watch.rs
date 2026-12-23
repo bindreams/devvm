@@ -12,20 +12,24 @@ use crate::host::watch::{Link, ProcessWatch, RETRY};
 #[path = "watch_tests.rs"]
 mod watch_tests;
 
+/// `UnixOs::link` of the host.
+type MakeLink = fn(UnixStream) -> std::io::Result<Box<dyn Link>>;
+
 pub(super) struct UnixWatch {
     /// `None`: no process has this identity any more, so it has exited.
     process: Option<Process>,
+    link: MakeLink,
 }
 
 impl UnixWatch {
-    pub(super) fn new(id: ProcessId) -> Result<UnixWatch> {
+    pub(super) fn new(id: ProcessId, link: MakeLink) -> Result<UnixWatch> {
         let process = Process::open(id).map_err(|e| {
             cosca_error(
                 &format!("cannot open the VM process {} to wait for its exit", id.pid()),
                 e,
             )
         })?;
-        Ok(UnixWatch { process })
+        Ok(UnixWatch { process, link })
     }
 
     fn exited_within(&self, limit: std::time::Duration) -> Result<bool> {
@@ -47,8 +51,8 @@ impl ProcessWatch for UnixWatch {
         self.exited_within(RETRY)
     }
 
-    /// The OS ends the stream when the peer's process exits, so a plain stream is a link.
+    /// The OS ends the stream when the peer's process exits, so the link watches the stream alone.
     fn link(&self, stream: UnixStream) -> std::io::Result<Box<dyn Link>> {
-        Ok(Box::new(stream))
+        (self.link)(stream)
     }
 }

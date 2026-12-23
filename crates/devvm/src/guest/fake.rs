@@ -198,6 +198,11 @@ impl GuestOs for FakeGuestOs {
     }
 
     fn wrap(&self, cmd: &Command) -> Result<String> {
+        if let Some(served) = &self.served
+            && let Some(hook) = served.on_wrap.lock().unwrap().as_mut()
+        {
+            hook();
+        }
         Ok(cmd.argv.join(" "))
     }
 
@@ -336,6 +341,7 @@ struct Served {
     degraded: Mutex<Option<String>>,
     on_ready: Mutex<Option<Box<dyn Fn() + Send>>>,
     on_base: Mutex<Option<Box<dyn Fn() + Send>>>,
+    on_wrap: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// The resets that start a new boot, if the guests follow any.
     resets: Mutex<Option<Arc<AtomicUsize>>>,
     /// How many boot id reads after a reset fail, before the stale ones.
@@ -369,6 +375,7 @@ impl ServedGuests {
             degraded: Mutex::default(),
             on_ready: Mutex::default(),
             on_base: Mutex::default(),
+            on_wrap: Mutex::default(),
             resets: Mutex::default(),
             failing_boot_reads: Mutex::default(),
             stale_boot_reads: Mutex::default(),
@@ -413,6 +420,11 @@ impl ServedGuests {
         *self.0.shuts_down_by.lock().unwrap() = Some(command.to_owned());
     }
 
+    /// The guests shut down by the power button again.
+    pub(crate) fn shuts_down_by_power_button(&self) {
+        *self.0.shuts_down_by.lock().unwrap() = None;
+    }
+
     /// After each reset, the first `reads` reads of the boot id still answer the old boot, as a guest does until it has
     /// gone down.
     pub(crate) fn stale_boot_reads(&self, reads: usize) {
@@ -443,6 +455,11 @@ impl ServedGuests {
     /// Runs `hook` at the start of every root layer's build.
     pub(crate) fn on_base(&self, hook: impl Fn() + Send + 'static) {
         *self.0.on_base.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Runs `hook` each time a guest wraps a command, which is just before the command's channel is asked for.
+    pub(crate) fn on_wrap(&self, hook: impl FnMut() + Send + 'static) {
+        *self.0.on_wrap.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Every seed the guests were asked for, in order.

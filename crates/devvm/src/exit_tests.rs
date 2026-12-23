@@ -174,6 +174,18 @@ fn an_ending_writes_the_status_file_and_returns_125_for_devvm_errors(#[fixture(u
 }
 
 #[skuld::test]
+fn an_ending_of_a_stop_that_ran_out_of_time_returns_124(#[fixture(unicode_home)] home: &Path) {
+    let path = home.join("s.json");
+    for width in WIDTHS {
+        let (exit, stderr) = run_finish(Some(&path), Err(Error::new(ErrorKind::TimedOut, "still up")), width);
+        assert_eq!(exit, 124);
+        assert_eq!(stderr, "devvm-error: timed-out: still up\n");
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value, json!({"devvm": {"kind": "timed-out", "message": "still up"}}));
+    }
+}
+
+#[skuld::test]
 fn an_ending_returns_the_guest_code_for_a_guest_status(#[fixture(unicode_home)] home: &Path) {
     let path = home.join("s.json");
     let (exit, stderr) = run_finish(Some(&path), Ok(ExitStatus::Code(0x1_0000)), ExitWidth::LowByte);

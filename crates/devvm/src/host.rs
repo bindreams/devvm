@@ -37,7 +37,7 @@ pub(crate) mod names;
 mod other;
 mod posix;
 #[cfg(unix)]
-mod unix;
+pub(crate) mod unix;
 #[cfg(all(unix, not(target_os = "macos")))]
 use linux as platform;
 #[cfg(target_os = "macos")]

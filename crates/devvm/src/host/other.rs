@@ -7,10 +7,11 @@ use std::time::SystemTime;
 
 use super::posix::{UnixOs, claim_then_rename, not_supported};
 use super::{
-    Accel, ChangeDirModeError, Entry, FileId, MakePrivateError, MakePrivateOutcome, Unavailable, cannot_clone,
+    Accel, ChangeDirModeError, Entry, FileId, Link, MakePrivateError, MakePrivateOutcome, Unavailable, cannot_clone,
     is_a_link,
 };
 use crate::Arch;
+use crate::backend::qemu::uds::UnixStream;
 
 pub(crate) struct OtherHost;
 
@@ -40,6 +41,10 @@ impl UnixOs for OtherHost {
 
     fn runs_macos_guests(&self) -> bool {
         false
+    }
+
+    fn link(_stream: UnixStream) -> std::io::Result<Box<dyn Link>> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 
     fn private_options(&self) -> OpenOptions {

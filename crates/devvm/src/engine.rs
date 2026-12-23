@@ -200,8 +200,8 @@ impl Engine {
     /// what lives outside `instances/`, so `Registry::reap` does not see them: `<state>/builds` and `<state>/ssh`, where
     /// the entries of instances that no longer exist are.
     pub fn reap(&self) {
-        self.registry.reap();
-        build_dir::sweep(self);
+        let pass = self.registry.reap();
+        build_dir::sweep(self, pass.deadline);
         self.sweep_ssh_configs();
     }
 
@@ -372,6 +372,10 @@ impl Engine {
     /// How long a started guest gets to answer before the start fails: the failure bound of the readiness wait.
     pub(crate) fn boot_bound(&self) -> Duration {
         self.boot_bound
+    }
+
+    pub(crate) fn dirs(&self) -> &Dirs {
+        &self.dirs
     }
 
     pub(crate) fn clock(&self) -> &Arc<dyn Clock> {

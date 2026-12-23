@@ -16,12 +16,18 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 
-use crate::backend::{Backend, Machine, MachineRecord, MachineSpec, Patch, Storage, Video};
+use crate::backend::{Backend, Machine, MachineRecord, MachineSpec, Patch, RequestBounds, Storage, Video};
 use crate::contain::VmProcess;
 use crate::host::Accel;
 use crate::store::layers::layers_tests::{Env, env, key, request};
 use crate::store::layers::{Built, ChainLease, LayerStore};
 use crate::{Arch, ErrorKind};
+
+/// Presses the power button of `machine` and waits for its end, however long that takes.
+pub(crate) fn shut_down(machine: &mut dyn Machine) -> crate::Result<()> {
+    machine.request_shutdown(RequestBounds::NONE, &mut || {})?;
+    machine.await_end()
+}
 
 pub(crate) trait ContractTarget {
     fn backend(&self) -> Arc<dyn Backend>;
@@ -44,7 +50,7 @@ pub(crate) trait ContractTarget {
     /// endpoints may not exist yet.
     fn has_run(&self, spec: &MachineSpec) -> bool;
 
-    /// Whether the machine launched from `spec` was ended by being asked to (`Machine::shutdown`) and not by being
+    /// Whether the machine launched from `spec` was ended by being asked to (`Machine::request_shutdown`) and not by being
     /// killed. Observed from outside the backend: a killed machine never asked. Call only once the machine has ended;
     /// may block until the end is reported.
     fn ended_gracefully(&self, spec: &MachineSpec) -> bool;
@@ -66,7 +72,7 @@ pub(crate) trait ContractTarget {
         4
     }
 
-    /// Whether `Machine::shutdown` ends this target's machines. A target whose guest is shut down only from inside (a
+    /// Whether `Machine::request_shutdown` ends this target's machines. A target whose guest is shut down only from inside (a
     /// macOS guest) answers `false`, and runs no property that shuts a machine down.
     fn shuts_down(&self) -> bool {
         true
@@ -197,7 +203,7 @@ pub(crate) fn launch_reports_a_live_process_and_loopback_endpoints(target: &dyn 
     let recorded: Vec<_> = record.ssh.iter().map(|e| (e.endpoint, e.addr)).collect();
     assert_eq!(recorded, machine.ssh_endpoints(), "the record names the endpoints");
     assert_eq!(record.serial_log, spec.serial_log, "the record names the serial log");
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 }
 
 pub(crate) fn a_frozen_machine_has_not_run_and_kill_leaves_nothing(target: &dyn ContractTarget, root: &Path) {
@@ -210,7 +216,7 @@ pub(crate) fn a_frozen_machine_has_not_run_and_kill_leaves_nothing(target: &dyn 
     assert_names_the_leftovers(target, &before, &record);
 
     assert!(!target.has_run(&spec), "a frozen machine has not run");
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
     assert!(!is_running(&record), "kill leaves no process");
     assert!(!target.has_run(&spec), "a killed frozen machine never ran");
     assert_no_leftovers(target, &before, "kill");
@@ -273,8 +279,8 @@ pub(crate) fn a_running_machine_leaves_no_leftovers_after_kill_or_shutdown(targe
             assert!(leftover.exists(), "a running machine has {}", leftover.display());
         }
         match end {
-            End::Kill => machine.kill().unwrap(),
-            End::Shutdown => machine.shutdown().unwrap(),
+            End::Kill => drop(machine.kill(None).unwrap()),
+            End::Shutdown => shut_down(&mut *machine).unwrap(),
         }
         assert!(
             !is_running(&before_the_run),
@@ -315,7 +321,7 @@ pub(crate) fn a_released_machine_outlives_its_launcher_and_attach_finds_it(targe
     );
     machine.release().expect("releasing an attached machine is Ok");
 
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
     assert!(!is_running(&record));
     assert_eq!(
         target.backend().attach(&record).err().unwrap().kind(),
@@ -332,7 +338,7 @@ pub(crate) fn kill_returns_only_after_the_process_has_exited(target: &dyn Contra
     machine.resume().unwrap();
     accepts_eventually(&record, first_endpoint(&*machine));
 
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
     assert!(
         !is_running(&record),
         "kill returned while the process was still running"
@@ -346,7 +352,7 @@ pub(crate) fn attach_to_a_dead_machine_fails(target: &dyn ContractTarget, root: 
     let mut machine = target.backend().launch(&spec).unwrap();
     let record = machine.record();
     let _released = KillsOnDrop(&record);
-    machine.kill().unwrap();
+    machine.kill(None).unwrap();
 
     let error = target.backend().attach(&record).err().expect("the machine is dead");
     assert_eq!(error.kind(), ErrorKind::NotFound, "{error}");
@@ -362,7 +368,7 @@ pub(crate) fn shutdown_stops_the_process(target: &dyn ContractTarget, root: &Pat
     accepts_eventually(&record, first_endpoint(&*machine));
     target.await_booted(&*machine).unwrap();
 
-    machine.shutdown().unwrap();
+    shut_down(&mut *machine).unwrap();
     assert!(
         !is_running(&record),
         "shutdown returned while the process was still running"
@@ -428,7 +434,7 @@ pub(crate) fn concurrent_launches_get_distinct_processes_and_endpoints(target: &
     }
     let endpoints: HashSet<_> = machines.iter().map(|m| first_endpoint(&**m)).collect();
     for machine in &mut machines {
-        machine.kill().unwrap();
+        machine.kill(None).unwrap();
     }
     assert_eq!(processes.len(), count as usize, "every machine has its own process");
     assert_eq!(endpoints.len(), count as usize, "every machine has its own endpoint");

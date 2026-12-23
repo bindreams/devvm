@@ -164,7 +164,8 @@ fn seed_a_machine(home: &Home, name: &str) {
     "serial_log": "serial.log",
     "leftovers": [],
     "no_reboot": false,
-    "launch_unfinished": false
+    "launch_unfinished": false,
+    "shutdown_requested": false
   }"#,
     );
     std::fs::write(path, record).unwrap();

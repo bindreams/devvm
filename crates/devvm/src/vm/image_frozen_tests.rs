@@ -2,10 +2,18 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
+use super::image_tests::LockProbe;
 use crate::backend::MachineRecord;
+use crate::backend::fake::{FakeBackend, GuestScript};
+use crate::backend::table::table_tests::as_qemu;
 use crate::contain::VmProcess;
-use crate::engine::engine_tests::{EngineFixture, engine_fixture, image_of, leaking_fixture};
+use crate::engine::engine_tests::{
+    EngineFixture, engine_fixture, engine_fixture_from, engine_with_bound, image_of, leaking_fixture,
+};
+use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, LaunchHooks, LaunchStep, NoHooks};
+use crate::guest::fake::ServedGuests;
 use crate::instance::name::InstanceName;
 use crate::instance::record::{MarkerRead, Owner, read_marker};
 use crate::instance::registry::registry_tests::lock_files_in;
@@ -13,6 +21,8 @@ use crate::store::layers::layers_tests::names;
 use crate::test_support::fake_vm::{connect_when_up, started_port};
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::helper;
+use crate::test_support::host::TestHost;
+use crate::test_support::sshd::TestSshd;
 use crate::{Command, ErrorKind, Guest, Instance, InstanceState, ListFilter, StartOptions};
 
 pub(super) fn memory_fixture(home: &Path) -> (EngineFixture, Arc<MemoryProgress>) {
@@ -330,4 +340,149 @@ fn a_vm_that_never_gets_ready_is_killed_and_its_instance_destroyed(#[fixture(uni
     }
     assert_eq!(fx.fake.launches(), 2);
     nothing_is_left(&fx);
+}
+
+#[skuld::test]
+fn a_failed_start_of_a_transient_vm_names_a_serial_log_that_exists_after_the_instance_is_gone(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    // The guest writes its console, then its VM process dies before it is ready.
+    let script: GuestScript = Arc::new(|_, spec, power| {
+        std::fs::write(&spec.serial_log, "booting\nkernel panic\n").unwrap();
+        power.crash();
+    });
+    let fx = engine_fixture_from(
+        home,
+        Arc::new(MemoryProgress::default()),
+        Arc::new(NoHooks),
+        FakeBackend::new(&TestHost).with_guest(script),
+        |fake| fake,
+    );
+    fx.guests.ready_when("hold");
+
+    let error = image_of(&fx.engine).start(&StartOptions::default()).err().unwrap();
+
+    nothing_is_left(&fx);
+    let copy = error.serial_log().expect("the error names the serial log");
+    assert_eq!(copy.parent(), Some(fx.env.dirs.logs().as_path()), "{error}");
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "booting\nkernel panic\n");
+    assert!(error.message().ends_with("booting\nkernel panic"), "{error}");
+}
+
+#[skuld::test]
+fn a_failed_start_keeps_its_serial_log_before_another_command_gets_the_instance(#[fixture(unicode_home)] home: &Path) {
+    let script: GuestScript = Arc::new(|_, spec, power| {
+        std::fs::write(&spec.serial_log, "booting\n").unwrap();
+        power.crash();
+    });
+    let fx = engine_fixture_from(
+        home,
+        Arc::new(MemoryProgress::default()),
+        Arc::new(NoHooks),
+        FakeBackend::new(&TestHost).with_guest(script),
+        |fake| fake,
+    );
+    let probe = LockProbe::new(fx.engine.clone());
+    let engine = Engine::with_parts(EngineParts {
+        dirs: fx.env.dirs.clone(),
+        host: &TestHost,
+        backends: as_qemu(fx.fake.clone()),
+        guests: fx.guests.clone(),
+        clock: probe.clone(),
+        progress: Arc::new(MemoryProgress::default()),
+        hooks: Arc::new(NoHooks),
+        boot_bound: DEFAULT_BOOT_BOUND,
+    });
+
+    let error = image_of(&engine).up("foo", &StartOptions::default()).err().unwrap();
+
+    probe.assert_copied_under_the_lock("up");
+    let copy = error.serial_log().expect("the error names the serial log");
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "booting\n");
+    nothing_is_left(&fx);
+}
+
+/// A first `start` (the machine of `devvm run`) and a first `up` in `fx`, both of which fail: nothing of the instances is
+/// left, and each error names its own copy of what the guest wrote to its console.
+fn assert_first_starts_leave_their_serial_logs(fx: &EngineFixture, engine: &Arc<Engine>) {
+    for error in [
+        image_of(engine).start(&StartOptions::default()).err().unwrap(),
+        image_of(engine).up("foo", &StartOptions::default()).err().unwrap(),
+    ] {
+        let copy = error
+            .serial_log()
+            .unwrap_or_else(|| panic!("the error names no serial log: {error}"));
+        assert_eq!(copy.parent(), Some(fx.env.dirs.logs().as_path()), "{error}");
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "booting\n");
+        assert!(
+            error.message().ends_with("the end of the serial log:\nbooting"),
+            "{error}"
+        );
+    }
+    assert_eq!(fx.fake.launches(), 2);
+    assert_eq!(std::fs::read_dir(fx.env.dirs.logs()).unwrap().count(), 2);
+    nothing_is_left(fx);
+}
+
+/// The fixture of a guest that writes `booting` to its console and runs on.
+fn booting_fixture(home: &Path) -> EngineFixture {
+    let script: GuestScript = Arc::new(|_, spec, _| std::fs::write(&spec.serial_log, "booting\n").unwrap());
+    engine_fixture_from(
+        home,
+        Arc::new(MemoryProgress::default()),
+        Arc::new(NoHooks),
+        FakeBackend::new(&TestHost).with_guest(script),
+        |fake| fake,
+    )
+}
+
+#[skuld::test]
+fn a_first_start_whose_guest_never_shows_its_host_key_until_the_boot_bound_leaves_its_serial_log(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let fx = booting_fixture(home);
+    // A guest that never applied its seed: the server that answers trusts none of the instance's keys.
+    let engine = engine_with_bound(
+        fx.env.dirs.clone(),
+        &TestHost,
+        as_qemu(fx.fake.clone()),
+        Arc::new(ServedGuests::new(Arc::new(TestSshd::awaiting_keys()))),
+        Arc::new(MemoryProgress::default()),
+        Duration::from_millis(300),
+        Arc::new(NoHooks),
+    );
+
+    assert_first_starts_leave_their_serial_logs(&fx, &engine);
+}
+
+/// Writes to a machine's console before its resume, as a VM does that runs although its resume is reported to fail.
+struct Booting;
+
+impl LaunchHooks for Booting {
+    fn reached(&self, step: LaunchStep, machine: &MachineRecord) {
+        if step == LaunchStep::Recorded {
+            std::fs::write(&machine.serial_log, "booting\n").unwrap();
+        }
+    }
+}
+
+#[skuld::test]
+fn a_first_start_whose_machine_cannot_be_resumed_leaves_its_serial_log(#[fixture(unicode_home)] home: &Path) {
+    let fx = engine_fixture_from(
+        home,
+        Arc::new(MemoryProgress::default()),
+        Arc::new(Booting),
+        FakeBackend::new(&TestHost).with_failing_resume(),
+        |fake| fake,
+    );
+
+    assert_first_starts_leave_their_serial_logs(&fx, &fx.engine);
+}
+
+#[skuld::test]
+fn a_first_start_whose_guest_reports_a_failed_boot_leaves_its_serial_log(#[fixture(unicode_home)] home: &Path) {
+    let fx = booting_fixture(home);
+    fx.guests.ready_when("exit 3");
+
+    assert_first_starts_leave_their_serial_logs(&fx, &fx.engine);
 }

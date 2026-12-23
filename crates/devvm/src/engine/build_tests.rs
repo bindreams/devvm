@@ -45,7 +45,7 @@ pub(super) fn fixture(home: &Path) -> Fixture {
     fixture_over(home, FakeBackend::new(&TestHost))
 }
 
-fn fixture_over(home: &Path, backend: FakeBackend) -> Fixture {
+pub(super) fn fixture_over(home: &Path, backend: FakeBackend) -> Fixture {
     fixture_with_table(home, backend, as_qemu)
 }
 

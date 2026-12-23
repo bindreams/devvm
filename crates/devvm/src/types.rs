@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -85,6 +86,39 @@ pub struct StartOptions {
     /// Bytes.
     pub memory: Option<u64>,
     pub network: Network,
+}
+
+/// How long [`Instance::stop`](crate::Instance::stop) waits for the guest to power off, and what it does then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StopOptions {
+    pub wait: StopWait,
+    /// Kill the VM when the time runs out, or when the guest cannot be asked to shut down and no earlier stop asked it.
+    /// macOS then gets 30 seconds to end its own process for the VM.
+    pub kill: bool,
+}
+
+impl Default for StopOptions {
+    /// 30 seconds, without a kill.
+    fn default() -> StopOptions {
+        StopOptions {
+            wait: StopWait::Within(Duration::from_secs(30)),
+            kill: false,
+        }
+    }
+}
+
+/// How long [`Instance::stop`](crate::Instance::stop) waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopWait {
+    /// Send the request and do not wait for the guest. Sending it and getting its answer may take 20 seconds.
+    NoWait,
+    /// How long the guest may take to power off, counted once other commands on the instance are done; waiting for them
+    /// has no limit. Finding the machine and asking the guest, over SSH for a macOS guest, are part of it. A time too
+    /// long for the clock is `Unbounded`.
+    Within(Duration),
+    /// Until the guest powers off. A request that cannot be sent is still given up on after 10 minutes; the guest is
+    /// then waited for only if an earlier stop asked it.
+    Unbounded,
 }
 
 #[derive(Clone, Debug, Default)]

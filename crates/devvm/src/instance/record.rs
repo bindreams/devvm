@@ -26,7 +26,7 @@ pub(crate) mod record_tests;
 /// The schema of `record.json`, `owner.json` and `holder.json` this devvm writes and reads. Every change to what these
 /// files store bumps it. A record of any other schema is refused, and before 1.0 a record from another build is not
 /// migrated.
-pub(crate) const SCHEMA: u64 = 2;
+pub(crate) const SCHEMA: u64 = 3;
 
 pub(crate) const RECORD_FILE: &str = "record.json";
 const MARKER_FILE: &str = "owner.json";
@@ -118,6 +118,12 @@ pub(crate) struct RecordedMachine {
     /// clears this, under the instance's op lock and before it drops that lock. A command that takes the lock and still
     /// finds this set knows the launcher died: the machine was never handed over, and the command ends it.
     pub launch_unfinished: bool,
+    /// A `stop` asked the guest to shut down, or was about to when it ended. Contract: `stop` sets it under the
+    /// instance's op lock right before the request is sent, over a control session or an SSH channel that is open by
+    /// then, and puts back the value it found when the request was not sent or was refused. Otherwise it stays for as
+    /// long as the machine is recorded: the guest may power off at any moment. A `stop` that could not write it has said
+    /// so.
+    pub shutdown_requested: bool,
 }
 
 impl RecordedMachine {

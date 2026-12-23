@@ -17,6 +17,7 @@ use crate::guest::GuestOs;
 use crate::guest::windows::WindowsGuest;
 use crate::host;
 use crate::progress::strip_ansi;
+use crate::test_support::fixtures::TO_THE_END;
 use crate::vm_suite::fixture::Up;
 use crate::vm_suite::waits::{ANSWER_BOUND, awaiting, step};
 use crate::{BuildOptions, Command, ExitStatus, Guest, RunAs};
@@ -437,7 +438,7 @@ fn windows_uac_auto_approve_lets_ssh_broker_elevate_run_a_command_at_high_withou
     );
 
     step("restarting the instance");
-    up.stop().unwrap();
+    up.stop(&TO_THE_END).unwrap();
     up.start().unwrap();
     let restarted = Answer::of_run(&*up, "ssh-broker elevate", &elevate_facts(RunAs::User));
     checks.high("elevate after a restart", &restarted);
