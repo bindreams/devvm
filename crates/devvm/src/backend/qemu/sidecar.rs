@@ -42,7 +42,8 @@ pub(crate) struct ManifestEntry {
     pub qemu_version: String,
     pub url: String,
     pub sha256: Sha256,
-    /// The major version of the oldest macOS the build runs on; only a macOS target's table has it.
+    /// The major version of the oldest macOS the build runs on: in every macOS target's table and in no other
+    /// ([`entry_in`]).
     pub min_macos: Option<u32>,
 }
 
@@ -64,14 +65,30 @@ impl ManifestEntry {
     }
 }
 
-/// The pinned build for `triple`; `Unavailable` naming the triple when devvm publishes none.
+/// The pinned build for `triple`; `Unavailable` naming the triple when devvm publishes none, `Internal` when its table is
+/// invalid.
 pub(crate) fn manifest_entry(triple: &str) -> Result<ManifestEntry> {
-    pinned::manifest_table(MANIFEST, "qemu-manifest.toml", triple)?.ok_or_else(|| {
+    entry_in(MANIFEST, triple)
+}
+
+/// [`manifest_entry`] in the manifest `text`.
+fn entry_in(text: &str, triple: &str) -> Result<ManifestEntry> {
+    const FILE: &str = "qemu-manifest.toml";
+    let entry: ManifestEntry = pinned::manifest_table(text, FILE, triple)?.ok_or_else(|| {
         Error::new(
             ErrorKind::Unavailable,
             format!("devvm publishes no QEMU build for {triple}; set qemu.path in the configuration to use your own"),
         )
-    })
+    })?;
+    let wrong = match (triple.ends_with("-apple-darwin"), entry.min_macos) {
+        (true, None) => "lacks min_macos",
+        (false, Some(_)) => "has min_macos, which only a macOS target's table has",
+        (true, Some(_)) | (false, None) => return Ok(entry),
+    };
+    Err(Error::new(
+        ErrorKind::Internal,
+        format!("the embedded {FILE} is invalid: the table of {triple} {wrong}"),
+    ))
 }
 
 // Install =============================================================================================================

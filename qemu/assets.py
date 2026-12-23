@@ -183,14 +183,16 @@ def manifest_targets(manifest: Path) -> dict[str, dict]:
     return tomllib.loads(manifest.read_text(encoding="utf-8")).get("targets", {})
 
 
-def is_macos(triple: str) -> bool:
-    return triple.endswith("-apple-darwin")
+def states_min_macos(track: Track, triple: str) -> bool:
+    """Whether the manifest table of `triple` has `min_macos`, the major version of the lowest macOS its build runs on,
+    which devvm compares the host with. Every other table must not have it."""
+    return track is QEMU and triple.endswith("-apple-darwin")
 
 
 def cmd_stanza(args: argparse.Namespace) -> int:
     """Print the manifest tables of `args.targets` (comma-separated), the targets this release of `args.track` moves
-    devvm to. Every other target must keep a table of this release's version in the committed `args.manifest`. A macOS
-    table states `args.min_macos`, which devvm compares the host with; a qemu release that moves one must give it."""
+    devvm to. Every other target must keep a table of this release's version in the committed `args.manifest`. A table
+    that `states_min_macos` takes it from `args.min_macos`, which a release that moves one must give."""
     track = TRACKS[args.track]
     targets = args.targets.split(",")
     unknown = [t for t in targets if t not in track.triples]
@@ -200,7 +202,7 @@ def cmd_stanza(args: argparse.Namespace) -> int:
     missing = [t for t in targets if t not in zips]
     if missing:
         raise SystemExit(f"FAIL: no zip for {', '.join(missing)}")
-    if track is QEMU and args.min_macos is None and any(is_macos(t) for t in targets):
+    if args.min_macos is None and any(states_min_macos(track, t) for t in targets):
         raise SystemExit("FAIL: a macOS table needs --min-macos")
     version = track.version(args.tag)
     kept = manifest_targets(args.manifest)
@@ -221,7 +223,7 @@ def cmd_stanza(args: argparse.Namespace) -> int:
         print(f'{track.version_key} = "{version}"')
         print(f'url = "{release_url(args.repo, args.tag, zip_path.name)}"')
         print(f'sha256 = "{sha256_of(zip_path)}"')
-        if is_macos(triple) and args.min_macos is not None:
+        if states_min_macos(track, triple):
             print(f"min_macos = {args.min_macos}")
     return 0
 
@@ -360,7 +362,8 @@ def check_manifest(
 ) -> int:
     """Fail unless `manifest` has a table for every target of `track` with a build zip in one of the published
     `releases` of `repo`, and for no other target, and each table names its target's zip in one of those releases of
-    `track`: its release url, the release's version, and the sha256 `open_url` downloads."""
+    `track`: its release url, the release's version, and the sha256 `open_url` downloads. `min_macos` must be an integer
+    in the tables that state it (`states_min_macos`), and in no other."""
     if not manifest.exists():
         if releases:
             print(f"FAIL: {manifest} does not exist, but {', '.join(releases)} is published; commit the manifest")
@@ -381,9 +384,18 @@ def check_manifest(
             print(f"FAIL: {triple}: not a target of {', '.join(track.triples)}")
             failed = True
             continue
-        missing = [key for key in ("url", track.version_key, "sha256") if key not in entry]
+        min_macos = ("min_macos",) if states_min_macos(track, triple) else ()
+        missing = [key for key in ("url", track.version_key, "sha256", *min_macos) if key not in entry]
         if missing:
             print(f"FAIL: {triple}: missing {', '.join(missing)}")
+            failed = True
+            continue
+        if min_macos and type(entry["min_macos"]) is not int:  # a TOML boolean is an int to isinstance
+            print(f"FAIL: {triple}: min_macos {entry['min_macos']!r} is not an integer")
+            failed = True
+            continue
+        if not min_macos and "min_macos" in entry:
+            print(f"FAIL: {triple}: min_macos in a table that must not have it")
             failed = True
             continue
         url = entry["url"]
