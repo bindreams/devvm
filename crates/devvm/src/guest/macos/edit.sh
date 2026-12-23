@@ -24,17 +24,15 @@ while true; do
     sleep 1
 done
 
-# A volume Disk Arbitration mounts from an external disk ignores ownership until told otherwise; the account's files
-# must keep theirs.
-diskutil mount "$dev" > /dev/null
-diskutil enableOwnership "$dev" > /dev/null
-diskutil unmount "$dev" > /dev/null
+# A volume Disk Arbitration mounts from an external disk ignores ownership; the account's files must keep theirs. The
+# mount is updated in place: an unmount is refused while any system process holds the volume.
 diskutil mount "$dev" > /dev/null
 root=$(diskutil info "$dev" | sed -n 's/^ *Mount Point: *//p')
 if [ -z "$root" ]; then
     echo "the installed disk's Data volume $dev has no mount point" >&2
     exit 1
 fi
+mount -u -o owners,nodev,nosuid,nobrowse "/dev/$dev" "$root"
 if mount | grep -F " on $root " | grep -q noowners; then
     echo "the installed disk's Data volume at $root still ignores ownership" >&2
     exit 1
