@@ -8,8 +8,6 @@ mod bundle;
 mod configuration;
 #[path = "macos/control.rs"]
 mod control;
-#[path = "macos/failure.rs"]
-mod failure;
 #[path = "macos/install.rs"]
 mod install;
 #[path = "macos/machine.rs"]
@@ -20,13 +18,14 @@ use std::sync::Arc;
 
 use clap::Parser;
 use devvm_vz_helper::args::{self, Args};
+use devvm_vz_helper::failure::Failure;
 use devvm_vz_helper::log;
 use devvm_vz_helper::protocol::Request;
 use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::MainThreadMarker;
 use objc2_foundation::NSRunLoop;
 
-use control::ConnectionId;
+use control::{ConnectionId, Events, finish};
 use install::Install;
 use machine::Machine;
 
@@ -44,11 +43,10 @@ pub fn main() -> ExitCode {
         args::Mode::Install(install) => Mode::Install(share(Install::new(args.vm, install, events.clone()), mtm)),
         args::Mode::Run(run) => match Machine::new(args.vm, run, events.clone(), mtm) {
             Ok(machine) => Mode::Run(share(machine, mtm)),
-            Err(failure) => {
-                events.remove_socket();
-                log!("devvm-vz-helper: {failure}");
-                return ExitCode::from(1);
-            }
+            Err(failure) => Mode::Failed {
+                failure: Arc::new(failure),
+                events: events.clone(),
+            },
         },
     };
     let dispatching = events.clone();
@@ -88,6 +86,11 @@ fn share<T>(value: T, mtm: MainThreadMarker) -> Shared<T> {
 enum Mode {
     Install(Shared<Install>),
     Run(Shared<Machine>),
+    /// The bundle's VM cannot be made: the first request is answered with why, and ends the helper.
+    Failed {
+        failure: Arc<Failure>,
+        events: Events,
+    },
 }
 
 impl Mode {
@@ -96,6 +99,7 @@ impl Mode {
         match self {
             Mode::Install(install) => install::handle(install, request, from, mtm),
             Mode::Run(machine) => Machine::handle(machine, request, from, mtm),
+            Mode::Failed { failure, events } => finish(events, &failure.event(), 1),
         }
     }
 }

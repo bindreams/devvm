@@ -8,6 +8,7 @@ use std::os::fd::IntoRawFd;
 use std::path::Path;
 
 use devvm_vz_helper::args::{Disk, Vm};
+use devvm_vz_helper::failure::Failure;
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_foundation::{NSArray, NSFileHandle, NSString};
@@ -22,7 +23,6 @@ use objc2_virtualization::{
 };
 
 use super::bundle::{Bundle, MachineId, file_url, io_failure};
-use super::failure::Failure;
 
 /// What makes the machine itself, from the bundle.
 pub(super) struct Hardware<'a> {
@@ -142,16 +142,27 @@ fn serial_log(path: &Path) -> Result<Retained<NSFileHandle>, Failure> {
     ))
 }
 
-fn block_device(disk: &Disk) -> Result<Retained<VZStorageDeviceConfiguration>, Failure> {
-    let url = file_url(&disk.path)?;
-    // SAFETY: a new attachment of a file URL; the framework opens the file and reports a missing one as an error.
+/// The raw image `disk` as an attachment for a storage device. The framework's error names no file, so the failure does.
+pub(super) fn disk_attachment(
+    disk: &Path,
+    read_only: bool,
+) -> Result<Retained<VZDiskImageStorageDeviceAttachment>, Failure> {
+    let url = file_url(disk)?;
+    // SAFETY: a new attachment of a file URL; the framework reports a file it cannot open as an error.
     unsafe {
-        let attachment = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_error(
+        VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_error(
             VZDiskImageStorageDeviceAttachment::alloc(),
             &url,
-            disk.read_only,
+            read_only,
         )
-        .map_err(|e| Failure::ns(&e))?;
+    }
+    .map_err(|e| Failure::ns(&e).noted(&format!("the disk image is {}", disk.display())))
+}
+
+fn block_device(disk: &Disk) -> Result<Retained<VZStorageDeviceConfiguration>, Failure> {
+    let attachment = disk_attachment(&disk.path, disk.read_only)?;
+    // SAFETY: a new device of a new attachment.
+    unsafe {
         let device = VZVirtioBlockDeviceConfiguration::initWithAttachment(
             VZVirtioBlockDeviceConfiguration::alloc(),
             &attachment,

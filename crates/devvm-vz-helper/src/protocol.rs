@@ -12,14 +12,17 @@
 //!
 //! The helper creates the socket at `--control`, which must not exist, and removes it before its last event. It exits
 //! once that event is written to the connection being served, or that connection has ended: a client that stops
-//! reading with its socket full holds the helper until then, so devvm reads each connection to its end. The last event
-//! also goes to stderr when it is an `error` or no connection takes it. After a helper is killed by a signal, devvm
+//! reading with its socket full holds the helper until then, so devvm reads each connection to its end. Every `error`
+//! also goes to stderr, and so does a last event that no connection takes. After a helper is killed by a signal, devvm
 //! removes the socket, and the files an install made in the bundle.
 //!
-//! `kill` answers `stopped` and ends the helper (status 0) in every state but an install in progress, where it removes
-//! the files the install made, answers `error` and ends the helper with status 1. Either end ends the VM: it runs in a
-//! process of Virtualization.framework's that ends with the helper, and may outlive the helper's last event and the
-//! helper itself. Until it has exited it counts toward the host's limit of two macOS VMs.
+//! A helper in `run` mode whose bundle or configuration cannot run answers the first request, whatever it asks, with an
+//! `error` that says why, and ends with status 1.
+//!
+//! `kill` answers `stopped` and ends the helper (status 0) in every other state but an install in progress, where it
+//! removes the files the install made, answers `error` and ends the helper with status 1. Either end ends the VM: it
+//! runs in a process of Virtualization.framework's that ends with the helper, and may outlive the helper's last event
+//! and the helper itself. Until it has exited it counts toward the host's limit of two macOS VMs.
 //!
 //! The helper holds `--serial-log` with an exclusive lock (`flock`) from before its VM is made until it exits, and hands
 //! that open file to the VM's process, which holds the lock until it exits. However the helper ends (`stopped`,
@@ -106,14 +109,47 @@ impl std::fmt::Debug for Password {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
-    Relay { port: u16 },
+    Relay {
+        port: u16,
+    },
     Running,
     Stopped,
     UsbAttached,
-    Progress { fraction: Fraction },
+    Progress {
+        fraction: Fraction,
+    },
     Installed,
-    Error { vz_code: Option<i64>, message: String },
-    State { state: VmState, relay: Option<u16> },
+    /// A request failed, or the VM did. `errors` are Apple's: the `NSError` whose text begins `message`, and then every
+    /// one beneath it. A failure of the helper's own has none.
+    Error {
+        message: String,
+        errors: Vec<NsError>,
+    },
+    State {
+        state: VmState,
+        relay: Option<u16>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NsError {
+    pub domain: String,
+    pub code: i64,
+    pub text: String,
+}
+
+/// `message` with `errors`, both as [`Event::Error`] has them, for a log: `message [domain code; domain code: text; …]`.
+/// devvm writes them alike.
+pub fn with_errors(message: &str, errors: &[NsError]) -> String {
+    let [first, beneath @ ..] = errors else {
+        return message.to_owned();
+    };
+    let mut described = format!("{message} [{} {}", first.domain, first.code);
+    for NsError { domain, code, text } in beneath {
+        described += &format!("; {domain} {code}: {text}");
+    }
+    described.push(']');
+    described
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,15 +188,6 @@ impl From<Fraction> for f64 {
 }
 
 impl Event {
-    /// The event of a failed VZ call, from its `NSError`: `vz_code` is the error's code when the error is
-    /// Virtualization.framework's own.
-    pub fn from_error(domain: &str, code: i64, message: String) -> Event {
-        Event::Error {
-            vz_code: (domain == VZ_ERROR_DOMAIN).then_some(code),
-            message,
-        }
-    }
-
     /// The event as one line of the protocol.
     pub fn to_line(&self) -> String {
         let mut line = serde_json::to_string(self).expect("an event serializes");

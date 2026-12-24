@@ -358,6 +358,9 @@ Limits:
 - All instances built from one `macos-27` base share the password of the account `user`, and any program in such a guest
   can read it. devvm's SSH accepts no passwords. Do not turn on a service that does, such as Screen Sharing or File
   Sharing, where something you do not trust can reach the guest: whoever has the password can log in.
+- macOS uses your login keychain to install and start macOS guests. While it is locked, which it can be when you use the
+  Mac over SSH and are not logged in at its screen, both can fail, and the error may not name the keychain. Log in at
+  the Mac's screen, or run `security unlock-keychain login.keychain` over SSH.
 
 ## Developing devvm
 

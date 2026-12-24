@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use block2::RcBlock;
 use devvm_vz_helper::args::{self, Vm};
+use devvm_vz_helper::failure::Failure;
 use devvm_vz_helper::log;
 use devvm_vz_helper::protocol::{Event, Fraction, Provision, Request, VmState};
 use dispatch2::DispatchQueue;
@@ -24,7 +25,6 @@ use objc2_virtualization::{VZMacHardwareModel, VZMacOSInstaller, VZMacOSRestoreI
 use super::bundle::{Bundle, file_url};
 use super::configuration::{Hardware, configuration};
 use super::control::{ConnectionId, Events, finish};
-use super::failure::Failure;
 use super::{Shared, sendable};
 
 pub(super) struct Install {

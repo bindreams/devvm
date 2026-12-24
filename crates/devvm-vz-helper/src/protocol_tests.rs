@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use crate::args::Disk;
 use crate::protocol::{
-    Event, Fraction, Password, Provision, Request, VZ_ERROR_DOMAIN, VZ_INVALID_CONFIGURATION, VmState, extra_disks_note,
+    Event, Fraction, NsError, Password, Provision, Request, VZ_ERROR_DOMAIN, VZ_INVALID_CONFIGURATION, VmState,
+    extra_disks_note, with_errors,
 };
 
 fn provision() -> Provision {
@@ -49,17 +50,21 @@ fn protocol_round_trips_every_request_and_event() {
         ),
         (r#"{"event":"installed"}"#, Event::Installed),
         (
-            r#"{"event":"error","vz_code":6,"message":"limit"}"#,
+            r#"{"event":"error","message":"limit; a note","errors":[{"domain":"VZErrorDomain","code":6,"text":"limit"}]}"#,
             Event::Error {
-                vz_code: Some(6),
-                message: "limit".to_owned(),
+                message: "limit; a note".to_owned(),
+                errors: vec![NsError {
+                    domain: "VZErrorDomain".to_owned(),
+                    code: 6,
+                    text: "limit".to_owned(),
+                }],
             },
         ),
         (
-            r#"{"event":"error","vz_code":null,"message":"no such file"}"#,
+            r#"{"event":"error","message":"no such file","errors":[]}"#,
             Event::Error {
-                vz_code: None,
                 message: "no such file".to_owned(),
+                errors: vec![],
             },
         ),
         (
@@ -121,27 +126,6 @@ fn the_password_is_not_in_debug_output() {
 }
 
 #[skuld::test]
-fn limit_exceeded_maps_to_vz_code_6() {
-    let event = Event::from_error("VZErrorDomain", 6, "The maximum number of VMs is running.".to_owned());
-    assert_eq!(
-        event.to_line(),
-        "{\"event\":\"error\",\"vz_code\":6,\"message\":\"The maximum number of VMs is running.\"}\n"
-    );
-}
-
-#[skuld::test]
-fn an_error_of_another_domain_has_no_vz_code() {
-    let event = Event::from_error("NSCocoaErrorDomain", 6, "other".to_owned());
-    assert_eq!(
-        event,
-        Event::Error {
-            vz_code: None,
-            message: "other".to_owned()
-        }
-    );
-}
-
-#[skuld::test]
 fn a_refused_configuration_of_a_vm_with_extra_disks_is_noted_with_their_paths_and_nothing_else_is() {
     let disks = [
         Disk {
@@ -172,4 +156,21 @@ fn a_refused_configuration_of_a_vm_with_extra_disks_is_noted_with_their_paths_an
             disks.len()
         );
     }
+}
+
+#[skuld::test]
+fn an_error_is_logged_with_every_error_beneath_it() {
+    let error = |domain: &str, code, text: &str| NsError {
+        domain: domain.to_owned(),
+        code,
+        text: text.to_owned(),
+    };
+    let vm = error("VZErrorDomain", 1, "Internal error.");
+    let disk = error("NSPOSIXErrorDomain", 28, "No space left on device");
+
+    assert_eq!(with_errors("the relay ended", &[]), "the relay ended");
+    assert_eq!(
+        with_errors("Internal error.", &[vm, disk]),
+        "Internal error. [VZErrorDomain 1; NSPOSIXErrorDomain 28: No space left on device]"
+    );
 }

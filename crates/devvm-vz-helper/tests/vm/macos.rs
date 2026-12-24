@@ -359,6 +359,28 @@ fn extra_disks_reach_the_guest_and_a_read_only_one_refuses_writes(
     assert_eq!(&std::fs::read(&read_only).unwrap()[..12], b"devvm-before");
 }
 
+/// The framework refuses the disk before there is a VM.
+#[skuld::test]
+fn a_start_on_a_damaged_disk_fails_with_apples_error_and_names_the_disk(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(signed)] signed: &Signed,
+    #[fixture(installed)] installed: &Installed,
+) {
+    let bundle = installed.clone_as("damaged");
+    // An empty file would pass as a disk.
+    std::fs::write(bundle.disk(), [b'x'; 1000]).unwrap();
+    let mut helper = Helper::spawn(&signed.binary, &bundle, &["run"]);
+    helper.send(&Request::Start { provision: None });
+    let event = helper.next(VM_BOUND, "starting a VM on a damaged disk");
+    let Event::Error { message, errors } = &event else {
+        panic!("a VM started on a damaged disk: {event:?}")
+    };
+    assert!(!errors.is_empty(), "no error of Apple's: {event:?}");
+    assert!(message.contains(&bundle.disk().display().to_string()), "{message}");
+    assert_eq!(helper.exit().code(), Some(1));
+    assert_vm_ends(&helper);
+}
+
 /// devvm passes the helper's error on as it is, so the refusal names the disk.
 #[skuld::test]
 fn a_disk_another_running_vm_uses_is_refused_naming_it(
@@ -378,9 +400,10 @@ fn a_disk_another_running_vm_uses_is_refused_naming_it(
     let mut refused = Helper::spawn(&signed.binary, &second, &["run", "--disk", &disk_arg]);
     refused.send(&Request::Start { provision: None });
     let event = refused.next(VM_BOUND, "starting a VM on a disk another VM uses");
-    let Event::Error { message, .. } = &event else {
+    let Event::Error { message, errors } = &event else {
         panic!("a VM started on a disk another VM uses: {event:?}")
     };
+    assert!(!errors.is_empty(), "no error of Apple's: {event:?}");
     assert!(message.contains(&disk_arg), "{message}");
     let own = second.disk().display().to_string();
     assert!(!message.contains(&own), "{message}");
@@ -495,7 +518,10 @@ fn a_failed_install_reports_its_error_and_removes_what_it_made(
     let mut helper = Helper::spawn(&signed.binary, &bundle, &["install", "--ipsw", &ipsw()]);
     helper.send(&Request::Start { provision: None });
     let event = after_progress(&mut helper, "installing onto a small disk");
-    assert!(matches!(event, Event::Error { .. }), "{event:?}");
+    let Event::Error { errors, .. } = &event else {
+        panic!("macOS installed onto a small disk: {event:?}")
+    };
+    assert!(!errors.is_empty(), "no error of Apple's: {event:?}");
     assert!(!helper.exit().success());
     assert_install_files_removed(&bundle);
 }
@@ -655,6 +681,27 @@ fn answers_keep_the_order_of_the_lines_they_answer() {
 }
 
 #[skuld::test]
+fn a_refused_request_is_in_the_log_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = Bundle {
+        dir: dir.path().to_owned(),
+    };
+    let mut helper = idle_helper(&bundle);
+    helper.send(&Request::AttachUsb {
+        disk: bundle.dir.join("stick.img"),
+    });
+    let refused = helper.next(ANSWER_BOUND, "attaching a disk with no VM");
+    let Event::Error { message, .. } = &refused else {
+        panic!("{refused:?}")
+    };
+    helper.send(&Request::Kill);
+    assert_eq!(helper.next(ANSWER_BOUND, "killing the helper"), Event::Stopped);
+    assert!(helper.exit().success());
+    let stderr = helper.stderr();
+    assert!(stderr.contains(&format!("devvm-vz-helper: {message}\n")), "{stderr}");
+}
+
+#[skuld::test]
 fn the_helper_removes_its_control_socket_when_it_ends() {
     let dir = tempfile::tempdir().unwrap();
     let bundle = Bundle {
@@ -668,23 +715,27 @@ fn the_helper_removes_its_control_socket_when_it_ends() {
 }
 
 #[skuld::test]
-fn the_helper_removes_its_control_socket_when_its_bundle_cannot_run() {
-    let dir = tempfile::tempdir().unwrap();
-    let bundle = Bundle {
-        dir: dir.path().to_owned(),
-    };
-    let status = Command::new(binary())
-        .arg("--control")
-        .arg(bundle.control())
-        .arg("--bundle")
-        .arg(&bundle.dir)
-        .args(["--cpus", "4", "--memory", "8192"])
-        .arg("--serial-log")
-        .arg(bundle.serial_log())
-        .arg("run")
-        .stdin(std::process::Stdio::null())
-        .status()
-        .unwrap();
-    assert_eq!(status.code(), Some(1), "a bundle without hw.json");
-    assert!(!bundle.control().exists(), "{} is left", bundle.control().display());
+fn a_helper_whose_bundle_cannot_run_answers_the_first_request_with_why_and_ends() {
+    for request in [Request::Start { provision: None }, Request::State] {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = Bundle {
+            dir: dir.path().to_owned(),
+        };
+        let mut helper = Helper::spawn(&binary(), &bundle, &["run"]);
+        helper.send(&request);
+
+        let event = helper.next(ANSWER_BOUND, "asking a helper whose bundle has no hw.json");
+        let Event::Error { message, errors } = &event else {
+            panic!("{request:?}: {event:?}")
+        };
+        assert!(
+            message.contains("cannot read") && message.contains("hw.json"),
+            "{message}"
+        );
+        assert_eq!(errors, &[], "the helper's own failure");
+        assert_eq!(helper.exit().code(), Some(1));
+        assert!(!bundle.control().exists(), "{} is left", bundle.control().display());
+        let stderr = helper.stderr();
+        assert!(stderr.contains(message), "{stderr}");
+    }
 }
