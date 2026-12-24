@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::backend::AwaitGoneOutcome;
 use crate::backend::table::table_tests::{no_backends, routed};
+use crate::backend::{AwaitGoneOutcome, MACOS_PROCESS_END_BOUND};
 use crate::engine::build_dir::{BuildDir, is_directory, read_machine, record_machine, sweep};
 use crate::engine::engine_tests::{dead_machine, engine_with, is_there, memory};
 use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, NoHooks};
@@ -472,6 +472,37 @@ fn a_sweep_leaves_a_build_whose_vm_has_ended_but_not_its_process(#[fixture(unico
     assert!(!is_there(&dir));
 }
 
+/// So a build that fails returns its error even if macOS never ends the process.
+#[skuld::test]
+fn a_build_that_ends_gives_macos_a_limited_time_to_end_the_process_of_its_vm(#[fixture(unicode_home)] home: &Path) {
+    let stub = StubBackend::new(Attach::Gone);
+    stub.gone_as(AwaitGoneOutcome::ProcessRemains);
+    let progress = memory();
+    let engine = engine_with_stub(home, progress.clone(), stub.clone());
+    let build = BuildDir::create(&engine).unwrap();
+    let (hex, dir) = (name_of(&build), build.path().to_path_buf());
+    record_machine(&TestHost, &dir, GuestKind::Windows, &dead_machine(Vec::new())).unwrap();
+
+    let before = Instant::now();
+    drop(build);
+    let after = Instant::now();
+
+    let deadlines = stub.deadlines();
+    let [(WaitKind::Gone, Some(deadline))] = deadlines[..] else {
+        panic!("{deadlines:?}")
+    };
+    assert!((before + MACOS_PROCESS_END_BOUND..=after + MACOS_PROCESS_END_BOUND).contains(&deadline));
+    assert!(is_there(&dir), "its machine is not over");
+    assert!(lock_is_there(&engine, &hex), "and the lock file");
+    let warnings = progress.warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.starts_with(&format!("cannot clean up after the VM of build {hex}: "))),
+        "{warnings:?}"
+    );
+}
+
 #[skuld::test]
 fn a_build_that_ends_removes_the_files_its_dead_machine_left_with_the_directory(#[fixture(unicode_home)] home: &Path) {
     let stub = StubBackend::new(Attach::Gone);
@@ -485,11 +516,6 @@ fn a_build_that_ends_removes_the_files_its_dead_machine_left_with_the_directory(
     drop(build);
 
     assert_eq!(stub.calls(), ["attach", "await_gone"]);
-    assert_eq!(
-        stub.deadlines(),
-        [(WaitKind::Gone, None)],
-        "a build waits for its own machine"
-    );
     for file in &machine.leftovers {
         assert!(!is_there(file), "{} goes with the dead machine", file.display());
     }
