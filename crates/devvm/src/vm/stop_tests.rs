@@ -9,11 +9,12 @@ use secrecy::ExposeSecret;
 
 use super::ops_tests::shut_down_by;
 use super::requested_tests::mark;
-use super::{BUILD_SHUTDOWN_BOUND, StopBounds, StopOutcome, request_shutdown, shut_down};
-use crate::access::session::session_tests::deadline_on_demand;
-use crate::access::{Keepalive, RequestError, VmExit, WaitError};
+use super::{BUILD_SHUTDOWN_BOUND, StopBounds, StopOutcome, reach, request_shutdown, shut_down};
+use super::{shut_down_by_command, shut_down_over};
+use crate::access::session::session_tests::{deadline_on_demand, wait_until_passed};
+use crate::access::{Deadline, Keepalive, RequestError, SshSession, VmExit, WaitError};
 use crate::backend::table::table_tests::as_qemu;
-use crate::backend::{AwaitEndOutcome, AwaitGoneOutcome, Backend, KillOutcome, MachineRecord, NOT_ASKED};
+use crate::backend::{AwaitEndOutcome, AwaitGoneOutcome, Backend, KillOutcome, Machine, MachineRecord, NOT_ASKED};
 use crate::engine::engine_tests::{
     EngineFixture, dead_machine, engine_with_bound, instance_in, record_machine, running_machine, stub_fixture,
     watch_with,
@@ -23,13 +24,13 @@ use crate::engine::{DEFAULT_BOOT_BOUND, NoHooks};
 use crate::exit::{ExitStatus, ExitWidth, conclude};
 use crate::instance::dir::InstanceDir;
 use crate::instance::record::record_tests::unfinished;
-use crate::progress::Total;
+use crate::progress::{Task, Total};
 use crate::test_support::fixtures::{ChannelProgress, unicode_home};
 use crate::test_support::host::TestHost;
 use crate::test_support::sshd::{SshdOptions, TestSshd, refused_addr};
 use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
 use crate::vm::vm_tests::queued;
-use crate::{Error, ErrorKind, Instance, StopOptions, StopWait};
+use crate::{Command, Error, ErrorKind, Instance, StopOptions, StopWait};
 
 /// What an error that names the serial log says of macOS's process for a VM that has ended.
 const PROCESS_HOLDS: &str = "the VM has ended, but macOS's process for it still holds its serial log";
@@ -124,6 +125,8 @@ enum Ending {
     Fails(i32),
     /// 124: the VM has ended, and macOS's process for it has not.
     ProcessLeft,
+    /// 125: the VM had failed, and is cleaned up after.
+    VmFailed,
 }
 
 /// A wait for the machine's end, by the deadline it was given.
@@ -139,19 +142,20 @@ enum Given {
 ///
 /// With `--kill`, a stop that would fail kills the VM and keeps its exit code, or exits 124 when it does not wait. One
 /// that would leave the guest to its shutdown kills it and exits 124; when the VM has ended, nothing is killed, and it
-/// exits 124 for the process that remains. The other endings are the same.
+/// exits 124 for the process that remains. The other endings are the same. A VM that failed is reported alike with and
+/// without `--kill`, whatever became of the request, and is no longer recorded unless macOS's process for it remains.
 ///
 /// A guest that an earlier stop asked, or that this request may have reached without a refusal, gets the time of the
 /// wait. Any other gets one look, and then the stop reports what became of its request. macOS's process of a VM that had
 /// ended without being asked by this stop gets the time that is left.
 #[skuld::test]
 fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path) {
-    use Ending::{Fails, ProcessLeft, Requested, Stopped};
+    use Ending::{Fails, ProcessLeft, Requested, Stopped, VmFailed};
     use Request::{Answered, NotSent, OutOfTime, Refused, Unanswered};
     let either: &[bool] = &[false, true];
     let (first, second): (&[bool], &[bool]) = (&[false], &[true]);
     let table = [
-        // request, whether an earlier stop had asked, wait, [powers off, stays up, process remains, VM stops or fails]
+        // request, whether an earlier stop had asked, wait, [powers off, stays up, process remains, VM stops]
         (
             Answered,
             either,
@@ -201,13 +205,13 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
     let mut rows = Vec::new();
     for (request, founds, wait, endings) in table {
         for &found in founds {
-            let [off, up, remains, fails] = endings;
+            let [off, up, remains, stops] = endings;
             for (then, ending) in [
                 (Then::PowersOff, off),
                 (Then::StaysUp, up),
                 (Then::ProcessRemains, remains),
-                (Then::VmStops, fails),
-                (Then::VmFails, fails),
+                (Then::VmStops, stops),
+                (Then::VmFails, VmFailed),
             ] {
                 rows.extend(kills.map(|kill| (request, found, wait, then, kill, ending)));
             }
@@ -225,6 +229,7 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
         let (exit, killed) = match (ending, kill) {
             (Stopped, _) | (Requested, Kill::No) => (0, false),
             (ProcessLeft, _) => (124, false),
+            (VmFailed, _) => (125, false),
             (Requested, _) => (124, then != Then::ProcessRemains),
             (Fails(exit), Kill::No) => (exit, false),
             (Fails(exit), _) => (if wait == ZERO { 124 } else { exit }, true),
@@ -232,7 +237,8 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
         let only_process = ending == ProcessLeft || (ending == Requested && exit != 0 && !killed);
         let failed = exit != 0 && !only_process;
         let gets_time = found || matches!(request, Answered | Unanswered);
-        let still_recorded = ending != Stopped && !(killed && kill == Kill::Clean);
+        let cleaned_up = killed || ending == VmFailed;
+        let still_recorded = ending != Stopped && !(cleaned_up && kill != Kill::ProcessRemains);
         let of_wait = match wait {
             StopWait::Within(_) => Given::Time,
             StopWait::NoWait => Given::Look,
@@ -243,11 +249,12 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
             says: match (killed, kill) {
                 (true, Kill::ProcessRemains) => Says::KilledAndProcessRemains,
                 (true, _) => Says::Killed,
+                (false, Kill::ProcessRemains) if ending == VmFailed => Says::ProcessRemains,
                 (false, _) if only_process => Says::ProcessRemains,
                 (false, _) if exit == 124 => Says::SuggestKill,
                 (false, _) => Says::Nothing,
             },
-            killed,
+            killed: cleaned_up,
             marked: still_recorded.then_some(found || matches!(request, Answered | Unanswered)),
             not_asked: failed && matches!(request, NotSent | OutOfTime),
             names_request: failed && request != Answered,
@@ -258,7 +265,10 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
             } else {
                 (0, 0)
             },
-            given: if gets_time && wait != ZERO {
+            given: if gets_time && wait == NO_TIMEOUT && matches!(then, Then::VmStops | Then::VmFails) {
+                // The look that tells a VM that failed from a wait that did.
+                vec![Given::NoLimit, Given::Look]
+            } else if gets_time && wait != ZERO {
                 vec![of_wait]
             } else if ending == ProcessLeft || (then == Then::ProcessRemains && ending == Stopped) {
                 let left = if wait == NO_TIMEOUT {
@@ -286,6 +296,7 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
 struct Seen {
     exit: i32,
     says: Says,
+    /// Whether `Machine::kill` was called, to kill or to clean up.
     killed: bool,
     /// The mark of the machine, if it is still recorded.
     marked: Option<bool>,
@@ -423,6 +434,132 @@ fn a_stop_of_a_vm_that_had_ended_reports_the_process_that_remains(#[fixture(unic
         assert_eq!(error.message().matches(&log).count(), 1, "{row}: {error}");
         assert!(!stub.calls().contains(&"kill".to_owned()), "{row}: {:?}", stub.calls());
         assert!(dir.record().unwrap().machine.is_some(), "{row}: still recorded");
+    }
+}
+
+/// Whether the VM failed is then not known, and a stop without `--kill` leaves it.
+#[skuld::test]
+fn a_wait_without_a_limit_that_fails_names_the_look_that_failed_too(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Running);
+    let dir = instance_in(&fx, "foo", home);
+    record_machine(&dir, &running_machine(home, refused_addr()));
+    stub.fail(&["await_end"]);
+
+    let error = Instance::open_in(&fx.engine, "foo")
+        .unwrap()
+        .stop(&StopOptions {
+            wait: NO_TIMEOUT,
+            kill: false,
+        })
+        .expect_err("the wait fails");
+
+    let refuses = "the stub machine refuses to await_end";
+    let log = home.join("serial.log");
+    assert_eq!(
+        error.message(),
+        format!(
+            "{refuses}; looking whether the VM has ended failed (io: {refuses}) (serial log: {})",
+            log.display()
+        )
+    );
+    assert_eq!(stub.calls(), ["attach", "request_shutdown", "await_end", "await_end"]);
+}
+
+/// The failure is reported once, by the first stop that learns of it: from the wait for the end or from the machine that is
+/// gone.
+#[skuld::test]
+fn a_stop_of_a_vm_that_failed_by_itself_fails_once(#[fixture(unicode_home)] home: &Path) {
+    for n in 0..12 {
+        let [gone, kill] = [n & 1 != 0, n & 2 != 0];
+        let wait = [TIMEOUT, ZERO, NO_TIMEOUT][n >> 2];
+        let row = format!("gone {gone}, {wait:?}, kill {kill}");
+        let home = &home.join(n.to_string());
+        std::fs::create_dir_all(home).unwrap();
+        let (fx, stub, progress) = stub_fixture(home, if gone { Attach::Gone } else { Attach::Running });
+        let error = Error::new(ErrorKind::Io, VM_FAILED);
+        stub.gone_with(error.clone());
+        stub.end_as(AwaitEndOutcome::Failed(error));
+        let dir = instance_in(&fx, "foo", home);
+        let mut machine = dead_machine(Vec::new());
+        machine.serial_log = home.join("serial.log");
+        record_machine(&dir, &machine);
+        let instance = Instance::open_in(&fx.engine, "foo").unwrap();
+        let options = StopOptions { wait, kill };
+
+        let error = instance.stop(&options).expect_err(&row);
+
+        assert_eq!(error.kind(), ErrorKind::Io, "{row}: {error}");
+        assert_eq!(
+            error.message(),
+            format!("{VM_FAILED} (serial log: {})", home.join("serial.log").display()),
+            "{row}"
+        );
+        assert_eq!(stub.calls().contains(&"kill".to_owned()), !gone, "{row}");
+        assert!(dir.record().unwrap().machine.is_none(), "{row}: still recorded");
+        instance.stop(&options).expect(&row);
+        assert_eq!(progress.warnings(), Vec::<String>::new(), "{row}");
+    }
+}
+
+/// The record stays while the clean-up is not done, for the process that macOS has not ended or the kill that failed.
+#[skuld::test]
+fn a_stop_that_leaves_the_record_of_a_vm_that_failed_reports_the_failure_once_too(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    /// How the first stop finds the VM, which has failed, and what is left when it returns.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum First {
+        FindsItGone,
+        CleansUp,
+        FailsToCleanUp,
+    }
+    let log = home.join("serial.log");
+    let remains = format!("{VM_FAILED}; {PROCESS_HOLDS}; the next `start` waits for it");
+    let uncleaned = format!("{VM_FAILED}; cleaning up failed as well (io: the stub machine refuses to kill)");
+    for (first, says, waits) in [
+        (First::FindsItGone, &remains, &[TIMEOUT, ZERO][..]),
+        (First::CleansUp, &remains, &[TIMEOUT, ZERO, NO_TIMEOUT]),
+        (First::FailsToCleanUp, &uncleaned, &[TIMEOUT, ZERO, NO_TIMEOUT]),
+    ] {
+        for (&wait, kill) in waits.iter().flat_map(|wait| [(wait, false), (wait, true)]) {
+            let row = format!("{first:?}, {wait:?}, kill {kill}");
+            let case = &home.join(row.replace([':', ' ', ','], "-"));
+            std::fs::create_dir_all(case).unwrap();
+            let (fx, stub, progress) = stub_fixture(case, Attach::Running);
+            stub.gone_with(Error::new(ErrorKind::Io, VM_FAILED));
+            stub.end_as(AwaitEndOutcome::Failed(Error::new(ErrorKind::Io, VM_FAILED)));
+            stub.gone_as(AwaitGoneOutcome::ProcessRemains);
+            match first {
+                First::FindsItGone => stub.answer(Attach::Gone),
+                First::CleansUp => stub.kill_as(KillOutcome::ProcessRemains),
+                First::FailsToCleanUp => stub.fail(&["kill"]),
+            }
+            let dir = instance_in(&fx, "foo", case);
+            record_machine(&dir, &running_machine(home, refused_addr()));
+            let instance = Instance::open_in(&fx.engine, "foo").unwrap();
+            let options = StopOptions { wait, kill };
+
+            let error = instance.stop(&options).expect_err(&row);
+
+            assert_eq!(error.kind(), ErrorKind::Io, "{row}: {error}");
+            assert_eq!(
+                error.message(),
+                format!("{says} (serial log: {})", log.display()),
+                "{row}"
+            );
+            assert!(dir.record().unwrap().machine.is_some(), "{row}: no longer recorded");
+
+            stub.answer(Attach::Gone);
+            if wait != NO_TIMEOUT {
+                let error = instance.stop(&options).expect_err(&row);
+                assert_eq!(error.kind(), ErrorKind::TimedOut, "{row}: {error}");
+                assert!(!error.message().contains(VM_FAILED), "{row}: {error}");
+            }
+            stub.gone_as(AwaitGoneOutcome::Gone);
+            instance.stop(&options).expect(&row);
+            assert!(dir.record().unwrap().machine.is_none(), "{row}: still recorded");
+            assert_eq!(progress.warnings(), Vec::<String>::new(), "{row}");
+        }
     }
 }
 
@@ -891,6 +1028,177 @@ fn a_build_asks_again_after_a_session_that_ended_before_the_command_was_sent(#[f
     assert!(matches!(ended, Ok(StopOutcome::Ended)));
     assert_eq!(fx.server.connections(), 2);
     assert_eq!(fx.server.commands(), ["exit 0"]);
+}
+
+/// The session and the machine of a guest whose shutdown command is `command`, and a task, handed to `end`.
+fn with_session<R>(
+    home: &Path,
+    command: &str,
+    then: Then,
+    end: impl FnOnce(&EngineFixture, &SshSession, &Command, &mut dyn Machine, &Task) -> R,
+) -> (R, Arc<StubBackend>) {
+    let (fx, stub, instance) = shut_down_by(home, command);
+    state(&stub, Request::Answered, then, Kill::No);
+    let op = instance.dir().op_exclusive().unwrap();
+    let record = instance.dir().record().unwrap();
+    let (mut running, session) = reach(&fx.engine, instance.dir(), &record, &op).unwrap();
+    let task = fx.engine.progress().task("the step", Total::Unknown);
+    let ended = end(&fx, &session, &Command::new([command]), &mut *running.machine, &task);
+    drop(task);
+    (ended, stub)
+}
+
+/// A guest shut down over its session gets [`BUILD_SHUTDOWN_BOUND`] to power off.
+#[skuld::test]
+fn a_build_that_shuts_a_guest_down_over_its_session_bounds_the_power_off(#[fixture(unicode_home)] home: &Path) {
+    let before = Instant::now();
+    let (ended, stub) = with_session(home, "exit 0", Then::StaysUp, |fx, session, command, machine, task| {
+        let guest = fx.engine.guests().os(crate::GuestKind::Linux).unwrap();
+        shut_down_by_command(&*guest, session, command, machine, HOUR, task)
+    });
+    let during = [before, Instant::now()];
+
+    let [(WaitKind::End, end)] = stub.deadlines()[..] else {
+        panic!("{:?}", stub.deadlines());
+    };
+    assert_bounded("the power-off", end, BUILD_SHUTDOWN_BOUND, during);
+    let error = ended.expect_err("the guest stays up");
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    let log = home.join("serial.log");
+    let text = format!("the guest did not power off within 2h (serial log: {})", log.display());
+    assert_eq!(error.message(), text);
+    assert_eq!(stub.calls(), ["attach", "await_end"], "the kill is the caller's");
+}
+
+/// How a build's guest that is asked over its session ends, by the shutdown command and what the VM then does.
+#[skuld::test]
+fn a_build_that_shuts_a_guest_down_over_its_session_says_why_it_failed(#[fixture(unicode_home)] home: &Path) {
+    /// Its kind, and what it names.
+    type Failure = (ErrorKind, &'static [&'static str]);
+    const REFUSED: &str = "the request to shut down was refused";
+    let rows: [(&str, Then, Option<Failure>); 9] = [
+        ("exit 0", Then::PowersOff, None),
+        ("drop-connection", Then::PowersOff, None),
+        // macOS's process for the VM changes nothing: the kill of the caller waits for it.
+        ("exit 0", Then::ProcessRemains, None),
+        ("drop-connection", Then::ProcessRemains, None),
+        ("exit 0", Then::VmFails, Some((ErrorKind::Io, &[VM_FAILED]))),
+        ("exit 0", Then::VmStops, Some((ErrorKind::Unavailable, &[VM_STOPPED]))),
+        (
+            "exit 3",
+            Then::PowersOff,
+            Some((ErrorKind::Unavailable, &["exit code 3", REFUSED, BY_ITSELF])),
+        ),
+        (
+            "exit 3",
+            Then::ProcessRemains,
+            Some((ErrorKind::Unavailable, &["exit code 3", REFUSED, BY_ITSELF])),
+        ),
+        (
+            "exit 3",
+            Then::VmFails,
+            Some((ErrorKind::Io, &[VM_FAILED, "exit code 3", REFUSED])),
+        ),
+    ];
+    for (n, (command, then, expected)) in rows.into_iter().enumerate() {
+        let row = format!("{command}, {then:?}");
+        let home = &home.join(n.to_string());
+        std::fs::create_dir_all(home).unwrap();
+
+        let (ended, stub) = with_session(home, command, then, |fx, session, command, machine, task| {
+            let guest = fx.engine.guests().os(crate::GuestKind::Linux).unwrap();
+            shut_down_by_command(&*guest, session, command, machine, HOUR, task)
+        });
+
+        match (ended, expected) {
+            (Ok(()), None) => {}
+            (Err(error), Some((kind, names))) => {
+                assert_eq!(error.kind(), kind, "{row}: {error}");
+                for name in names {
+                    assert!(error.message().contains(name), "{row}: {error}");
+                }
+                assert!(!error.message().contains(PROCESS_HOLDS), "{row}: {error}");
+                assert_eq!(
+                    error.serial_log(),
+                    Some(home.join("serial.log").as_path()),
+                    "{row}: {error}"
+                );
+            }
+            (ended, _) => panic!("{row}: {ended:?}"),
+        }
+        assert!(!stub.calls().contains(&"kill".to_owned()), "{row}");
+    }
+}
+
+/// A deadline that has passed, for a wait that starts now.
+fn passed() -> Deadline {
+    let (deadline, lets_pass) = deadline_on_demand();
+    lets_pass.now();
+    wait_until_passed(deadline.clone());
+    deadline
+}
+
+/// The time for the power-off ends the wait for the command's answer too. This answer would be a refusal.
+#[skuld::test]
+fn a_build_waits_for_the_answer_of_the_shutdown_command_until_the_guest_is_to_be_off(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (ended, stub) = with_session(home, "exit 3", Then::StaysUp, |fx, session, command, machine, task| {
+        let guest = fx.engine.guests().os(crate::GuestKind::Linux).unwrap();
+        let sent = Deadline::start(HOUR).unwrap();
+        shut_down_over(&*guest, session, command, machine, sent, passed(), task)
+    });
+
+    let error = ended.expect_err("the guest stays up");
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(
+        error.message().contains("the guest did not power off within"),
+        "{error}"
+    );
+    assert_eq!(stub.calls(), ["attach", "await_end"]);
+}
+
+/// The time to send the command is the boot bound that the caller names, not the time for the power-off.
+#[skuld::test]
+fn a_build_that_shuts_a_guest_down_over_its_session_bounds_the_sending_by_the_boot_bound(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let ((ended, commands), _stub) =
+        with_session(home, "exit 0", Then::StaysUp, |fx, session, command, machine, task| {
+            let guest = fx.engine.guests().os(crate::GuestKind::Linux).unwrap();
+            // The command is wrapped once its time runs, so that has passed by the time the channel is asked for.
+            fx.guests.on_wrap(|| drop(passed()));
+            let ended = shut_down_by_command(&*guest, session, command, machine, Duration::ZERO, task);
+            (ended, fx.server.commands())
+        });
+
+    let error = ended.expect_err("the command is not sent");
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
+    assert_eq!(commands, Vec::<String>::new());
+}
+
+/// Nothing is run once the time to send the command is over. If the VM has failed, the error is its failure.
+#[skuld::test]
+fn a_build_does_not_send_a_shutdown_command_past_its_time(#[fixture(unicode_home)] home: &Path) {
+    for (then, kind, why) in [
+        (Then::StaysUp, ErrorKind::TimedOut, NOT_ASKED),
+        (Then::VmFails, ErrorKind::Io, VM_FAILED),
+    ] {
+        let home = &home.join(format!("{then:?}"));
+        std::fs::create_dir_all(home).unwrap();
+        let ((ended, commands), _stub) = with_session(home, "exit 0", then, |fx, session, command, machine, task| {
+            let guest = fx.engine.guests().os(crate::GuestKind::Linux).unwrap();
+            let ended = Deadline::start(HOUR).unwrap();
+            let ended = shut_down_over(&*guest, session, command, machine, passed(), ended, task);
+            (ended, fx.server.commands())
+        });
+
+        let error = ended.expect_err("the command is not sent");
+        assert_eq!(error.kind(), kind, "{then:?}: {error}");
+        assert!(error.message().contains(why), "{then:?}: {error}");
+        assert_eq!(commands, Vec::<String>::new(), "{then:?}");
+    }
 }
 
 /// The instance `foo` whose guest is shut down by a command, over an SSH server that never confirms a channel.

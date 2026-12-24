@@ -11,7 +11,7 @@ use crate::contain::Lifetime;
 use crate::host::{self, Accel};
 use crate::instance::record::InstanceId;
 use crate::progress::Progress;
-use crate::test_support::fixtures::stderr_progress;
+use crate::test_support::fixtures::{TO_THE_END, stderr_progress};
 use crate::test_support::qemu::helper_at;
 use crate::{Arch, Network};
 
@@ -69,4 +69,21 @@ pub(crate) fn vz_launcher(args: &[String]) {
     machine.resume().expect("the machine should resume");
     machine.release().expect("the machine should release");
     println!("{}", serde_json::to_string(&machine.record()).unwrap());
+}
+
+/// Helper `vz-instance <stop|start> <name>`: does that to the instance with the engine that the environment names, as a
+/// `devvm` command does. A failure is printed, and the exit code is then 1.
+pub(crate) fn vz_instance(args: &[String]) {
+    let transport = crate::store::fetch::HttpTransport::new().expect("an HTTP client");
+    let engine = crate::engine::Engine::from_env_stderr(Arc::new(transport)).expect("an engine");
+    let instance = engine.instance(&args[1]).expect("the instance");
+    let ended = match args[0].as_str() {
+        "stop" => instance.stop(&TO_THE_END),
+        "start" => instance.start(),
+        other => panic!("no such command: {other}"),
+    };
+    if let Err(error) = ended {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
 }

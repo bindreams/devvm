@@ -14,7 +14,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use super::Engine;
-use crate::backend::{EndError, MachineRecord, end_machine};
+use crate::backend::{EndError, MACOS_PROCESS_END_BOUND, MachineRecord, end_machine};
 use crate::host::{Host, remove_tree, symlink_metadata_if_present};
 use crate::instance::locks::Probe;
 use crate::instance::record::{guest_parse, write_file};
@@ -27,8 +27,9 @@ mod build_dir_tests;
 
 /// One build's directory, with the lock that names it held for as long as this lives. Dropping it (the build returned,
 /// failed or unwound) ends the machine the build recorded, as [`sweep`] does, then removes the directory and the lock
-/// file, still holding the lock. A machine that may still run keeps both, with a warning, as in [`sweep`]; a removal
-/// that fails keeps the lock file, with a warning, and the next [`sweep`] retries. A build that is killed leaves both.
+/// file, still holding the lock. A machine that may still run, or whose process macOS has not ended within
+/// [`MACOS_PROCESS_END_BOUND`], keeps both, with a warning, as in [`sweep`]; a removal that fails keeps the lock file,
+/// with a warning, and the next [`sweep`] retries. A build that is killed leaves both.
 pub(super) struct BuildDir<'a> {
     engine: &'a Engine,
     hex: String,
@@ -77,7 +78,8 @@ impl<'a> BuildDir<'a> {
 impl Drop for BuildDir<'_> {
     fn drop(&mut self) {
         let progress = self.engine.progress();
-        if !end_recorded_machine(self.engine, &self.hex, None) {
+        let deadline = Instant::now() + MACOS_PROCESS_END_BOUND;
+        if !end_recorded_machine(self.engine, &self.hex, deadline) {
             return;
         }
         if let Err(e) = remove_tree(&self.path) {
@@ -112,7 +114,7 @@ pub(super) fn sweep(engine: &Engine, deadline: Instant) {
         match locks.try_build(&hex) {
             Ok(Probe::Held) => {}
             Ok(Probe::Free(_lock)) => {
-                if end_recorded_machine(engine, &hex, Some(deadline))
+                if end_recorded_machine(engine, &hex, deadline)
                     && remove_directory(engine, &hex)
                     && let Err(e) = locks.remove_build(&hex)
                 {
@@ -140,7 +142,7 @@ pub(super) fn sweep(engine: &Engine, deadline: Instant) {
                         }
                     },
                 };
-                if !recorded.is_none_or(|recorded| end_build_machine(engine, &hex, &recorded, Some(deadline))) {
+                if !recorded.is_none_or(|recorded| end_build_machine(engine, &hex, &recorded, deadline)) {
                     continue;
                 }
                 match locks.deleting(|| remove_directory(engine, &hex)) {
@@ -261,7 +263,7 @@ pub(crate) fn read_machine(build: &Path) -> std::result::Result<Option<BuildMach
 
 /// Ends the machine the build `hex` recorded, if any, as [`end_build_machine`] does; whether its directory may go. A
 /// record that cannot be read keeps it, with a warning that names the step by hand. The caller holds the build's lock.
-fn end_recorded_machine(engine: &Engine, hex: &str, deadline: Option<Instant>) -> bool {
+fn end_recorded_machine(engine: &Engine, hex: &str, deadline: Instant) -> bool {
     match read_machine(&engine.dirs.builds().join(hex)) {
         Ok(None) => true,
         Ok(Some(recorded)) => end_build_machine(engine, hex, &recorded, deadline),
@@ -275,8 +277,8 @@ fn end_recorded_machine(engine: &Engine, hex: &str, deadline: Option<Instant>) -
 /// Ends the machine that the build `hex` recorded ([`end_machine`]); whether the build's directory may go. A machine
 /// that may still run keeps it, with a warning: one that a later devvm command may end is left to it, and one that no
 /// devvm command can end (its process record cannot be checked, or no backend runs its guest) names the step by hand.
-/// `deadline` is [`end_machine`]'s; `None` is no limit.
-fn end_build_machine(engine: &Engine, hex: &str, recorded: &BuildMachine, deadline: Option<Instant>) -> bool {
+/// `deadline` is [`end_machine`]'s.
+fn end_build_machine(engine: &Engine, hex: &str, recorded: &BuildMachine, deadline: Instant) -> bool {
     let progress = engine.progress();
     let left = |what: &str, why: &str| {
         progress.warn(&format!(
@@ -290,9 +292,13 @@ fn end_build_machine(engine: &Engine, hex: &str, recorded: &BuildMachine, deadli
             return false;
         }
     };
-    let ended = end_machine(&**backend, &recorded.machine, engine.host(), deadline, &mut |text| {
-        progress.warn(&format!("build {hex}: {text}"))
-    });
+    let ended = end_machine(
+        &**backend,
+        &recorded.machine,
+        engine.host(),
+        Some(deadline),
+        &mut |text| progress.warn(&format!("build {hex}: {text}")),
+    );
     match &ended {
         Ok(()) => {}
         Err(EndError::Find(e)) if e.kind() == ErrorKind::ProcessRecord => {

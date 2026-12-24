@@ -11,7 +11,7 @@ use crate::access::{
     humanly, is_vm_exited,
 };
 use crate::backend::{
-    AwaitEndOutcome, KillOutcome, MACOS_PROCESS_END_BOUND, Machine, MachineRecord, NOT_ASKED, RequestBounds,
+    AwaitEndOutcome, Backend, KillOutcome, MACOS_PROCESS_END_BOUND, Machine, MachineRecord, NOT_ASKED, RequestBounds,
     process_remains_text,
 };
 use crate::contain::VmProcess;
@@ -179,14 +179,18 @@ impl StopBounds {
 
 /// Who ends a machine.
 #[derive(Clone, Copy)]
-enum Stopper {
-    /// [`Instance::stop`](crate::Instance::stop).
-    Command { kill: bool, no_wait: bool },
+enum Stopper<'a> {
+    /// [`Instance::stop`](crate::Instance::stop) of a machine of `backend`.
+    Command {
+        kill: bool,
+        no_wait: bool,
+        backend: &'a dyn Backend,
+    },
     /// A build. It kills a VM that fails to shut down.
     Build,
 }
 
-impl Stopper {
+impl Stopper<'_> {
     /// `error`, which names a process that remains, with what becomes of that process.
     fn naming_who_waits(self, error: Error) -> Error {
         match self {
@@ -207,7 +211,8 @@ pub(super) const POWERING_OFF: &str = "waiting for the guest to power off";
 
 /// Stops `machine`, the machine of `dir`, within `bounds`, and with `kill` kills it when that fails. `None` is a guest
 /// that was asked to shut down and not waited for. An error leaves the machine recorded: it still runs, or macOS's
-/// process for it does. Any failure names the serial log. `found` is the machine's
+/// process for it does. A VM that failed is cleaned up after with or without `kill`. Any failure names the serial log.
+/// `found` is the machine's
 /// [`shutdown_requested`](crate::instance::record::RecordedMachine::shutdown_requested), read under `op`.
 #[allow(clippy::too_many_arguments, reason = "one caller, which has each of them")]
 pub(super) fn stop(
@@ -215,6 +220,7 @@ pub(super) fn stop(
     dir: &InstanceDir,
     op: &OpExclusive,
     guest: &dyn GuestOs,
+    backend: &dyn Backend,
     machine: &mut dyn Machine,
     bounds: &StopBounds,
     found: bool,
@@ -231,7 +237,8 @@ pub(super) fn stop(
         return Ok(None);
     };
     let no_wait = matches!(bounds, StopBounds::NoWait(_));
-    let outcome = end(after, Stopper::Command { kill, no_wait }, machine, &task)?;
+    let stopper = Stopper::Command { kill, no_wait, backend };
+    let outcome = end(after, stopper, machine, &task)?;
     if let StopOutcome::Ended = outcome {
         task.finish();
     }
@@ -240,7 +247,8 @@ pub(super) fn stop(
 
 /// How long the guest of a build's step gets to power off before its VM is killed: a failure bound for a guest that
 /// hangs, past any healthy shutdown. A Windows guest that installs updates is the slowest: Windows gives its servicing
-/// service (`TrustedInstaller`) an hour, and waits about 1.6 times that while the service reports progress.
+/// service (`TrustedInstaller`) an hour, and waits about 1.6 times that while the service reports progress. macOS's process
+/// for the VM of a macOS guest has to be gone by then too.
 const BUILD_SHUTDOWN_BOUND: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// Shuts down `machine`, the machine of `dir` and the VM of a build's step, as [`stop`] does with `kill`. The guest has
@@ -248,7 +256,7 @@ const BUILD_SHUTDOWN_BOUND: Duration = Duration::from_secs(2 * 60 * 60);
 /// refused or not sent is final: the step fails even if the VM has ended by itself, and a VM that still runs is killed at
 /// once. After any other the guest may be going down, and gets its time.
 ///
-/// The disk becomes a layer, so a VM whose process ends with a failure status fails the step ([`Machine::await_end`]).
+/// The disk becomes a layer, so a VM that failed fails the step ([`Machine::await_end`]).
 ///
 /// The record keeps no mark of the request: no `start` follows. `task` is the step's, which shows what is waited for.
 pub(super) fn shut_down(
@@ -265,39 +273,51 @@ pub(super) fn shut_down(
         ended: ended.clone(),
     };
     show_request(guest, task);
-    let after = match send_request(engine, dir, op, guest, machine, &bounds, None) {
-        request @ (Ok(()) | Err(RequestError::Unanswered(_))) => {
-            let lost = request.err().map(|request| Unconfirmed::of(request, &bounds, true));
-            match await_power_off(&ended, lost.as_ref(), machine, task) {
-                AfterRequest::ProcessRemains => {
-                    let remains = process_remains_in_time(machine.serial_log());
-                    return Err(naming_unconfirmed(remains, lost.as_ref()));
-                }
+    let request = send_request(engine, dir, op, guest, machine, &bounds, None);
+    let after = after_build_request(request, &bounds, &ended, machine, task);
+    end(after, Stopper::Build, machine, task)
+}
+
+/// [`after_request`] for the VM of a build's step, whose `request` was given `bounds` and which is to be off by `ended`.
+/// A guest that may have got the request gets that time. A request that the guest did not get is final, however the VM
+/// ends: one that is gone may have crashed.
+fn after_build_request(
+    request: std::result::Result<(), RequestError>,
+    bounds: &StopBounds,
+    ended: &Deadline,
+    machine: &mut dyn Machine,
+    task: &Task,
+) -> AfterRequest {
+    let request = match request {
+        Err(request @ (RequestError::Refused(_) | RequestError::NotSent(_))) => request,
+        Ok(()) | Err(RequestError::Unanswered(_)) => {
+            let lost = request.err().map(|request| Unconfirmed::of(request, bounds, true));
+            return match await_power_off(ended, lost.as_ref(), machine, task) {
+                AfterRequest::ProcessRemains { error, by_itself } => AfterRequest::ProcessRemains {
+                    error: naming_unconfirmed(error, lost.as_ref()),
+                    by_itself,
+                },
                 after => after,
-            }
-        }
-        Err(request @ (RequestError::Refused(_) | RequestError::NotSent(_))) => {
-            // The guest did not get the request, so a VM that is gone may have crashed.
-            let serial_log = machine.record().serial_log;
-            let unconfirmed = Unconfirmed::of(request, &bounds, false);
-            match machine.await_end_by(Instant::now()) {
-                Ok(AwaitEndOutcome::Ended) => {
-                    let error = unconfirmed.into_error(&serial_log);
-                    return Ok(StopOutcome::Failed(error.with_step(BY_ITSELF)));
-                }
-                Ok(AwaitEndOutcome::ProcessRemains) => {
-                    let error = unconfirmed.into_error(&serial_log);
-                    return Err(naming_process(error.with_step(BY_ITSELF), &serial_log));
-                }
-                Ok(AwaitEndOutcome::Failed(failure)) => {
-                    AfterRequest::VmFailed(naming_unconfirmed(failure, Some(&unconfirmed)))
-                }
-                Ok(AwaitEndOutcome::StillRunning) => AfterRequest::Fails(unconfirmed.into_error(&serial_log)),
-                Err(look) => AfterRequest::Fails(naming_look(unconfirmed.into_error(&serial_log), &look)),
-            }
+            };
         }
     };
-    end(after, Stopper::Build, machine, task)
+    let unconfirmed = Unconfirmed::of(request, bounds, false);
+    let serial_log = machine.record().serial_log;
+    match machine.await_end_by(Instant::now()) {
+        Ok(AwaitEndOutcome::Ended) => {
+            AfterRequest::EndedByItself(unconfirmed.into_error(&serial_log).with_step(BY_ITSELF))
+        }
+        Ok(AwaitEndOutcome::ProcessRemains) => {
+            let by_itself = unconfirmed.into_error(&serial_log).with_step(BY_ITSELF);
+            AfterRequest::ProcessRemains {
+                error: naming_process(by_itself.clone(), &serial_log),
+                by_itself: Some(by_itself),
+            }
+        }
+        Ok(AwaitEndOutcome::Failed(failure)) => AfterRequest::VmFailed(naming_unconfirmed(failure, Some(&unconfirmed))),
+        Ok(AwaitEndOutcome::StillRunning) => AfterRequest::Fails(unconfirmed.into_error(&serial_log)),
+        Err(look) => AfterRequest::Fails(naming_look(unconfirmed.into_error(&serial_log), &look)),
+    }
 }
 
 /// Shows in `task` what asking `guest` to shut down waits for.
@@ -312,17 +332,16 @@ const BY_ITSELF: &str = "the VM ended by itself";
 
 /// Ends `machine` as `stopper` does once its request has ended as `after` says, under the `task` of the caller, who
 /// finishes it.
-fn end(after: AfterRequest, stopper: Stopper, machine: &mut dyn Machine, task: &Task) -> Result<StopOutcome> {
+fn end(after: AfterRequest, stopper: Stopper<'_>, machine: &mut dyn Machine, task: &Task) -> Result<StopOutcome> {
     let serial_log = machine.record().serial_log;
     let (error, vm_failed) = match after {
         AfterRequest::Ended => return Ok(StopOutcome::Ended),
-        AfterRequest::ProcessRemains => {
-            return Err(stopper.naming_who_waits(process_remains_in_time(&serial_log)));
-        }
+        AfterRequest::EndedByItself(error) => return Ok(StopOutcome::Failed(error)),
+        AfterRequest::ProcessRemains { error, .. } => return Err(stopper.naming_who_waits(error)),
         AfterRequest::Fails(error) => (error.of_guest(&serial_log), false),
         AfterRequest::VmFailed(error) => (error.of_guest(&serial_log), true),
     };
-    if let Stopper::Command { kill: false, .. } = stopper {
+    if let (Stopper::Command { kill: false, .. }, false) = (stopper, vm_failed) {
         return Err(match error.kind() {
             ErrorKind::TimedOut => error.with_step("the VM is still running, and --kill would end it"),
             _ => error,
@@ -333,7 +352,12 @@ fn end(after: AfterRequest, stopper: Stopper, machine: &mut dyn Machine, task: &
     } else {
         "killing the VM"
     });
-    let killed = match machine.kill(Some(Instant::now() + MACOS_PROCESS_END_BOUND)) {
+    let killed = machine.kill(Some(Instant::now() + MACOS_PROCESS_END_BOUND));
+    if let (Stopper::Command { backend, .. }, true) = (stopper, vm_failed) {
+        // This stop reports it, and the machine may stay recorded for the next command to find.
+        drop(backend.take_failure(&machine.record()));
+    }
+    let killed = match killed {
         Ok(killed) => killed,
         Err(failed) if vm_failed => {
             return Err(error.with_step_naming(&failed, |failed| format!("cleaning up failed as well ({failed})")));
@@ -356,7 +380,7 @@ fn end(after: AfterRequest, stopper: Stopper, machine: &mut dyn Machine, task: &
 }
 
 /// `error` of a VM that has ended, naming macOS's process for it, which still holds `serial_log`.
-fn naming_process(error: Error, serial_log: &Path) -> Error {
+pub(super) fn naming_process(error: Error, serial_log: &Path) -> Error {
     let remains = process_remains_text(serial_log, error.serial_log());
     error.with_step(remains)
 }
@@ -379,16 +403,30 @@ pub(super) fn retire(
     }
 }
 
-/// What a stop does once its request to shut down has ended.
+/// What a stop, or a build's shutdown of a step's VM, does once its request to shut down has ended.
 enum AfterRequest {
     /// It succeeds: the VM has ended.
     Ended,
-    /// It fails and kills nothing: the VM has ended, and macOS's process for it has not.
-    ProcessRemains,
+    /// It fails with this error and kills nothing: the VM has ended without a failure, though the guest did not get the
+    /// request. Only of a build, for which that is a failure.
+    EndedByItself(Error),
+    /// It fails with `error` and kills nothing: the VM has ended, and macOS's process for it has not. `by_itself` is what
+    /// [`AfterRequest::EndedByItself`] would hold without that process, if the VM ended so.
+    ProcessRemains { error: Error, by_itself: Option<Error> },
     /// It fails with this error, and with `kill` kills the VM first.
     Fails(Error),
-    /// It fails with this error of a VM that ended with a failure status, and with `kill` cleans up after it first.
+    /// It fails with this error of a VM that failed ([`AwaitEndOutcome::Failed`]), and cleans up after it first.
     VmFailed(Error),
+}
+
+impl AfterRequest {
+    /// [`AfterRequest::ProcessRemains`] of `machine`, whose guest was not found to have missed a build's request.
+    fn process_remains(machine: &dyn Machine) -> AfterRequest {
+        AfterRequest::ProcessRemains {
+            error: process_remains_in_time(machine.serial_log()),
+            by_itself: None,
+        }
+    }
 }
 
 /// What became of a request that the guest did not confirm, and the error that says so.
@@ -433,9 +471,6 @@ impl Unconfirmed {
 ///
 /// A guest that an earlier stop asked (`found`), or that this request may have reached without a refusal, gets the end
 /// phase of `bounds`. Any other gets one look, and then the stop fails with what became of the request.
-///
-/// A VM that ended with a failure status is not told apart from a failed wait: a stop finds its machine by the record,
-/// and the status of such a machine is not known.
 fn after_request(
     request: std::result::Result<(), RequestError>,
     found: bool,
@@ -452,20 +487,14 @@ fn after_request(
     let sent = !matches!(request, Err(RequestError::NotSent(_)));
     let unconfirmed = request.err().map(|request| Unconfirmed::of(request, bounds, gets_time));
     Some(match (bounds, gets_time) {
-        (StopBounds::Within { ended, .. }, true) => match await_power_off(ended, unconfirmed.as_ref(), machine, task) {
-            AfterRequest::VmFailed(e) => AfterRequest::Fails(e),
-            after => after,
-        },
+        (StopBounds::Within { ended, .. }, true) => await_power_off(ended, unconfirmed.as_ref(), machine, task),
         (StopBounds::Unbounded(_), true) => {
             // This wait may not end, and then no error names it.
             if let Some(Unconfirmed { what, error }) = &unconfirmed {
                 warn(format!("{what} ({})", error.message()));
             }
             task.status(POWERING_OFF);
-            match machine.await_end() {
-                Ok(()) => AfterRequest::Ended,
-                Err(e) => AfterRequest::Fails(naming_unconfirmed(e, unconfirmed.as_ref())),
-            }
+            await_end(machine, unconfirmed.as_ref())
         }
         (StopBounds::NoWait(_), _) | (StopBounds::Within { .. } | StopBounds::Unbounded(_), false) => {
             match (machine.await_end_by(Instant::now()), unconfirmed) {
@@ -479,12 +508,13 @@ fn after_request(
                 (Ok(AwaitEndOutcome::ProcessRemains), _) if !(sent && gets_time) => {
                     await_process_end(machine, bounds.find())
                 }
-                (Ok(AwaitEndOutcome::ProcessRemains), _) if kill => AfterRequest::ProcessRemains,
+                (Ok(AwaitEndOutcome::ProcessRemains), _) if kill => AfterRequest::process_remains(machine),
                 (Ok(AwaitEndOutcome::ProcessRemains), _) => return None,
-                (Ok(AwaitEndOutcome::Failed(look)) | Err(look), Some(unconfirmed)) => {
-                    AfterRequest::Fails(naming_look(unconfirmed.error, &look))
+                (Ok(AwaitEndOutcome::Failed(e)), unconfirmed) => {
+                    AfterRequest::VmFailed(naming_unconfirmed(e, unconfirmed.as_ref()))
                 }
-                (Ok(AwaitEndOutcome::Failed(e)) | Err(e), None) => AfterRequest::Fails(e),
+                (Err(look), Some(unconfirmed)) => AfterRequest::Fails(naming_look(unconfirmed.error, &look)),
+                (Err(e), None) => AfterRequest::Fails(e),
             }
         }
     })
@@ -506,9 +536,24 @@ fn await_power_off(
             let error = Error::new(ErrorKind::TimedOut, text).with_serial_log(machine.serial_log());
             AfterRequest::Fails(naming_unconfirmed(error, unconfirmed))
         }
-        Ok(AwaitEndOutcome::ProcessRemains) => AfterRequest::ProcessRemains,
+        Ok(AwaitEndOutcome::ProcessRemains) => AfterRequest::process_remains(machine),
         Ok(AwaitEndOutcome::Failed(failure)) => AfterRequest::VmFailed(naming_unconfirmed(failure, unconfirmed)),
         Err(e) => AfterRequest::Fails(naming_unconfirmed(e, unconfirmed)),
+    }
+}
+
+/// Waits for the end of `machine` without a limit, else as [`await_power_off`] does.
+fn await_end(machine: &mut dyn Machine, unconfirmed: Option<&Unconfirmed>) -> AfterRequest {
+    match machine.await_end() {
+        Ok(()) => AfterRequest::Ended,
+        // `await_end`'s error may be the VM's or the wait's; only `await_end_by` tells them apart.
+        Err(error) => match machine.await_end_by(Instant::now()) {
+            Ok(AwaitEndOutcome::Failed(failure)) => AfterRequest::VmFailed(naming_unconfirmed(failure, unconfirmed)),
+            Ok(AwaitEndOutcome::Ended | AwaitEndOutcome::StillRunning | AwaitEndOutcome::ProcessRemains) => {
+                AfterRequest::Fails(naming_unconfirmed(error, unconfirmed))
+            }
+            Err(look) => AfterRequest::Fails(naming_look(naming_unconfirmed(error, unconfirmed), &look)),
+        },
     }
 }
 
@@ -519,14 +564,14 @@ fn naming_look(error: Error, look: &Error) -> Error {
 
 /// Waits until `deadline` (`None` is no limit) for macOS's process for the VM of `machine`, which has ended.
 fn await_process_end(machine: &mut dyn Machine, deadline: Option<Instant>) -> AfterRequest {
-    let ended = match deadline {
-        Some(deadline) => machine.await_end_by(deadline),
-        None => machine.await_end().map(|()| AwaitEndOutcome::Ended),
+    let Some(deadline) = deadline else {
+        return await_end(machine, None);
     };
-    match ended {
+    match machine.await_end_by(deadline) {
         Ok(AwaitEndOutcome::Ended) => AfterRequest::Ended,
-        Ok(AwaitEndOutcome::ProcessRemains | AwaitEndOutcome::StillRunning) => AfterRequest::ProcessRemains,
-        Ok(AwaitEndOutcome::Failed(e)) | Err(e) => AfterRequest::Fails(e),
+        Ok(AwaitEndOutcome::ProcessRemains | AwaitEndOutcome::StillRunning) => AfterRequest::process_remains(machine),
+        Ok(AwaitEndOutcome::Failed(failure)) => AfterRequest::VmFailed(failure),
+        Err(e) => AfterRequest::Fails(e),
     }
 }
 
@@ -760,22 +805,55 @@ fn connect_unless_gone(
     }
 }
 
-/// Runs `guest`'s shutdown `command` over `session`, a connection to `machine`, as [`run_shutdown_command`] does, then
-/// waits for the machine's end.
+/// Shuts down `machine`, the VM of a build's step, by running `guest`'s shutdown `command` over `session`, a connection to
+/// it: within `boot_bound` the command is sent, and within [`BUILD_SHUTDOWN_BOUND`] the guest is off, both from now, as
+/// in [`shut_down`]. macOS's process for a VM that has ended is waited for until then too; one that remains is no failure
+/// and is not named.
+///
+/// The caller kills the machine in every case: after an error its VM may still run, and after `Ok` the kill says whether
+/// macOS's process remains.
 pub(crate) fn shut_down_by_command(
     guest: &dyn GuestOs,
     session: &SshSession,
     command: &Command,
     machine: &mut dyn Machine,
+    boot_bound: Duration,
+    task: &Task,
 ) -> Result<()> {
-    // The deadline of the connect must not end the shutdown command.
-    session.lift_deadline();
+    let sent = Deadline::start(boot_bound)?;
+    let ended = Deadline::start(BUILD_SHUTDOWN_BOUND)?;
+    shut_down_over(guest, session, command, machine, sent, ended, task)
+}
+
+/// [`shut_down_by_command`] with the command `sent` and the guest off by `ended`.
+fn shut_down_over(
+    guest: &dyn GuestOs,
+    session: &SshSession,
+    command: &Command,
+    machine: &mut dyn Machine,
+    sent: Deadline,
+    ended: Deadline,
+    task: &Task,
+) -> Result<()> {
+    // In place of the connect's, which must not end the shutdown command.
+    session.set_deadline(Some(sent.clone()));
     let command = guest.command_line(command)?;
     let asked = session
         .open_exec(command.clone())
-        .and_then(|channel| run_shutdown_command(channel, &command, None));
-    silence_is_going_down(asked)?;
-    machine.await_end()
+        .and_then(|channel| run_shutdown_command(channel, &command, Some(ended.clone())));
+    let bounds = StopBounds::Within {
+        sent,
+        ended: ended.clone(),
+    };
+    match after_build_request(silence_is_going_down(asked), &bounds, &ended, machine, task) {
+        AfterRequest::Ended | AfterRequest::ProcessRemains { by_itself: None, .. } => Ok(()),
+        AfterRequest::EndedByItself(error)
+        | AfterRequest::ProcessRemains {
+            by_itself: Some(error), ..
+        }
+        | AfterRequest::Fails(error)
+        | AfterRequest::VmFailed(error) => Err(error.of_guest(machine.serial_log())),
+    }
 }
 
 /// Runs a guest's shutdown `command` over `channel`, opened for it. The session's deadline covers

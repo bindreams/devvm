@@ -15,12 +15,14 @@ use crate::backend::{Backends, Endpoint};
 use crate::config::{Config, ConfigFile};
 use crate::contain::VmProcess;
 use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, NoHooks, host_parts};
+use crate::guest::macos::MacosGuest;
 use crate::progress::NullProgress;
 use crate::recipe::{Recipe, Source};
 use crate::store::fetch::{Artifact, Fetcher, HttpTransport};
 use crate::store::layers::SystemClock;
 use crate::test_groups::{Group, MACOS_15_IPSW_VAR, MACOS_26_IPSW_VAR, MACOS_IPSW_VAR, vz_group};
 use crate::test_support::fixtures::{TO_THE_END, stderr_progress};
+use crate::test_support::helper;
 use crate::test_support::qemu::{socket_dir, write_config};
 use crate::vm_suite::fixture::{Roots, Up, run_ok, run_ok_as};
 use crate::{BuildOptions, Command, ErrorKind, Guest, Image, ListFilter, RunAs, StartOptions, host};
@@ -386,6 +388,75 @@ fn vm_stop_of_a_macos_instance_ends_its_helper_and_vm_and_start_boots_it_again(
     assert_eq!(run_ok(&*up, &["whoami"]), "user\n");
     assert_logged_in_at_the_console(&up);
     assert_home_is_whole(&up, "macos-27");
+}
+
+/// Powers the guest of `up` off from inside, and returns once its helper has exited.
+fn power_off(up: &Up) {
+    let machine = up.dir().record().unwrap().machine.expect("a running machine").machine;
+    let helper = VmProcess::attach(&machine.process).unwrap().expect("a running helper");
+    // The connection may end before the command does.
+    let _ = up.run(&MacosGuest::shutdown_command());
+    helper.wait().unwrap();
+}
+
+impl MacosEngine {
+    /// Runs `verb` on the instance `name` in another process, as a `devvm` command would; returns success and stderr.
+    fn elsewhere(&self, verb: &str, name: &str) -> (bool, String) {
+        let output = helper::command("vz-instance", &[verb, name])
+            .envs(self.roots.xdg.vars.iter().map(|(name, dir)| (name, dir)))
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+}
+
+#[skuld::test]
+fn vm_stop_from_another_process_of_a_macos_guest_that_shut_itself_down_succeeds(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(macos_engine)] vm: &MacosEngine,
+) {
+    let up = Up::new(&vm.base(), "mac-off", &options()).unwrap();
+    power_off(&up);
+
+    let (stopped, said) = vm.elsewhere("stop", "mac-off");
+
+    assert!(stopped, "{said}");
+    assert!(up.dir().record().unwrap().machine.is_none());
+}
+
+/// Nothing makes Virtualization.framework fail a VM on demand, so the test puts the helper's last event of such an end in
+/// place of the one it left.
+#[skuld::test]
+fn vm_a_macos_vm_that_failed_fails_one_stop_and_is_warned_of_by_a_start_that_boots_it(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(macos_engine)] vm: &MacosEngine,
+) {
+    const FAILURE: &str = "The virtual machine stopped unexpectedly.";
+    let up = Up::new(&vm.base(), "mac-failed", &options()).unwrap();
+    let fail = || {
+        power_off(&up);
+        let ending = up.dir().serial_log().with_file_name("vz-ending.json");
+        assert!(ending.exists(), "the helper left no ending");
+        let event = serde_json::json!({ "event": "error", "message": FAILURE, "errors": [] });
+        std::fs::write(ending, format!("{event}\n")).unwrap();
+    };
+
+    fail();
+    let (stopped, said) = vm.elsewhere("stop", "mac-failed");
+    assert!(!stopped && said.contains(FAILURE), "{said}");
+    assert!(up.dir().record().unwrap().machine.is_none());
+    let (stopped, said) = vm.elsewhere("stop", "mac-failed");
+    assert!(stopped && !said.contains(FAILURE), "{said}");
+
+    let (started, said) = vm.elsewhere("start", "mac-failed");
+    assert!(started && !said.contains(FAILURE), "{said}");
+    fail();
+    let (started, said) = vm.elsewhere("start", "mac-failed");
+    assert!(started && said.contains(FAILURE), "{said}");
+    assert_eq!(run_ok(&*up, &["whoami"]), "user\n");
 }
 
 #[skuld::test]

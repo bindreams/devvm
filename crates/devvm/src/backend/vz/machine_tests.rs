@@ -4,9 +4,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{VzMachine, wait_for_vm_end};
+use devvm_vz_helper::protocol as helper;
+
+use super::{VzMachine, helper_log, wait_for_vm_end};
 use crate::ErrorKind;
 use crate::access::{RequestError, WaitError};
+use crate::backend::vz::ending::ending_file;
 use crate::backend::{AwaitEndOutcome, AwaitGoneOutcome, Backend, KillOutcome, Machine, MachineRecord, RequestBounds};
 use crate::contain::VmProcess;
 use crate::contain::contain_tests::Sleeper;
@@ -133,8 +136,16 @@ impl Progress for EndsWhenWaitedFor {
     }
 }
 
-/// A machine whose helper has exited, with the serial log and the file `leftover` under `home`.
+/// A machine whose helper has exited after its guest shut down, with the serial log and the file `leftover` under `home`.
 fn machine_without_helper(home: &Path, progress: Arc<dyn Progress>) -> VzMachine {
+    machine_ended_with(home, progress, Some(helper::Event::Stopped))
+}
+
+/// [`machine_without_helper`], whose helper left `last` as its last event, if any.
+fn machine_ended_with(home: &Path, progress: Arc<dyn Progress>, last: Option<helper::Event>) -> VzMachine {
+    if let Some(last) = last {
+        std::fs::write(ending_file(&home.join("serial.log")), last.to_line()).unwrap();
+    }
     let leftover = home.join("leftover");
     std::fs::write(&leftover, b"x").unwrap();
     let (leftovers, claim) = claimed(vec![leftover]);
@@ -155,6 +166,94 @@ fn machine_without_helper(home: &Path, progress: Arc<dyn Progress>) -> VzMachine
     VzMachine::attached(vm, process, record, claim.unwrap(), host::current(), progress).unwrap()
 }
 
+/// What the helper says of a VM that failed.
+const VM_FAILURE: &str = "The virtual machine stopped unexpectedly.";
+
+fn failed_vm() -> helper::Event {
+    helper::Event::Error {
+        message: VM_FAILURE.to_owned(),
+        errors: Vec::new(),
+    }
+}
+
+/// Every wait for the end of `machine`, and what it says of a VM that failed.
+fn failures_of_each_wait(machine: &mut VzMachine) -> [crate::Error; 3] {
+    let by = |machine: &mut VzMachine, deadline| match machine.await_end_by(deadline).unwrap() {
+        AwaitEndOutcome::Failed(error) => error,
+        other => panic!("{other:?}"),
+    };
+    [
+        machine.await_end().expect_err("the VM failed"),
+        by(machine, Instant::now()),
+        by(machine, Instant::now() + Duration::from_secs(3600)),
+    ]
+}
+
+/// A `stop` finds its machine by the record, and the OS does not tell it the helper's exit status.
+#[skuld::test]
+fn a_machine_found_by_its_record_whose_vm_failed_says_how(#[fixture(unicode_home)] home: &Path) {
+    let (progress, _messages) = ChannelProgress::new();
+    let mut machine = machine_ended_with(home, progress, Some(failed_vm()));
+    std::fs::write(helper_log(home), "the output of an earlier launch").unwrap();
+
+    for error in failures_of_each_wait(&mut machine) {
+        assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+        assert!(error.message().contains(VM_FAILURE), "{error}");
+        assert_eq!(error.serial_log(), Some(home.join("serial.log").as_path()), "{error}");
+        assert!(!error.to_string().contains("earlier launch"), "{error}");
+    }
+    assert!(home.join("leftover").exists(), "the leftovers are the kill's");
+    assert_eq!(machine.kill(None).unwrap(), KillOutcome::Ended);
+    assert!(!home.join("leftover").exists(), "the leftover was not removed");
+}
+
+/// The helper was killed, or crashed, while the guest shut down: what the guest still had to write may be lost.
+#[skuld::test]
+fn a_machine_whose_helper_left_no_ending_failed_and_the_error_names_its_log(#[fixture(unicode_home)] home: &Path) {
+    let (progress, _messages) = ChannelProgress::new();
+    let mut machine = machine_ended_with(home, progress, None);
+    std::fs::write(helper_log(home), "the output of an earlier launch").unwrap();
+
+    for error in failures_of_each_wait(&mut machine) {
+        assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+        assert!(
+            error
+                .message()
+                .starts_with("the VZ helper ended without saying how; its output is in "),
+            "{error}"
+        );
+        assert!(
+            error.message().contains(&helper_log(home).display().to_string()),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("earlier launch"), "{error}");
+    }
+}
+
+#[skuld::test]
+fn the_failure_of_a_vm_that_is_gone_is_the_one_its_helper_left_and_is_told_once(#[fixture(unicode_home)] home: &Path) {
+    for (name, last, failed) in [
+        ("failed", Some(failed_vm()), true),
+        ("stopped", Some(helper::Event::Stopped), false),
+        ("nothing", None, false),
+    ] {
+        let home = &home.join(name);
+        std::fs::create_dir(home).unwrap();
+        let (progress, _messages) = ChannelProgress::new();
+        let record = machine_ended_with(home, progress.clone(), last).record();
+        let backend = backend_over(&home.join("helper"), home, progress);
+
+        let failure = backend.take_failure(&record);
+
+        assert_eq!(failure.is_some(), failed, "{name}: {failure:?}");
+        if let Some(error) = failure {
+            assert!(error.message().contains(VM_FAILURE), "{name}: {error}");
+        }
+        let again = backend.take_failure(&record);
+        assert!(again.is_none(), "{name}: {again:?}");
+    }
+}
+
 /// Apple's VM process outlives the helper: a deadline that has passed looks once and waits no further.
 #[skuld::test]
 fn a_passed_deadline_leaves_a_vm_that_outlives_its_helper(#[fixture(unicode_home)] home: &Path) {
@@ -165,6 +264,32 @@ fn a_passed_deadline_leaves_a_vm_that_outlives_its_helper(#[fixture(unicode_home
 
     assert!(matches!(outcome, AwaitEndOutcome::ProcessRemains), "{outcome:?}");
     assert!(home.join("leftover").exists(), "the VM had not ended");
+}
+
+/// What an install returns with; the kill after it waits for the process.
+#[skuld::test]
+fn how_a_helper_ended_is_told_while_its_vm_outlives_it(#[fixture(unicode_home)] home: &Path) {
+    let vm = running_vm(&home.join("serial.log"));
+    let mut machine = machine_without_helper(home, Arc::new(EndsWhenWaitedFor(Mutex::new(vm))));
+
+    machine.helper.check_ending().unwrap().expect("the guest shut down");
+
+    let after = machine.kill(Some(Instant::now())).unwrap();
+    assert_eq!(after, KillOutcome::ProcessRemains, "the VM was waited for");
+}
+
+/// As a build does with each of its machines.
+#[skuld::test]
+fn a_kill_after_an_orderly_end_changes_nothing(#[fixture(unicode_home)] home: &Path) {
+    let (progress, messages) = ChannelProgress::new();
+    let mut machine = machine_without_helper(home, progress);
+    machine.await_end().unwrap();
+    assert!(!home.join("leftover").exists(), "the leftover was not removed");
+
+    let killed = machine.kill(Some(Instant::now())).unwrap();
+
+    assert_eq!(killed, KillOutcome::Ended);
+    assert_eq!(messages.try_recv().ok(), None);
 }
 
 #[skuld::test]

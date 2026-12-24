@@ -8,7 +8,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::access::boot_log::DeadEnd;
 use crate::access::{CommandLine, SshSession};
-use crate::backend::{DeviceProfile, Media};
+use crate::backend::{DeviceProfile, KillOutcome, Media, process_remains, process_remains_text};
 use crate::host::Host;
 use crate::instance::record::InstanceId;
 use crate::iso::IsoRoot;
@@ -260,6 +260,24 @@ impl BuildCtx {
             &mut |warning| self.progress.warn(warning),
             error,
         )
+    }
+}
+
+/// `outcome` of a base build's machine, which was then killed with `killed`. A failed outcome stays the headline and names
+/// a kill that failed after it: a VM process may still run. An outcome that went well is the kill's error. A kill that
+/// left the host's process for the VM holding `serial_log` is no end of the machine either.
+pub(crate) fn after_kill<T>(outcome: Result<T>, killed: Result<KillOutcome>, serial_log: &Path) -> Result<T> {
+    match (outcome, killed) {
+        (Err(error), Err(kill)) => Err(error.with_step_naming(&kill, |kill| {
+            format!("cleaning up failed as well, so a VM process that may still run remains ({kill})")
+        })),
+        (outcome, Ok(KillOutcome::Ended)) => outcome,
+        (Err(error), Ok(KillOutcome::ProcessRemains)) => {
+            let remains = process_remains_text(serial_log, error.serial_log());
+            Err(error.with_step(remains))
+        }
+        (Ok(_), Ok(KillOutcome::ProcessRemains)) => Err(process_remains(serial_log)),
+        (Ok(_), Err(kill)) => Err(kill),
     }
 }
 

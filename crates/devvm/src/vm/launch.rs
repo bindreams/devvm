@@ -61,20 +61,22 @@ pub(super) fn launch(
         running,
         keys,
         guest,
+        backend,
     }) = launch_machine(engine, dir, op, lifetime)?
     else {
         return Ok(None);
     };
+    let backend = Some(&*backend);
     let session = match await_ready(engine, dir, &keys, &*guest, &running) {
         Ok(session) => session,
         Err(e) => {
             let error = boot_failed(e, &running.serial_log);
-            return Err(abandon(engine, dir, op, &mut *machine, error));
+            return Err(abandon(engine, dir, op, backend, &mut *machine, error));
         }
     };
     engine.hooks().reached(LaunchStep::Answered, &running);
     if let Err(e) = hand_over(&mut *machine) {
-        return Err(abandon(engine, dir, op, &mut *machine, e));
+        return Err(abandon(engine, dir, op, backend, &mut *machine, e));
     }
     // A machine may learn its endpoints only by running, so its record is written once more.
     let launched = RecordedMachine {
@@ -83,7 +85,7 @@ pub(super) fn launch(
         shutdown_requested: false,
     };
     if let Err(e) = dir.update(op, &mut |record| record.machine = Some(launched.clone())) {
-        return Err(abandon(engine, dir, op, &mut *machine, e));
+        return Err(abandon(engine, dir, op, backend, &mut *machine, e));
     }
     Ok(Some(Started { machine, session }))
 }
@@ -95,6 +97,7 @@ struct Launched {
     running: MachineRecord,
     keys: InstanceKeys,
     guest: Arc<dyn GuestOs>,
+    backend: Arc<dyn Backend>,
 }
 
 /// `launch` up to and including the resume; the guest is not yet awaited, and the record still marks the launch
@@ -115,7 +118,12 @@ fn launch_machine(
                         await_power_off(engine, dir, &**backend, &mut *running)?;
                     }
                     Some(_) => return Ok(None),
-                    None => backend.await_gone(machine)?,
+                    None => {
+                        backend.await_gone(machine)?;
+                        if let Some(failure) = backend.take_failure(machine) {
+                            warn_of_failed_vm(engine, dir, failure);
+                        }
+                    }
                 }
                 // The machine is dead, so its leftovers go.
                 dir.retire_machine(op, machine, engine.host(), &mut warn_for(engine, dir))?;
@@ -191,7 +199,8 @@ fn launch_machine(
     }
     engine.hooks().reached(LaunchStep::Recorded, &machine_record);
     if let Err(e) = machine.resume() {
-        return Err(abandon(engine, dir, op, &mut *machine, e));
+        // `e` is what the backend knows of the failure.
+        return Err(abandon(engine, dir, op, None, &mut *machine, e));
     }
     let running = machine.record();
     engine.hooks().reached(LaunchStep::Resumed, &running);
@@ -200,12 +209,14 @@ fn launch_machine(
         running,
         keys,
         guest,
+        backend: backend.clone(),
     }))
 }
 
 /// Waits for the end of `machine`, the machine of `dir`, whose guest a `stop` asked to shut down, up to the engine's
 /// boot bound. A guest that stays up, or whose VM QEMU has stopped, is left as it is, and the error says how to end
-/// it. The wait for macOS's process for a VM that has ended has no bound, as for a machine that is found gone.
+/// it. A VM that failed instead is over too: that is a warning. The wait for macOS's process for a VM that has ended has
+/// no bound, as for a machine that is found gone.
 fn await_power_off(engine: &Engine, dir: &InstanceDir, backend: &dyn Backend, machine: &mut dyn Machine) -> Result<()> {
     let name = dir.name();
     let task = engine.progress().task(format!("starting {name}"), Total::Unknown);
@@ -216,7 +227,14 @@ fn await_power_off(engine: &Engine, dir: &InstanceDir, backend: &dyn Backend, ma
     match machine.await_end_by(bound.at()) {
         Ok(AwaitEndOutcome::Ended) => {}
         Ok(AwaitEndOutcome::ProcessRemains) => backend.await_gone(&record)?,
-        Ok(AwaitEndOutcome::Failed(e)) | Err(e) => return Err(e.with_step(kill)),
+        Ok(AwaitEndOutcome::Failed(failure)) => {
+            warn_of_failed_vm(engine, dir, failure);
+            // Reported, so no later command may find it, should the clean-up fail or be interrupted.
+            drop(backend.take_failure(&record));
+            // Cleans up after it.
+            machine.kill(None)?;
+        }
+        Err(e) => return Err(e.with_step(kill)),
         Ok(AwaitEndOutcome::StillRunning) => {
             return Err(Error::new(
                 ErrorKind::Unavailable,
@@ -230,6 +248,12 @@ fn await_power_off(engine: &Engine, dir: &InstanceDir, backend: &dyn Backend, ma
     }
     task.finish();
     Ok(())
+}
+
+/// Warns that the last VM of `dir` failed, which does not keep the next one from booting. The serial log is not named: the
+/// next VM's replaces it.
+fn warn_of_failed_vm(engine: &Engine, dir: &InstanceDir, failure: Error) {
+    warn_for(engine, dir)(failure.without_serial_log().message().to_owned());
 }
 
 /// Writes the instance's `ssh_config` entry for plain `ssh` and editors: the top-level `config` and the entry for
@@ -269,9 +293,22 @@ fn await_ready(
 
 /// A recorded machine that must not run after all: kills it and clears the record that names it. `cause` is why the
 /// start failed and comes back as the error. A machine that cannot be killed may still run, so its record stays and the
-/// next stop or remove of the instance ends it; the returned error then names both failures.
-fn abandon(engine: &Engine, dir: &InstanceDir, op: &OpExclusive, machine: &mut dyn Machine, cause: Error) -> Error {
-    match machine.kill(None) {
+/// next stop or remove of the instance ends it; the returned error then names both failures. A VM that failed by itself
+/// may be why: `backend` is asked how, and the error names that too. `None` when `cause` says it already.
+fn abandon(
+    engine: &Engine,
+    dir: &InstanceDir,
+    op: &OpExclusive,
+    backend: Option<&dyn Backend>,
+    machine: &mut dyn Machine,
+    cause: Error,
+) -> Error {
+    let killed = machine.kill(None);
+    let cause = match backend.and_then(|backend| backend.take_failure(&machine.record())) {
+        Some(failure) => cause.with_step(failure.without_serial_log().message()),
+        None => cause,
+    };
+    match killed {
         Ok(KillOutcome::Ended) => {}
         Ok(KillOutcome::ProcessRemains) => return left_process(cause, &machine.record()),
         Err(kill) => {

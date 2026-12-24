@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use super::checks::{macos_27, vz_checks};
 use super::control::{Provision, Request};
+use super::ending;
 use super::install::LazyHelper;
 use super::machine::{Helper, Launched, VzInstall, VzMachine, helper_log, wait_for_vm_end, wait_for_vm_end_by};
 use super::storage::{DISK, VzStorage};
@@ -196,6 +197,8 @@ pub(super) fn helper_args(spec: &MachineSpec, mode: &Mode, control: &Path) -> Re
         (spec.memory >> 20).to_string().into(),
         "--serial-log".into(),
         spec.serial_log.clone().into(),
+        "--ending".into(),
+        ending::ending_file(&spec.serial_log).into(),
     ];
     if let Mode::Install { ipsw } = mode {
         debug_assert!(
@@ -242,11 +245,13 @@ impl VzBackend {
     /// Starts the helper frozen in the instance directory, in `mode`; resuming it sends `mode`'s start. Refuses
     /// first, starting nothing: what the helper cannot run ([`check_vz_spec`]), a host older than macOS 27
     /// (`Unavailable`). Resolving the helper here may download it. Waits for any VM still writing the serial log
-    /// ([`wait_for_vm_end`]) so the helper's lock does not block unseen.
+    /// ([`wait_for_vm_end`]) so the helper's lock does not block unseen, and then forgets how that VM ended, so that
+    /// what is read later is this helper's.
     fn launch_helper(&self, spec: &MachineSpec, mode: &Mode) -> Result<Launched> {
         check_vz_spec(spec)?;
         macos_27(&self.host.macos_version())?;
         wait_for_vm_end(self.host, &*self.progress, &spec.serial_log)?;
+        ending::forget(&ending::ending_file(&spec.serial_log))?;
         let run = self.run()?;
         QmpEndpoint::prepare_run_dir(self.host, run)?;
         let helper = self.helper.get()?;
@@ -340,6 +345,11 @@ impl Backend for VzBackend {
         } else {
             AwaitGoneOutcome::ProcessRemains
         })
+    }
+
+    /// What the helper left ([`ending`]).
+    fn take_failure(&self, record: &MachineRecord) -> Option<Error> {
+        ending::take(&ending::ending_file(&record.serial_log), &*self.progress)?.err()
     }
 
     fn storage(&self) -> &dyn Storage {

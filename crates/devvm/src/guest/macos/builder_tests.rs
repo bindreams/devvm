@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use secrecy::{ExposeSecret, SecretString};
 
@@ -12,8 +12,8 @@ use super::{
 };
 use crate::access::session::session_tests::arm_boot_bound;
 use crate::access::{Deadline, SshSession, VmExit};
-use crate::backend::KillOutcome;
 use crate::backend::vz::storage::DISK;
+use crate::backend::{KillOutcome, MACOS_PROCESS_END_BOUND};
 use crate::copy::heap_tests::sha256_of;
 use crate::engine::engine_tests::running_machine;
 use crate::exit::{ExitStatus, Output};
@@ -270,13 +270,65 @@ fn a_boot_that_fails_in_a_base_build_names_one_serial_log(#[fixture(unicode_home
         let failed = session.err().expect(guest);
         assert_eq!(failed.kind(), ErrorKind::ConnectionLost, "{guest}: {failed}");
 
-        let error = build.failed(failed, Ok(KillOutcome::Ended), &machine.serial_log);
+        let error = build
+            .end(Err(failed), |_| Ok(KillOutcome::Ended), &machine.serial_log)
+            .expect_err(guest);
 
         for once in ["(serial log: ", "the end of the serial log:"] {
             assert_eq!(error.message().matches(once).count(), 1, "{guest}: {error}");
         }
         let kept = error.serial_log().expect(guest);
         assert!(kept.starts_with(ctx.dirs.logs()), "{guest}: {error}");
+    }
+}
+
+/// macOS's process for a VM can outlast it. The build waits for it once, whether or not the machine did what it was for,
+/// and says once that it remains.
+#[skuld::test]
+fn a_base_build_waits_once_and_with_a_limit_for_the_process_of_macos(#[fixture(unicode_home)] home: &Path) {
+    let (builder, _) = builder(home, 27);
+    let ctx = build_ctx(home, Arch::Arm64);
+    let build = Build::new(&builder, &ctx).unwrap();
+    let log = home.join("serial.log");
+    std::fs::write(&log, "booting\n").unwrap();
+    let failed = || Err(Error::new(ErrorKind::TimedOut, "it failed").with_serial_log(&log));
+    let failure = Some((ErrorKind::TimedOut, "it failed"));
+    let remains = Some((ErrorKind::Unavailable, "the VM has ended"));
+    let rows = [
+        ("went well, ends", Ok(()), KillOutcome::Ended, None),
+        ("went well, remains", Ok(()), KillOutcome::ProcessRemains, remains),
+        ("failed, ends", failed(), KillOutcome::Ended, failure),
+        ("failed, remains", failed(), KillOutcome::ProcessRemains, failure),
+    ];
+    for (row, outcome, killed, expected) in rows {
+        let mut asked = Vec::new();
+        let before = Instant::now();
+        let kill = |by| {
+            asked.push(by);
+            Ok(killed)
+        };
+
+        let ended = build.end(outcome, kill, &log);
+
+        let after = Instant::now();
+        let [Some(by)] = asked[..] else {
+            panic!("{row}: {asked:?}");
+        };
+        let limit = before + MACOS_PROCESS_END_BOUND..=after + MACOS_PROCESS_END_BOUND;
+        assert!(limit.contains(&by), "{row}");
+        assert_eq!(ended.is_err(), expected.is_some(), "{row}: {ended:?}");
+        if let (Err(error), Some((kind, headline))) = (ended, expected) {
+            assert_eq!(error.kind(), kind, "{row}: {error}");
+            assert!(error.message().starts_with(headline), "{row}: {error}");
+            let named = error.message().matches("macOS's process for it still holds").count();
+            assert_eq!(
+                named,
+                usize::from(killed == KillOutcome::ProcessRemains),
+                "{row}: {error}"
+            );
+            let kept = error.serial_log().expect(row);
+            assert!(kept.starts_with(ctx.dirs.logs()), "{row}: {error}");
+        }
     }
 }
 

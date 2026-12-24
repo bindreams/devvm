@@ -114,6 +114,10 @@ impl Backend for Recording {
         self.inner.await_gone_by(rec, deadline)
     }
 
+    fn take_failure(&self, rec: &MachineRecord) -> Option<crate::Error> {
+        self.inner.take_failure(rec)
+    }
+
     fn storage(&self) -> &dyn Storage {
         self.inner.storage()
     }
@@ -470,7 +474,8 @@ fn a_killed_helper_is_found_dead_by_record_and_its_leftovers_removed(
 enum EndPath {
     /// `Machine::kill`.
     Kill,
-    /// The helper is killed by a signal, then `Machine::await_end`.
+    /// The helper is killed by a signal and the test writes the ending file of a shut-down guest, then
+    /// `Machine::await_end`.
     AwaitEnd,
     /// The helper is killed by a signal, then [`end_machine`], which a holder of the instance's op lock calls, finds no
     /// machine.
@@ -533,6 +538,8 @@ fn the_end_of_a_machine_waits_for_its_vm_process(inputs: &Inputs, home: &Path, e
         EndPath::AwaitEnd => {
             let mut first = backend.attach(&record).unwrap();
             kill_helper(&record);
+            let ending = record.serial_log.with_file_name("vz-ending.json");
+            std::fs::write(ending, "{\"event\":\"stopped\"}\n").unwrap();
             first.await_end().unwrap();
         }
         EndPath::EndMachine => {
@@ -581,6 +588,29 @@ fn end_machine_returns_once_the_vm_process_has_exited_so_another_vm_can_start(
     #[fixture(unicode_home)] home: &Path,
 ) {
     the_end_of_a_machine_waits_for_its_vm_process(inputs, home, EndPath::EndMachine);
+}
+
+/// A `stop` of a VM whose helper crashed: a wait for the end fails, and a machine that is gone says nothing.
+#[skuld::test]
+fn a_helper_killed_by_a_signal_leaves_a_failed_wait_and_a_machine_whose_end_is_not_known(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(inputs)] inputs: &Inputs,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let target = VzTarget::new(inputs);
+    let world = contract::world(&target, home);
+    let spec = contract::prepared(&target, &world, home, 0);
+    let (record, _vm) = launch_with_vm(&target, &spec);
+    let _released = KillsOnDrop(&record);
+    let mut machine = target.backend().attach(&record).unwrap();
+    kill_helper(&record);
+
+    let error = machine.await_end().expect_err("the helper said nothing");
+
+    assert!(error.message().contains("ended without saying how"), "{error}");
+    machine.kill(None).unwrap();
+    let failure = target.backend().take_failure(&record);
+    assert!(failure.is_none(), "{failure:?}");
 }
 
 // A lookup ============================================================================================================

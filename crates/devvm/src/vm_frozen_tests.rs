@@ -470,6 +470,10 @@ impl Backend for LateRecords {
         self.0.await_gone_by(rec, deadline)
     }
 
+    fn take_failure(&self, rec: &MachineRecord) -> Option<crate::Error> {
+        self.0.take_failure(rec)
+    }
+
     fn storage(&self) -> &dyn Storage {
         self.0.storage()
     }
@@ -839,6 +843,10 @@ impl Backend for Spied {
         self.inner.await_gone_by(rec, deadline)
     }
 
+    fn take_failure(&self, rec: &MachineRecord) -> Option<crate::Error> {
+        self.inner.take_failure(rec)
+    }
+
     fn storage(&self) -> &dyn Storage {
         self.inner.storage()
     }
@@ -967,6 +975,10 @@ impl Backend for NotesOpLock {
 
     fn await_gone_by(&self, rec: &MachineRecord, deadline: Instant) -> crate::Result<AwaitGoneOutcome> {
         self.inner.await_gone_by(rec, deadline)
+    }
+
+    fn take_failure(&self, rec: &MachineRecord) -> Option<crate::Error> {
+        self.inner.take_failure(rec)
     }
 
     fn storage(&self) -> &dyn Storage {

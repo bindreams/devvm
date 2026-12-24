@@ -47,6 +47,11 @@ pub(crate) trait Backend: Send + Sync {
     /// [`Backend::await_gone`] given up on at `deadline`; one that has passed already still looks once.
     fn await_gone_by(&self, rec: &MachineRecord, deadline: Instant) -> Result<AwaitGoneOutcome>;
 
+    /// How the VM of the machine `rec` failed, and forgets it: the caller reports the failure, and no later command finds
+    /// it again. `None` when the VM runs or ended well, when this backend cannot tell and once the failure was taken. The host's own process for the VM may remain ([`AwaitGoneOutcome::ProcessRemains`]). Only the holder of
+    /// the machine's lock calls it, before it clears the record: a later launch forgets the answer.
+    fn take_failure(&self, rec: &MachineRecord) -> Option<Error>;
+
     /// `attach`, with `None` for a machine that is not running.
     fn find(&self, rec: &MachineRecord) -> Result<Option<Box<dyn Machine>>> {
         match self.attach(rec) {
@@ -349,7 +354,8 @@ pub(crate) struct MachineExit {
 #[derive(Clone, Debug)]
 pub(crate) enum AwaitEndOutcome {
     Ended,
-    /// The VM's process ended with a failure status, which the error names ([`check_status`]).
+    /// The VM ended and failed: its process exited with a failure status ([`check_status`]), or, on macOS, its helper's
+    /// last event says so or is missing.
     Failed(Error),
     /// The deadline passed first; the guest still runs.
     StillRunning,
@@ -390,8 +396,8 @@ impl RequestBounds {
     };
 }
 
-/// How long a devvm command waits for macOS to end its process for a VM that has ended, before it leaves that process
-/// ([`process_remains`]). macOS normally takes a few milliseconds.
+/// How long a kill, the reaper or a clean-up waits for macOS to end its process for a VM that has ended, before it leaves
+/// that process ([`process_remains`]). macOS normally takes a few milliseconds.
 pub(crate) const MACOS_PROCESS_END_BOUND: Duration = Duration::from_secs(30);
 
 /// The error for a VM that has ended while macOS's process for it still holds `serial_log`.
@@ -460,12 +466,12 @@ pub(crate) trait Machine: Send {
     ) -> std::result::Result<(), RequestError>;
 
     /// Waits for the machine's end once the guest was asked to shut down, by [`Machine::request_shutdown`] or from
-    /// inside, however long that takes; returns after its `leftovers` are deleted. A process that ended with a failure
-    /// status is an error ([`check_status`]), its `leftovers` left to [`Machine::kill`].
+    /// inside, however long that takes; returns after its `leftovers` are deleted. A VM that failed
+    /// ([`AwaitEndOutcome::Failed`]) is an error, its `leftovers` left to [`Machine::kill`].
     fn await_end(&mut self) -> Result<()>;
 
-    /// [`Machine::await_end`] given up on at `deadline`; one that has passed already still looks once. A process that
-    /// ended with a failure status is [`AwaitEndOutcome::Failed`]: an error is one of the wait or the look.
+    /// [`Machine::await_end`] given up on at `deadline`; one that has passed already still looks once. A VM that failed is
+    /// [`AwaitEndOutcome::Failed`]: an error is one of the wait or the look.
     fn await_end_by(&mut self, deadline: Instant) -> Result<AwaitEndOutcome>;
 
     /// Kills the machine; returns after the process has exited and its `leftovers` are deleted. A frozen machine never

@@ -4,7 +4,7 @@ use clap::Parser;
 
 use crate::args::{Args, Disk, Install, Mode, Run};
 
-const BASE: [&str; 11] = [
+const BASE: [&str; 13] = [
     "devvm-vz-helper",
     "--control",
     "/run/vm/control.sock",
@@ -16,6 +16,8 @@ const BASE: [&str; 11] = [
     "8192",
     "--serial-log",
     "/vms/one/serial.log",
+    "--ending",
+    "/vms/one/ending.json",
 ];
 
 fn parse(extra: &[&str]) -> Result<Args, clap::Error> {
@@ -41,6 +43,7 @@ fn a_run_names_its_machine_its_relay_and_its_extra_disks_in_order() {
     ])
     .unwrap();
     assert_eq!(args.control, PathBuf::from("/run/vm/control.sock"));
+    assert_eq!(args.ending, PathBuf::from("/vms/one/ending.json"));
     assert_eq!(args.vm.bundle, PathBuf::from("/vms/one"));
     assert_eq!(args.vm.cpus, 4);
     assert_eq!(args.vm.memory_bytes(), 8192 << 20);
@@ -126,7 +129,7 @@ fn zero_cpus_or_memory_and_a_missing_argument_are_refused() {
     let mut zero_memory = BASE;
     zero_memory[8] = "0";
     assert!(Args::try_parse_from(zero_memory.iter().chain(&["run"])).is_err());
-    assert!(Args::try_parse_from(BASE[..9].iter().chain(&["run"])).is_err());
+    assert!(Args::try_parse_from(BASE[..11].iter().chain(&["run"])).is_err());
 }
 
 #[skuld::test]

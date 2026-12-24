@@ -47,6 +47,10 @@ impl Backend for ShutdownAfterBoot {
         self.0.await_gone_by(rec, deadline)
     }
 
+    fn take_failure(&self, rec: &MachineRecord) -> Option<crate::Error> {
+        self.0.take_failure(rec)
+    }
+
     fn storage(&self) -> &dyn Storage {
         self.0.storage()
     }
@@ -226,6 +230,10 @@ impl Backend for DeletesLeftoversOnResume {
 
     fn await_gone_by(&self, rec: &MachineRecord, deadline: Instant) -> crate::Result<AwaitGoneOutcome> {
         self.0.await_gone_by(rec, deadline)
+    }
+
+    fn take_failure(&self, rec: &MachineRecord) -> Option<crate::Error> {
+        self.0.take_failure(rec)
     }
 
     fn storage(&self) -> &dyn Storage {

@@ -242,6 +242,11 @@ impl Backend for QemuBackend {
         Ok(AwaitGoneOutcome::Gone)
     }
 
+    /// Never known: the OS tells QEMU's exit status only to the process that launched it.
+    fn take_failure(&self, _record: &MachineRecord) -> Option<Error> {
+        None
+    }
+
     fn storage(&self) -> &dyn Storage {
         &*self.storage
     }

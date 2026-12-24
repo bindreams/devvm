@@ -120,6 +120,10 @@ impl Backend for Observing {
         self.inner.await_gone_by(rec, deadline)
     }
 
+    fn take_failure(&self, rec: &MachineRecord) -> Option<crate::Error> {
+        self.inner.take_failure(rec)
+    }
+
     fn storage(&self) -> &dyn Storage {
         self.inner.storage()
     }

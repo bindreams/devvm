@@ -24,7 +24,7 @@ use objc2_virtualization::{VZMacHardwareModel, VZMacOSInstaller, VZMacOSRestoreI
 
 use super::bundle::{Bundle, file_url};
 use super::configuration::{Hardware, configuration};
-use super::control::{ConnectionId, Events, finish};
+use super::control::{ConnectionId, Events, finish, finish_killed};
 use super::{Shared, sendable};
 
 pub(super) struct Install {
@@ -74,8 +74,11 @@ impl Install {
     /// Ends the install at once, and the process with it.
     fn kill(&self) {
         match self.state.get() {
-            State::Created => finish(&self.events, &Event::Stopped, 0),
-            State::Installing => fail(self, Failure::Helper("install killed".to_owned())),
+            State::Created => finish_killed(&self.events, &Event::Stopped, 0),
+            State::Installing => {
+                let killed = undo(self, Failure::Helper("install killed".to_owned()));
+                finish_killed(&self.events, &killed.event(), 1)
+            }
         }
     }
 }
@@ -203,15 +206,19 @@ fn install(shared: &Shared<Install>, requirements: Requirements, mtm: MainThread
     });
 }
 
-/// Ends the install with `failure`, once the files it made are removed. One that cannot be removed is named in the
-/// error.
-fn fail(install: &Install, mut failure: Failure) -> ! {
+/// Ends the install with `failure`, once the files it made are removed ([`undo`]).
+fn fail(install: &Install, failure: Failure) -> ! {
+    finish(&install.events, &undo(install, failure).event(), 1)
+}
+
+/// Removes the files the install made. Returns `failure`, naming each that cannot be removed.
+fn undo(install: &Install, mut failure: Failure) -> Failure {
     for path in install.made.borrow().iter() {
         if let Err(e) = std::fs::remove_file(path) {
             failure = failure.noted(&format!("cannot remove {}: {e}", path.display()));
         }
     }
-    finish(&install.events, &failure.event(), 1)
+    failure
 }
 
 /// Gives the bundle the image's hardware model, a new machine identifier and new auxiliary storage, and configures

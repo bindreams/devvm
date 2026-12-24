@@ -57,6 +57,19 @@ impl Bundle {
     pub fn serial_log(&self) -> PathBuf {
         self.dir.join("serial.log")
     }
+
+    pub fn ending(&self) -> PathBuf {
+        self.dir.join("ending.json")
+    }
+
+    /// The event in the `--ending` file of the bundle's last helper, if it left one.
+    pub fn ended_with(&self) -> Option<Event> {
+        match std::fs::read_to_string(self.ending()) {
+            Ok(line) => Some(serde_json::from_str(&line).unwrap_or_else(|e| panic!("not an event: {line:?}: {e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => panic!("cannot read {}: {e}", self.ending().display()),
+        }
+    }
 }
 
 /// A running helper and its control connection. Dropping it kills the helper and records its VM's serial log for
@@ -74,7 +87,7 @@ pub struct Helper {
 
 impl Helper {
     /// Starts the helper `binary` on `bundle` with 4 CPUs and 8 GiB in `mode` (`install ...` or `run ...`), and
-    /// connects to it.
+    /// connects to it. The `--ending` file of the bundle's last helper is removed first.
     pub fn spawn(binary: &Path, bundle: &Bundle, mode: &[&str]) -> Helper {
         Helper::spawn_with_stderr(binary, bundle, mode, None)
     }
@@ -93,9 +106,14 @@ impl Helper {
             "8192".into(),
             "--serial-log".into(),
             bundle.serial_log().into(),
+            "--ending".into(),
+            bundle.ending().into(),
         ];
         argv.extend(mode.iter().map(OsString::from));
         let serial_log = open_serial_log(&bundle.serial_log());
+        if bundle.ending().exists() {
+            std::fs::remove_file(bundle.ending()).unwrap();
+        }
         let mut child = Command::new(binary)
             .args(&argv[1..])
             .stdin(Stdio::null())

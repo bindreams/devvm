@@ -19,6 +19,14 @@
 //! A helper in `run` mode whose bundle or configuration cannot run answers the first request, whatever it asks, with an
 //! `error` that says why, and ends with status 1.
 //!
+//! The helper writes the line of its last event to the file `--ending` too, before it sends it: devvm reads there how a
+//! helper ended whose exit status and connection it does not have. The file must not exist, and appears whole or not at
+//! all; devvm removes it once it reports the failure in it, and in any case once the helper and its VM have ended and
+//! before it starts the next helper of the directory. A helper that a `kill` request or a signal ends writes none, so a VM that was ended by force never
+//! looks like one whose guest shut down; one that cannot write the file logs why.
+//!
+//! devvm and the helper must be the same version.
+//!
 //! `kill` answers `stopped` and ends the helper (status 0) in every other state but an install in progress, where it
 //! removes the files the install made, answers `error` and ends the helper with status 1. Either end ends the VM: it
 //! runs in a process of Virtualization.framework's that ends with the helper, and may outlive the helper's last event

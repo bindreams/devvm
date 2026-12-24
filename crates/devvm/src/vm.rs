@@ -135,11 +135,13 @@ impl Instance {
     /// commands working on the instance; `not-found` if one of them removed it.
     ///
     /// A VM that still runs after an [`Instance::stop`] asked its guest to shut down is waited for, up to 10 minutes, and
-    /// then booted again; a guest that is still up by then is `unavailable`, and the VM is left running. A shutdown that
-    /// was begun inside the guest is not noticed: the VM counts as running until it has powered off.
+    /// then booted again; a guest that is still up by then is `unavailable`, and the VM is left running. A VM found to have
+    /// failed since the last start is reported on the progress channel, and booted again. A shutdown that was begun
+    /// inside the guest is not noticed: the VM counts as running until it has powered off.
     ///
     /// Returns once the guest has finished booting and answers over SSH, the instance record names the machine and the
-    /// machine has been released from this process. A guest that does not answer fails the start and is killed.
+    /// machine has been released from this process. A guest that does not answer fails the start and is killed; when the
+    /// VM of a macOS guest failed meanwhile, the error names how.
     /// VMs start on Windows and macOS hosts; on Linux this is `not-supported`.
     pub fn start(&self) -> Result<()> {
         let dir = self.dir();
@@ -180,6 +182,10 @@ impl Instance {
     /// is `timed-out` too: nothing is killed, and the next [`Instance::start`] waits for that process. With
     /// [`StopWait::NoWait`](crate::StopWait::NoWait) that holds for a VM that had ended before this stop; one that ends
     /// after this stop asked its guest is `Ok`, whatever its process does.
+    ///
+    /// If a macOS guest's VM failed, before or during this stop, the stop returns that error whatever `options` say; a
+    /// helper that ends during the stop without saying how is `io`. No later stop or start reports the failure again: the
+    /// next stop is `Ok` unless macOS's process for the VM remains.
     pub fn stop(&self, options: &StopOptions) -> Result<()> {
         if self.stop_machine(options)?.is_none() {
             self.engine
@@ -224,6 +230,7 @@ impl Instance {
                     dir,
                     &op,
                     &*guest,
+                    &**backend,
                     &mut *running,
                     &bounds,
                     recorded.shutdown_requested,
@@ -235,9 +242,17 @@ impl Instance {
                 outcome
             }
             // The record is stale.
-            FindOrAwaitGoneOutcome::Gone => StopOutcome::Ended,
+            FindOrAwaitGoneOutcome::Gone => match backend.take_failure(machine) {
+                Some(error) => StopOutcome::Failed(error.of_guest(&machine.serial_log)),
+                None => StopOutcome::Ended,
+            },
             FindOrAwaitGoneOutcome::ProcessRemains => {
-                return Err(ops::process_remains_in_time(&machine.serial_log).with_step(ops::START_WAITS));
+                let log = &machine.serial_log;
+                let error = match backend.take_failure(machine) {
+                    Some(failure) => ops::naming_process(failure.of_guest(log), log),
+                    None => ops::process_remains_in_time(log),
+                };
+                return Err(error.with_step(ops::START_WAITS));
             }
         };
         ops::retire(&self.engine, dir, &op, machine, outcome).map(Some)

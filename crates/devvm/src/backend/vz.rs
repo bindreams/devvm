@@ -3,6 +3,7 @@
 pub(crate) mod backend;
 pub(crate) mod checks;
 pub(crate) mod control;
+mod ending;
 pub(crate) mod install;
 pub(crate) mod machine;
 pub(crate) mod storage;

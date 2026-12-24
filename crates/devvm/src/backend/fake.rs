@@ -86,6 +86,7 @@ pub(crate) struct FakeBackend {
     resume_fails: bool,
     late_exit_status: bool,
     guest: Option<GuestScript>,
+    failure: Mutex<Option<Error>>,
 }
 
 /// What the guest of a fake machine does once its machine runs: called by `resume` with the number of the launch (from
@@ -163,7 +164,15 @@ impl FakeBackend {
             resume_fails: false,
             late_exit_status: false,
             guest: None,
+            failure: Mutex::default(),
         }
+    }
+
+    /// A backend that says once that the VM it is asked about failed with `error`.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn with_failed_vm(mut self, error: Error) -> FakeBackend {
+        self.failure = Mutex::new(Some(error));
+        self
     }
 
     /// A backend whose machines have a guest that runs `script` when its machine runs.
@@ -458,6 +467,11 @@ impl Backend for FakeBackend {
 
     fn await_gone_by(&self, _record: &MachineRecord, _deadline: Instant) -> Result<AwaitGoneOutcome> {
         Ok(AwaitGoneOutcome::Gone)
+    }
+
+    /// Not known, as QEMU's is not, unless [`FakeBackend::with_failed_vm`] says it.
+    fn take_failure(&self, _record: &MachineRecord) -> Option<Error> {
+        self.failure.lock().unwrap().take()
     }
 
     fn storage(&self) -> &dyn Storage {

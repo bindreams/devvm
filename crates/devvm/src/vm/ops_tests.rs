@@ -571,7 +571,7 @@ pub(super) fn stop_within(
     let record = dir.record().unwrap();
     let guest = fx.engine.guests().os(record.guest).unwrap();
     let mut machine = stub.attach(&record.machine.unwrap().machine).unwrap();
-    super::stop(&fx.engine, dir, &op, &*guest, &mut *machine, bounds, false, kill)
+    super::stop(&fx.engine, dir, &op, &*guest, stub, &mut *machine, bounds, false, kill)
 }
 
 /// The command reached the guest, so a timeout that passes under it is a guest that stayed up.

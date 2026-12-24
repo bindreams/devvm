@@ -109,6 +109,7 @@ mod test_helpers {
         ("qemu-launcher", crate::vm_suite::backend::qemu_launcher),
         ("qemu-shutdown", crate::vm_suite::backend::qemu_shutdown),
         ("vz-launcher", crate::test_support::vz::vz_launcher),
+        ("vz-instance", crate::test_support::vz::vz_instance),
         ("access-heap", crate::access::heap_tests::access_heap),
         ("snapshot-big", crate::copy::heap_tests::snapshot_big),
         ("snapshot-git-env", crate::copy::copy_tests::snapshot_with_git_variables),

@@ -11,12 +11,13 @@ use std::time::Instant;
 
 use super::backend::{PROGRAM, Started};
 use super::control::{Request, Session, installed, started, usb_attached};
+use super::ending;
 use crate::access::RequestError;
 use crate::backend::qemu::machine::{printed_since, unreadable_log};
 use crate::backend::qemu::qmp::QmpEndpoint;
 use crate::backend::{
     AwaitEndOutcome, Endpoint, FileClaim, KillOutcome, Machine, MachineExit, MachineRecord, PRINTED_NOTHING,
-    RequestBounds, SshEndpoint, check_status, directory_of,
+    RequestBounds, SshEndpoint, directory_of,
 };
 use crate::contain::VmProcess;
 use crate::host::watch::RETRY;
@@ -89,8 +90,9 @@ pub(super) struct Helper {
     /// The process, so that a session blocked on a dead helper wakes.
     process: Arc<dyn ProcessWatch>,
     log: PathBuf,
-    /// Where this launch's output begins in `log`; 0 for a helper that another process launched.
-    log_from: u64,
+    /// Where this launch's output begins in `log`. `None` for a helper that another process launched: which part is its
+    /// own is not known.
+    log_from: Option<u64>,
     host: &'static dyn Host,
     progress: Arc<dyn Progress>,
 }
@@ -115,7 +117,7 @@ impl Helper {
             endpoint: QmpEndpoint::from_record(&record.control),
             process: started.watch,
             log: started.log,
-            log_from: started.log_from,
+            log_from: Some(started.log_from),
             vm,
             record,
             claim,
@@ -160,10 +162,14 @@ impl Helper {
         self.with_output(error.with_context(ErrorKind::ConnectionLost, format!("the {PROGRAM} exited")))
     }
 
-    /// `error` of a helper that has exited, with the serial log and what the helper printed in this launch.
+    /// `error` of a helper that has exited, with the serial log and what the helper printed in this launch; the helper
+    /// log's path when this launch's part of it is unknown.
     fn with_output(&self, error: Error) -> Error {
         let mut error = error.with_serial_log(&self.record.serial_log);
-        let output = match printed_since(&self.log, self.log_from) {
+        let Some(log_from) = self.log_from else {
+            return error.with_step(format_args!("its output is in {}", self.log.display()));
+        };
+        let output = match printed_since(&self.log, log_from) {
             Ok(text) if text.is_empty() => PRINTED_NOTHING.to_owned(),
             Ok(text) => text,
             Err(e) => unreadable_log(&e),
@@ -172,54 +178,66 @@ impl Helper {
         error
     }
 
-    /// [`check_status`] of the helper, which exits with a failure status when its VM stopped with an error.
-    fn check_status(&self) -> Result<Result<()>> {
-        check_status(&self.vm, &format!("the {PROGRAM}"), |error| self.with_output(error))
+    /// Waits for the helper's exit. The inner error is that its VM failed, or that the helper did not say how it ended
+    /// ([`ending`]): what the guest still had to write may be lost. The outer one is that the wait failed.
+    fn check_ending(&self) -> Result<Result<()>> {
+        // The status is not looked at: only the process that launched the helper is told it.
+        self.vm.wait_for_status()?;
+        let serial_log = &self.record.serial_log;
+        Ok(match ending::read(&ending::ending_file(serial_log), &*self.progress) {
+            Some(ended) => ended.map_err(|error| error.with_serial_log(serial_log)),
+            None => Err(self.with_output(Error::new(
+                ErrorKind::Io,
+                format!("the {PROGRAM} ended without saying how"),
+            ))),
+        })
     }
 
     /// The helper exits once its VM has stopped; this returns once its VM's process has exited too
-    /// ([`wait_for_vm_end`]). A VM that failed is an error at once ([`Helper::check_status`]), its process and the
+    /// ([`wait_for_vm_end`]). A VM that failed is an error at once ([`Helper::check_ending`]), its process and the
     /// leftovers left to [`Helper::kill`].
     fn await_end(&mut self) -> Result<()> {
-        self.check_status()??;
-        wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log)?;
-        self.remove_leftovers();
-        Ok(())
+        self.check_ending()??;
+        self.await_process_end(None).map(drop)
     }
 
     fn await_end_by(&mut self, deadline: Instant) -> Result<AwaitEndOutcome> {
         if !self.vm.wait_until(deadline)? {
             return Ok(AwaitEndOutcome::StillRunning);
         }
-        if let Err(failure) = self.check_status()? {
+        if let Err(failure) = self.check_ending()? {
             return Ok(AwaitEndOutcome::Failed(failure));
         }
-        if !wait_for_vm_end_by(self.host, &*self.progress, &self.record.serial_log, deadline)? {
-            return Ok(AwaitEndOutcome::ProcessRemains);
-        }
-        self.remove_leftovers();
-        Ok(AwaitEndOutcome::Ended)
+        Ok(if self.await_process_end(Some(deadline))? {
+            AwaitEndOutcome::Ended
+        } else {
+            AwaitEndOutcome::ProcessRemains
+        })
     }
 
     /// Kills the helper, which ends its VM, and waits for its VM's process until `deadline`.
     fn kill(&mut self, deadline: Option<Instant>) -> Result<KillOutcome> {
         self.vm.kill()?;
-        let serial_log = &self.record.serial_log;
-        match deadline {
-            None => wait_for_vm_end(self.host, &*self.progress, serial_log)?,
-            Some(deadline) => {
-                if !wait_for_vm_end_by(self.host, &*self.progress, serial_log, deadline)? {
-                    return Ok(KillOutcome::ProcessRemains);
-                }
-            }
-        }
-        self.remove_leftovers();
-        Ok(KillOutcome::Ended)
+        Ok(if self.await_process_end(deadline)? {
+            KillOutcome::Ended
+        } else {
+            KillOutcome::ProcessRemains
+        })
     }
 
-    fn remove_leftovers(&self) {
-        let mut warn = |text: String| self.progress.warn(&text);
-        self.record.remove_leftovers(self.host, &mut warn);
+    /// Waits until `deadline` (`None` is no limit) for macOS's process for the VM of this helper, which has exited; whether
+    /// that has ended. The leftovers then go.
+    fn await_process_end(&self, deadline: Option<Instant>) -> Result<bool> {
+        let serial_log = &self.record.serial_log;
+        let ended = match deadline {
+            None => wait_for_vm_end(self.host, &*self.progress, serial_log).map(|()| true)?,
+            Some(deadline) => wait_for_vm_end_by(self.host, &*self.progress, serial_log, deadline)?,
+        };
+        if ended {
+            self.record
+                .remove_leftovers(self.host, &mut |text: String| self.progress.warn(&text));
+        }
+        Ok(ended)
     }
 }
 
@@ -264,7 +282,7 @@ impl VzMachine {
                 endpoint: QmpEndpoint::from_record(&record.control),
                 process,
                 log,
-                log_from: 0,
+                log_from: None,
                 vm,
                 record,
                 claim,
@@ -313,13 +331,13 @@ impl VzInstall {
     }
 
     /// Lets the helper run and installs, telling `report` each fraction done; returns once the install has finished and
-    /// the helper and its VM's process have exited. An install the helper fails is its error; a helper that exits first
-    /// fails with its output.
+    /// the helper has exited. Its VM's process may remain; that and the leftovers are [`VzInstall::kill`]'s, also after
+    /// `Ok`. An install the helper fails is its error; a helper that exits first fails with its output.
     pub(crate) fn run(&mut self, report: &mut dyn FnMut(f64)) -> Result<()> {
         let mut session = self.helper.resume_with(&self.start)?;
         installed(&mut || session.next(), report).map_err(|e| self.helper.explain(e))?;
         drop(session);
-        self.helper.await_end()
+        self.helper.check_ending()?
     }
 
     /// [`Helper::kill`].
@@ -378,10 +396,11 @@ impl Machine for VzMachine {
         let Some(status) = self.helper.vm.try_wait()? else {
             return Ok(None);
         };
-        let output = if status.success() {
-            String::new()
-        } else {
-            printed_since(&self.helper.log, self.helper.log_from).unwrap_or_else(|e| unreadable_log(&e))
+        let output = match self.helper.log_from {
+            Some(log_from) if !status.success() => {
+                printed_since(&self.helper.log, log_from).unwrap_or_else(|e| unreadable_log(&e))
+            }
+            _ => String::new(),
         };
         Ok(Some(MachineExit { status, output }))
     }

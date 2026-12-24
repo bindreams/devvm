@@ -20,7 +20,7 @@ use objc2_virtualization::{
 
 use super::bundle::Bundle;
 use super::configuration::{Hardware, configuration, disk_attachment};
-use super::control::{ConnectionId, Events, finish};
+use super::control::{ConnectionId, Events, finish, finish_killed};
 use super::{Shared, sendable};
 
 pub(super) struct Machine {
@@ -162,7 +162,7 @@ impl Machine {
 
     /// Ends the process, which ends the VM's.
     fn kill(&self) -> ! {
-        finish(&self.events, &Event::Stopped, 0)
+        finish_killed(&self.events, &Event::Stopped, 0)
     }
 
     /// Plugs the raw image `disk` into the VM as a USB mass storage device.
