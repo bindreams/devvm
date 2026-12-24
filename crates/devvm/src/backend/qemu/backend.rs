@@ -243,7 +243,7 @@ impl Backend for QemuBackend {
     }
 
     /// Never known: the OS tells QEMU's exit status only to the process that launched it.
-    fn failure_of(&self, _record: &MachineRecord) -> Option<Error> {
+    fn take_failure(&self, _record: &MachineRecord) -> Option<Error> {
         None
     }
 

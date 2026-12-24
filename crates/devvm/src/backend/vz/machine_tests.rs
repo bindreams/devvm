@@ -230,9 +230,8 @@ fn a_machine_whose_helper_left_no_ending_failed_and_the_error_names_its_log(#[fi
     }
 }
 
-/// Without a file nobody knows how a VM that is gone ended.
 #[skuld::test]
-fn the_failure_of_a_vm_that_is_gone_is_the_one_its_helper_left(#[fixture(unicode_home)] home: &Path) {
+fn the_failure_of_a_vm_that_is_gone_is_the_one_its_helper_left_and_is_told_once(#[fixture(unicode_home)] home: &Path) {
     for (name, last, failed) in [
         ("failed", Some(failed_vm()), true),
         ("stopped", Some(helper::Event::Stopped), false),
@@ -244,12 +243,14 @@ fn the_failure_of_a_vm_that_is_gone_is_the_one_its_helper_left(#[fixture(unicode
         let record = machine_ended_with(home, progress.clone(), last).record();
         let backend = backend_over(&home.join("helper"), home, progress);
 
-        let failure = backend.failure_of(&record);
+        let failure = backend.take_failure(&record);
 
         assert_eq!(failure.is_some(), failed, "{name}: {failure:?}");
         if let Some(error) = failure {
             assert!(error.message().contains(VM_FAILURE), "{name}: {error}");
         }
+        let again = backend.take_failure(&record);
+        assert!(again.is_none(), "{name}: {again:?}");
     }
 }
 

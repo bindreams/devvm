@@ -4,7 +4,7 @@ use std::path::Path;
 
 use devvm_vz_helper::protocol::{Event, NsError, VZ_ERROR_DOMAIN, VZ_VM_LIMIT_EXCEEDED};
 
-use super::{ending_file, forget, read};
+use super::{ending_file, forget, read, take};
 use crate::ErrorKind;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 
@@ -116,6 +116,20 @@ fn a_file_that_cannot_be_read_says_nothing_and_is_warned_of(#[fixture(unicode_ho
         warning.starts_with(&format!("cannot read {}: ", file.display())),
         "{warning}"
     );
+}
+
+#[skuld::test]
+fn a_taken_ending_is_told_once(#[fixture(unicode_home)] home: &Path) {
+    let file = ending_file(&home.join("serial.log"));
+    std::fs::write(&file, unexpected_stop().to_line()).unwrap();
+    let progress = MemoryProgress::default();
+
+    let first = take(&file, &progress);
+    let second = take(&file, &progress);
+
+    assert!(matches!(first, Some(Err(_))), "{first:?}");
+    assert!(second.is_none(), "{second:?}");
+    assert_eq!(progress.warnings(), Vec::<String>::new());
 }
 
 #[skuld::test]

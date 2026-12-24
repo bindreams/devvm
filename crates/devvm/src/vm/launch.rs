@@ -117,7 +117,7 @@ fn launch_machine(
                     Some(_) => return Ok(None),
                     None => {
                         backend.await_gone(machine)?;
-                        if let Some(failure) = backend.failure_of(machine) {
+                        if let Some(failure) = backend.take_failure(machine) {
                             warn_of_failed_vm(engine, dir, failure);
                         }
                     }
@@ -224,6 +224,8 @@ fn await_power_off(engine: &Engine, dir: &InstanceDir, backend: &dyn Backend, ma
         Ok(AwaitEndOutcome::ProcessRemains) => backend.await_gone(&record)?,
         Ok(AwaitEndOutcome::Failed(failure)) => {
             warn_of_failed_vm(engine, dir, failure);
+            // Reported, so no later command may find it, should the clean-up fail or be interrupted.
+            drop(backend.take_failure(&record));
             // Cleans up after it.
             machine.kill(None)?;
         }

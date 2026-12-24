@@ -25,6 +25,15 @@ pub(super) fn forget(file: &Path) -> Result<()> {
     }
 }
 
+/// [`read`], after which `file` is gone; one that cannot be deleted is warned of.
+pub(super) fn take(file: &Path, progress: &dyn Progress) -> Option<Result<()>> {
+    let ended = read(file, progress);
+    if let Err(e) = forget(file) {
+        progress.warn(e.message());
+    }
+    ended
+}
+
 /// How the helper that `file` is for ended, once it has exited; the inner error is what its VM, or its install, failed
 /// with. `None` when the file does not say: it is not there, or, with a warning, it cannot be read or holds no last event.
 pub(super) fn read(file: &Path, progress: &dyn Progress) -> Option<Result<()>> {

@@ -348,8 +348,8 @@ impl Backend for VzBackend {
     }
 
     /// What the helper left ([`ending`]).
-    fn failure_of(&self, record: &MachineRecord) -> Option<Error> {
-        ending::read(&ending::ending_file(&record.serial_log), &*self.progress)?.err()
+    fn take_failure(&self, record: &MachineRecord) -> Option<Error> {
+        ending::take(&ending::ending_file(&record.serial_log), &*self.progress)?.err()
     }
 
     fn storage(&self) -> &dyn Storage {

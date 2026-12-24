@@ -490,6 +490,24 @@ fn start_after_a_vm_that_failed_warns_of_it_once_and_launches(#[fixture(unicode_
     }
 }
 
+/// The start has said it, so the next command does not say it again.
+#[skuld::test]
+fn a_start_that_cannot_clean_up_after_a_vm_that_failed_has_reported_the_failure(#[fixture(unicode_home)] home: &Path) {
+    let (_fx, stub, progress, instance) = found_running(home, true);
+    let failure = Error::new(ErrorKind::Io, "the VM failed");
+    stub.gone_with(failure.clone());
+    stub.end_as(AwaitEndOutcome::Failed(failure));
+    stub.fail(&["kill"]);
+
+    let error = instance.start().expect_err("the clean-up fails");
+
+    assert!(error.message().contains("refuses to kill"), "{error}");
+    assert_eq!(progress.warnings(), ["instance foo: the VM failed"]);
+    stub.answer(Attach::Gone);
+    instance.stop(&TO_THE_END).unwrap();
+    assert_eq!(progress.warnings().len(), 1, "{:?}", progress.warnings());
+}
+
 /// As over a machine that is found gone, that wait has no bound.
 #[skuld::test]
 fn start_waits_on_for_the_process_of_a_vm_that_powered_off(#[fixture(unicode_home)] home: &Path) {

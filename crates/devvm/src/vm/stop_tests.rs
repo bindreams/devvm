@@ -501,6 +501,68 @@ fn a_stop_of_a_vm_that_failed_by_itself_fails_once(#[fixture(unicode_home)] home
     }
 }
 
+/// The record stays while the clean-up is not done, for the process that macOS has not ended or the kill that failed.
+#[skuld::test]
+fn a_stop_that_leaves_the_record_of_a_vm_that_failed_reports_the_failure_once_too(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    /// How the first stop finds the VM, which has failed, and what is left when it returns.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum First {
+        FindsItGone,
+        CleansUp,
+        FailsToCleanUp,
+    }
+    let log = home.join("serial.log");
+    let remains = format!("{VM_FAILED}; {PROCESS_HOLDS}; the next `start` waits for it");
+    let uncleaned = format!("{VM_FAILED}; cleaning up failed as well (io: the stub machine refuses to kill)");
+    for (first, says, waits) in [
+        (First::FindsItGone, &remains, &[TIMEOUT, ZERO][..]),
+        (First::CleansUp, &remains, &[TIMEOUT, ZERO, NO_TIMEOUT]),
+        (First::FailsToCleanUp, &uncleaned, &[TIMEOUT, ZERO, NO_TIMEOUT]),
+    ] {
+        for (&wait, kill) in waits.iter().flat_map(|wait| [(wait, false), (wait, true)]) {
+            let row = format!("{first:?}, {wait:?}, kill {kill}");
+            let case = &home.join(row.replace([':', ' ', ','], "-"));
+            std::fs::create_dir_all(case).unwrap();
+            let (fx, stub, progress) = stub_fixture(case, Attach::Running);
+            stub.gone_with(Error::new(ErrorKind::Io, VM_FAILED));
+            stub.end_as(AwaitEndOutcome::Failed(Error::new(ErrorKind::Io, VM_FAILED)));
+            stub.gone_as(AwaitGoneOutcome::ProcessRemains);
+            match first {
+                First::FindsItGone => stub.answer(Attach::Gone),
+                First::CleansUp => stub.kill_as(KillOutcome::ProcessRemains),
+                First::FailsToCleanUp => stub.fail(&["kill"]),
+            }
+            let dir = instance_in(&fx, "foo", case);
+            record_machine(&dir, &running_machine(home, refused_addr()));
+            let instance = Instance::open_in(&fx.engine, "foo").unwrap();
+            let options = StopOptions { wait, kill };
+
+            let error = instance.stop(&options).expect_err(&row);
+
+            assert_eq!(error.kind(), ErrorKind::Io, "{row}: {error}");
+            assert_eq!(
+                error.message(),
+                format!("{says} (serial log: {})", log.display()),
+                "{row}"
+            );
+            assert!(dir.record().unwrap().machine.is_some(), "{row}: no longer recorded");
+
+            stub.answer(Attach::Gone);
+            if wait != NO_TIMEOUT {
+                let error = instance.stop(&options).expect_err(&row);
+                assert_eq!(error.kind(), ErrorKind::TimedOut, "{row}: {error}");
+                assert!(!error.message().contains(VM_FAILED), "{row}: {error}");
+            }
+            stub.gone_as(AwaitGoneOutcome::Gone);
+            instance.stop(&options).expect(&row);
+            assert!(dir.record().unwrap().machine.is_none(), "{row}: still recorded");
+            assert_eq!(progress.warnings(), Vec::<String>::new(), "{row}");
+        }
+    }
+}
+
 /// A VM whose end cannot be observed may still run, and nothing was sent to its guest.
 #[skuld::test]
 fn a_stop_whose_watch_of_the_vm_fails_before_the_command_is_sent_asks_again(#[fixture(unicode_home)] home: &Path) {

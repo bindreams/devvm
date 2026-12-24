@@ -144,7 +144,7 @@ impl StubBackend {
         *self.gone.lock().unwrap() = outcome;
     }
 
-    /// From now on `failure_of` answers `error`.
+    /// The next `take_failure` answers `error`, and later ones answer `None`.
     pub fn gone_with(&self, error: Error) {
         *self.failure.lock().unwrap() = Some(error);
     }
@@ -213,8 +213,8 @@ impl Backend for StubBackend {
     }
 
     /// As [`StubBackend::gone_with`] says, `None` by default.
-    fn failure_of(&self, _rec: &MachineRecord) -> Option<Error> {
-        self.failure.lock().unwrap().clone()
+    fn take_failure(&self, _rec: &MachineRecord) -> Option<Error> {
+        self.failure.lock().unwrap().take()
     }
 
     /// Counted; a wait without a bound sees the end, whatever [`StubBackend::gone_as`] says.

@@ -229,6 +229,7 @@ impl Instance {
                     dir,
                     &op,
                     &*guest,
+                    &**backend,
                     &mut *running,
                     &bounds,
                     recorded.shutdown_requested,
@@ -240,12 +241,17 @@ impl Instance {
                 outcome
             }
             // The record is stale.
-            FindOrAwaitGoneOutcome::Gone => match backend.failure_of(machine) {
+            FindOrAwaitGoneOutcome::Gone => match backend.take_failure(machine) {
                 Some(error) => StopOutcome::Failed(error.of_guest(&machine.serial_log)),
                 None => StopOutcome::Ended,
             },
             FindOrAwaitGoneOutcome::ProcessRemains => {
-                return Err(ops::process_remains_in_time(&machine.serial_log).with_step(ops::START_WAITS));
+                let log = &machine.serial_log;
+                let error = match backend.take_failure(machine) {
+                    Some(failure) => ops::naming_process(failure.of_guest(log), log),
+                    None => ops::process_remains_in_time(log),
+                };
+                return Err(error.with_step(ops::START_WAITS));
             }
         };
         ops::retire(&self.engine, dir, &op, machine, outcome).map(Some)

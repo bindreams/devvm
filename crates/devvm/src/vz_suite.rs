@@ -114,8 +114,8 @@ impl Backend for Recording {
         self.inner.await_gone_by(rec, deadline)
     }
 
-    fn failure_of(&self, rec: &MachineRecord) -> Option<crate::Error> {
-        self.inner.failure_of(rec)
+    fn take_failure(&self, rec: &MachineRecord) -> Option<crate::Error> {
+        self.inner.take_failure(rec)
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -610,7 +610,7 @@ fn a_helper_killed_by_a_signal_leaves_a_failed_wait_and_a_machine_whose_end_is_n
 
     assert!(error.message().contains("ended without saying how"), "{error}");
     machine.kill(None).unwrap();
-    let failure = target.backend().failure_of(&record);
+    let failure = target.backend().take_failure(&record);
     assert!(failure.is_none(), "{failure:?}");
 }
 

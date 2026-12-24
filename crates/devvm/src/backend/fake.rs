@@ -461,7 +461,7 @@ impl Backend for FakeBackend {
     }
 
     /// Not known, as QEMU's is not.
-    fn failure_of(&self, _record: &MachineRecord) -> Option<Error> {
+    fn take_failure(&self, _record: &MachineRecord) -> Option<Error> {
         None
     }
 

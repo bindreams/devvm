@@ -11,7 +11,7 @@ use crate::access::{
     humanly, is_vm_exited,
 };
 use crate::backend::{
-    AwaitEndOutcome, KillOutcome, MACOS_PROCESS_END_BOUND, Machine, MachineRecord, NOT_ASKED, RequestBounds,
+    AwaitEndOutcome, Backend, KillOutcome, MACOS_PROCESS_END_BOUND, Machine, MachineRecord, NOT_ASKED, RequestBounds,
     process_remains_text,
 };
 use crate::contain::VmProcess;
@@ -179,14 +179,18 @@ impl StopBounds {
 
 /// Who ends a machine.
 #[derive(Clone, Copy)]
-enum Stopper {
-    /// [`Instance::stop`](crate::Instance::stop).
-    Command { kill: bool, no_wait: bool },
+enum Stopper<'a> {
+    /// [`Instance::stop`](crate::Instance::stop) of a machine of `backend`.
+    Command {
+        kill: bool,
+        no_wait: bool,
+        backend: &'a dyn Backend,
+    },
     /// A build. It kills a VM that fails to shut down.
     Build,
 }
 
-impl Stopper {
+impl Stopper<'_> {
     /// `error`, which names a process that remains, with what becomes of that process.
     fn naming_who_waits(self, error: Error) -> Error {
         match self {
@@ -216,6 +220,7 @@ pub(super) fn stop(
     dir: &InstanceDir,
     op: &OpExclusive,
     guest: &dyn GuestOs,
+    backend: &dyn Backend,
     machine: &mut dyn Machine,
     bounds: &StopBounds,
     found: bool,
@@ -232,7 +237,8 @@ pub(super) fn stop(
         return Ok(None);
     };
     let no_wait = matches!(bounds, StopBounds::NoWait(_));
-    let outcome = end(after, Stopper::Command { kill, no_wait }, machine, &task)?;
+    let stopper = Stopper::Command { kill, no_wait, backend };
+    let outcome = end(after, stopper, machine, &task)?;
     if let StopOutcome::Ended = outcome {
         task.finish();
     }
@@ -321,7 +327,7 @@ const BY_ITSELF: &str = "the VM ended by itself";
 
 /// Ends `machine` as `stopper` does once its request has ended as `after` says, under the `task` of the caller, who
 /// finishes it.
-fn end(after: AfterRequest, stopper: Stopper, machine: &mut dyn Machine, task: &Task) -> Result<StopOutcome> {
+fn end(after: AfterRequest, stopper: Stopper<'_>, machine: &mut dyn Machine, task: &Task) -> Result<StopOutcome> {
     let serial_log = machine.record().serial_log;
     let (error, vm_failed) = match after {
         AfterRequest::Ended => return Ok(StopOutcome::Ended),
@@ -341,7 +347,12 @@ fn end(after: AfterRequest, stopper: Stopper, machine: &mut dyn Machine, task: &
     } else {
         "killing the VM"
     });
-    let killed = match machine.kill(Some(Instant::now() + MACOS_PROCESS_END_BOUND)) {
+    let killed = machine.kill(Some(Instant::now() + MACOS_PROCESS_END_BOUND));
+    if let (Stopper::Command { backend, .. }, true) = (stopper, vm_failed) {
+        // This stop reports it, and the machine may stay recorded for the next command to find.
+        drop(backend.take_failure(&machine.record()));
+    }
+    let killed = match killed {
         Ok(killed) => killed,
         Err(failed) if vm_failed => {
             return Err(error.with_step_naming(&failed, |failed| format!("cleaning up failed as well ({failed})")));
@@ -364,7 +375,7 @@ fn end(after: AfterRequest, stopper: Stopper, machine: &mut dyn Machine, task: &
 }
 
 /// `error` of a VM that has ended, naming macOS's process for it, which still holds `serial_log`.
-fn naming_process(error: Error, serial_log: &Path) -> Error {
+pub(super) fn naming_process(error: Error, serial_log: &Path) -> Error {
     let remains = process_remains_text(serial_log, error.serial_log());
     error.with_step(remains)
 }
