@@ -24,13 +24,12 @@ mod control_tests;
 /// helper's protocol names the same value (held to it by a test).
 const VZ_VM_LIMIT_EXCEEDED: i64 = 6;
 
-/// The domain of Virtualization.framework's own errors, `VZErrorDomain`, as the helper's protocol names it.
+/// Virtualization.framework's own errors; a test holds it to the helper's protocol.
 const VZ_ERROR_DOMAIN: &str = "VZErrorDomain";
 
 /// The text of [`VZ_VM_LIMIT_EXCEEDED`].
 pub(crate) const TWO_VM_LIMIT: &str = "macOS allows two running macOS VMs; stop one of them";
 
-/// The domain of an `OSStatus`, `NSOSStatusErrorDomain`.
 const OS_STATUS_ERROR_DOMAIN: &str = "NSOSStatusErrorDomain";
 
 /// Security.framework's `errSecInteractionNotAllowed`: a key is in a locked keychain, or is to be made in one. macOS
@@ -41,7 +40,6 @@ const INTERACTION_NOT_ALLOWED: i64 = -25308;
 const KEYCHAIN_LOCKED: &str = "macOS cannot use your login keychain because it is locked; log in at the Mac's screen, \
                                or run `security unlock-keychain login.keychain` over SSH";
 
-/// The README's section on macOS guests.
 const MACOS_GUESTS: &str = "https://github.com/bindreams/devvm#macos-guests";
 
 #[derive(Clone, Debug, Serialize)]
@@ -106,7 +104,6 @@ pub(crate) enum Event {
     },
 }
 
-/// One of Apple's errors, an `NSError`.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub(crate) struct NsError {
     pub domain: String,
@@ -157,8 +154,7 @@ fn error_of(message: &str, errors: &[NsError]) -> Error {
     )
 }
 
-/// `message`, and in brackets the domain and code of each of `errors`, with its text for all but the first, whose text
-/// begins `message`.
+/// `message [domain code; domain code: text; …]`: `message` already begins with the first error's text.
 fn with_errors(message: &str, errors: &[NsError]) -> String {
     let Some((first, beneath)) = errors.split_first() else {
         return message.to_owned();

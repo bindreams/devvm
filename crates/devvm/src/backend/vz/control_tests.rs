@@ -181,7 +181,6 @@ fn vz_failure(code: i64, message: &str) -> Event {
     }
 }
 
-/// A failure of the helper's own.
 fn helper_failure(message: &str) -> Event {
     Event::Error {
         message: message.to_owned(),

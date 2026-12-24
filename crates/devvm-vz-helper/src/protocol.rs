@@ -128,7 +128,6 @@ pub enum Event {
     },
 }
 
-/// One `NSError`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NsError {
     pub domain: String,

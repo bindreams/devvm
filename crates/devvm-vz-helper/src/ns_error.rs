@@ -24,7 +24,7 @@ pub fn chain(error: &NSError) -> (NsError, Vec<NsError>) {
     (first, beneath)
 }
 
-/// The description, with the reason and the debug description where it leaves them out: Security.framework names what
+/// The description, with the reason and the debug description where it leaves them out. Security.framework can name what
 /// failed only in the latter.
 fn text(error: &NSError) -> String {
     let mut text = error.localizedDescription().to_string();
