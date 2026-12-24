@@ -361,7 +361,7 @@ fn extra_disks_reach_the_guest_and_a_read_only_one_refuses_writes(
 
 /// The framework refuses the disk before there is a VM.
 #[skuld::test]
-fn a_start_on_a_damaged_disk_fails_with_apples_error(
+fn a_start_on_a_damaged_disk_fails_with_apples_error_and_names_the_disk(
     #[fixture(vz_slot)] _slot: &Slot,
     #[fixture(signed)] signed: &Signed,
     #[fixture(installed)] installed: &Installed,
@@ -372,10 +372,11 @@ fn a_start_on_a_damaged_disk_fails_with_apples_error(
     let mut helper = Helper::spawn(&signed.binary, &bundle, &["run"]);
     helper.send(&Request::Start { provision: None });
     let event = helper.next(VM_BOUND, "starting a VM on a damaged disk");
-    let Event::Error { errors, .. } = &event else {
+    let Event::Error { message, errors } = &event else {
         panic!("a VM started on a damaged disk: {event:?}")
     };
     assert!(!errors.is_empty(), "no error of Apple's: {event:?}");
+    assert!(message.contains(&bundle.disk().display().to_string()), "{message}");
     assert_eq!(helper.exit().code(), Some(1));
     assert_vm_ends(&helper);
 }

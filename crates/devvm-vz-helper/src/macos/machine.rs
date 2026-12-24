@@ -14,12 +14,12 @@ use objc2::runtime::{AnyClass, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_foundation::{NSError, NSString};
 use objc2_virtualization::{
-    VZDiskImageStorageDeviceAttachment, VZMacGuestProvisioningOptions, VZMacOSVirtualMachineStartOptions,
-    VZUSBMassStorageDevice, VZUSBMassStorageDeviceConfiguration, VZVirtualMachine, VZVirtualMachineDelegate,
+    VZMacGuestProvisioningOptions, VZMacOSVirtualMachineStartOptions, VZUSBMassStorageDevice,
+    VZUSBMassStorageDeviceConfiguration, VZVirtualMachine, VZVirtualMachineDelegate,
 };
 
-use super::bundle::{Bundle, file_url};
-use super::configuration::{Hardware, configuration};
+use super::bundle::Bundle;
+use super::configuration::{Hardware, configuration, disk_attachment};
 use super::control::{ConnectionId, Events, finish};
 use super::{Shared, sendable};
 
@@ -216,15 +216,9 @@ fn start_options(provision: Option<Provision>) -> Result<Retained<VZMacOSVirtual
 }
 
 fn usb_device(disk: &Path) -> Result<Retained<VZUSBMassStorageDevice>, Failure> {
-    // SAFETY: new objects over a file URL; the framework reports a file it cannot open as an error.
-    let url = file_url(disk)?;
+    let attachment = disk_attachment(disk, false)?;
+    // SAFETY: new objects over a new attachment.
     unsafe {
-        let attachment = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_error(
-            VZDiskImageStorageDeviceAttachment::alloc(),
-            &url,
-            false,
-        )
-        .map_err(|e| Failure::ns(&e))?;
         let configuration = VZUSBMassStorageDeviceConfiguration::initWithAttachment(
             VZUSBMassStorageDeviceConfiguration::alloc(),
             &attachment,
