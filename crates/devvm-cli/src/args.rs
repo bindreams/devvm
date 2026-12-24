@@ -199,7 +199,7 @@ pub enum Cmd {
         #[arg(long, value_parser = parse_arch)]
         arch: Option<Arch>,
     },
-    /// Check this host: accelerator, disk space, ssh, git, QEMU.
+    /// Check this host: accelerator, disk space, ssh, git, QEMU and, on a Mac, the macOS VM helper.
     Doctor,
 }
 
