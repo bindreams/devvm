@@ -132,6 +132,38 @@ fn a_taken_ending_is_told_once(#[fixture(unicode_home)] home: &Path) {
     assert_eq!(progress.warnings(), Vec::<String>::new());
 }
 
+/// The person can still look at the file that the warning names. A launch forgets it.
+#[skuld::test]
+fn a_taken_file_that_does_not_say_how_the_vm_ended_stays(#[fixture(unicode_home)] home: &Path) {
+    let file = ending_file(&home.join("serial.log"));
+    for text in ["", "no event", &Event::Running.to_line()] {
+        std::fs::write(&file, text).unwrap();
+        let progress = MemoryProgress::default();
+
+        let ended = take(&file, &progress);
+
+        assert!(ended.is_none(), "{text:?}: {ended:?}");
+        assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), Some(text));
+        assert_eq!(progress.warnings().len(), 1, "{text:?}: {:?}", progress.warnings());
+    }
+}
+
+/// A directory in the file's place cannot be read. An attempt to delete it as a file would be a second warning.
+#[skuld::test]
+fn a_taken_file_that_cannot_be_read_is_not_deleted(#[fixture(unicode_home)] home: &Path) {
+    let file = ending_file(&home.join("serial.log"));
+    std::fs::create_dir(&file).unwrap();
+    let progress = MemoryProgress::default();
+
+    let ended = take(&file, &progress);
+
+    assert!(ended.is_none(), "{ended:?}");
+    let [warning] = &progress.warnings()[..] else {
+        panic!("{:?}", progress.warnings());
+    };
+    assert!(warning.starts_with("cannot read "), "{warning}");
+}
+
 #[skuld::test]
 fn a_forgotten_file_is_gone_and_one_that_cannot_be_deleted_is_an_error(#[fixture(unicode_home)] home: &Path) {
     let file = ending_file(&home.join("serial.log"));

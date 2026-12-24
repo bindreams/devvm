@@ -25,13 +25,14 @@ pub(super) fn forget(file: &Path) -> Result<()> {
     }
 }
 
-/// [`read`], after which `file` is gone; one that cannot be deleted is warned of.
+/// [`read`], after which a `file` that says how the helper ended is gone; one that cannot be deleted is warned of. A file
+/// that does not say it stays until a launch [`forget`]s it.
 pub(super) fn take(file: &Path, progress: &dyn Progress) -> Option<Result<()>> {
-    let ended = read(file, progress);
+    let ended = read(file, progress)?;
     if let Err(e) = forget(file) {
         progress.warn(e.message());
     }
-    ended
+    Some(ended)
 }
 
 /// How the helper that `file` is for ended, once it has exited; the inner error is what its VM, or its install, failed
