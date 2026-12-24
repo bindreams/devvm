@@ -399,9 +399,10 @@ fn a_disk_another_running_vm_uses_is_refused_naming_it(
     let mut refused = Helper::spawn(&signed.binary, &second, &["run", "--disk", &disk_arg]);
     refused.send(&Request::Start { provision: None });
     let event = refused.next(VM_BOUND, "starting a VM on a disk another VM uses");
-    let Event::Error { message, .. } = &event else {
+    let Event::Error { message, errors } = &event else {
         panic!("a VM started on a disk another VM uses: {event:?}")
     };
+    assert!(!errors.is_empty(), "no error of Apple's: {event:?}");
     assert!(message.contains(&disk_arg), "{message}");
     let own = second.disk().display().to_string();
     assert!(!message.contains(&own), "{message}");
@@ -516,7 +517,10 @@ fn a_failed_install_reports_its_error_and_removes_what_it_made(
     let mut helper = Helper::spawn(&signed.binary, &bundle, &["install", "--ipsw", &ipsw()]);
     helper.send(&Request::Start { provision: None });
     let event = after_progress(&mut helper, "installing onto a small disk");
-    assert!(matches!(event, Event::Error { .. }), "{event:?}");
+    let Event::Error { errors, .. } = &event else {
+        panic!("macOS installed onto a small disk: {event:?}")
+    };
+    assert!(!errors.is_empty(), "no error of Apple's: {event:?}");
     assert!(!helper.exit().success());
     assert_install_files_removed(&bundle);
 }
