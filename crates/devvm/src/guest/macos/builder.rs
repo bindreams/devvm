@@ -397,7 +397,7 @@ impl<'a> Build<'a> {
                     password,
                 )?;
                 self.task.status(format!("shutting the {EDITOR_BASE} guest down"));
-                shut_down_by_command(&MacosGuest, &session, &MacosGuest::shutdown_command(), &mut machine)
+                self.shut_down(&session, &mut machine)
             });
         match edited {
             Ok(()) => Ok(()),
@@ -436,12 +436,24 @@ impl<'a> Build<'a> {
                     &password,
                 )?;
                 self.task.status("shutting down");
-                shut_down_by_command(&MacosGuest, &session, &MacosGuest::shutdown_command(), &mut *machine)
+                self.shut_down(&session, &mut *machine)
             });
         match provisioned {
             Ok(()) => Ok(()),
             Err(error) => Err(self.failed(error, machine.kill(None), &record.serial_log)),
         }
+    }
+
+    /// Has the guest of `session` shut itself down and waits for the end of `machine`, its VM ([`shut_down_by_command`]).
+    fn shut_down(&self, session: &SshSession, machine: &mut dyn Machine) -> Result<()> {
+        shut_down_by_command(
+            &MacosGuest,
+            session,
+            &MacosGuest::shutdown_command(),
+            machine,
+            self.ctx.boot_bound,
+            &self.task,
+        )
     }
 
     /// `error` of a machine that was then killed with `killed` ([`after_kill`]), with a copy of its serial log `log` kept.

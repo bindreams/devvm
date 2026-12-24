@@ -765,22 +765,55 @@ fn connect_unless_gone(
     }
 }
 
-/// Runs `guest`'s shutdown `command` over `session`, a connection to `machine`, as [`run_shutdown_command`] does, then
-/// waits for the machine's end.
+/// Shuts down `machine`, the VM of a build's step, by running `guest`'s shutdown `command` over `session`, a connection to
+/// it: within `boot_bound` the command is sent, and within [`BUILD_SHUTDOWN_BOUND`] the guest is off, both from now, as
+/// in [`shut_down`]. On an error the machine may still run and is the caller's to kill, also when the VM failed.
 pub(crate) fn shut_down_by_command(
     guest: &dyn GuestOs,
     session: &SshSession,
     command: &Command,
     machine: &mut dyn Machine,
+    boot_bound: Duration,
+    task: &Task,
 ) -> Result<()> {
-    // The deadline of the connect must not end the shutdown command.
-    session.lift_deadline();
+    let sent = Deadline::start(boot_bound)?;
+    let ended = Deadline::start(BUILD_SHUTDOWN_BOUND)?;
+    shut_down_over(guest, session, command, machine, sent, ended, task)
+}
+
+/// [`shut_down_by_command`] with the command `sent` and the guest off by `ended`.
+fn shut_down_over(
+    guest: &dyn GuestOs,
+    session: &SshSession,
+    command: &Command,
+    machine: &mut dyn Machine,
+    sent: Deadline,
+    ended: Deadline,
+    task: &Task,
+) -> Result<()> {
+    // In place of the connect's, which must not end the shutdown command.
+    session.set_deadline(Some(sent.clone()));
     let command = guest.command_line(command)?;
     let asked = session
         .open_exec(command.clone())
-        .and_then(|channel| run_shutdown_command(channel, &command, None));
-    silence_is_going_down(asked)?;
-    machine.await_end()
+        .and_then(|channel| run_shutdown_command(channel, &command, Some(ended.clone())));
+    let serial_log = machine.record().serial_log;
+    if let Err(request) = silence_is_going_down(asked) {
+        let bounds = StopBounds::Within { sent, ended };
+        let unconfirmed = Unconfirmed::of(request, &bounds, false);
+        return Err(match machine.await_end_by(Instant::now()) {
+            Ok(AwaitEndOutcome::Failed(failure)) => {
+                naming_unconfirmed(failure, Some(&unconfirmed)).of_guest(&serial_log)
+            }
+            Ok(_) => unconfirmed.into_error(&serial_log),
+            Err(look) => naming_look(unconfirmed.into_error(&serial_log), &look),
+        });
+    }
+    match await_power_off(&ended, None, machine, task) {
+        AfterRequest::Ended => Ok(()),
+        AfterRequest::ProcessRemains => Err(process_remains_in_time(&serial_log)),
+        AfterRequest::Fails(error) | AfterRequest::VmFailed(error) => Err(error.of_guest(&serial_log)),
+    }
 }
 
 /// Runs a guest's shutdown `command` over `channel`, opened for it. The session's deadline covers

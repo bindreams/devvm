@@ -9,11 +9,12 @@ use secrecy::ExposeSecret;
 
 use super::ops_tests::shut_down_by;
 use super::requested_tests::mark;
-use super::{BUILD_SHUTDOWN_BOUND, StopBounds, StopOutcome, request_shutdown, shut_down};
-use crate::access::session::session_tests::deadline_on_demand;
-use crate::access::{Keepalive, RequestError, VmExit, WaitError};
+use super::{BUILD_SHUTDOWN_BOUND, StopBounds, StopOutcome, reach, request_shutdown, shut_down};
+use super::{shut_down_by_command, shut_down_over};
+use crate::access::session::session_tests::{deadline_on_demand, wait_until_passed};
+use crate::access::{Deadline, Keepalive, RequestError, SshSession, VmExit, WaitError};
 use crate::backend::table::table_tests::as_qemu;
-use crate::backend::{AwaitEndOutcome, AwaitGoneOutcome, Backend, KillOutcome, MachineRecord, NOT_ASKED};
+use crate::backend::{AwaitEndOutcome, AwaitGoneOutcome, Backend, KillOutcome, Machine, MachineRecord, NOT_ASKED};
 use crate::engine::engine_tests::{
     EngineFixture, dead_machine, engine_with_bound, instance_in, record_machine, running_machine, stub_fixture,
     watch_with,
@@ -23,13 +24,13 @@ use crate::engine::{DEFAULT_BOOT_BOUND, NoHooks};
 use crate::exit::{ExitStatus, ExitWidth, conclude};
 use crate::instance::dir::InstanceDir;
 use crate::instance::record::record_tests::unfinished;
-use crate::progress::Total;
+use crate::progress::{Task, Total};
 use crate::test_support::fixtures::{ChannelProgress, unicode_home};
 use crate::test_support::host::TestHost;
 use crate::test_support::sshd::{SshdOptions, TestSshd, refused_addr};
 use crate::test_support::stub_backend::{Attach, StubBackend, WaitKind};
 use crate::vm::vm_tests::queued;
-use crate::{Error, ErrorKind, Instance, StopOptions, StopWait};
+use crate::{Command, Error, ErrorKind, Instance, StopOptions, StopWait};
 
 /// What an error that names the serial log says of macOS's process for a VM that has ended.
 const PROCESS_HOLDS: &str = "the VM has ended, but macOS's process for it still holds its serial log";
@@ -937,6 +938,150 @@ fn a_build_asks_again_after_a_session_that_ended_before_the_command_was_sent(#[f
     assert!(matches!(ended, Ok(StopOutcome::Ended)));
     assert_eq!(fx.server.connections(), 2);
     assert_eq!(fx.server.commands(), ["exit 0"]);
+}
+
+/// The session and the machine of a guest whose shutdown command is `command`, and a task, handed to `end`.
+fn with_session<R>(
+    home: &Path,
+    command: &str,
+    then: Then,
+    end: impl FnOnce(&EngineFixture, &SshSession, &Command, &mut dyn Machine, &Task) -> R,
+) -> (R, Arc<StubBackend>) {
+    let (fx, stub, instance) = shut_down_by(home, command);
+    state(&stub, Request::Answered, then, Kill::No);
+    let op = instance.dir().op_exclusive().unwrap();
+    let record = instance.dir().record().unwrap();
+    let (mut running, session) = reach(&fx.engine, instance.dir(), &record, &op).unwrap();
+    let task = fx.engine.progress().task("the step", Total::Unknown);
+    let ended = end(&fx, &session, &Command::new([command]), &mut *running.machine, &task);
+    drop(task);
+    (ended, stub)
+}
+
+/// The base of a macOS guest, and the guest that edits its disk, power off within the time of any other step's guest.
+#[skuld::test]
+fn a_build_that_shuts_a_guest_down_over_its_session_bounds_the_power_off(#[fixture(unicode_home)] home: &Path) {
+    let before = Instant::now();
+    let (ended, stub) = with_session(home, "exit 0", Then::StaysUp, |fx, session, command, machine, task| {
+        let guest = fx.engine.guests().os(crate::GuestKind::Linux).unwrap();
+        shut_down_by_command(&*guest, session, command, machine, HOUR, task)
+    });
+    let during = [before, Instant::now()];
+
+    let [(WaitKind::End, end)] = stub.deadlines()[..] else {
+        panic!("{:?}", stub.deadlines());
+    };
+    assert_bounded("the power-off", end, BUILD_SHUTDOWN_BOUND, during);
+    let error = ended.expect_err("the guest stays up");
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    let log = home.join("serial.log");
+    let text = format!("the guest did not power off within 2h (serial log: {})", log.display());
+    assert_eq!(error.message(), text);
+    assert_eq!(stub.calls(), ["attach", "await_end"], "the kill is the caller's");
+}
+
+/// How a build's guest that is asked over its session ends, by the shutdown command and what the VM then does.
+#[skuld::test]
+fn a_build_that_shuts_a_guest_down_over_its_session_says_why_it_failed(#[fixture(unicode_home)] home: &Path) {
+    /// Its kind, and what it names.
+    type Failure = (ErrorKind, &'static [&'static str]);
+    let rows: [(&str, Then, Option<Failure>); 6] = [
+        ("exit 0", Then::PowersOff, None),
+        ("drop-connection", Then::PowersOff, None),
+        ("exit 0", Then::VmFails, Some((ErrorKind::Io, &[VM_FAILED]))),
+        ("exit 0", Then::VmStops, Some((ErrorKind::Unavailable, &[VM_STOPPED]))),
+        (
+            "exit 0",
+            Then::ProcessRemains,
+            Some((ErrorKind::TimedOut, &[PROCESS_HOLDS])),
+        ),
+        (
+            "exit 3",
+            Then::PowersOff,
+            Some((
+                ErrorKind::Unavailable,
+                &["exit code 3", "the request to shut down was refused"],
+            )),
+        ),
+    ];
+    for (n, (command, then, expected)) in rows.into_iter().enumerate() {
+        let row = format!("{command}, {then:?}");
+        let home = &home.join(n.to_string());
+        std::fs::create_dir_all(home).unwrap();
+
+        let (ended, stub) = with_session(home, command, then, |fx, session, command, machine, task| {
+            let guest = fx.engine.guests().os(crate::GuestKind::Linux).unwrap();
+            shut_down_by_command(&*guest, session, command, machine, HOUR, task)
+        });
+
+        match (ended, expected) {
+            (Ok(()), None) => {}
+            (Err(error), Some((kind, names))) => {
+                assert_eq!(error.kind(), kind, "{row}: {error}");
+                for name in names {
+                    assert!(error.message().contains(name), "{row}: {error}");
+                }
+                assert_eq!(
+                    error.serial_log(),
+                    Some(home.join("serial.log").as_path()),
+                    "{row}: {error}"
+                );
+            }
+            (ended, _) => panic!("{row}: {ended:?}"),
+        }
+        assert!(!stub.calls().contains(&"kill".to_owned()), "{row}");
+    }
+}
+
+/// A deadline that has passed, for a wait that starts now.
+fn passed() -> Deadline {
+    let (deadline, lets_pass) = deadline_on_demand();
+    lets_pass.now();
+    wait_until_passed(deadline.clone());
+    deadline
+}
+
+/// The time for the power-off ends the wait for the command's answer too. This answer would be a refusal.
+#[skuld::test]
+fn a_build_waits_for_the_answer_of_the_shutdown_command_until_the_guest_is_to_be_off(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let (ended, stub) = with_session(home, "exit 3", Then::StaysUp, |fx, session, command, machine, task| {
+        let guest = fx.engine.guests().os(crate::GuestKind::Linux).unwrap();
+        let sent = Deadline::start(HOUR).unwrap();
+        shut_down_over(&*guest, session, command, machine, sent, passed(), task)
+    });
+
+    let error = ended.expect_err("the guest stays up");
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(
+        error.message().contains("the guest did not power off within"),
+        "{error}"
+    );
+    assert_eq!(stub.calls(), ["attach", "await_end"]);
+}
+
+/// Nothing is run once the time to send the command is over. A VM that failed is why.
+#[skuld::test]
+fn a_build_does_not_send_a_shutdown_command_past_its_time(#[fixture(unicode_home)] home: &Path) {
+    for (then, kind, why) in [
+        (Then::StaysUp, ErrorKind::TimedOut, NOT_ASKED),
+        (Then::VmFails, ErrorKind::Io, VM_FAILED),
+    ] {
+        let home = &home.join(format!("{then:?}"));
+        std::fs::create_dir_all(home).unwrap();
+        let ((ended, commands), _stub) = with_session(home, "exit 0", then, |fx, session, command, machine, task| {
+            let guest = fx.engine.guests().os(crate::GuestKind::Linux).unwrap();
+            let ended = Deadline::start(HOUR).unwrap();
+            let ended = shut_down_over(&*guest, session, command, machine, passed(), ended, task);
+            (ended, fx.server.commands())
+        });
+
+        let error = ended.expect_err("the command is not sent");
+        assert_eq!(error.kind(), kind, "{then:?}: {error}");
+        assert!(error.message().contains(why), "{then:?}: {error}");
+        assert_eq!(commands, Vec::<String>::new(), "{then:?}");
+    }
 }
 
 /// The instance `foo` whose guest is shut down by a command, over an SSH server that never confirms a channel.

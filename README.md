@@ -186,7 +186,8 @@ Each step's result is cached as a layer: a rerun rebuilds from the first step th
 
 After a step, its temporary guest is shut down. If devvm cannot reach the guest within 10 minutes to ask, or the guest is
 not off within 2 hours, its VM is killed, the step is not cached and the build exits 124. The step is cached only if the
-guest flushed its disk and the VM's process then ended without a failure; if not, the build fails.
+guest flushed its disk and the VM's process then ended without a failure; if not, the build fails. The same times hold for
+the guests that prepare a macOS base.
 
 What a recipe file takes (an unknown key is an error):
 
