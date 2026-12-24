@@ -26,7 +26,7 @@ pub(super) fn forget(file: &Path) -> Result<()> {
 }
 
 /// How the helper that `file` is for ended, once it has exited; the inner error is what its VM, or its install, failed
-/// with. `None` when the file does not say: it is not there, holds no last event, or cannot be read, which is warned of.
+/// with. `None` when the file does not say: it is not there, or, with a warning, it cannot be read or holds no last event.
 pub(super) fn read(file: &Path, progress: &dyn Progress) -> Option<Result<()>> {
     let line = match std::fs::read_to_string(file) {
         Ok(line) => line,
@@ -37,15 +37,20 @@ pub(super) fn read(file: &Path, progress: &dyn Progress) -> Option<Result<()>> {
             return None;
         }
     };
-    match Event::parse(&line).ok()? {
-        Event::Stopped | Event::Installed => Some(Ok(())),
-        Event::Error { message, errors } => {
+    let says_nothing = |why: &str| {
+        progress.warn(&format!("{} does not say how the VM ended: {why}", file.display()));
+        None
+    };
+    match Event::parse(&line) {
+        Ok(Event::Stopped | Event::Installed) => Some(Ok(())),
+        Ok(Event::Error { message, errors }) => {
             let error = error_of(&message, &errors);
             let kind = error.kind();
             Some(Err(error.with_context(kind, "the VM ended with an error")))
         }
-        Event::Relay { .. } | Event::Running | Event::UsbAttached | Event::Progress { .. } | Event::State { .. } => {
-            None
-        }
+        Ok(
+            Event::Relay { .. } | Event::Running | Event::UsbAttached | Event::Progress { .. } | Event::State { .. },
+        ) => says_nothing(&format!("{} is no last event", line.trim_end())),
+        Err(e) => says_nothing(e.message()),
     }
 }

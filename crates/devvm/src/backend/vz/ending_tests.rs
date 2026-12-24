@@ -2,22 +2,25 @@
 
 use std::path::Path;
 
-use devvm_vz_helper::protocol::{Event, NsError};
+use devvm_vz_helper::protocol::{Event, NsError, VZ_ERROR_DOMAIN, VZ_VM_LIMIT_EXCEEDED};
 
 use super::{ending_file, forget, read};
 use crate::ErrorKind;
 use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 
-fn unexpected_stop() -> Event {
-    let text = "The virtual machine stopped unexpectedly.".to_owned();
+fn failed_with(code: i64, text: &str) -> Event {
     Event::Error {
-        message: text.clone(),
+        message: text.to_owned(),
         errors: vec![NsError {
-            domain: "VZErrorDomain".to_owned(),
-            code: 1,
-            text,
+            domain: VZ_ERROR_DOMAIN.to_owned(),
+            code,
+            text: text.to_owned(),
         }],
     }
+}
+
+fn unexpected_stop() -> Event {
+    failed_with(1, "The virtual machine stopped unexpectedly.")
 }
 
 const WELL: &str = "it ended well";
@@ -26,23 +29,48 @@ const NOT_KNOWN: &str = "not known";
 #[skuld::test]
 fn a_helper_ended_as_its_file_says(#[fixture(unicode_home)] home: &Path) {
     let whole = unexpected_stop().to_line();
+    let limit = failed_with(VZ_VM_LIMIT_EXCEEDED, "Too many.").to_line();
+    // What the file holds, how the helper ended, and what the warning says of a file that does not tell.
     let cases = [
-        ("the guest shut down", Some(Event::Stopped.to_line()), WELL),
-        ("the install finished", Some(Event::Installed.to_line()), WELL),
+        ("the guest shut down", Some(Event::Stopped.to_line()), WELL, None),
+        ("the install finished", Some(Event::Installed.to_line()), WELL, None),
         (
             "the VM failed",
             Some(whole.clone()),
             "io: the VM ended with an error: the VZ helper failed: The virtual machine stopped unexpectedly. \
                  [VZErrorDomain 1]; see https://github.com/bindreams/devvm#macos-guests",
+            None,
         ),
-        ("no file", None, NOT_KNOWN),
-        ("an empty file", Some(String::new()), NOT_KNOWN),
-        ("a cut line", Some(whole[..whole.len() / 2].to_owned()), NOT_KNOWN),
-        ("no last event", Some(Event::Running.to_line()), NOT_KNOWN),
+        (
+            "the VM was one too many",
+            Some(limit),
+            "unavailable: the VM ended with an error: macOS allows two running macOS VMs; stop one of them (Too many. \
+                 [VZErrorDomain 6])",
+            None,
+        ),
+        ("no file", None, NOT_KNOWN, None),
+        (
+            "an empty file",
+            Some(String::new()),
+            NOT_KNOWN,
+            Some("a line that is not an event"),
+        ),
+        (
+            "a cut line",
+            Some(whole[..whole.len() / 2].to_owned()),
+            NOT_KNOWN,
+            Some("a line that is not an event"),
+        ),
+        (
+            "no last event",
+            Some(Event::Running.to_line()),
+            NOT_KNOWN,
+            Some(r#"{"event":"running"} is no last event"#),
+        ),
     ];
     let file = ending_file(&home.join("serial.log"));
     assert_eq!(file.parent(), Some(home));
-    for (what, text, expected) in cases {
+    for (what, text, expected, warned) in cases {
         match text {
             Some(text) => std::fs::write(&file, text).unwrap(),
             None => assert!(!file.exists()),
@@ -57,7 +85,14 @@ fn a_helper_ended_as_its_file_says(#[fixture(unicode_home)] home: &Path) {
             None => NOT_KNOWN.to_owned(),
         };
         assert_eq!(ended, expected, "{what}");
-        assert_eq!(progress.warnings(), Vec::<String>::new(), "{what}");
+        match (warned, &progress.warnings()[..]) {
+            (None, []) => {}
+            (Some(why), [warning]) => {
+                assert!(warning.contains(&file.display().to_string()), "{what}: {warning}");
+                assert!(warning.contains(why), "{what}: {warning}");
+            }
+            (_, warnings) => panic!("{what}: {warnings:?}"),
+        }
         if file.exists() {
             std::fs::remove_file(&file).unwrap();
         }
