@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use secrecy::{ExposeSecret, SecretString};
 
@@ -21,7 +21,9 @@ use crate::backend::vz::backend::{VzBackend, check_vz_spec};
 use crate::backend::vz::checks::macos_27;
 use crate::backend::vz::control::Provision;
 use crate::backend::vz::storage::DISK;
-use crate::backend::{Backend, Endpoint, KillOutcome, Machine, MachineRecord, MachineSpec, process_remains_text};
+use crate::backend::{
+    Backend, Endpoint, KillOutcome, MACOS_PROCESS_END_BOUND, Machine, MachineRecord, MachineSpec, process_remains_text,
+};
 use crate::contain::Lifetime;
 use crate::engine::build_dir::record_machine;
 use crate::engine::keys::{SSH_USER, ssh_address, target_for};
@@ -339,7 +341,7 @@ impl<'a> Build<'a> {
         });
         match ran {
             Ok(()) => Ok(()),
-            Err(error) => Err(self.failed(error, install.kill(None), &spec.serial_log)),
+            Err(error) => Err(self.failed(error, |by| install.kill(by), &spec.serial_log)),
         }
     }
 
@@ -401,7 +403,7 @@ impl<'a> Build<'a> {
             });
         match edited {
             Ok(()) => Ok(()),
-            Err(error) => Err(self.failed(error, machine.kill(None), &spec.serial_log)),
+            Err(error) => Err(self.failed(error, |by| machine.kill(by), &spec.serial_log)),
         }
     }
 
@@ -440,7 +442,7 @@ impl<'a> Build<'a> {
             });
         match provisioned {
             Ok(()) => Ok(()),
-            Err(error) => Err(self.failed(error, machine.kill(None), &record.serial_log)),
+            Err(error) => Err(self.failed(error, |by| machine.kill(by), &record.serial_log)),
         }
     }
 
@@ -456,8 +458,10 @@ impl<'a> Build<'a> {
         )
     }
 
-    /// `error` of a machine that was then killed with `killed` ([`after_kill`]), with a copy of its serial log `log` kept.
-    fn failed(&self, error: Error, killed: Result<KillOutcome>, log: &Path) -> Error {
+    /// `error` of a machine, which `kill` then kills, leaving a process of macOS's that outlasts
+    /// [`MACOS_PROCESS_END_BOUND`] ([`after_kill`]); a copy of its serial log `log` is kept.
+    fn failed(&self, error: Error, kill: impl FnOnce(Option<Instant>) -> Result<KillOutcome>, log: &Path) -> Error {
+        let killed = kill(Some(Instant::now() + MACOS_PROCESS_END_BOUND));
         self.ctx.keep_serial_log(log, after_kill(error, killed, log))
     }
 

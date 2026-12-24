@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use secrecy::{ExposeSecret, SecretString};
 
@@ -12,8 +12,8 @@ use super::{
 };
 use crate::access::session::session_tests::arm_boot_bound;
 use crate::access::{Deadline, SshSession, VmExit};
-use crate::backend::KillOutcome;
 use crate::backend::vz::storage::DISK;
+use crate::backend::{KillOutcome, MACOS_PROCESS_END_BOUND};
 use crate::copy::heap_tests::sha256_of;
 use crate::engine::engine_tests::running_machine;
 use crate::exit::{ExitStatus, Output};
@@ -270,7 +270,7 @@ fn a_boot_that_fails_in_a_base_build_names_one_serial_log(#[fixture(unicode_home
         let failed = session.err().expect(guest);
         assert_eq!(failed.kind(), ErrorKind::ConnectionLost, "{guest}: {failed}");
 
-        let error = build.failed(failed, Ok(KillOutcome::Ended), &machine.serial_log);
+        let error = build.failed(failed, |_| Ok(KillOutcome::Ended), &machine.serial_log);
 
         for once in ["(serial log: ", "the end of the serial log:"] {
             assert_eq!(error.message().matches(once).count(), 1, "{guest}: {error}");
@@ -278,6 +278,31 @@ fn a_boot_that_fails_in_a_base_build_names_one_serial_log(#[fixture(unicode_home
         let kept = error.serial_log().expect(guest);
         assert!(kept.starts_with(ctx.dirs.logs()), "{guest}: {error}");
     }
+}
+
+/// macOS's process for a VM can outlast it; the build that failed does not wait for it without a limit.
+#[skuld::test]
+fn a_failed_base_build_leaves_a_process_of_macos_that_does_not_end(#[fixture(unicode_home)] home: &Path) {
+    let (builder, _) = builder(home, 27);
+    let ctx = build_ctx(home, Arch::Arm64);
+    let build = Build::new(&builder, &ctx).unwrap();
+    let log = home.join("serial.log");
+    std::fs::write(&log, "booting\n").unwrap();
+    let mut asked = None;
+
+    let before = Instant::now();
+    let kill = |by| {
+        asked = by;
+        Ok(KillOutcome::ProcessRemains)
+    };
+    let error = build.failed(Error::new(ErrorKind::TimedOut, "it failed"), kill, &log);
+    let after = Instant::now();
+
+    let by = asked.expect("the kill has a limit");
+    assert!((before + MACOS_PROCESS_END_BOUND..=after + MACOS_PROCESS_END_BOUND).contains(&by));
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(error.message().starts_with("it failed"), "{error}");
+    assert_ne!(error.message(), "it failed", "it does not name the process");
 }
 
 /// The person asked for another release than the one of the guest that fails.
