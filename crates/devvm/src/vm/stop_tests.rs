@@ -437,6 +437,34 @@ fn a_stop_of_a_vm_that_had_ended_reports_the_process_that_remains(#[fixture(unic
     }
 }
 
+/// Whether the VM failed is then not known, and a stop without `--kill` leaves it.
+#[skuld::test]
+fn a_wait_without_a_limit_that_fails_names_the_look_that_failed_too(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Running);
+    let dir = instance_in(&fx, "foo", home);
+    record_machine(&dir, &running_machine(home, refused_addr()));
+    stub.fail(&["await_end"]);
+
+    let error = Instance::open_in(&fx.engine, "foo")
+        .unwrap()
+        .stop(&StopOptions {
+            wait: NO_TIMEOUT,
+            kill: false,
+        })
+        .expect_err("the wait fails");
+
+    let refuses = "the stub machine refuses to await_end";
+    let log = home.join("serial.log");
+    assert_eq!(
+        error.message(),
+        format!(
+            "{refuses}; looking whether the VM has ended failed (io: {refuses}) (serial log: {})",
+            log.display()
+        )
+    );
+    assert_eq!(stub.calls(), ["attach", "request_shutdown", "await_end", "await_end"]);
+}
+
 /// The failure is reported once, by the first stop that learns of it: from the wait for the end or from the machine that is
 /// gone.
 #[skuld::test]
@@ -985,7 +1013,8 @@ fn a_build_that_shuts_a_guest_down_over_its_session_bounds_the_power_off(#[fixtu
 fn a_build_that_shuts_a_guest_down_over_its_session_says_why_it_failed(#[fixture(unicode_home)] home: &Path) {
     /// Its kind, and what it names.
     type Failure = (ErrorKind, &'static [&'static str]);
-    let rows: [(&str, Then, Option<Failure>); 6] = [
+    const REFUSED: &str = "the request to shut down was REFUSED";
+    let rows: [(&str, Then, Option<Failure>); 8] = [
         ("exit 0", Then::PowersOff, None),
         ("drop-connection", Then::PowersOff, None),
         ("exit 0", Then::VmFails, Some((ErrorKind::Io, &[VM_FAILED]))),
@@ -998,10 +1027,20 @@ fn a_build_that_shuts_a_guest_down_over_its_session_says_why_it_failed(#[fixture
         (
             "exit 3",
             Then::PowersOff,
+            Some((ErrorKind::Unavailable, &["exit code 3", REFUSED, BY_ITSELF])),
+        ),
+        (
+            "exit 3",
+            Then::ProcessRemains,
             Some((
                 ErrorKind::Unavailable,
-                &["exit code 3", "the request to shut down was refused"],
+                &["exit code 3", REFUSED, BY_ITSELF, PROCESS_HOLDS],
             )),
+        ),
+        (
+            "exit 3",
+            Then::VmFails,
+            Some((ErrorKind::Io, &[VM_FAILED, "exit code 3", REFUSED])),
         ),
     ];
     for (n, (command, then, expected)) in rows.into_iter().enumerate() {
