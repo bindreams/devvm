@@ -8,15 +8,20 @@ use crate::protocol::NsError;
 #[path = "ns_error_tests.rs"]
 mod ns_error_tests;
 
-/// `error`, and then every error beneath it, each followed by its own.
-pub fn chain(error: &NSError) -> Vec<NsError> {
-    let own = NsError {
+/// `error`, and every error beneath it, each followed by its own.
+pub fn chain(error: &NSError) -> (NsError, Vec<NsError>) {
+    let first = NsError {
         domain: error.domain().to_string(),
         code: error.code() as i64,
         text: text(error),
     };
-    let beneath = error.underlyingErrors().into_iter().flat_map(|error| chain(&error));
-    std::iter::once(own).chain(beneath).collect()
+    let mut beneath = Vec::new();
+    for error in error.underlyingErrors() {
+        let (error, its_own) = chain(&error);
+        beneath.push(error);
+        beneath.extend(its_own);
+    }
+    (first, beneath)
 }
 
 /// The description, with the reason and the debug description where it leaves them out: Security.framework names what

@@ -63,23 +63,25 @@ fn a_chain_is_the_error_and_every_error_beneath_it_with_all_their_text() {
 
     assert_eq!(
         chain(&start),
-        [
+        (
             entry(
                 "VZErrorDomain",
                 1,
                 "Internal Virtualization error. The virtual machine failed to start."
             ),
-            entry(
-                "NSOSStatusErrorDomain",
-                -25308,
-                "The operation couldn\u{2019}t be completed. (OSStatus error -25308 - Failed to generate keypair)"
-            ),
-            entry(
-                "NSOSStatusErrorDomain",
-                -25308,
-                "The operation couldn\u{2019}t be completed. (OSStatus error -25308.) <sepk:*>: unable to generate key"
-            ),
-        ]
+            vec![
+                entry(
+                    "NSOSStatusErrorDomain",
+                    -25308,
+                    "The operation couldn\u{2019}t be completed. (OSStatus error -25308 - Failed to generate keypair)"
+                ),
+                entry(
+                    "NSOSStatusErrorDomain",
+                    -25308,
+                    "The operation couldn\u{2019}t be completed. (OSStatus error -25308.) <sepk:*>: unable to generate key"
+                ),
+            ]
+        )
     );
 }
 
@@ -98,7 +100,10 @@ fn a_reason_that_the_description_leaves_out_is_in_the_text() {
 
     assert_eq!(
         chain(&refused),
-        [entry("VZErrorDomain", 2, "Invalid configuration. The disk is bad.")]
+        (
+            entry("VZErrorDomain", 2, "Invalid configuration. The disk is bad."),
+            vec![]
+        )
     );
 }
 
@@ -120,11 +125,9 @@ fn of_several_errors_beneath_one_each_is_followed_by_its_own() {
 
     assert_eq!(
         chain(&top),
-        [
+        (
             entry("top", 1, "t"),
-            entry("first", 1, "f"),
-            entry("deep", 1, "d"),
-            entry("second", 1, "s"),
-        ]
+            vec![entry("first", 1, "f"), entry("deep", 1, "d"), entry("second", 1, "s")]
+        )
     );
 }

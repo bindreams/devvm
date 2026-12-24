@@ -10,8 +10,12 @@ use objc2_virtualization::VZErrorCode;
 
 #[derive(Debug)]
 pub(super) enum Failure {
-    /// An `NSError` from Virtualization.framework or Foundation: its [`ns_error::chain`], and its text with any notes.
-    Ns { message: String, errors: Vec<NsError> },
+    /// An `NSError` from Virtualization.framework or Foundation: its [`ns_error::chain`], and the helper's notes on it.
+    Ns {
+        first: NsError,
+        beneath: Vec<NsError>,
+        notes: Vec<String>,
+    },
     /// One of the helper's own.
     Helper(String),
 }
@@ -24,10 +28,11 @@ impl Failure {
             VZ_ERROR_DOMAIN
         );
         debug_assert_eq!(VZErrorCode::VirtualMachineLimitExceeded.0 as i64, VZ_VM_LIMIT_EXCEEDED);
-        let errors = ns_error::chain(error);
+        let (first, beneath) = ns_error::chain(error);
         Failure::Ns {
-            message: errors[0].text.clone(),
-            errors,
+            first,
+            beneath,
+            notes: Vec::new(),
         }
     }
 
@@ -39,7 +44,7 @@ impl Failure {
             VZ_INVALID_CONFIGURATION
         );
         let note = match &self {
-            Failure::Ns { errors, .. } => extra_disks_note(&errors[0].domain, errors[0].code, disks),
+            Failure::Ns { first, .. } => extra_disks_note(&first.domain, first.code, disks),
             Failure::Helper(_) => None,
         };
         match note {
@@ -49,21 +54,23 @@ impl Failure {
     }
 
     /// The failure, with `note` added to its message.
-    pub(super) fn noted(self, note: &str) -> Failure {
-        match self {
-            Failure::Ns { message, errors } => Failure::Ns {
-                message: format!("{message}; {note}"),
-                errors,
-            },
-            Failure::Helper(message) => Failure::Helper(format!("{message}; {note}")),
+    pub(super) fn noted(mut self, note: &str) -> Failure {
+        match &mut self {
+            Failure::Ns { notes, .. } => notes.push(note.to_owned()),
+            Failure::Helper(message) => *message = format!("{message}; {note}"),
         }
+        self
     }
 
     pub(super) fn event(&self) -> Event {
         match self {
-            Failure::Ns { message, errors } => Event::Error {
-                message: message.clone(),
-                errors: errors.clone(),
+            Failure::Ns { first, beneath, notes } => Event::Error {
+                message: std::iter::once(&first.text)
+                    .chain(notes)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                errors: std::iter::once(first).chain(beneath).cloned().collect(),
             },
             Failure::Helper(message) => Event::Error {
                 message: message.clone(),
@@ -75,9 +82,9 @@ impl Failure {
 
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Failure::Ns { message, errors } => f.write_str(&with_errors(message, errors)),
-            Failure::Helper(message) => f.write_str(message),
+        match self.event() {
+            Event::Error { message, errors } => f.write_str(&with_errors(&message, &errors)),
+            _ => unreachable!("a failure's event is an error"),
         }
     }
 }
