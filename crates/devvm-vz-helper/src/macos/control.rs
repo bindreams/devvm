@@ -79,8 +79,9 @@ pub(super) fn listen(socket: &Path) -> std::io::Result<(Listener, Events)> {
 }
 
 impl Events {
-    /// Queues `event` for connection `to`, if it is still served.
+    /// Queues `event` for connection `to`, if it is still served. An `error` also goes to stderr.
     pub(super) fn answer(&self, to: ConnectionId, event: &Event) {
+        log_error(event);
         let outcome = self.0.state.lock().unwrap().queue(Some(to), event);
         self.0.queued(outcome);
     }
@@ -301,6 +302,15 @@ impl Drop for Ticket {
     }
 }
 
+/// Logs `event` if it is an `error`; whether it is one. Called without the state lock.
+fn log_error(event: &Event) -> bool {
+    let Event::Error { message, errors } = event else {
+        return false;
+    };
+    log!("devvm-vz-helper: {}", with_errors(message, errors));
+    true
+}
+
 /// Removes the socket, queues `event` as the last one, and ends the process with `code` once the served connection has
 /// it or has ended. The VM ends with the process. The socket goes first: once the client has `event`, its path may be a
 /// new helper's. An `error`, and an event no connection takes, also go to stderr.
@@ -313,12 +323,8 @@ pub(super) fn finish(events: &Events, event: &Event, code: i32) -> ! {
     drop(state);
     control.report_removal(removed);
     outcome.report();
-    match event {
-        Event::Error { message, errors } => log!("devvm-vz-helper: {}", with_errors(message, errors)),
-        _ if outcome != QueueOutcome::Queued => {
-            log!("devvm-vz-helper: undelivered: {}", event.to_line().trim_end())
-        }
-        _ => {}
+    if !log_error(event) && outcome != QueueOutcome::Queued {
+        log!("devvm-vz-helper: undelivered: {}", event.to_line().trim_end());
     }
     control.wake();
     let _flushed = control

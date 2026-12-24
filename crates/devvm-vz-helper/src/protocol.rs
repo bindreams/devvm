@@ -12,8 +12,8 @@
 //!
 //! The helper creates the socket at `--control`, which must not exist, and removes it before its last event. It exits
 //! once that event is written to the connection being served, or that connection has ended: a client that stops
-//! reading with its socket full holds the helper until then, so devvm reads each connection to its end. The last event
-//! also goes to stderr when it is an `error` or no connection takes it. After a helper is killed by a signal, devvm
+//! reading with its socket full holds the helper until then, so devvm reads each connection to its end. Every `error`
+//! also goes to stderr, and so does a last event that no connection takes. After a helper is killed by a signal, devvm
 //! removes the socket, and the files an install made in the bundle.
 //!
 //! A helper in `run` mode whose bundle or configuration cannot run answers the first request, whatever it asks, with an

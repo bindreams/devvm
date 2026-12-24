@@ -676,6 +676,27 @@ fn answers_keep_the_order_of_the_lines_they_answer() {
 }
 
 #[skuld::test]
+fn a_refused_request_is_in_the_log_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = Bundle {
+        dir: dir.path().to_owned(),
+    };
+    let mut helper = idle_helper(&bundle);
+    helper.send(&Request::AttachUsb {
+        disk: bundle.dir.join("stick.img"),
+    });
+    let refused = helper.next(ANSWER_BOUND, "attaching a disk with no VM");
+    let Event::Error { message, .. } = &refused else {
+        panic!("{refused:?}")
+    };
+    helper.send(&Request::Kill);
+    assert_eq!(helper.next(ANSWER_BOUND, "killing the helper"), Event::Stopped);
+    assert!(helper.exit().success());
+    let stderr = helper.stderr();
+    assert!(stderr.contains(&format!("devvm-vz-helper: {message}\n")), "{stderr}");
+}
+
+#[skuld::test]
 fn the_helper_removes_its_control_socket_when_it_ends() {
     let dir = tempfile::tempdir().unwrap();
     let bundle = Bundle {
