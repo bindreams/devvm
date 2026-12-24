@@ -16,10 +16,13 @@
 //! also goes to stderr when it is an `error` or no connection takes it. After a helper is killed by a signal, devvm
 //! removes the socket, and the files an install made in the bundle.
 //!
-//! `kill` answers `stopped` and ends the helper (status 0) in every state but an install in progress, where it removes
-//! the files the install made, answers `error` and ends the helper with status 1. Either end ends the VM: it runs in a
-//! process of Virtualization.framework's that ends with the helper, and may outlive the helper's last event and the
-//! helper itself. Until it has exited it counts toward the host's limit of two macOS VMs.
+//! A helper in `run` mode whose bundle or configuration cannot run answers the first request, whatever it asks, with an
+//! `error` that says why, and ends with status 1.
+//!
+//! `kill` answers `stopped` and ends the helper (status 0) in every other state but an install in progress, where it
+//! removes the files the install made, answers `error` and ends the helper with status 1. Either end ends the VM: it
+//! runs in a process of Virtualization.framework's that ends with the helper, and may outlive the helper's last event
+//! and the helper itself. Until it has exited it counts toward the host's limit of two macOS VMs.
 //!
 //! The helper holds `--serial-log` with an exclusive lock (`flock`) from before its VM is made until it exits, and hands
 //! that open file to the VM's process, which holds the lock until it exits. However the helper ends (`stopped`,

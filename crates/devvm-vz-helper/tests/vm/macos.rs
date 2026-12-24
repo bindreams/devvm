@@ -359,6 +359,27 @@ fn extra_disks_reach_the_guest_and_a_read_only_one_refuses_writes(
     assert_eq!(&std::fs::read(&read_only).unwrap()[..12], b"devvm-before");
 }
 
+/// The framework refuses the disk before there is a VM.
+#[skuld::test]
+fn a_start_on_a_damaged_disk_fails_with_apples_error(
+    #[fixture(vz_slot)] _slot: &Slot,
+    #[fixture(signed)] signed: &Signed,
+    #[fixture(installed)] installed: &Installed,
+) {
+    let bundle = installed.clone_as("damaged");
+    // An empty file would pass as a disk.
+    std::fs::write(bundle.disk(), [b'x'; 1000]).unwrap();
+    let mut helper = Helper::spawn(&signed.binary, &bundle, &["run"]);
+    helper.send(&Request::Start { provision: None });
+    let event = helper.next(VM_BOUND, "starting a VM on a damaged disk");
+    let Event::Error { errors, .. } = &event else {
+        panic!("a VM started on a damaged disk: {event:?}")
+    };
+    assert!(!errors.is_empty(), "no error of Apple's: {event:?}");
+    assert_eq!(helper.exit().code(), Some(1));
+    assert_vm_ends(&helper);
+}
+
 /// devvm passes the helper's error on as it is, so the refusal names the disk.
 #[skuld::test]
 fn a_disk_another_running_vm_uses_is_refused_naming_it(
@@ -668,23 +689,27 @@ fn the_helper_removes_its_control_socket_when_it_ends() {
 }
 
 #[skuld::test]
-fn the_helper_removes_its_control_socket_when_its_bundle_cannot_run() {
-    let dir = tempfile::tempdir().unwrap();
-    let bundle = Bundle {
-        dir: dir.path().to_owned(),
-    };
-    let status = Command::new(binary())
-        .arg("--control")
-        .arg(bundle.control())
-        .arg("--bundle")
-        .arg(&bundle.dir)
-        .args(["--cpus", "4", "--memory", "8192"])
-        .arg("--serial-log")
-        .arg(bundle.serial_log())
-        .arg("run")
-        .stdin(std::process::Stdio::null())
-        .status()
-        .unwrap();
-    assert_eq!(status.code(), Some(1), "a bundle without hw.json");
-    assert!(!bundle.control().exists(), "{} is left", bundle.control().display());
+fn a_helper_whose_bundle_cannot_run_answers_the_first_request_with_why_and_ends() {
+    for request in [Request::Start { provision: None }, Request::State] {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = Bundle {
+            dir: dir.path().to_owned(),
+        };
+        let mut helper = Helper::spawn(&binary(), &bundle, &["run"]);
+        helper.send(&request);
+
+        let event = helper.next(ANSWER_BOUND, "asking a helper whose bundle has no hw.json");
+        let Event::Error { message, errors } = &event else {
+            panic!("{request:?}: {event:?}")
+        };
+        assert!(
+            message.contains("cannot read") && message.contains("hw.json"),
+            "{message}"
+        );
+        assert_eq!(errors, &[], "the helper's own failure");
+        assert_eq!(helper.exit().code(), Some(1));
+        assert!(!bundle.control().exists(), "{} is left", bundle.control().display());
+        let stderr = helper.stderr();
+        assert!(stderr.contains(message), "{stderr}");
+    }
 }

@@ -60,7 +60,7 @@ enum SshRelay {
 }
 
 impl Machine {
-    /// The bundle's VM, made now, so a bundle or configuration that cannot run fails before the control socket answers.
+    /// The bundle's VM.
     pub(super) fn new(spec: Vm, run: Run, events: Events, mtm: MainThreadMarker) -> Result<Machine, Failure> {
         let bundle = Bundle::new(spec.bundle.clone());
         let model = bundle.hardware()?;
