@@ -106,14 +106,34 @@ impl std::fmt::Debug for Password {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
-    Relay { port: u16 },
+    Relay {
+        port: u16,
+    },
     Running,
     Stopped,
     UsbAttached,
-    Progress { fraction: Fraction },
+    Progress {
+        fraction: Fraction,
+    },
     Installed,
-    Error { vz_code: Option<i64>, message: String },
-    State { state: VmState, relay: Option<u16> },
+    /// A request failed, or the VM did. `errors` are Apple's: the `NSError` whose text begins `message`, and then every
+    /// one beneath it. A failure of the helper's own has none.
+    Error {
+        message: String,
+        errors: Vec<NsError>,
+    },
+    State {
+        state: VmState,
+        relay: Option<u16>,
+    },
+}
+
+/// One `NSError`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NsError {
+    pub domain: String,
+    pub code: i64,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,15 +172,6 @@ impl From<Fraction> for f64 {
 }
 
 impl Event {
-    /// The event of a failed VZ call, from its `NSError`: `vz_code` is the error's code when the error is
-    /// Virtualization.framework's own.
-    pub fn from_error(domain: &str, code: i64, message: String) -> Event {
-        Event::Error {
-            vz_code: (domain == VZ_ERROR_DOMAIN).then_some(code),
-            message,
-        }
-    }
-
     /// The event as one line of the protocol.
     pub fn to_line(&self) -> String {
         let mut line = serde_json::to_string(self).expect("an event serializes");

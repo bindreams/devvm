@@ -90,8 +90,8 @@ impl Events {
         self.answer(
             to,
             &Event::Error {
-                vz_code: None,
                 message: message.to_owned(),
+                errors: Vec::new(),
             },
         );
     }

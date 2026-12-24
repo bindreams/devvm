@@ -11,6 +11,8 @@ pub mod connection;
 pub mod file;
 pub mod leases;
 pub mod mac;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod ns_error;
 pub mod protocol;
 pub mod relay;
 
