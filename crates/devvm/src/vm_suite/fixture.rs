@@ -38,7 +38,7 @@ use crate::test_support::roots::{USERS, XdgRoots};
 
 /// A process's directories, resolved: the roots of [`XdgRoots`] as the engine's [`Dirs`].
 pub(crate) struct Roots {
-    xdg: XdgRoots,
+    pub xdg: XdgRoots,
     pub dirs: Dirs,
 }
 

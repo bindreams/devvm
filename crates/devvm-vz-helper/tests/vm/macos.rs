@@ -202,6 +202,7 @@ fn a_bundle_started_again_relays_ssh_again(
     guest.run(&guest.as_root("shutdown -h now"));
     assert_eq!(helper.next(VM_BOUND, "the guest shutting down"), Event::Stopped);
     assert!(helper.exit().success());
+    assert_eq!(bundle.ended_with(), Some(Event::Stopped));
     helper.wait_for_vm_end().unwrap();
 
     let mut helper = Helper::spawn(&signed.binary, &bundle, &["run", "--relay"]);
@@ -211,6 +212,7 @@ fn a_bundle_started_again_relays_ssh_again(
     helper.send(&Request::Kill);
     assert_eq!(helper.next(VM_BOUND, "killing the VM"), Event::Stopped);
     assert!(helper.exit().success());
+    assert_eq!(bundle.ended_with(), None, "a killed VM looks like one that ended");
 }
 
 /// The kill comes before the start completes.
@@ -378,6 +380,7 @@ fn a_start_on_a_damaged_disk_fails_with_apples_error_and_names_the_disk(
     assert!(!errors.is_empty(), "no error of Apple's: {event:?}");
     assert!(message.contains(&bundle.disk().display().to_string()), "{message}");
     assert_eq!(helper.exit().code(), Some(1));
+    assert_eq!(bundle.ended_with().as_ref(), Some(&event));
     assert_vm_ends(&helper);
 }
 
@@ -503,6 +506,7 @@ fn killing_an_install_reports_an_error_and_removes_what_it_made(
     let event = after_progress(&mut helper, "killing the install");
     assert!(matches!(event, Event::Error { .. }), "{event:?}");
     assert!(!helper.exit().success());
+    assert_eq!(bundle.ended_with(), None, "a killed install looks like one that ended");
     assert_install_files_removed(&bundle);
     assert_vm_ends(&helper);
 }
@@ -523,6 +527,7 @@ fn a_failed_install_reports_its_error_and_removes_what_it_made(
     };
     assert!(!errors.is_empty(), "no error of Apple's: {event:?}");
     assert!(!helper.exit().success());
+    assert_eq!(bundle.ended_with().as_ref(), Some(&event));
     assert_install_files_removed(&bundle);
 }
 
@@ -714,8 +719,42 @@ fn the_helper_removes_its_control_socket_when_it_ends() {
     assert!(!bundle.control().exists(), "{} is left", bundle.control().display());
 }
 
+/// A forced end must not look like a guest that shut down.
 #[skuld::test]
-fn a_helper_whose_bundle_cannot_run_answers_the_first_request_with_why_and_ends() {
+fn a_killed_helper_leaves_no_ending() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = Bundle {
+        dir: dir.path().to_owned(),
+    };
+    let mut helper = idle_helper(&bundle);
+    helper.send(&Request::Kill);
+    assert_eq!(helper.next(ANSWER_BOUND, "killing the helper"), Event::Stopped);
+    assert!(helper.exit().success());
+    assert_eq!(bundle.ended_with(), None);
+}
+
+#[skuld::test]
+fn a_helper_that_cannot_write_its_ending_logs_why_and_still_sends_its_last_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = Bundle {
+        dir: dir.path().to_owned(),
+    };
+    let mut helper = Helper::spawn(&binary(), &bundle, &["run"]);
+    // Another helper's, which this one must not replace.
+    std::fs::write(bundle.ending(), Event::Stopped.to_line()).unwrap();
+    helper.send(&Request::State);
+
+    let event = helper.next(ANSWER_BOUND, "asking a helper whose bundle has no hw.json");
+    assert!(matches!(event, Event::Error { .. }), "{event:?}");
+    assert_eq!(helper.exit().code(), Some(1));
+    assert_eq!(bundle.ended_with(), Some(Event::Stopped), "the file was replaced");
+    let stderr = helper.stderr();
+    let logged = format!("devvm-vz-helper: cannot write {}: ", bundle.ending().display());
+    assert!(stderr.contains(&logged), "{stderr}");
+}
+
+#[skuld::test]
+fn a_helper_whose_bundle_cannot_run_answers_the_first_request_with_why_and_leaves_it_as_its_ending() {
     for request in [Request::Start { provision: None }, Request::State] {
         let dir = tempfile::tempdir().unwrap();
         let bundle = Bundle {
@@ -734,6 +773,7 @@ fn a_helper_whose_bundle_cannot_run_answers_the_first_request_with_why_and_ends(
         );
         assert_eq!(errors, &[], "the helper's own failure");
         assert_eq!(helper.exit().code(), Some(1));
+        assert_eq!(bundle.ended_with().as_ref(), Some(&event));
         assert!(!bundle.control().exists(), "{} is left", bundle.control().display());
         let stderr = helper.stderr();
         assert!(stderr.contains(message), "{stderr}");

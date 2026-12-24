@@ -124,6 +124,9 @@ devvm rm dev
   does that only for a VM that had ended before: when the guest powers off after this `stop` asked it, it exits 0. After a kill, macOS
   gets up to 30 seconds to end it; `stop` then names it in its error, with the exit code it had. In both cases the next
   `start` waits for that process.
+- When the VM of a macOS guest ends with an error, also while the guest shuts down, the next `stop` exits 125 with that
+  error, with or without `--kill`, and the instance is then stopped. A `start` warns of the error and boots the guest.
+  What the guest had not yet written to its disk may be lost.
 - A command that waits for another process on the same instance says
   `waiting for <program> (PID <pid>) on instance <name>`, where `<program>` is the name of the holder's executable.
   Only a holder of the exclusive lock is named (`start`, `stop`, `reboot`, `rm`, and devvm's own cleanup of abandoned

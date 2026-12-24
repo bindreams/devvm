@@ -414,6 +414,32 @@ fn stop_kills_a_machine_whose_launch_did_not_finish(#[fixture(unicode_home)] hom
     assert!(dir.record().unwrap().machine.is_none());
 }
 
+/// Who removes an instance, or clears up after a launch that did not finish, is not told how its VM ended.
+#[skuld::test]
+fn a_remove_and_an_unfinished_launch_do_not_ask_how_the_vm_ended(#[fixture(unicode_home)] home: &Path) {
+    type End = fn(Instance) -> crate::Result<()>;
+    let ends: [(&str, bool, End); 2] = [
+        ("remove", false, |instance| instance.remove()),
+        ("unfinished", true, |instance| instance.stop(&TO_THE_END)),
+    ];
+    for (name, is_unfinished, end) in ends {
+        let home = &home.join(name);
+        std::fs::create_dir_all(home).unwrap();
+        let (fx, stub, progress) = stub_fixture(home, Attach::Gone);
+        stub.gone_with(crate::Error::new(ErrorKind::Io, "the VM failed"));
+        let dir = instance_in(&fx, "foo", home);
+        if is_unfinished {
+            record_unfinished(&dir, &dead_machine(Vec::new()));
+        } else {
+            record_machine(&dir, &dead_machine(Vec::new()));
+        }
+
+        end(Instance::open_in(&fx.engine, "foo").unwrap()).expect(name);
+
+        assert_eq!(progress.warnings(), Vec::<String>::new(), "{name}");
+    }
+}
+
 /// `list` takes no op lock, so it may meet a launch at work: what it shows is whether the recorded machine runs.
 #[skuld::test]
 fn an_instance_whose_launch_did_not_finish_is_listed_by_whether_its_machine_runs(#[fixture(unicode_home)] home: &Path) {

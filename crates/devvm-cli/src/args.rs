@@ -179,6 +179,7 @@ pub enum Cmd {
     /// Exits 0 once the guest has powered off. Exits 124 when it has not in time: without --kill the VM is left running,
     /// and a guest that is only slow still powers off. The next `start` waits for it to power off and boots it. Exits
     /// 124 too when the VM has ended in time and macOS's process for it has not; the next `start` waits for that process.
+    /// Exits 125 when the VM of a macOS guest failed; the instance is then stopped.
     Stop {
         name: String,
         #[command(flatten)]

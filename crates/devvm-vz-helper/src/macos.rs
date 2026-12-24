@@ -32,7 +32,7 @@ use machine::Machine;
 pub fn main() -> ExitCode {
     let args = Args::parse();
     let mtm = MainThreadMarker::new().expect("`main` runs on the main thread");
-    let (listener, events) = match control::listen(&args.control) {
+    let (listener, events) = match control::listen(&args.control, args.ending) {
         Ok(listening) => listening,
         Err(e) => {
             log!("devvm-vz-helper: cannot listen on {}: {e}", args.control.display());

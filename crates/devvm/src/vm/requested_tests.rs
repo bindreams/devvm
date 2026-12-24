@@ -435,48 +435,58 @@ fn start_of_a_guest_that_was_asked_to_shut_down_and_stays_up_names_the_kill(#[fi
     assert!(is_marked(instance.dir()), "the next start waits again");
 }
 
-/// A VM that QEMU stopped never powers off, and one that failed as it ended is left as it is too.
+/// A VM that QEMU stopped never powers off.
 #[skuld::test]
 fn start_of_a_guest_whose_vm_stopped_on_its_way_down_fails_naming_the_state_and_the_kill(
     #[fixture(unicode_home)] home: &Path,
 ) {
-    for (name, why, fails) in [
-        ("stopped", "the VM stopped (io-error) while it was shutting down", false),
-        (
-            "failed",
-            "the VM failed as it ended: QEMU ended with exit code: 1",
-            true,
-        ),
+    let why = "the VM stopped (io-error) while it was shutting down";
+    let (_fx, stub, _, instance) = found_running(home, true);
+    stub.fail_with("await_end", Error::new(ErrorKind::Unavailable, why));
+
+    let error = instance.start().expect_err("the VM is stopped");
+
+    assert_eq!(stub.calls(), ["attach", "await_end"], "nothing is killed or launched");
+    assert!(
+        error
+            .message()
+            .contains(&format!("{why}; `devvm stop --kill foo` ends it")),
+        "{error}"
+    );
+    assert_eq!(
+        conclude(None, &Err::<ExitStatus, _>(error), ExitWidth::LowByte).exit,
+        125
+    );
+    assert!(is_marked(instance.dir()));
+}
+
+/// The VM is over, so nothing keeps the next one from booting; its launch writes a new serial log.
+#[skuld::test]
+fn start_after_a_vm_that_failed_warns_of_it_once_and_launches(#[fixture(unicode_home)] home: &Path) {
+    let why = "the VM ended with an error: the VZ helper failed: x";
+    for (name, attach, calls) in [
+        ("awaited", Attach::Running, &["attach", "await_end", "kill"][..]),
+        ("gone", Attach::Gone, &["attach", "await_gone"]),
     ] {
         let home = &home.join(name);
         std::fs::create_dir_all(home).unwrap();
-        let (_fx, stub, _, instance) = found_running(home, true);
-        let error = Error::new(ErrorKind::Unavailable, why);
-        if fails {
-            stub.end_as(AwaitEndOutcome::Failed(error));
-        } else {
-            stub.fail_with("await_end", error);
-        }
+        let (_fx, stub, progress, instance) = found_running(home, true);
+        stub.answer(attach);
+        let error = Error::new(ErrorKind::Io, why).with_serial_log(home.join("serial.log"));
+        stub.gone_with(error.clone());
+        stub.end_as(AwaitEndOutcome::Failed(error));
 
-        let error = instance.start().expect_err(name);
+        let error = instance.start().expect_err("the stub launches nothing");
 
-        assert_eq!(
-            stub.calls(),
-            ["attach", "await_end"],
-            "{name}: nothing is killed or launched"
-        );
         assert!(
-            error
-                .message()
-                .contains(&format!("{why}; `devvm stop --kill foo` ends it")),
+            error.message().contains("the stub backend launches nothing"),
             "{name}: {error}"
         );
-        assert_eq!(
-            conclude(None, &Err::<ExitStatus, _>(error), ExitWidth::LowByte).exit,
-            125,
-            "{name}"
-        );
-        assert!(is_marked(instance.dir()), "{name}");
+        assert_eq!(stub.calls(), calls, "{name}");
+        assert_eq!(progress.warnings(), [format!("instance foo: {why}")], "{name}");
+        assert!(instance.dir().record().unwrap().machine.is_none(), "{name}");
+        instance.start().expect_err("the stub launches nothing");
+        assert_eq!(progress.warnings().len(), 1, "{name}: warned of again");
     }
 }
 

@@ -115,7 +115,12 @@ fn launch_machine(
                         await_power_off(engine, dir, &**backend, &mut *running)?;
                     }
                     Some(_) => return Ok(None),
-                    None => backend.await_gone(machine)?,
+                    None => {
+                        backend.await_gone(machine)?;
+                        if let Some(failure) = backend.failure_of(machine) {
+                            warn_of_failed_vm(engine, dir, failure);
+                        }
+                    }
                 }
                 // The machine is dead, so its leftovers go.
                 dir.retire_machine(op, machine, engine.host(), &mut warn_for(engine, dir))?;
@@ -205,7 +210,8 @@ fn launch_machine(
 
 /// Waits for the end of `machine`, the machine of `dir`, whose guest a `stop` asked to shut down, up to the engine's
 /// boot bound. A guest that stays up, or whose VM QEMU has stopped, is left as it is, and the error says how to end
-/// it. The wait for macOS's process for a VM that has ended has no bound, as for a machine that is found gone.
+/// it. A VM that failed instead is over too: that is a warning. The wait for macOS's process for a VM that has ended has
+/// no bound, as for a machine that is found gone.
 fn await_power_off(engine: &Engine, dir: &InstanceDir, backend: &dyn Backend, machine: &mut dyn Machine) -> Result<()> {
     let name = dir.name();
     let task = engine.progress().task(format!("starting {name}"), Total::Unknown);
@@ -216,7 +222,12 @@ fn await_power_off(engine: &Engine, dir: &InstanceDir, backend: &dyn Backend, ma
     match machine.await_end_by(bound.at()) {
         Ok(AwaitEndOutcome::Ended) => {}
         Ok(AwaitEndOutcome::ProcessRemains) => backend.await_gone(&record)?,
-        Ok(AwaitEndOutcome::Failed(e)) | Err(e) => return Err(e.with_step(kill)),
+        Ok(AwaitEndOutcome::Failed(failure)) => {
+            warn_of_failed_vm(engine, dir, failure);
+            // Cleans up after it.
+            machine.kill(None)?;
+        }
+        Err(e) => return Err(e.with_step(kill)),
         Ok(AwaitEndOutcome::StillRunning) => {
             return Err(Error::new(
                 ErrorKind::Unavailable,
@@ -230,6 +241,12 @@ fn await_power_off(engine: &Engine, dir: &InstanceDir, backend: &dyn Backend, ma
     }
     task.finish();
     Ok(())
+}
+
+/// Warns that the last VM of `dir` failed, which does not keep the next one from booting. The serial log is not named: the
+/// next VM's replaces it.
+fn warn_of_failed_vm(engine: &Engine, dir: &InstanceDir, failure: Error) {
+    warn_for(engine, dir)(failure.without_serial_log().message().to_owned());
 }
 
 /// Writes the instance's `ssh_config` entry for plain `ssh` and editors: the top-level `config` and the entry for

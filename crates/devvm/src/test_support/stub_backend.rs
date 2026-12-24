@@ -52,6 +52,7 @@ pub struct StubBackend {
     attach: Mutex<Attach>,
     stop_fails: Mutex<Vec<(&'static str, Error)>>,
     gone: Mutex<AwaitGoneOutcome>,
+    failure: Mutex<Option<Error>>,
     request: Mutex<std::result::Result<(), RequestError>>,
     end: Mutex<AwaitEndOutcome>,
     killed: Mutex<KillOutcome>,
@@ -80,6 +81,7 @@ impl StubBackend {
             attach: Mutex::new(attach),
             stop_fails: Mutex::default(),
             gone: Mutex::new(AwaitGoneOutcome::Gone),
+            failure: Mutex::default(),
             request: Mutex::new(Ok(())),
             end: Mutex::new(AwaitEndOutcome::Ended),
             killed: Mutex::new(KillOutcome::Ended),
@@ -140,6 +142,11 @@ impl StubBackend {
     /// From now on `await_gone_by` answers `outcome`.
     pub fn gone_as(&self, outcome: AwaitGoneOutcome) {
         *self.gone.lock().unwrap() = outcome;
+    }
+
+    /// From now on `failure_of` answers `error`.
+    pub fn gone_with(&self, error: Error) {
+        *self.failure.lock().unwrap() = Some(error);
     }
 
     /// From now on `kill` of the machines found, if it does not fail, answers `outcome`.
@@ -203,6 +210,11 @@ impl Backend for StubBackend {
     fn await_gone_by(&self, _rec: &MachineRecord, deadline: Instant) -> Result<AwaitGoneOutcome> {
         self.awaited_gone(Some(deadline));
         Ok(*self.gone.lock().unwrap())
+    }
+
+    /// As [`StubBackend::gone_with`] says, `None` by default.
+    fn failure_of(&self, _rec: &MachineRecord) -> Option<Error> {
+        self.failure.lock().unwrap().clone()
     }
 
     /// Counted; a wait without a bound sees the end, whatever [`StubBackend::gone_as`] says.

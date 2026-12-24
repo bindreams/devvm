@@ -460,6 +460,11 @@ impl Backend for FakeBackend {
         Ok(AwaitGoneOutcome::Gone)
     }
 
+    /// Not known, as QEMU's is not.
+    fn failure_of(&self, _record: &MachineRecord) -> Option<Error> {
+        None
+    }
+
     fn storage(&self) -> &dyn Storage {
         &self.storage
     }

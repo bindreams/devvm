@@ -47,6 +47,10 @@ pub(crate) trait Backend: Send + Sync {
     /// [`Backend::await_gone`] given up on at `deadline`; one that has passed already still looks once.
     fn await_gone_by(&self, rec: &MachineRecord, deadline: Instant) -> Result<AwaitGoneOutcome>;
 
+    /// How the VM of the machine `rec`, which is gone, failed. `None` when it ended well or this backend cannot tell.
+    /// Only the holder of the machine's lock calls it, before it clears the record: a later launch forgets the answer.
+    fn failure_of(&self, rec: &MachineRecord) -> Option<Error>;
+
     /// `attach`, with `None` for a machine that is not running.
     fn find(&self, rec: &MachineRecord) -> Result<Option<Box<dyn Machine>>> {
         match self.attach(rec) {
@@ -349,7 +353,8 @@ pub(crate) struct MachineExit {
 #[derive(Clone, Debug)]
 pub(crate) enum AwaitEndOutcome {
     Ended,
-    /// The VM's process ended with a failure status, which the error names ([`check_status`]).
+    /// The VM failed, by the failure status of its process ([`check_status`]) or by what the process left (a macOS VM's
+    /// helper). It has ended.
     Failed(Error),
     /// The deadline passed first; the guest still runs.
     StillRunning,
@@ -460,12 +465,12 @@ pub(crate) trait Machine: Send {
     ) -> std::result::Result<(), RequestError>;
 
     /// Waits for the machine's end once the guest was asked to shut down, by [`Machine::request_shutdown`] or from
-    /// inside, however long that takes; returns after its `leftovers` are deleted. A process that ended with a failure
-    /// status is an error ([`check_status`]), its `leftovers` left to [`Machine::kill`].
+    /// inside, however long that takes; returns after its `leftovers` are deleted. A VM that failed
+    /// ([`AwaitEndOutcome::Failed`]) is an error, its `leftovers` left to [`Machine::kill`].
     fn await_end(&mut self) -> Result<()>;
 
-    /// [`Machine::await_end`] given up on at `deadline`; one that has passed already still looks once. A process that
-    /// ended with a failure status is [`AwaitEndOutcome::Failed`]: an error is one of the wait or the look.
+    /// [`Machine::await_end`] given up on at `deadline`; one that has passed already still looks once. A VM that failed is
+    /// [`AwaitEndOutcome::Failed`]: an error is one of the wait or the look.
     fn await_end_by(&mut self, deadline: Instant) -> Result<AwaitEndOutcome>;
 
     /// Kills the machine; returns after the process has exited and its `leftovers` are deleted. A frozen machine never

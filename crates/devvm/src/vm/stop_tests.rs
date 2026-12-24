@@ -124,6 +124,8 @@ enum Ending {
     Fails(i32),
     /// 124: the VM has ended, and macOS's process for it has not.
     ProcessLeft,
+    /// 125: the VM had failed, and is cleaned up after.
+    VmFailed,
 }
 
 /// A wait for the machine's end, by the deadline it was given.
@@ -139,19 +141,20 @@ enum Given {
 ///
 /// With `--kill`, a stop that would fail kills the VM and keeps its exit code, or exits 124 when it does not wait. One
 /// that would leave the guest to its shutdown kills it and exits 124; when the VM has ended, nothing is killed, and it
-/// exits 124 for the process that remains. The other endings are the same.
+/// exits 124 for the process that remains. The other endings are the same. A VM that failed is reported alike with and
+/// without `--kill`, whatever became of the request, and is no longer recorded unless macOS's process for it remains.
 ///
 /// A guest that an earlier stop asked, or that this request may have reached without a refusal, gets the time of the
 /// wait. Any other gets one look, and then the stop reports what became of its request. macOS's process of a VM that had
 /// ended without being asked by this stop gets the time that is left.
 #[skuld::test]
 fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path) {
-    use Ending::{Fails, ProcessLeft, Requested, Stopped};
+    use Ending::{Fails, ProcessLeft, Requested, Stopped, VmFailed};
     use Request::{Answered, NotSent, OutOfTime, Refused, Unanswered};
     let either: &[bool] = &[false, true];
     let (first, second): (&[bool], &[bool]) = (&[false], &[true]);
     let table = [
-        // request, whether an earlier stop had asked, wait, [powers off, stays up, process remains, VM stops or fails]
+        // request, whether an earlier stop had asked, wait, [powers off, stays up, process remains, VM stops]
         (
             Answered,
             either,
@@ -201,13 +204,13 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
     let mut rows = Vec::new();
     for (request, founds, wait, endings) in table {
         for &found in founds {
-            let [off, up, remains, fails] = endings;
+            let [off, up, remains, stops] = endings;
             for (then, ending) in [
                 (Then::PowersOff, off),
                 (Then::StaysUp, up),
                 (Then::ProcessRemains, remains),
-                (Then::VmStops, fails),
-                (Then::VmFails, fails),
+                (Then::VmStops, stops),
+                (Then::VmFails, VmFailed),
             ] {
                 rows.extend(kills.map(|kill| (request, found, wait, then, kill, ending)));
             }
@@ -225,6 +228,7 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
         let (exit, killed) = match (ending, kill) {
             (Stopped, _) | (Requested, Kill::No) => (0, false),
             (ProcessLeft, _) => (124, false),
+            (VmFailed, _) => (125, false),
             (Requested, _) => (124, then != Then::ProcessRemains),
             (Fails(exit), Kill::No) => (exit, false),
             (Fails(exit), _) => (if wait == ZERO { 124 } else { exit }, true),
@@ -232,7 +236,8 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
         let only_process = ending == ProcessLeft || (ending == Requested && exit != 0 && !killed);
         let failed = exit != 0 && !only_process;
         let gets_time = found || matches!(request, Answered | Unanswered);
-        let still_recorded = ending != Stopped && !(killed && kill == Kill::Clean);
+        let cleaned_up = killed || ending == VmFailed;
+        let still_recorded = ending != Stopped && !(cleaned_up && kill != Kill::ProcessRemains);
         let of_wait = match wait {
             StopWait::Within(_) => Given::Time,
             StopWait::NoWait => Given::Look,
@@ -243,11 +248,12 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
             says: match (killed, kill) {
                 (true, Kill::ProcessRemains) => Says::KilledAndProcessRemains,
                 (true, _) => Says::Killed,
+                (false, Kill::ProcessRemains) if ending == VmFailed => Says::ProcessRemains,
                 (false, _) if only_process => Says::ProcessRemains,
                 (false, _) if exit == 124 => Says::SuggestKill,
                 (false, _) => Says::Nothing,
             },
-            killed,
+            killed: cleaned_up,
             marked: still_recorded.then_some(found || matches!(request, Answered | Unanswered)),
             not_asked: failed && matches!(request, NotSent | OutOfTime),
             names_request: failed && request != Answered,
@@ -258,7 +264,10 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
             } else {
                 (0, 0)
             },
-            given: if gets_time && wait != ZERO {
+            given: if gets_time && wait == NO_TIMEOUT && matches!(then, Then::VmStops | Then::VmFails) {
+                // The look that tells a VM that failed from a wait that did.
+                vec![Given::NoLimit, Given::Look]
+            } else if gets_time && wait != ZERO {
                 vec![of_wait]
             } else if ending == ProcessLeft || (then == Then::ProcessRemains && ending == Stopped) {
                 let left = if wait == NO_TIMEOUT {
@@ -286,6 +295,7 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
 struct Seen {
     exit: i32,
     says: Says,
+    /// Whether the machine was killed, or cleaned up after, which is the same call.
     killed: bool,
     /// The mark of the machine, if it is still recorded.
     marked: Option<bool>,
@@ -423,6 +433,42 @@ fn a_stop_of_a_vm_that_had_ended_reports_the_process_that_remains(#[fixture(unic
         assert_eq!(error.message().matches(&log).count(), 1, "{row}: {error}");
         assert!(!stub.calls().contains(&"kill".to_owned()), "{row}: {:?}", stub.calls());
         assert!(dir.record().unwrap().machine.is_some(), "{row}: still recorded");
+    }
+}
+
+/// The failure is reported once, by the first stop that learns of it: from the wait for the end or from the machine that is
+/// gone.
+#[skuld::test]
+fn a_stop_of_a_vm_that_failed_by_itself_fails_once(#[fixture(unicode_home)] home: &Path) {
+    for n in 0..12 {
+        let [gone, kill] = [n & 1 != 0, n & 2 != 0];
+        let wait = [TIMEOUT, ZERO, NO_TIMEOUT][n >> 2];
+        let row = format!("gone {gone}, {wait:?}, kill {kill}");
+        let home = &home.join(n.to_string());
+        std::fs::create_dir_all(home).unwrap();
+        let (fx, stub, progress) = stub_fixture(home, if gone { Attach::Gone } else { Attach::Running });
+        let error = Error::new(ErrorKind::Io, VM_FAILED);
+        stub.gone_with(error.clone());
+        stub.end_as(AwaitEndOutcome::Failed(error));
+        let dir = instance_in(&fx, "foo", home);
+        let mut machine = dead_machine(Vec::new());
+        machine.serial_log = home.join("serial.log");
+        record_machine(&dir, &machine);
+        let instance = Instance::open_in(&fx.engine, "foo").unwrap();
+        let options = StopOptions { wait, kill };
+
+        let error = instance.stop(&options).expect_err(&row);
+
+        assert_eq!(error.kind(), ErrorKind::Io, "{row}: {error}");
+        assert_eq!(
+            error.message(),
+            format!("{VM_FAILED} (serial log: {})", home.join("serial.log").display()),
+            "{row}"
+        );
+        assert_eq!(stub.calls().contains(&"kill".to_owned()), !gone, "{row}");
+        assert!(dir.record().unwrap().machine.is_none(), "{row}: still recorded");
+        instance.stop(&options).expect(&row);
+        assert_eq!(progress.warnings(), Vec::<String>::new(), "{row}");
     }
 }
 

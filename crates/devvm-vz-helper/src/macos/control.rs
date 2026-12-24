@@ -2,6 +2,7 @@
 //! queue whole lines in the connection's buffer and wake the serving thread through a pipe. Each request is handed on
 //! with the connection it came on, so its answers go there or nowhere; see the protocol for which events are answers.
 
+use std::fs::File;
 use std::io::{ErrorKind, PipeReader, PipeWriter, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
@@ -11,8 +12,11 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use devvm_vz_helper::accept::next_connection;
 use devvm_vz_helper::connection::Connection;
+use devvm_vz_helper::file::create_new;
 use devvm_vz_helper::log;
 use devvm_vz_helper::protocol::{CONNECTION_BOUND, Event, Fraction, Request, with_errors};
+
+use super::bundle::sync_dir;
 
 /// Where events go.
 #[derive(Clone)]
@@ -25,6 +29,8 @@ pub(super) struct ConnectionId(u64);
 struct Control {
     /// The socket's path, which the helper removes when it ends.
     socket: PathBuf,
+    /// The file the last event is written to as well.
+    ending: PathBuf,
     state: Mutex<State>,
     /// Notified when the served connection's buffer empties or the connection ends.
     flushed: Condvar,
@@ -63,14 +69,15 @@ pub(super) struct Listener {
     woken: PipeReader,
 }
 
-/// Listens on the Unix socket `socket`, which must not exist.
-pub(super) fn listen(socket: &Path) -> std::io::Result<(Listener, Events)> {
+/// Listens on the Unix socket `socket`, which must not exist. The last event goes to the file `ending` too.
+pub(super) fn listen(socket: &Path, ending: PathBuf) -> std::io::Result<(Listener, Events)> {
     let (woken, wake) = std::io::pipe()?;
     set_nonblocking(woken.as_raw_fd())?;
     set_nonblocking(wake.as_raw_fd())?;
     let listener = UnixListener::bind(socket)?;
     let events = Events(Arc::new(Control {
         socket: socket.to_owned(),
+        ending,
         state: Mutex::default(),
         flushed: Condvar::new(),
         wake,
@@ -311,10 +318,24 @@ fn log_error(event: &Event) -> bool {
     true
 }
 
+/// Ends the helper as [`end`] does, once `event` is in the file `--ending`. A write that fails is logged.
+pub(super) fn finish(events: &Events, event: &Event, code: i32) -> ! {
+    let ending = &events.0.ending;
+    if let Err(e) = create_new(ending, event.to_line().as_bytes(), File::sync_all, sync_dir) {
+        log!("devvm-vz-helper: cannot write {}: {e}", ending.display());
+    }
+    end(events, event, code)
+}
+
+/// Ends the helper as [`end`] does for a `kill` request, which leaves no file: the guest did not shut down.
+pub(super) fn finish_killed(events: &Events, event: &Event, code: i32) -> ! {
+    end(events, event, code)
+}
+
 /// Removes the socket, queues `event` as the last one, and ends the process with `code` once the served connection has
 /// it or has ended. The VM ends with the process. The socket goes first: once the client has `event`, its path may be a
 /// new helper's. An `error`, and an event no connection takes, also go to stderr.
-pub(super) fn finish(events: &Events, event: &Event, code: i32) -> ! {
+fn end(events: &Events, event: &Event, code: i32) -> ! {
     let control = &events.0;
     let mut state = control.state.lock().unwrap();
     let removed = control.remove_socket();

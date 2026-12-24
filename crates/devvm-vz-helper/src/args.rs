@@ -13,6 +13,9 @@ pub struct Args {
     /// The Unix socket to listen on for devvm's requests.
     #[arg(long)]
     pub control: PathBuf,
+    /// The file the helper writes its last event to, which must not exist.
+    #[arg(long)]
+    pub ending: PathBuf,
     #[command(flatten)]
     pub vm: Vm,
     #[command(subcommand)]

@@ -179,6 +179,6 @@ pub(super) fn io_failure(what: &str, path: &Path, error: impl std::fmt::Display)
 }
 
 /// Makes the entries of directory `dir` durable.
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub(super) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }

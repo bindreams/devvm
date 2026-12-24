@@ -134,7 +134,7 @@ impl Event {
 
 /// The error an `error` event stands for. The two-VM limit and a locked login keychain are `Unavailable`, with what
 /// lifts them; any other failure is `Io`. Each has the helper's message and all of Apple's `errors`.
-fn error_of(message: &str, errors: &[NsError]) -> Error {
+pub(super) fn error_of(message: &str, errors: &[NsError]) -> Error {
     let told = with_errors(message, errors);
     let Some(first) = errors.first() else {
         return Error::new(ErrorKind::Io, format!("the VZ helper failed: {told}"));

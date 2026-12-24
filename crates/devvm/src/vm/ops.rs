@@ -207,7 +207,8 @@ pub(super) const POWERING_OFF: &str = "waiting for the guest to power off";
 
 /// Stops `machine`, the machine of `dir`, within `bounds`, and with `kill` kills it when that fails. `None` is a guest
 /// that was asked to shut down and not waited for. An error leaves the machine recorded: it still runs, or macOS's
-/// process for it does. Any failure names the serial log. `found` is the machine's
+/// process for it does. A VM that failed is cleaned up after with or without `kill`. Any failure names the serial log.
+/// `found` is the machine's
 /// [`shutdown_requested`](crate::instance::record::RecordedMachine::shutdown_requested), read under `op`.
 #[allow(clippy::too_many_arguments, reason = "one caller, which has each of them")]
 pub(super) fn stop(
@@ -322,7 +323,7 @@ fn end(after: AfterRequest, stopper: Stopper, machine: &mut dyn Machine, task: &
         AfterRequest::Fails(error) => (error.of_guest(&serial_log), false),
         AfterRequest::VmFailed(error) => (error.of_guest(&serial_log), true),
     };
-    if let Stopper::Command { kill: false, .. } = stopper {
+    if let (Stopper::Command { kill: false, .. }, false) = (stopper, vm_failed) {
         return Err(match error.kind() {
             ErrorKind::TimedOut => error.with_step("the VM is still running, and --kill would end it"),
             _ => error,
@@ -387,7 +388,7 @@ enum AfterRequest {
     ProcessRemains,
     /// It fails with this error, and with `kill` kills the VM first.
     Fails(Error),
-    /// It fails with this error of a VM that ended with a failure status, and with `kill` cleans up after it first.
+    /// It fails with this error of a VM that failed ([`AwaitEndOutcome::Failed`]), and cleans up after it first.
     VmFailed(Error),
 }
 
@@ -433,9 +434,6 @@ impl Unconfirmed {
 ///
 /// A guest that an earlier stop asked (`found`), or that this request may have reached without a refusal, gets the end
 /// phase of `bounds`. Any other gets one look, and then the stop fails with what became of the request.
-///
-/// A VM that ended with a failure status is not told apart from a failed wait: a stop finds its machine by the record,
-/// and the status of such a machine is not known.
 fn after_request(
     request: std::result::Result<(), RequestError>,
     found: bool,
@@ -452,20 +450,14 @@ fn after_request(
     let sent = !matches!(request, Err(RequestError::NotSent(_)));
     let unconfirmed = request.err().map(|request| Unconfirmed::of(request, bounds, gets_time));
     Some(match (bounds, gets_time) {
-        (StopBounds::Within { ended, .. }, true) => match await_power_off(ended, unconfirmed.as_ref(), machine, task) {
-            AfterRequest::VmFailed(e) => AfterRequest::Fails(e),
-            after => after,
-        },
+        (StopBounds::Within { ended, .. }, true) => await_power_off(ended, unconfirmed.as_ref(), machine, task),
         (StopBounds::Unbounded(_), true) => {
             // This wait may not end, and then no error names it.
             if let Some(Unconfirmed { what, error }) = &unconfirmed {
                 warn(format!("{what} ({})", error.message()));
             }
             task.status(POWERING_OFF);
-            match machine.await_end() {
-                Ok(()) => AfterRequest::Ended,
-                Err(e) => AfterRequest::Fails(naming_unconfirmed(e, unconfirmed.as_ref())),
-            }
+            await_end(machine, unconfirmed.as_ref())
         }
         (StopBounds::NoWait(_), _) | (StopBounds::Within { .. } | StopBounds::Unbounded(_), false) => {
             match (machine.await_end_by(Instant::now()), unconfirmed) {
@@ -481,10 +473,11 @@ fn after_request(
                 }
                 (Ok(AwaitEndOutcome::ProcessRemains), _) if kill => AfterRequest::ProcessRemains,
                 (Ok(AwaitEndOutcome::ProcessRemains), _) => return None,
-                (Ok(AwaitEndOutcome::Failed(look)) | Err(look), Some(unconfirmed)) => {
-                    AfterRequest::Fails(naming_look(unconfirmed.error, &look))
+                (Ok(AwaitEndOutcome::Failed(e)), unconfirmed) => {
+                    AfterRequest::VmFailed(naming_unconfirmed(e, unconfirmed.as_ref()))
                 }
-                (Ok(AwaitEndOutcome::Failed(e)) | Err(e), None) => AfterRequest::Fails(e),
+                (Err(look), Some(unconfirmed)) => AfterRequest::Fails(naming_look(unconfirmed.error, &look)),
+                (Err(e), None) => AfterRequest::Fails(e),
             }
         }
     })
@@ -512,6 +505,18 @@ fn await_power_off(
     }
 }
 
+/// Waits for the end of `machine` without a limit, else as [`await_power_off`] does.
+fn await_end(machine: &mut dyn Machine, unconfirmed: Option<&Unconfirmed>) -> AfterRequest {
+    match machine.await_end() {
+        Ok(()) => AfterRequest::Ended,
+        // Only a look tells a VM that failed from a wait that did.
+        Err(error) => match machine.await_end_by(Instant::now()) {
+            Ok(AwaitEndOutcome::Failed(failure)) => AfterRequest::VmFailed(naming_unconfirmed(failure, unconfirmed)),
+            _ => AfterRequest::Fails(naming_unconfirmed(error, unconfirmed)),
+        },
+    }
+}
+
 /// `error`, naming the failed `look` whether the VM has ended.
 fn naming_look(error: Error, look: &Error) -> Error {
     error.with_step_naming(look, |look| format!("looking whether the VM has ended failed ({look})"))
@@ -519,14 +524,14 @@ fn naming_look(error: Error, look: &Error) -> Error {
 
 /// Waits until `deadline` (`None` is no limit) for macOS's process for the VM of `machine`, which has ended.
 fn await_process_end(machine: &mut dyn Machine, deadline: Option<Instant>) -> AfterRequest {
-    let ended = match deadline {
-        Some(deadline) => machine.await_end_by(deadline),
-        None => machine.await_end().map(|()| AwaitEndOutcome::Ended),
+    let Some(deadline) = deadline else {
+        return await_end(machine, None);
     };
-    match ended {
+    match machine.await_end_by(deadline) {
         Ok(AwaitEndOutcome::Ended) => AfterRequest::Ended,
         Ok(AwaitEndOutcome::ProcessRemains | AwaitEndOutcome::StillRunning) => AfterRequest::ProcessRemains,
-        Ok(AwaitEndOutcome::Failed(e)) | Err(e) => AfterRequest::Fails(e),
+        Ok(AwaitEndOutcome::Failed(failure)) => AfterRequest::VmFailed(failure),
+        Err(e) => AfterRequest::Fails(e),
     }
 }
 
