@@ -396,8 +396,8 @@ impl RequestBounds {
     };
 }
 
-/// How long a devvm command waits for macOS to end its process for a VM that has ended, before it leaves that process
-/// ([`process_remains`]). macOS normally takes a few milliseconds.
+/// How long a kill, the reaper or a clean-up waits for macOS to end its process for a VM that has ended, before it leaves
+/// that process ([`process_remains`]). macOS normally takes a few milliseconds.
 pub(crate) const MACOS_PROCESS_END_BOUND: Duration = Duration::from_secs(30);
 
 /// The error for a VM that has ended while macOS's process for it still holds `serial_log`.

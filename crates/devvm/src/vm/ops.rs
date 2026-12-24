@@ -247,7 +247,8 @@ pub(super) fn stop(
 
 /// How long the guest of a build's step gets to power off before its VM is killed: a failure bound for a guest that
 /// hangs, past any healthy shutdown. A Windows guest that installs updates is the slowest: Windows gives its servicing
-/// service (`TrustedInstaller`) an hour, and waits about 1.6 times that while the service reports progress.
+/// service (`TrustedInstaller`) an hour, and waits about 1.6 times that while the service reports progress. macOS's process
+/// for the VM of a macOS guest has to be gone by then too.
 const BUILD_SHUTDOWN_BOUND: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// Shuts down `machine`, the machine of `dir` and the VM of a build's step, as [`stop`] does with `kill`. The guest has
