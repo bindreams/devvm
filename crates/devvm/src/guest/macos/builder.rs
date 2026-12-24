@@ -21,16 +21,14 @@ use crate::backend::vz::backend::{VzBackend, check_vz_spec};
 use crate::backend::vz::checks::macos_27;
 use crate::backend::vz::control::Provision;
 use crate::backend::vz::storage::DISK;
-use crate::backend::{
-    Backend, Endpoint, KillOutcome, MACOS_PROCESS_END_BOUND, Machine, MachineRecord, MachineSpec, process_remains_text,
-};
+use crate::backend::{Backend, Endpoint, KillOutcome, MACOS_PROCESS_END_BOUND, Machine, MachineRecord, MachineSpec};
 use crate::contain::Lifetime;
 use crate::engine::build_dir::record_machine;
 use crate::engine::keys::{SSH_USER, ssh_address, target_for};
 use crate::engine::ready::{await_boot, past_boot};
 use crate::engine::watch_vm;
 use crate::exit::{ExitStatus, Output};
-use crate::guest::{BaseBuilder, BuildCtx, GuestOs, SeedKeys, SeedSpec};
+use crate::guest::{BaseBuilder, BuildCtx, GuestOs, SeedKeys, SeedSpec, after_kill};
 use crate::host::Host;
 use crate::instance::record::InstanceId;
 use crate::progress::{Progress, Task, Total};
@@ -339,10 +337,7 @@ impl<'a> Build<'a> {
         let ran = self.record(&install.record()).and_then(|()| {
             install.run(&mut |fraction| self.task.status(format!("installing macOS: {:.0}%", fraction * 100.0)))
         });
-        match ran {
-            Ok(()) => Ok(()),
-            Err(error) => Err(self.failed(error, |by| install.kill(by), &spec.serial_log)),
-        }
+        self.end(ran, |by| install.kill(by), &spec.serial_log)
     }
 
     /// Makes the build-only account on the installed `disk`, with `password`, from a guest of `editor` (the
@@ -401,10 +396,7 @@ impl<'a> Build<'a> {
                 self.task.status(format!("shutting the {EDITOR_BASE} guest down"));
                 self.shut_down(&session, &mut machine)
             });
-        match edited {
-            Ok(()) => Ok(()),
-            Err(error) => Err(self.failed(error, |by| machine.kill(by), &spec.serial_log)),
-        }
+        self.end(edited, |by| machine.kill(by), &spec.serial_log)
     }
 
     /// A session as the guest account to the [`EDITOR_BASE`] guest of `machine`, which takes `keys`, once it has booted.
@@ -440,10 +432,7 @@ impl<'a> Build<'a> {
                 self.task.status("shutting down");
                 self.shut_down(&session, &mut *machine)
             });
-        match provisioned {
-            Ok(()) => Ok(()),
-            Err(error) => Err(self.failed(error, |by| machine.kill(by), &record.serial_log)),
-        }
+        self.end(provisioned, |by| machine.kill(by), &record.serial_log)
     }
 
     /// [`shut_down_by_command`] for a macOS guest, with this build's boot bound.
@@ -458,11 +447,17 @@ impl<'a> Build<'a> {
         )
     }
 
-    /// Kills the machine with `kill`, waiting up to [`MACOS_PROCESS_END_BOUND`] for macOS's process, and returns `error`
-    /// as [`after_kill`] words it, keeping a copy of the serial log `log`.
-    fn failed(&self, error: Error, kill: impl FnOnce(Option<Instant>) -> Result<KillOutcome>, log: &Path) -> Error {
+    /// Ends the machine that `outcome` is of with `kill`, whether or not its VM has ended, and gives macOS up to
+    /// [`MACOS_PROCESS_END_BOUND`] to end its process for that VM. The result is [`after_kill`]'s, and an error keeps a
+    /// copy of the serial log `log`.
+    fn end(
+        &self,
+        outcome: Result<()>,
+        kill: impl FnOnce(Option<Instant>) -> Result<KillOutcome>,
+        log: &Path,
+    ) -> Result<()> {
         let killed = kill(Some(Instant::now() + MACOS_PROCESS_END_BOUND));
-        self.ctx.keep_serial_log(log, after_kill(error, killed, log))
+        after_kill(outcome, killed, log).map_err(|error| self.ctx.keep_serial_log(log, error))
     }
 
     /// A session as the build-only account, which has `password`, to the guest of `machine`, once it answers. A
@@ -693,19 +688,4 @@ fn checked(output: &Output, what: &str) -> Result<()> {
         Some(loss) => error.with_step_naming(loss, |loss| format!("the output was lost ({loss})")),
         None => error,
     })
-}
-
-/// `error`, naming a kill that failed after it, as the VM may still run, or macOS's process that a kill left holding
-/// `serial_log`.
-fn after_kill(error: Error, killed: Result<KillOutcome>, serial_log: &Path) -> Error {
-    match killed {
-        Ok(KillOutcome::Ended) => error,
-        Ok(KillOutcome::ProcessRemains) => {
-            let remains = process_remains_text(serial_log, error.serial_log());
-            error.with_step(remains)
-        }
-        Err(kill) => error.with_step_naming(&kill, |kill| {
-            format!("cleaning up failed as well, so a VM process that may still run remains ({kill})")
-        }),
-    }
 }

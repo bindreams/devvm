@@ -14,7 +14,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use super::Engine;
-use crate::backend::{EndError, MACOS_PROCESS_END_BOUND, MachineRecord, end_machine};
+use crate::backend::{EndError, MachineRecord, end_machine};
 use crate::host::{Host, remove_tree, symlink_metadata_if_present};
 use crate::instance::locks::Probe;
 use crate::instance::record::{guest_parse, write_file};
@@ -27,9 +27,9 @@ mod build_dir_tests;
 
 /// One build's directory, with the lock that names it held for as long as this lives. Dropping it (the build returned,
 /// failed or unwound) ends the machine the build recorded, as [`sweep`] does, then removes the directory and the lock
-/// file, still holding the lock. A machine that may still run, or whose process macOS has not ended within
-/// [`MACOS_PROCESS_END_BOUND`], keeps both, with a warning, as in [`sweep`]; a removal that fails keeps the lock file,
-/// with a warning, and the next [`sweep`] retries. A build that is killed leaves both.
+/// file, still holding the lock. A machine that may still run, or whose process macOS has not ended, keeps both, with a
+/// warning, as in [`sweep`]. The builder has waited for that process, so this looks once. A removal that fails keeps the
+/// lock file, with a warning, and the next [`sweep`] retries. A build that is killed leaves both.
 pub(super) struct BuildDir<'a> {
     engine: &'a Engine,
     hex: String,
@@ -78,8 +78,7 @@ impl<'a> BuildDir<'a> {
 impl Drop for BuildDir<'_> {
     fn drop(&mut self) {
         let progress = self.engine.progress();
-        let deadline = Instant::now() + MACOS_PROCESS_END_BOUND;
-        if !end_recorded_machine(self.engine, &self.hex, deadline) {
+        if !end_recorded_machine(self.engine, &self.hex, Instant::now()) {
             return;
         }
         if let Err(e) = remove_tree(&self.path) {

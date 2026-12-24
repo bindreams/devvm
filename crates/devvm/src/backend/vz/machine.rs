@@ -7,7 +7,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::backend::{PROGRAM, Started};
 use super::control::{Request, Session, installed, started, usb_attached};
@@ -16,8 +16,8 @@ use crate::access::RequestError;
 use crate::backend::qemu::machine::{printed_since, unreadable_log};
 use crate::backend::qemu::qmp::QmpEndpoint;
 use crate::backend::{
-    AwaitEndOutcome, Endpoint, FileClaim, KillOutcome, MACOS_PROCESS_END_BOUND, Machine, MachineExit, MachineRecord,
-    PRINTED_NOTHING, RequestBounds, SshEndpoint, directory_of, process_remains,
+    AwaitEndOutcome, Endpoint, FileClaim, KillOutcome, Machine, MachineExit, MachineRecord, PRINTED_NOTHING,
+    RequestBounds, SshEndpoint, directory_of,
 };
 use crate::contain::VmProcess;
 use crate::host::watch::RETRY;
@@ -201,17 +201,6 @@ impl Helper {
         self.await_process_end(None).map(drop)
     }
 
-    /// [`Helper::await_end`], which gives macOS `bound` from the helper's exit to end its process for the VM; one that
-    /// remains then is [`process_remains`].
-    fn await_end_within(&mut self, bound: Duration) -> Result<()> {
-        self.check_ending()??;
-        if self.await_process_end(Some(Instant::now() + bound))? {
-            Ok(())
-        } else {
-            Err(process_remains(&self.record.serial_log))
-        }
-    }
-
     fn await_end_by(&mut self, deadline: Instant) -> Result<AwaitEndOutcome> {
         if !self.vm.wait_until(deadline)? {
             return Ok(AwaitEndOutcome::StillRunning);
@@ -342,13 +331,13 @@ impl VzInstall {
     }
 
     /// Lets the helper run and installs, telling `report` each fraction done; returns once the install has finished and
-    /// the helper and its VM's process have exited, the process within [`MACOS_PROCESS_END_BOUND`]. An install the helper
-    /// fails is its error; a helper that exits first fails with its output.
+    /// the helper has exited. Its VM's process may remain; that and the leftovers are [`VzInstall::kill`]'s, also after
+    /// `Ok`. An install the helper fails is its error; a helper that exits first fails with its output.
     pub(crate) fn run(&mut self, report: &mut dyn FnMut(f64)) -> Result<()> {
         let mut session = self.helper.resume_with(&self.start)?;
         installed(&mut || session.next(), report).map_err(|e| self.helper.explain(e))?;
         drop(session);
-        self.helper.await_end_within(MACOS_PROCESS_END_BOUND)
+        self.helper.check_ending()?
     }
 
     /// [`Helper::kill`].

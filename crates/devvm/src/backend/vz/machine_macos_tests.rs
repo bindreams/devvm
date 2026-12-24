@@ -108,6 +108,8 @@ fn a_vm_whose_guest_shut_down_has_ended_well(#[fixture(unicode_home)] home: &Pat
     machine.helper.vm.resume().unwrap();
 
     machine.await_end().unwrap();
+    // As a build does then.
+    assert_eq!(machine.kill(Some(Instant::now())).unwrap(), KillOutcome::Ended);
 }
 
 #[skuld::test(requires = [macos_27_host])]

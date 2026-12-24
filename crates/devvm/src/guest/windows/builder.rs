@@ -19,12 +19,12 @@ use super::templates::{self, AnswerInputs, TIME_ZONE};
 use crate::access::session::humanly;
 use crate::backend::{
     Backend, DeviceProfile, KillOutcome, LAYER_DISK, Machine, MachineExit, MachineSpec, Media, MediaFormat, MediaKind,
-    PRINTED_NOTHING, Patch, process_remains, process_remains_text,
+    PRINTED_NOTHING, Patch,
 };
 use crate::contain::Lifetime;
 use crate::engine::build_dir::record_machine;
 use crate::error::last_lines;
-use crate::guest::{BaseBuilder, BuildCtx, GuestOs};
+use crate::guest::{BaseBuilder, BuildCtx, GuestOs, after_kill};
 use crate::host::Host;
 use crate::instance::record::InstanceId;
 use crate::iso::{HeldIso, InstallIso, read_install_iso};
@@ -711,24 +711,6 @@ fn with_winpe_files(mut error: Error, logs: Result<Vec<SeedFile>>) -> Error {
 
 /// What stands for the lines of a WinPE log that holds no text (none, or only blank lines).
 const EMPTY_LOG: &str = "(no text)";
-
-/// `outcome` of a launch whose VM process was then killed with `killed`. A failed outcome stays the headline and names
-/// a kill that failed after it: the tree kill may have left a descendant running. An outcome that went well is the
-/// kill's error. A kill that left the host's process for the VM holding `serial_log` is no end of the machine either.
-fn after_kill<T>(outcome: Result<T>, killed: Result<KillOutcome>, serial_log: &Path) -> Result<T> {
-    match (outcome, killed) {
-        (Err(error), Err(kill)) => Err(error.with_step_naming(&kill, |kill| {
-            format!("cleaning up failed as well, so a VM process that may still run remains ({kill})")
-        })),
-        (outcome, Ok(KillOutcome::Ended)) => outcome,
-        (Err(error), Ok(KillOutcome::ProcessRemains)) => {
-            let remains = process_remains_text(serial_log, error.serial_log());
-            Err(error.with_step(remains))
-        }
-        (Ok(_), Ok(KillOutcome::ProcessRemains)) => Err(process_remains(serial_log)),
-        (Ok(_), Err(kill)) => Err(kill),
-    }
-}
 
 /// `error` of a launch whose VM process failed, with the last lines of what QEMU printed in it, or the note that it
 /// printed nothing.

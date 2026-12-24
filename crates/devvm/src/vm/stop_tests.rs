@@ -1076,16 +1076,14 @@ fn a_build_that_shuts_a_guest_down_over_its_session_says_why_it_failed(#[fixture
     /// Its kind, and what it names.
     type Failure = (ErrorKind, &'static [&'static str]);
     const REFUSED: &str = "the request to shut down was refused";
-    let rows: [(&str, Then, Option<Failure>); 8] = [
+    let rows: [(&str, Then, Option<Failure>); 9] = [
         ("exit 0", Then::PowersOff, None),
         ("drop-connection", Then::PowersOff, None),
+        // macOS's process for the VM changes nothing: the kill of the caller waits for it.
+        ("exit 0", Then::ProcessRemains, None),
+        ("drop-connection", Then::ProcessRemains, None),
         ("exit 0", Then::VmFails, Some((ErrorKind::Io, &[VM_FAILED]))),
         ("exit 0", Then::VmStops, Some((ErrorKind::Unavailable, &[VM_STOPPED]))),
-        (
-            "exit 0",
-            Then::ProcessRemains,
-            Some((ErrorKind::TimedOut, &[PROCESS_HOLDS])),
-        ),
         (
             "exit 3",
             Then::PowersOff,
@@ -1094,10 +1092,7 @@ fn a_build_that_shuts_a_guest_down_over_its_session_says_why_it_failed(#[fixture
         (
             "exit 3",
             Then::ProcessRemains,
-            Some((
-                ErrorKind::Unavailable,
-                &["exit code 3", REFUSED, BY_ITSELF, PROCESS_HOLDS],
-            )),
+            Some((ErrorKind::Unavailable, &["exit code 3", REFUSED, BY_ITSELF])),
         ),
         (
             "exit 3",
@@ -1122,6 +1117,7 @@ fn a_build_that_shuts_a_guest_down_over_its_session_says_why_it_failed(#[fixture
                 for name in names {
                     assert!(error.message().contains(name), "{row}: {error}");
                 }
+                assert!(!error.message().contains(PROCESS_HOLDS), "{row}: {error}");
                 assert_eq!(
                     error.serial_log(),
                     Some(home.join("serial.log").as_path()),

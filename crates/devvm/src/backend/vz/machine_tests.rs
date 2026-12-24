@@ -266,32 +266,30 @@ fn a_passed_deadline_leaves_a_vm_that_outlives_its_helper(#[fixture(unicode_home
     assert!(home.join("leftover").exists(), "the VM had not ended");
 }
 
-/// As after an install, which nothing else would end.
+/// What an install returns with; the kill after it waits for the process.
 #[skuld::test]
-fn a_bounded_await_leaves_a_vm_that_outlives_its_helper_and_says_so(#[fixture(unicode_home)] home: &Path) {
-    let serial_log = home.join("serial.log");
-    let vm = running_vm(&serial_log);
-    let mut machine = machine_without_helper(home, Arc::new(EndsWhenWaitedFor(Mutex::new(vm))));
-
-    let error = machine
-        .helper
-        .await_end_within(Duration::ZERO)
-        .expect_err("the VM's process remains");
-
-    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
-    let said = format!("macOS's process for it still holds {}", serial_log.display());
-    assert!(error.message().contains(&said), "{error}");
-    assert!(home.join("leftover").exists(), "the VM had not ended");
-}
-
-#[skuld::test]
-fn a_bounded_await_with_time_left_ends_with_a_vm_that_outlives_its_helper(#[fixture(unicode_home)] home: &Path) {
+fn how_a_helper_ended_is_told_while_its_vm_outlives_it(#[fixture(unicode_home)] home: &Path) {
     let vm = running_vm(&home.join("serial.log"));
     let mut machine = machine_without_helper(home, Arc::new(EndsWhenWaitedFor(Mutex::new(vm))));
 
-    machine.helper.await_end_within(Duration::from_secs(3600)).unwrap();
+    machine.helper.check_ending().unwrap().expect("the guest shut down");
 
+    let after = machine.kill(Some(Instant::now())).unwrap();
+    assert_eq!(after, KillOutcome::ProcessRemains, "the VM was waited for");
+}
+
+/// As a build does with each of its machines.
+#[skuld::test]
+fn a_kill_after_an_orderly_end_changes_nothing(#[fixture(unicode_home)] home: &Path) {
+    let (progress, messages) = ChannelProgress::new();
+    let mut machine = machine_without_helper(home, progress);
+    machine.await_end().unwrap();
     assert!(!home.join("leftover").exists(), "the leftover was not removed");
+
+    let killed = machine.kill(Some(Instant::now())).unwrap();
+
+    assert_eq!(killed, KillOutcome::Ended);
+    assert_eq!(messages.try_recv().ok(), None);
 }
 
 #[skuld::test]
