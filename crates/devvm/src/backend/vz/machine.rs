@@ -16,7 +16,7 @@ use crate::backend::qemu::machine::{printed_since, unreadable_log};
 use crate::backend::qemu::qmp::QmpEndpoint;
 use crate::backend::{
     AwaitEndOutcome, Endpoint, FileClaim, KillOutcome, Machine, MachineExit, MachineRecord, PRINTED_NOTHING,
-    RequestBounds, SshEndpoint, directory_of,
+    RequestBounds, SshEndpoint, check_status, directory_of,
 };
 use crate::contain::VmProcess;
 use crate::host::watch::RETRY;
@@ -172,23 +172,16 @@ impl Helper {
         error
     }
 
-    /// Fails for a helper that exited with a failure status: its VM stopped with an error. Waits for the exit. The
-    /// status of a helper that this process did not launch, or has released, is not known and is no failure.
-    fn check_status(&self) -> Result<()> {
-        match self.vm.wait_for_status()? {
-            Some(status) if !status.success() => Err(self.with_output(Error::new(
-                ErrorKind::Io,
-                format!("the VM failed as it ended: the {PROGRAM} ended with {status}"),
-            ))),
-            _ => Ok(()),
-        }
+    /// [`check_status`] of the helper, which exits with a failure status when its VM stopped with an error.
+    fn check_status(&self) -> Result<Result<()>> {
+        check_status(&self.vm, &format!("the {PROGRAM}"), |error| self.with_output(error))
     }
 
     /// The helper exits once its VM has stopped; this returns once its VM's process has exited too
     /// ([`wait_for_vm_end`]). A VM that failed is an error at once ([`Helper::check_status`]), its process and the
     /// leftovers left to [`Helper::kill`].
     fn await_end(&mut self) -> Result<()> {
-        self.check_status()?;
+        self.check_status()??;
         wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log)?;
         self.remove_leftovers();
         Ok(())
@@ -198,7 +191,9 @@ impl Helper {
         if !self.vm.wait_until(deadline)? {
             return Ok(AwaitEndOutcome::StillRunning);
         }
-        self.check_status()?;
+        if let Err(failure) = self.check_status()? {
+            return Ok(AwaitEndOutcome::Failed(failure));
+        }
         if !wait_for_vm_end_by(self.host, &*self.progress, &self.record.serial_log, deadline)? {
             return Ok(AwaitEndOutcome::ProcessRemains);
         }

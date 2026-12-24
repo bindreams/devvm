@@ -346,9 +346,10 @@ impl Vm {
     }
 
     /// Shuts the guest down ([`ops::shut_down`]) and returns once its process has exited, under the exclusive op lock,
-    /// showing in `task` what it waits for. The handle can no longer run anything afterwards. `Ok` is a VM that
-    /// ended in time after a request that did not fail; how it ended is not checked. Otherwise a VM that still runs is
-    /// killed, and its disk may lack writes; a machine that remains is left for the drop.
+    /// showing in `task` what it waits for. The handle can no longer run anything afterwards. `Ok` is a VM whose
+    /// process ended in time and without a failure status, after a request that was neither refused nor left unsent.
+    /// Otherwise the disk may lack writes, and a VM that still runs is killed; a machine that remains is left for the
+    /// drop.
     pub(crate) fn shutdown(&self, task: &Task) -> Result<()> {
         let op = self.instance().dir().op_exclusive()?;
         self.kept(&op, self.shut_down(&op, task))

@@ -8,7 +8,7 @@ use super::VzMachine;
 use crate::ErrorKind;
 use crate::backend::vz::checks::macos_27;
 use crate::backend::vz::storage::DISK;
-use crate::backend::{KillOutcome, Machine};
+use crate::backend::{AwaitEndOutcome, KillOutcome, Machine};
 use crate::contain::Lifetime;
 use crate::host;
 use crate::instance::record::InstanceId;
@@ -56,7 +56,10 @@ fn a_vm_that_fails_while_its_guest_shuts_down_fails_the_wait_for_its_end(#[fixtu
     let far = Instant::now() + Duration::from_secs(3600);
     let waits: [fn(&mut VzMachine, Instant) -> crate::Result<()>; 2] = [
         |machine, _| machine.await_end(),
-        |machine, far| machine.await_end_by(far).map(drop),
+        |machine, far| match machine.await_end_by(far).unwrap() {
+            AwaitEndOutcome::Failed(error) => Err(error),
+            other => panic!("{other:?}"),
+        },
     ];
     for (n, wait) in waits.into_iter().enumerate() {
         let home = home.join(n.to_string());

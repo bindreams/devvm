@@ -1,4 +1,5 @@
 use std::io::{BufRead, BufReader};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::time::Duration;
 use super::image_tests::LockProbe;
 use super::ops::ops_tests::{FAILED_BOOT_TASK, assert_quotes_the_failed_boot_task};
 use crate::backend::MachineRecord;
-use crate::backend::fake::{FakeBackend, GuestScript};
+use crate::backend::fake::{FakeBackend, GuestScript, ask_to_crash, ask_to_exit};
 use crate::backend::table::table_tests::as_qemu;
 use crate::contain::VmProcess;
 use crate::engine::engine_tests::{
@@ -18,6 +19,7 @@ use crate::guest::fake::ServedGuests;
 use crate::instance::name::InstanceName;
 use crate::instance::record::{MarkerRead, Owner, read_marker};
 use crate::instance::registry::registry_tests::lock_files_in;
+use crate::progress::Total;
 use crate::serial_log::serial_log_tests::append;
 use crate::store::layers::layers_tests::names;
 use crate::test_support::fake_vm::{connect_when_up, started_port};
@@ -402,6 +404,37 @@ fn a_failed_start_keeps_its_serial_log_before_another_command_gets_the_instance(
     let copy = error.serial_log().expect("the error names the serial log");
     assert_eq!(std::fs::read_to_string(copy).unwrap(), "booting\n");
     nothing_is_left(&fx);
+}
+
+/// A VM that is gone before its guest is asked is judged by its exit status too: a request that found nobody says nothing
+/// of the guest.
+#[skuld::test]
+fn the_shutdown_of_a_vm_that_is_gone_already_goes_by_its_exit_status(#[fixture(unicode_home)] home: &Path) {
+    for by_command in [false, true] {
+        for crashes in [false, true] {
+            let row = format!("by-command-{by_command}-crashes-{crashes}");
+            let home = &home.join(&row);
+            std::fs::create_dir_all(home).unwrap();
+            let (fx, _) = memory_fixture(home);
+            if by_command {
+                fx.guests.shuts_down_by("exit 0");
+            }
+            let vm = image_of(&fx.engine).start(&StartOptions::default()).unwrap();
+            let port = started_port(vm.instance().dir().path());
+            let ask = if crashes { ask_to_crash } else { ask_to_exit };
+            ask(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).unwrap();
+            wait_until_dead(&fx.fake.launched()[0]);
+
+            let ended = vm.shutdown(&fx.engine.progress().task("the step", Total::Unknown));
+
+            if crashes {
+                let error = ended.expect_err(&row);
+                assert!(error.message().contains("the VM failed as it ended"), "{row}: {error}");
+            } else {
+                ended.unwrap_or_else(|error| panic!("{row}: {error}"));
+            }
+        }
+    }
 }
 
 /// A first `start` (the machine of `devvm run`) and a first `up` in `fx`, both of which fail: nothing of the instances is

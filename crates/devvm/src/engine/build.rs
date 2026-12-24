@@ -44,12 +44,12 @@ impl Engine {
     ///
     /// A step runs in a fresh guest of the layer before it. When the step succeeds the guest flushes its disk
     /// (`GuestOs::flush_command`) and shuts down gracefully, and the disk is committed as the step's layer; nothing is
-    /// committed or published for a step that fails, whose flush fails, or whose guest does not shut down. A guest that
-    /// cannot be asked to shut down within the boot bound, or is not off within two hours, has its VM killed, and the
-    /// build is `timed-out`. The flush
-    /// runs elevated in a Linux guest, so each step's commit there needs the guest's passwordless `sudo`. The disk of
-    /// every guest is the recipe's `resources.disk`. A base builder may have the image of an embedded recipe built first
-    /// and leased for its build ([`BuildCtx::base`]).
+    /// committed or published for a step that fails, whose flush fails, whose guest does not shut down, or whose VM
+    /// process ends with a failure status. A guest that cannot be asked to shut down within the boot bound, or is not
+    /// off within two hours, has its VM killed, and the build is `timed-out`. The flush runs elevated in a Linux guest,
+    /// so each step's commit there needs the guest's passwordless `sudo`. The disk of every guest is the recipe's
+    /// `resources.disk`. A base builder may have the image of an embedded recipe built first and leased for its build
+    /// ([`BuildCtx::base`]).
     ///
     /// Two builds of one recipe at once run each step once: the second waits for the layer store's build lock, then
     /// finds the layer. A build that is killed leaves its directory in `<state>/builds` for the next

@@ -163,7 +163,7 @@ fn a_passed_deadline_leaves_a_vm_that_outlives_its_helper(#[fixture(unicode_home
 
     let outcome = machine.await_end_by(Instant::now()).unwrap();
 
-    assert_eq!(outcome, AwaitEndOutcome::ProcessRemains);
+    assert!(matches!(outcome, AwaitEndOutcome::ProcessRemains), "{outcome:?}");
     assert!(home.join("leftover").exists(), "the VM had not ended");
 }
 
@@ -176,7 +176,7 @@ fn an_await_with_time_left_ends_with_a_vm_that_outlives_its_helper(#[fixture(uni
         .await_end_by(Instant::now() + Duration::from_secs(3600))
         .unwrap();
 
-    assert_eq!(outcome, AwaitEndOutcome::Ended);
+    assert!(matches!(outcome, AwaitEndOutcome::Ended), "{outcome:?}");
     assert!(!home.join("leftover").exists(), "the leftover was not removed");
 }
 
@@ -190,7 +190,7 @@ fn a_deadline_that_passes_during_the_wait_for_the_vm_ends_it(#[fixture(unicode_h
         .await_end_by(Instant::now() + Duration::from_millis(100))
         .unwrap();
 
-    assert_eq!(outcome, AwaitEndOutcome::ProcessRemains);
+    assert!(matches!(outcome, AwaitEndOutcome::ProcessRemains), "{outcome:?}");
     assert!(home.join("leftover").exists(), "the VM had not ended");
 }
 

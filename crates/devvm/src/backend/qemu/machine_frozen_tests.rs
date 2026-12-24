@@ -14,7 +14,7 @@ use crate::access::{RequestError, WaitError};
 use crate::backend::contract::shut_down;
 use crate::backend::fake::{ask_to_crash, ask_to_exit};
 use crate::backend::qemu::qmp::qmp_tests::{Log, Server, Session, serve};
-use crate::backend::{AwaitEndOutcome, Machine, MachineRecord, RequestBounds};
+use crate::backend::{AwaitEndOutcome, KillOutcome, Machine, MachineRecord, RequestBounds};
 use crate::contain::{Lifetime, VmProcess};
 use crate::host::{self, ProcessWatch};
 use crate::test_support::fake_vm;
@@ -194,7 +194,7 @@ fn a_guest_that_stays_up_after_the_ack_is_still_running_at_the_deadline(#[fixtur
 
     let outcome = machine.await_end_by(Instant::now()).unwrap();
 
-    assert_eq!(outcome, AwaitEndOutcome::StillRunning);
+    assert!(matches!(outcome, AwaitEndOutcome::StillRunning), "{outcome:?}");
     assert!(world.handle().is_alive().unwrap(), "the wait ended the VM");
     machine.kill(None).unwrap();
     server.join().unwrap();
@@ -301,10 +301,8 @@ fn a_request_whose_reply_does_not_come_in_time_is_a_request(#[fixture(unicode_ho
         )
         .unwrap();
 
-    assert_eq!(
-        machine.await_end_by(Instant::now()).unwrap(),
-        AwaitEndOutcome::StillRunning
-    );
+    let outcome = machine.await_end_by(Instant::now()).unwrap();
+    assert!(matches!(outcome, AwaitEndOutcome::StillRunning), "{outcome:?}");
     machine.kill(None).unwrap();
     server.join().unwrap();
 }
@@ -373,25 +371,35 @@ fn a_session_lost_under_the_reply_to_the_request_is_a_request(#[fixture(unicode_
 
     machine.request_shutdown(RequestBounds::NONE, &mut || {}).unwrap();
 
-    assert_eq!(
-        machine.await_end_by(Instant::now()).unwrap(),
-        AwaitEndOutcome::StillRunning
-    );
+    let outcome = machine.await_end_by(Instant::now()).unwrap();
+    assert!(matches!(outcome, AwaitEndOutcome::StillRunning), "{outcome:?}");
     machine.kill(None).unwrap();
     server.join().unwrap();
 }
 
-/// Awaits the end of a machine that this process did not ask to shut down, as `start` does after a stop, against a
-/// server that runs `script` while QEMU stays alive: QEMU has stopped the VM, which ends the wait. The wait has a deadline so
-/// that one that sees nothing fails here.
-fn assert_a_stopped_vm_ends_the_wait(home: &Path, script: impl Fn(&mut Session) + Send + 'static) {
+/// Awaits the end of a machine without a session from its request, against a server that runs `script` while QEMU stays
+/// alive: QEMU has stopped the VM, which ends the wait. That is a machine another process asked, as `start` finds after a
+/// stop, and a launched one whose request had no answer. The wait has a deadline so that one that sees nothing fails here.
+fn assert_a_stopped_vm_ends_the_wait(home: &Path, script: impl Fn(&mut Session) + Clone + Send + 'static) {
+    for launched in [false, true] {
+        let home = home.join(if launched { "launched" } else { "attached" });
+        std::fs::create_dir_all(&home).unwrap();
+        assert_a_stopped_vm_ends_the_wait_of(&home, launched, script.clone());
+    }
+}
+
+fn assert_a_stopped_vm_ends_the_wait_of(home: &Path, launched: bool, script: impl Fn(&mut Session) + Send + 'static) {
     let world = world(home);
     let (server, _) = serve(world.sock.listen(), 1, move |session, _| {
         script(session);
         // QEMU is alive: the connection stays up until the client drops it.
         while session.command().is_some() {}
     });
-    let mut machine = world.attached();
+    let mut machine = if launched {
+        world.launched(home.join("qemu.log"), 0, host::current())
+    } else {
+        world.attached()
+    };
 
     let outcome = machine.await_end_by(Instant::now() + Duration::from_secs(60));
 
@@ -434,7 +442,7 @@ fn the_end_of_a_vm_that_another_process_asked_to_shut_down_is_awaited(#[fixture(
     // QEMU ends once it was asked for its state; the time is for a wait that does not ask.
     let ended = machine.await_end_by(Instant::now() + Duration::from_secs(60));
 
-    assert_eq!(ended.unwrap(), AwaitEndOutcome::Ended);
+    assert!(matches!(ended, Ok(AwaitEndOutcome::Ended)), "{ended:?}");
 
     server.join().unwrap();
     assert!(
@@ -496,7 +504,7 @@ fn a_vm_whose_control_session_cannot_be_opened_is_awaited_by_its_process_up_to_a
         machine.await_end_by(Instant::now() + Duration::from_secs(3600))
     });
 
-    assert_eq!(outcome.unwrap(), AwaitEndOutcome::Ended);
+    assert!(matches!(outcome, Ok(AwaitEndOutcome::Ended)), "{outcome:?}");
     assert!(ended, "the wait returned while QEMU was alive");
 }
 
@@ -511,7 +519,7 @@ fn a_vm_whose_control_session_cannot_be_opened_is_still_running_at_the_deadline(
 
     let outcome = machine.await_end_by(Instant::now());
 
-    assert_eq!(outcome.unwrap(), AwaitEndOutcome::StillRunning);
+    assert!(matches!(outcome, Ok(AwaitEndOutcome::StillRunning)), "{outcome:?}");
     assert_eq!(progress.warnings(), [cannot_look(&world)]);
     assert!(
         host::symlink_metadata_if_present(&world.marker).unwrap().is_some(),
@@ -530,7 +538,7 @@ fn a_session_that_does_not_open_in_time_is_passed_over_without_a_warning(#[fixtu
 
     let outcome = machine.await_end_by(Instant::now());
 
-    assert_eq!(outcome.unwrap(), AwaitEndOutcome::StillRunning);
+    assert!(matches!(outcome, Ok(AwaitEndOutcome::StillRunning)), "{outcome:?}");
     assert_eq!(progress.warnings(), Vec::<String>::new());
     world.end_qemu();
 }
@@ -848,13 +856,25 @@ fn the_output_a_launched_machine_quotes_is_only_what_its_own_launch_printed(#[fi
 /// A launched, resumed machine whose VM runs, whose log is `log` and whose output begins at `from`, and the fake VM's
 /// port.
 fn running_machine(home: &Path, log: PathBuf, from: u64) -> (QemuMachine, std::net::SocketAddr) {
-    let World { qemu, record, sock, .. } = world(home);
+    let (machine, addr, _) = running_machine_in(world(home), log, from);
+    (machine, addr)
+}
+
+/// [`running_machine`] in `world`, whose control socket comes back.
+fn running_machine_in(world: World, log: PathBuf, from: u64) -> (QemuMachine, std::net::SocketAddr, Sock) {
+    let World {
+        dir,
+        qemu,
+        record,
+        sock,
+        ..
+    } = world;
     let vm = Arc::try_unwrap(qemu)
         .ok()
         .expect("nothing else holds the VM")
         .into_inner()
         .unwrap();
-    let port = fake_vm::await_port(&vm, home);
+    let port = fake_vm::await_port(&vm, &dir);
     let host = host::current();
     let watch = host.watch_process(vm.id()).unwrap();
     let mut machine = QemuMachine::launched(
@@ -874,7 +894,113 @@ fn running_machine(home: &Path, log: PathBuf, from: u64) -> (QemuMachine, std::n
     (
         machine,
         std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+        sock,
     )
+}
+
+/// When QEMU ends.
+#[derive(Clone, Copy, Debug)]
+enum Ends {
+    /// Once it has acknowledged the request to power down.
+    Acknowledged,
+    /// Before it is asked.
+    BeforeTheRequest,
+    /// Without being asked over its control socket, as for a guest that is shut down by a command of its own.
+    NotAsked,
+}
+
+/// Launches a QEMU that ends by `exits`, and gives `check` what the wait for its end returns: the wait without a limit,
+/// then the one with a deadline on a new machine.
+fn wait_for_end_of(
+    home: &Path,
+    ends: Ends,
+    exits: fn(std::net::SocketAddr) -> crate::Result<()>,
+    check: impl Fn(&str, &mut QemuMachine, crate::Result<()>),
+) {
+    for bounded in [false, true] {
+        let row = format!("{ends:?}-{bounded}");
+        let home = home.join(&row);
+        std::fs::create_dir_all(&home).unwrap();
+        let log = home.join("qemu.log");
+        append(&log, "qemu: an earlier launch failed\n");
+        let from = std::fs::metadata(&log).unwrap().len();
+        append(&log, "qemu: this launch ran out of memory\n");
+        let (mut machine, addr, sock) = running_machine_in(world(&home), log, from);
+        let server = match ends {
+            Ends::Acknowledged => Some(serve(sock.listen(), 1, move |session, _| {
+                answer_running(session);
+                session.answer(json!({}));
+                exits(addr).unwrap();
+            })),
+            Ends::BeforeTheRequest | Ends::NotAsked => {
+                exits(addr).unwrap();
+                None
+            }
+        };
+        if !matches!(ends, Ends::NotAsked) {
+            machine.request_shutdown(RequestBounds::NONE, &mut || {}).unwrap();
+        }
+
+        let ended = if bounded {
+            match machine
+                .await_end_by(Instant::now() + Duration::from_secs(3600))
+                .unwrap()
+            {
+                AwaitEndOutcome::Ended => Ok(()),
+                AwaitEndOutcome::Failed(error) => Err(error),
+                other => panic!("{row}: {other:?}"),
+            }
+        } else {
+            machine.await_end()
+        };
+
+        if let Some((server, _)) = server {
+            server.join().unwrap();
+        }
+        check(&row, &mut machine, ended);
+    }
+}
+
+fn leftovers_remain(machine: &QemuMachine) -> bool {
+    host::symlink_metadata_if_present(&machine.record.leftovers[0])
+        .unwrap()
+        .is_some()
+}
+
+#[skuld::test]
+fn a_launched_qemu_that_ends_with_a_failure_status_fails_the_wait_for_its_end(#[fixture(unicode_home)] home: &Path) {
+    let check = |row: &str, machine: &mut QemuMachine, ended: crate::Result<()>| {
+        let Err(error) = ended else {
+            panic!("{row}: a QEMU that failed is taken for one that ended well");
+        };
+        assert_eq!(error.kind(), ErrorKind::Io, "{row}: {error}");
+        let message = error.message();
+        assert!(
+            message.contains("the VM failed as it ended: QEMU ended with exit"),
+            "{row}: {error}"
+        );
+        assert!(message.contains("this launch ran out of memory"), "{row}: {error}");
+        assert!(!message.contains("an earlier launch"), "{row}: {error}");
+        assert_eq!(error.serial_log(), Some(machine.serial_log()), "{row}: {error}");
+        assert!(leftovers_remain(machine), "{row}: the failed wait leaves them");
+        assert_eq!(machine.kill(None).unwrap(), KillOutcome::Ended, "{row}");
+        assert!(!leftovers_remain(machine), "{row}: the kill removes the leftovers");
+    };
+    for ends in [Ends::Acknowledged, Ends::BeforeTheRequest, Ends::NotAsked] {
+        wait_for_end_of(home, ends, ask_to_crash, check);
+    }
+}
+
+fn has_ended(row: &str, machine: &mut QemuMachine, ended: crate::Result<()>) {
+    ended.unwrap_or_else(|error| panic!("{row}: {error}"));
+    assert!(!leftovers_remain(machine), "{row}");
+}
+
+#[skuld::test]
+fn a_launched_qemu_that_ends_with_success_has_ended(#[fixture(unicode_home)] home: &Path) {
+    for ends in [Ends::Acknowledged, Ends::BeforeTheRequest, Ends::NotAsked] {
+        wait_for_end_of(home, ends, ask_to_exit, has_ended);
+    }
 }
 
 #[skuld::test]

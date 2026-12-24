@@ -13,7 +13,7 @@ use super::qmp::{Qmp, QmpEndpoint, VmEnd};
 use crate::access::{RequestError, WaitError};
 use crate::backend::{
     AwaitEndOutcome, Endpoint, FileClaim, KillOutcome, Machine, MachineExit, MachineRecord, PRINTED_NOTHING,
-    RequestBounds, SshEndpoint, directory_of,
+    RequestBounds, SshEndpoint, check_status, directory_of,
 };
 use crate::contain::VmProcess;
 use crate::host::{Host, ProcessWatch, read_from};
@@ -193,11 +193,14 @@ impl QemuMachine {
         }
     }
 
-    /// `error` as QEMU's exit (`ConnectionLost`), with all that QEMU printed in this launch as its tail.
+    /// `error` as QEMU's exit (`ConnectionLost`), [with its output](QemuMachine::with_output).
     fn exited(&self, error: Error) -> Error {
-        let mut error = error
-            .with_context(ErrorKind::ConnectionLost, "QEMU exited")
-            .with_serial_log(&self.record.serial_log);
+        self.with_output(error.with_context(ErrorKind::ConnectionLost, "QEMU exited"))
+    }
+
+    /// `error` of a QEMU that has exited, with the serial log and, as its tail, all that QEMU printed in this launch.
+    fn with_output(&self, error: Error) -> Error {
+        let mut error = error.with_serial_log(&self.record.serial_log);
         error.append_tail(&format!("QEMU's output ({})", self.log.display()), &self.output());
         error
     }
@@ -238,16 +241,16 @@ impl QemuMachine {
     /// Reads the session until the guest is down, the session is lost or `deadline` passes. The process says which it is:
     /// QEMU gone, or still running.
     ///
-    /// A machine found with `attach` that was not asked here was asked by another process, and its VM may be stopped
-    /// already. A session that cannot be opened, for any reason, is no error: the caller's wait for the process is then
-    /// all there is, and a VM that QEMU has stopped goes unnoticed. A warning says so unless the opening ended in
-    /// silence ([`WaitError::is_silence`]).
+    /// Without the session of a request, a new one is opened, and the VM may be stopped already. A session that cannot
+    /// be opened, for any reason, is no error: the caller's wait for the process is then all there is, and a VM that
+    /// QEMU has stopped goes unnoticed. A warning says so unless the opening ended in silence
+    /// ([`WaitError::is_silence`]).
     fn await_shutdown(&mut self, deadline: Option<Instant>) -> Result<()> {
         // The session, and with it the lock, is gone when this returns: the files are deleted after it.
         let end = if let Some(mut session) = self.powering_down.take() {
             session.set_deadline(deadline);
             session.wait_for_end()
-        } else if self.attached {
+        } else if self.resumed {
             match self.open(deadline) {
                 Ok(mut session) => session.wait_for_end_from_now(),
                 Err(e) => {
@@ -274,6 +277,12 @@ impl QemuMachine {
             Err(e) if e.is_silence() => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// [`check_status`] of QEMU. One that someone ends politely by a signal exits with success, and is not told apart
+    /// from one whose guest powered off.
+    fn check_status(&self) -> Result<Result<()>> {
+        check_status(&self.vm, "QEMU", |error| self.with_output(error))
     }
 
     /// Whether the process has exited, or does by `deadline`; `None` is no limit.
@@ -410,7 +419,7 @@ impl Machine for QemuMachine {
     /// A VM that QEMU stops while the guest shuts down (an I/O error) is an error naming its state: it would never end.
     fn await_end(&mut self) -> Result<()> {
         self.await_shutdown(None)?;
-        self.vm.wait()?;
+        self.check_status()??;
         self.remove_leftovers();
         Ok(())
     }
@@ -419,6 +428,9 @@ impl Machine for QemuMachine {
         self.await_shutdown(Some(deadline))?;
         if !self.vm.wait_until(deadline)? {
             return Ok(AwaitEndOutcome::StillRunning);
+        }
+        if let Err(failure) = self.check_status()? {
+            return Ok(AwaitEndOutcome::Failed(failure));
         }
         self.remove_leftovers();
         Ok(AwaitEndOutcome::Ended)

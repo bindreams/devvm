@@ -16,7 +16,7 @@ use crate::backend::contract::{self, ContractTarget};
 use crate::backend::{
     AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, DeviceProfile, DiskBus, Endpoint, FileClaim, KillOutcome,
     Machine, MachineExit, MachineRecord, MachineSpec, NetModel, Patch, RequestBounds, SerialPort, SshEndpoint, Storage,
-    Video, check_blank_disk_size, check_machine_spec, check_overlay, make_overlay,
+    Video, check_blank_disk_size, check_machine_spec, check_overlay, check_status, make_overlay,
 };
 use crate::contain::{Lifetime, VmProcess};
 use crate::host::{self, Accel, Host};
@@ -78,6 +78,7 @@ pub(crate) struct FakeBackend {
     ssh_endpoint: Option<SocketAddr>,
     shutdown_fails: bool,
     shutdown_ignored: bool,
+    shutdown_crashes: bool,
     stays_up: bool,
     launch_fails: bool,
     try_wait_fails: bool,
@@ -154,6 +155,7 @@ impl FakeBackend {
             ssh_endpoint: None,
             shutdown_fails: false,
             shutdown_ignored: false,
+            shutdown_crashes: false,
             stays_up: false,
             launch_fails: false,
             try_wait_fails: false,
@@ -180,6 +182,14 @@ impl FakeBackend {
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn with_ignored_shutdown(mut self) -> FakeBackend {
         self.shutdown_ignored = true;
+        self
+    }
+
+    /// A backend whose VM processes end with a failure status when the guest is asked to power off, as a QEMU that dies
+    /// under the shutdown does.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn with_crashing_shutdown(mut self) -> FakeBackend {
+        self.shutdown_crashes = true;
         self
     }
 
@@ -401,6 +411,7 @@ impl Backend for FakeBackend {
             ssh_endpoint: self.ssh_endpoint,
             shutdown_fails: self.shutdown_fails,
             shutdown_ignored: self.shutdown_ignored,
+            shutdown_crashes: self.shutdown_crashes,
             stays_up: self.stays_up,
             try_wait_fails: self.try_wait_fails,
             kill_fails: self.kill_fails,
@@ -430,6 +441,7 @@ impl Backend for FakeBackend {
             ssh_endpoint: self.ssh_endpoint,
             shutdown_fails: self.shutdown_fails,
             shutdown_ignored: self.shutdown_ignored,
+            shutdown_crashes: self.shutdown_crashes,
             stays_up: self.stays_up,
             try_wait_fails: self.try_wait_fails,
             kill_fails: self.kill_fails,
@@ -501,6 +513,8 @@ struct FakeMachine {
     shutdown_fails: bool,
     /// See [`FakeBackend::with_ignored_shutdown`].
     shutdown_ignored: bool,
+    /// See [`FakeBackend::with_crashing_shutdown`].
+    shutdown_crashes: bool,
     /// See [`FakeBackend::with_guests_that_stay_up`].
     stays_up: bool,
     /// See [`FakeBackend::with_failing_try_wait`].
@@ -605,14 +619,19 @@ impl Machine for FakeMachine {
         if self.shutdown_ignored {
             return Ok(());
         }
-        self.endpoint().and_then(ask_to_exit).map_err(RequestError::unanswered)
+        let ask = if self.shutdown_crashes {
+            ask_to_crash
+        } else {
+            ask_to_exit
+        };
+        self.endpoint().and_then(ask).map_err(RequestError::unanswered)
     }
 
     fn await_end(&mut self) -> Result<()> {
         if self.stays_up {
             return Err(Error::new(ErrorKind::Internal, "the fake guest never powers off"));
         }
-        self.vm.wait()?;
+        self.check_status()??;
         self.remove_leftovers()
     }
 
@@ -622,6 +641,9 @@ impl Machine for FakeMachine {
         }
         if !self.vm.wait_until(deadline)? {
             return Ok(AwaitEndOutcome::StillRunning);
+        }
+        if let Err(failure) = self.check_status()? {
+            return Ok(AwaitEndOutcome::Failed(failure));
         }
         self.remove_leftovers()?;
         Ok(AwaitEndOutcome::Ended)
@@ -638,6 +660,11 @@ impl Machine for FakeMachine {
 }
 
 impl FakeMachine {
+    /// [`check_status`] of the fake VM.
+    fn check_status(&self) -> Result<Result<()>> {
+        check_status(&self.vm, "the fake VM", |error| error.with_serial_log(&self.serial_log))
+    }
+
     /// Where the VM listens: the endpoint of the record, or, when that is an SSH server's (`with_ssh_endpoint`) or the
     /// record was taken before the machine ran, the port the VM reported in its state directory.
     fn endpoint(&self) -> Result<SocketAddr> {

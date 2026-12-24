@@ -186,7 +186,7 @@ impl Backend for StubBackend {
                 record: rec.clone(),
                 fails: self.stop_fails.lock().unwrap().clone(),
                 request: self.request.lock().unwrap().clone(),
-                end: *self.end.lock().unwrap(),
+                end: self.end.lock().unwrap().clone(),
                 killed: *self.killed.lock().unwrap(),
                 deadlines: self.deadlines.clone(),
                 calls: self.calls.clone(),
@@ -304,17 +304,21 @@ impl Machine for StubMachine {
         self.request.clone()
     }
 
-    /// Counted; a wait without a bound sees the end, whatever [`StubBackend::end_as`] says.
+    /// Counted; a wait without a bound sees the end, a failed one if [`StubBackend::end_as`] says so.
     fn await_end(&mut self) -> Result<()> {
         self.deadlines.lock().unwrap().push((WaitKind::End, None));
-        self.stop("await_end")
+        self.stop("await_end")?;
+        match &self.end {
+            AwaitEndOutcome::Failed(error) => Err(error.clone()),
+            AwaitEndOutcome::Ended | AwaitEndOutcome::StillRunning | AwaitEndOutcome::ProcessRemains => Ok(()),
+        }
     }
 
     /// Counted as an `await_end`.
     fn await_end_by(&mut self, deadline: Instant) -> Result<AwaitEndOutcome> {
         self.deadlines.lock().unwrap().push((WaitKind::End, Some(deadline)));
         self.stop("await_end")?;
-        Ok(self.end)
+        Ok(self.end.clone())
     }
 
     fn kill(&mut self, deadline: Option<Instant>) -> Result<KillOutcome> {

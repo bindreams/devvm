@@ -9,7 +9,7 @@ use cosca::identity::ProcessIdRecord;
 use serde::{Deserialize, Serialize};
 
 use crate::access::RequestError;
-use crate::contain::Lifetime;
+use crate::contain::{Lifetime, VmProcess};
 use crate::host::{Accel, Comparison, FileId, Hold, HoldOutcome, Host, is_absent, symlink_metadata_if_present};
 use crate::instance::record::InstanceId;
 use crate::store::layers::LayerDir;
@@ -318,6 +318,24 @@ pub(crate) fn make_overlay(into: &Path, fill: impl FnOnce(&Path, &Path) -> Resul
 /// What an error says in place of the output of a VM process that printed nothing.
 pub(crate) const PRINTED_NOTHING: &str = "(it printed nothing)";
 
+/// Waits for the exit of `vm`, the process of `program`. The inner error is that it ended with a failure status: what
+/// the guest still had to write may be lost. The outer one is that the wait failed. The status of a process that this
+/// one did not launch, or has released, is not known and is no failure. `with_output` adds what the backend knows of
+/// the exit to the inner error.
+pub(crate) fn check_status(
+    vm: &VmProcess,
+    program: &str,
+    with_output: impl FnOnce(Error) -> Error,
+) -> Result<Result<()>> {
+    Ok(match vm.wait_for_status()? {
+        Some(status) if !status.success() => Err(with_output(Error::new(
+            ErrorKind::Io,
+            format!("the VM failed as it ended: {program} ended with {status}"),
+        ))),
+        _ => Ok(()),
+    })
+}
+
 /// How a VM process ended, as the backend that started it tells it.
 #[derive(Clone, Debug)]
 pub(crate) struct MachineExit {
@@ -328,9 +346,11 @@ pub(crate) struct MachineExit {
 }
 
 /// How [`Machine::await_end_by`] went.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum AwaitEndOutcome {
     Ended,
+    /// The VM's process ended with a failure status, which the error names ([`check_status`]).
+    Failed(Error),
     /// The deadline passed first; the guest still runs.
     StillRunning,
     /// The deadline passed first. The VM has ended, so there is nothing to kill, but the host's own process for it
@@ -440,10 +460,12 @@ pub(crate) trait Machine: Send {
     ) -> std::result::Result<(), RequestError>;
 
     /// Waits for the machine's end once the guest was asked to shut down, by [`Machine::request_shutdown`] or from
-    /// inside, however long that takes; returns after its `leftovers` are deleted.
+    /// inside, however long that takes; returns after its `leftovers` are deleted. A process that ended with a failure
+    /// status is an error ([`check_status`]), its `leftovers` left to [`Machine::kill`].
     fn await_end(&mut self) -> Result<()>;
 
-    /// [`Machine::await_end`] given up on at `deadline`; one that has passed already still looks once.
+    /// [`Machine::await_end`] given up on at `deadline`; one that has passed already still looks once. A process that
+    /// ended with a failure status is [`AwaitEndOutcome::Failed`]: an error is one of the wait or the look.
     fn await_end_by(&mut self, deadline: Instant) -> Result<AwaitEndOutcome>;
 
     /// Kills the machine; returns after the process has exited and its `leftovers` are deleted. A frozen machine never

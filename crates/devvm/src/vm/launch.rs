@@ -213,13 +213,11 @@ fn await_power_off(engine: &Engine, dir: &InstanceDir, backend: &dyn Backend, ma
     let bound = Deadline::start(engine.boot_bound())?;
     let record = machine.record();
     let kill = format!("`devvm stop --kill {name}` ends it");
-    match machine
-        .await_end_by(bound.at())
-        .map_err(|e| e.with_step(kill.as_str()))?
-    {
-        AwaitEndOutcome::Ended => {}
-        AwaitEndOutcome::ProcessRemains => backend.await_gone(&record)?,
-        AwaitEndOutcome::StillRunning => {
+    match machine.await_end_by(bound.at()) {
+        Ok(AwaitEndOutcome::Ended) => {}
+        Ok(AwaitEndOutcome::ProcessRemains) => backend.await_gone(&record)?,
+        Ok(AwaitEndOutcome::Failed(e)) | Err(e) => return Err(e.with_step(kill)),
+        Ok(AwaitEndOutcome::StillRunning) => {
             return Err(Error::new(
                 ErrorKind::Unavailable,
                 format!(

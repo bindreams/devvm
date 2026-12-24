@@ -430,6 +430,25 @@ fn a_step_whose_guest_does_not_shut_down_in_time_is_killed_and_commits_nothing(#
     assert_eq!(fx.progress.warnings(), [""; 0], "the killed VM is cleaned up");
 }
 
+/// As when QEMU crashes, or is killed, after its guest took the request to shut down.
+#[skuld::test]
+fn a_step_whose_vm_ends_with_a_failure_status_commits_nothing(#[fixture(unicode_home)] home: &Path) {
+    let console: GuestScript = Arc::new(|_, spec, _| std::fs::write(&spec.serial_log, "going down\n").unwrap());
+    let (fx, error) = assert_a_failed_phase_commits_nothing(
+        home,
+        FakeBackend::new(&TestHost).with_crashing_shutdown().with_guest(console),
+        "shutting the guest down",
+        "the VM failed as it ended: the fake VM ended with exit",
+    );
+
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    assert!(!error.message().contains("the VM ended by itself"), "{error}");
+    assert!(!error.message().contains("the VM was killed"), "{error}");
+    let copy = error.serial_log().expect("the error names the serial log");
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "going down\n");
+    assert_eq!(fx.progress.warnings(), [""; 0], "the ended VM is cleaned up");
+}
+
 /// The kill of the shutdown fails, and so does the one of the drop, which leaves the instance to the next command.
 #[skuld::test]
 fn a_step_whose_guest_can_be_neither_shut_down_nor_killed_commits_nothing(#[fixture(unicode_home)] home: &Path) {

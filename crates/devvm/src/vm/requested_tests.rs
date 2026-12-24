@@ -435,29 +435,49 @@ fn start_of_a_guest_that_was_asked_to_shut_down_and_stays_up_names_the_kill(#[fi
     assert!(is_marked(instance.dir()), "the next start waits again");
 }
 
-/// A VM that QEMU stopped never powers off.
+/// A VM that QEMU stopped never powers off, and one that failed as it ended is left as it is too.
 #[skuld::test]
 fn start_of_a_guest_whose_vm_stopped_on_its_way_down_fails_naming_the_state_and_the_kill(
     #[fixture(unicode_home)] home: &Path,
 ) {
-    let (_fx, stub, _, instance) = found_running(home, true);
-    let stopped = "the VM stopped (io-error) while it was shutting down";
-    stub.fail_with("await_end", Error::new(ErrorKind::Unavailable, stopped));
+    for (name, why, fails) in [
+        ("stopped", "the VM stopped (io-error) while it was shutting down", false),
+        (
+            "failed",
+            "the VM failed as it ended: QEMU ended with exit code: 1",
+            true,
+        ),
+    ] {
+        let home = &home.join(name);
+        std::fs::create_dir_all(home).unwrap();
+        let (_fx, stub, _, instance) = found_running(home, true);
+        let error = Error::new(ErrorKind::Unavailable, why);
+        if fails {
+            stub.end_as(AwaitEndOutcome::Failed(error));
+        } else {
+            stub.fail_with("await_end", error);
+        }
 
-    let error = instance.start().expect_err("the VM is stopped");
+        let error = instance.start().expect_err(name);
 
-    assert_eq!(stub.calls(), ["attach", "await_end"], "nothing is killed or launched");
-    assert!(
-        error
-            .message()
-            .contains(&format!("{stopped}; `devvm stop --kill foo` ends it")),
-        "{error}"
-    );
-    assert_eq!(
-        conclude(None, &Err::<ExitStatus, _>(error), ExitWidth::LowByte).exit,
-        125
-    );
-    assert!(is_marked(instance.dir()));
+        assert_eq!(
+            stub.calls(),
+            ["attach", "await_end"],
+            "{name}: nothing is killed or launched"
+        );
+        assert!(
+            error
+                .message()
+                .contains(&format!("{why}; `devvm stop --kill foo` ends it")),
+            "{name}: {error}"
+        );
+        assert_eq!(
+            conclude(None, &Err::<ExitStatus, _>(error), ExitWidth::LowByte).exit,
+            125,
+            "{name}"
+        );
+        assert!(is_marked(instance.dir()), "{name}");
+    }
 }
 
 /// As over a machine that is found gone, that wait has no bound.

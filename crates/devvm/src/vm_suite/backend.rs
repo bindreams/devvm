@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use super::fixture::{VmEngine, vm_engine};
 use super::os::Watch;
+use super::waits::ANSWER_BOUND;
 use crate::access::keys::InstanceKeys;
 use crate::backend::contract::{self, ContractTarget};
 use crate::backend::qemu::backend::QemuBackend;
@@ -21,8 +22,8 @@ use crate::backend::qemu::qmp::{Qmp, QmpEndpoint};
 use crate::backend::qemu::sidecar::QemuInstall;
 use crate::backend::qemu::storage::QemuStorage;
 use crate::backend::{
-    AwaitGoneOutcome, Backend, Check, DeviceProfile, DiskBus, Endpoint, FileClaim, Firmware, Machine, MachineRecord,
-    MachineSpec, Media, MediaKind, NetModel, RequestBounds, SerialPort, Storage, Video,
+    AwaitEndOutcome, AwaitGoneOutcome, Backend, Check, DeviceProfile, DiskBus, Endpoint, FileClaim, Firmware, Machine,
+    MachineRecord, MachineSpec, Media, MediaKind, NetModel, RequestBounds, SerialPort, Storage, Video,
 };
 use crate::contain::{Lifetime, VmProcess};
 use crate::engine::Engine;
@@ -1064,6 +1065,65 @@ fn vm_qemu_shutdown_of_a_paused_machine_fails_naming_the_state_and_returns(
 
     assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
     assert!(error.message().contains("paused"), "{error}");
+    assert_eq!(error.serial_log(), Some(spec.serial_log.as_path()), "{error}");
+    assert!(is_running(&record), "the process is alive until the test kills it");
+    machine.kill(None).unwrap();
+}
+
+/// The firmware finds nothing to boot and does not act on the power button, so QEMU still runs when it is killed.
+#[skuld::test]
+fn vm_qemu_a_machine_killed_after_it_took_the_request_to_shut_down_has_failed(
+    #[fixture(qemu_sidecar)] install: &Arc<QemuInstall>,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let target = QemuTarget::new(install);
+    let (spec, _parent) = target.prepared(home, 0, |_| {});
+    let mut machine = target.backend().launch(&spec).unwrap();
+    machine.resume().unwrap();
+    let record = machine.record();
+    machine.request_shutdown(RequestBounds::NONE, &mut || {}).unwrap();
+    VmProcess::attach(&record.process)
+        .unwrap()
+        .expect("QEMU runs on after the request")
+        .kill()
+        .unwrap();
+
+    let outcome = machine.await_end_by(Instant::now() + ANSWER_BOUND).unwrap();
+
+    let AwaitEndOutcome::Failed(error) = outcome else {
+        panic!("a killed QEMU is taken for one whose guest powered off: {outcome:?}");
+    };
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    assert!(
+        error
+            .message()
+            .starts_with("the VM failed as it ended: QEMU ended with "),
+        "{error}"
+    );
+    assert_eq!(error.serial_log(), Some(spec.serial_log.as_path()), "{error}");
+    machine.kill(None).unwrap();
+}
+
+/// The machine has no session from a request, so the wait opens one, and QEMU tells it that the VM is paused.
+#[skuld::test]
+fn vm_qemu_the_wait_for_the_end_of_a_paused_machine_fails_naming_the_state(
+    #[fixture(qemu_sidecar)] install: &Arc<QemuInstall>,
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let target = QemuTarget::new(install);
+    let (spec, _parent) = target.prepared(home, 0, |_| {});
+    let mut machine = target.backend().launch(&spec).unwrap();
+    machine.resume().unwrap();
+    let record = machine.record();
+    session_of(&record).stop().unwrap();
+
+    // A wait that goes by the process alone answers `StillRunning`, at the deadline.
+    let error = machine
+        .await_end_by(Instant::now() + ANSWER_BOUND)
+        .expect_err("a paused VM never ends");
+
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "{error}");
+    assert!(error.message().contains("the VM stopped (paused)"), "{error}");
     assert_eq!(error.serial_log(), Some(spec.serial_log.as_path()), "{error}");
     assert!(is_running(&record), "the process is alive until the test kills it");
     machine.kill(None).unwrap();

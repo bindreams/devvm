@@ -109,6 +109,8 @@ enum Then {
     ProcessRemains,
     /// QEMU stops the VM, so the wait for the power-off fails.
     VmStops,
+    /// The VM's process ends with a failure status.
+    VmFails,
 }
 
 /// How a stop without `--kill` ends.
@@ -149,7 +151,7 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
     let either: &[bool] = &[false, true];
     let (first, second): (&[bool], &[bool]) = (&[false], &[true]);
     let table = [
-        // request, whether an earlier stop had asked, wait, [powers off, stays up, process remains, VM stops]
+        // request, whether an earlier stop had asked, wait, [powers off, stays up, process remains, VM stops or fails]
         (
             Answered,
             either,
@@ -195,17 +197,23 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
         (OutOfTime, first, ZERO, [Stopped, Fails(125), ProcessLeft, Fails(125)]),
         (OutOfTime, first, NO_TIMEOUT, [Stopped, Fails(125), Stopped, Fails(125)]),
     ];
-    let thens = [Then::PowersOff, Then::StaysUp, Then::ProcessRemains, Then::VmStops];
     let kills = [Kill::No, Kill::Clean, Kill::ProcessRemains];
     let mut rows = Vec::new();
     for (request, founds, wait, endings) in table {
         for &found in founds {
-            for (then, ending) in thens.into_iter().zip(endings) {
+            let [off, up, remains, fails] = endings;
+            for (then, ending) in [
+                (Then::PowersOff, off),
+                (Then::StaysUp, up),
+                (Then::ProcessRemains, remains),
+                (Then::VmStops, fails),
+                (Then::VmFails, fails),
+            ] {
                 rows.extend(kills.map(|kill| (request, found, wait, then, kill, ending)));
             }
         }
     }
-    assert_eq!(rows.len(), 5 * 2 * 3 * 4 * 3, "every combination once");
+    assert_eq!(rows.len(), 5 * 2 * 3 * 5 * 3, "every combination once");
     let mut wrong = Vec::new();
     for (n, (request, found, wait, then, kill, ending)) in rows.into_iter().enumerate() {
         let row = format!("{request:?}, asked before {found}, {wait:?}, {then:?}, kill {kill:?}");
@@ -243,7 +251,7 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
             marked: still_recorded.then_some(found || matches!(request, Answered | Unanswered)),
             not_asked: failed && matches!(request, NotSent | OutOfTime),
             names_request: failed && request != Answered,
-            names_vm_stop: failed && then == Then::VmStops,
+            names_vm_failure: failed && matches!(then, Then::VmStops | Then::VmFails),
             names_timeout: failed && then == Then::StaysUp && gets_time && wait == TIMEOUT,
             warned: if gets_time && request != Answered && wait == NO_TIMEOUT {
                 (1, 1)
@@ -285,8 +293,8 @@ struct Seen {
     not_asked: bool,
     /// Whether the error names what the request ended with.
     names_request: bool,
-    /// Whether the error names what the wait for the end failed with.
-    names_vm_stop: bool,
+    /// Whether the error names why QEMU stopped the VM, or how its process failed.
+    names_vm_failure: bool,
     /// Whether the error says that the guest had its time.
     names_timeout: bool,
     /// The warnings that name what the request ended with: before the wait for the end, and in all.
@@ -299,6 +307,9 @@ const REQUEST_ERROR: &str = "the request went wrong";
 
 /// What the wait for the end of a VM that QEMU stops fails with.
 const VM_STOPPED: &str = "the VM stopped (io-error) while it was shutting down";
+
+/// The error of a VM whose process ends with a failure status.
+const VM_FAILED: &str = "the VM failed as it ended: QEMU ended with exit code: 1";
 
 /// From now on `stub` finds a machine whose request ends as `request`, and which then does as `then` and `kill` say.
 fn state(stub: &StubBackend, request: Request, then: Then, kill: Kill) {
@@ -315,6 +326,7 @@ fn state(stub: &StubBackend, request: Request, then: Then, kill: Kill) {
         Then::StaysUp => stub.never_end(),
         Then::ProcessRemains => stub.end_as(AwaitEndOutcome::ProcessRemains),
         Then::VmStops => stub.fail_with("await_end", Error::new(ErrorKind::Unavailable, VM_STOPPED)),
+        Then::VmFails => stub.end_as(AwaitEndOutcome::Failed(Error::new(ErrorKind::Io, VM_FAILED))),
     }
     if kill == Kill::ProcessRemains {
         stub.kill_as(KillOutcome::ProcessRemains);
@@ -361,7 +373,7 @@ fn stop_after(home: &Path, request: Request, found: bool, wait: StopWait, then: 
         marked: dir.record().unwrap().machine.map(|machine| machine.shutdown_requested),
         not_asked: text.contains(NOT_ASKED),
         names_request: text.contains(REQUEST_ERROR),
-        names_vm_stop: text.contains(VM_STOPPED),
+        names_vm_failure: text.contains(VM_STOPPED) || text.contains(VM_FAILED),
         names_timeout: text.contains("did not power off within 1h"),
         warned: (warned_before, losses()),
         given: stub
@@ -593,32 +605,46 @@ enum StepEnding {
     Ended,
     /// The VM was killed; the error's kind.
     Killed(ErrorKind),
-    /// The request failed, and the VM had ended without a kill; the error's kind.
+    /// The VM had ended without a kill, after a refused or unsent request; the error's kind.
     EndedByItself(ErrorKind),
+    /// The VM's process ended with a failure status, which is the error.
+    VmFailed,
     /// The VM ended, and macOS's process for it did not: before a kill, or after one.
     ProcessRemains { killed: bool },
 }
 
-/// What the error of a build says of a VM that ended without a kill, after a request that failed.
+/// What the error of a build says of a VM that ended without a kill.
 const BY_ITSELF: &str = "the VM ended by itself";
 
 #[skuld::test]
 fn a_build_whose_shutdown_fails_kills_a_vm_that_still_runs_and_says_why(#[fixture(unicode_home)] home: &Path) {
     use ErrorKind::{Io, TimedOut, Unavailable};
     use Request::{Answered, NotSent, OutOfTime, Refused, Unanswered};
-    use StepEnding::{Ended, EndedByItself, Killed, ProcessRemains};
+    use StepEnding::{Ended, EndedByItself, Killed, ProcessRemains, VmFailed};
     let no_power_off = "the guest did not power off within 2h";
     let lost = "the answer to the request to shut down was lost";
-    let rows: [(Request, Then, Kill, StepEnding, &[&str]); 16] = [
+    let not_sent = "the request to shut down could not be sent";
+    let rows: [(Request, Then, Kill, StepEnding, &[&str]); 24] = [
         (Answered, Then::PowersOff, Kill::Clean, Ended, &[]),
-        // A VM that is gone after these may have crashed: its disk is no layer.
+        (Answered, Then::VmFails, Kill::Clean, VmFailed, &[]),
+        // The guest may have taken the request: how the VM ends tells.
+        (Unanswered, Then::PowersOff, Kill::Clean, Ended, &[]),
+        (Unanswered, Then::VmFails, Kill::Clean, VmFailed, &[REQUEST_ERROR, lost]),
         (
             Unanswered,
-            Then::PowersOff,
+            Then::VmStops,
             Kill::Clean,
-            EndedByItself(Io),
+            Killed(Unavailable),
+            &[VM_STOPPED, REQUEST_ERROR, lost],
+        ),
+        (
+            Unanswered,
+            Then::ProcessRemains,
+            Kill::Clean,
+            ProcessRemains { killed: false },
             &[REQUEST_ERROR, lost],
         ),
+        // A request that the guest did not get is final, however the VM ends.
         (
             Refused,
             Then::PowersOff,
@@ -639,6 +665,35 @@ fn a_build_whose_shutdown_fails_kills_a_vm_that_still_runs_and_says_why(#[fixtur
             Kill::Clean,
             EndedByItself(TimedOut),
             &["the guest did not shut down within 10m", REQUEST_ERROR, NOT_ASKED],
+        ),
+        (
+            Refused,
+            Then::VmFails,
+            Kill::Clean,
+            VmFailed,
+            &[REQUEST_ERROR, "the request to shut down was refused"],
+        ),
+        (
+            NotSent,
+            Then::VmFails,
+            Kill::Clean,
+            VmFailed,
+            &[REQUEST_ERROR, not_sent, NOT_ASKED],
+        ),
+        (
+            OutOfTime,
+            Then::VmFails,
+            Kill::Clean,
+            VmFailed,
+            &[REQUEST_ERROR, not_sent, NOT_ASKED],
+        ),
+        // The kill that cleans up after it leaves macOS's process.
+        (
+            Answered,
+            Then::VmFails,
+            Kill::ProcessRemains,
+            ProcessRemains { killed: false },
+            &[VM_FAILED],
         ),
         (
             Refused,
@@ -666,8 +721,8 @@ fn a_build_whose_shutdown_fails_kills_a_vm_that_still_runs_and_says_why(#[fixtur
             Unanswered,
             Then::StaysUp,
             Kill::Clean,
-            Killed(Io),
-            &[REQUEST_ERROR, lost],
+            Killed(TimedOut),
+            &[no_power_off, REQUEST_ERROR, lost],
         ),
         (Refused, Then::StaysUp, Kill::Clean, Killed(Io), &[REQUEST_ERROR]),
         (
@@ -716,10 +771,18 @@ fn a_build_whose_shutdown_fails_kills_a_vm_that_still_runs_and_says_why(#[fixtur
         let (ending, text) = match ended {
             Ok(StopOutcome::Ended) => (Ended, String::new()),
             Ok(StopOutcome::Failed(error)) => {
-                let ending = if killed { Killed } else { EndedByItself };
-                (ending(error.kind()), error.message().to_owned())
+                let (kind, text) = (error.kind(), error.message());
+                let ending = if text.starts_with(VM_FAILED) && kind == Io {
+                    VmFailed
+                } else if text.contains(BY_ITSELF) {
+                    EndedByItself(kind)
+                } else {
+                    Killed(kind)
+                };
+                (ending, text.to_owned())
             }
             Err(error) if error.message().contains(PROCESS_HOLDS) => {
+                let killed = killed && then != Then::VmFails;
                 (ProcessRemains { killed }, error.message().to_owned())
             }
             Err(error) => {
@@ -733,9 +796,11 @@ fn a_build_whose_shutdown_fails_kills_a_vm_that_still_runs_and_says_why(#[fixtur
         let says_killed = matches!(expected, Killed(_) | ProcessRemains { killed: true });
         let by_itself = matches!(expected, EndedByItself(_)) || names.contains(&BY_ITSELF);
         let right = ending == expected
-            && killed == says_killed
+            // A machine that failed is left to `kill`, which clears up after it.
+            && killed == (says_killed || then == Then::VmFails)
             && text.contains("the VM was killed") == says_killed
             && text.contains(BY_ITSELF) == by_itself
+            && !(then == Then::VmFails && text.contains("looking whether the VM has ended failed"))
             && names.iter().all(|name| text.contains(name))
             && !of_stop.iter().any(|word| text.contains(word))
             && text.matches(&log).count() == usize::from(expected != Ended)
@@ -747,6 +812,28 @@ fn a_build_whose_shutdown_fails_kills_a_vm_that_still_runs_and_says_why(#[fixtur
         }
     }
     assert!(wrong.is_empty(), "{} rows are wrong\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The failure of the VM stays the error, and the failed clean-up after it does not read as a kill of a VM that ran.
+#[skuld::test]
+fn a_build_whose_vm_failed_and_cannot_be_cleaned_up_names_both(#[fixture(unicode_home)] home: &Path) {
+    let (fx, stub, _) = stub_fixture(home, Attach::Running);
+    let dir = instance_in(&fx, "foo", home);
+    record_machine(&dir, &running_machine(home, refused_addr()));
+    state(&stub, Request::Answered, Then::VmFails, Kill::Clean);
+    stub.fail(&["kill"]);
+
+    let Err(error) = shut_down_step(&fx, &stub, &dir) else {
+        panic!("the machine is not cleaned up");
+    };
+
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    let message = error.message();
+    assert!(message.starts_with(VM_FAILED), "{error}");
+    assert!(message.contains("refuses to kill"), "{error}");
+    for of_a_kill in ["to be killed", "was killed", BY_ITSELF] {
+        assert!(!message.contains(of_a_kill), "{of_a_kill}: {error}");
+    }
 }
 
 /// The time of a stop is the guest's: the wait for other commands on the instance is not taken from it.
