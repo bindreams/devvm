@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::backend::AwaitGoneOutcome;
 use crate::backend::table::table_tests::{no_backends, routed};
+use crate::backend::{AwaitGoneOutcome, MACOS_PROCESS_END_BOUND};
 use crate::engine::build_dir::{BuildDir, is_directory, read_machine, record_machine, sweep};
 use crate::engine::engine_tests::{dead_machine, engine_with, is_there, memory};
 use crate::engine::{DEFAULT_BOOT_BOUND, Engine, EngineParts, NoHooks};
@@ -472,11 +472,9 @@ fn a_sweep_leaves_a_build_whose_vm_has_ended_but_not_its_process(#[fixture(unico
     assert!(!is_there(&dir));
 }
 
-/// The builder has given macOS its time already.
+/// A build that fails returns its error even if macOS never ends the process.
 #[skuld::test]
-fn a_build_that_ends_leaves_a_process_of_macos_to_the_next_command_after_one_look(
-    #[fixture(unicode_home)] home: &Path,
-) {
+fn a_build_that_ends_gives_macos_a_limited_time_to_end_the_process_of_its_vm(#[fixture(unicode_home)] home: &Path) {
     let stub = StubBackend::new(Attach::Gone);
     stub.gone_as(AwaitGoneOutcome::ProcessRemains);
     let progress = memory();
@@ -493,7 +491,7 @@ fn a_build_that_ends_leaves_a_process_of_macos_to_the_next_command_after_one_loo
     let [(WaitKind::Gone, Some(deadline))] = deadlines[..] else {
         panic!("{deadlines:?}")
     };
-    assert!((before..=after).contains(&deadline), "it is waited for");
+    assert!((before + MACOS_PROCESS_END_BOUND..=after + MACOS_PROCESS_END_BOUND).contains(&deadline));
     assert!(is_there(&dir), "its machine is not over");
     assert!(lock_is_there(&engine, &hex), "and the lock file");
     let warnings = progress.warnings();
