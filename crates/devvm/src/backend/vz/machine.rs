@@ -7,7 +7,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::backend::{PROGRAM, Started};
 use super::control::{Request, Session, installed, started, usb_attached};
@@ -16,8 +16,8 @@ use crate::access::RequestError;
 use crate::backend::qemu::machine::{printed_since, unreadable_log};
 use crate::backend::qemu::qmp::QmpEndpoint;
 use crate::backend::{
-    AwaitEndOutcome, Endpoint, FileClaim, KillOutcome, Machine, MachineExit, MachineRecord, PRINTED_NOTHING,
-    RequestBounds, SshEndpoint, directory_of,
+    AwaitEndOutcome, Endpoint, FileClaim, KillOutcome, MACOS_PROCESS_END_BOUND, Machine, MachineExit, MachineRecord,
+    PRINTED_NOTHING, RequestBounds, SshEndpoint, directory_of, process_remains,
 };
 use crate::contain::VmProcess;
 use crate::host::watch::RETRY;
@@ -162,8 +162,8 @@ impl Helper {
         self.with_output(error.with_context(ErrorKind::ConnectionLost, format!("the {PROGRAM} exited")))
     }
 
-    /// `error` of a helper that has exited, with the serial log and what the helper printed in this launch, or where that
-    /// is.
+    /// `error` of a helper that has exited, with the serial log and what the helper printed in this launch; the helper
+    /// log's path when this launch's part of it is unknown.
     fn with_output(&self, error: Error) -> Error {
         let mut error = error.with_serial_log(&self.record.serial_log);
         let Some(log_from) = self.log_from else {
@@ -198,9 +198,18 @@ impl Helper {
     /// leftovers left to [`Helper::kill`].
     fn await_end(&mut self) -> Result<()> {
         self.check_ending()??;
-        wait_for_vm_end(self.host, &*self.progress, &self.record.serial_log)?;
-        self.remove_leftovers();
-        Ok(())
+        self.await_process_end(None).map(drop)
+    }
+
+    /// [`Helper::await_end`], which gives macOS `bound` from the helper's exit to end its process for the VM; one that
+    /// remains then is [`process_remains`].
+    fn await_end_within(&mut self, bound: Duration) -> Result<()> {
+        self.check_ending()??;
+        if self.await_process_end(Some(Instant::now() + bound))? {
+            Ok(())
+        } else {
+            Err(process_remains(&self.record.serial_log))
+        }
     }
 
     fn await_end_by(&mut self, deadline: Instant) -> Result<AwaitEndOutcome> {
@@ -210,32 +219,36 @@ impl Helper {
         if let Err(failure) = self.check_ending()? {
             return Ok(AwaitEndOutcome::Failed(failure));
         }
-        if !wait_for_vm_end_by(self.host, &*self.progress, &self.record.serial_log, deadline)? {
-            return Ok(AwaitEndOutcome::ProcessRemains);
-        }
-        self.remove_leftovers();
-        Ok(AwaitEndOutcome::Ended)
+        Ok(if self.await_process_end(Some(deadline))? {
+            AwaitEndOutcome::Ended
+        } else {
+            AwaitEndOutcome::ProcessRemains
+        })
     }
 
     /// Kills the helper, which ends its VM, and waits for its VM's process until `deadline`.
     fn kill(&mut self, deadline: Option<Instant>) -> Result<KillOutcome> {
         self.vm.kill()?;
-        let serial_log = &self.record.serial_log;
-        match deadline {
-            None => wait_for_vm_end(self.host, &*self.progress, serial_log)?,
-            Some(deadline) => {
-                if !wait_for_vm_end_by(self.host, &*self.progress, serial_log, deadline)? {
-                    return Ok(KillOutcome::ProcessRemains);
-                }
-            }
-        }
-        self.remove_leftovers();
-        Ok(KillOutcome::Ended)
+        Ok(if self.await_process_end(deadline)? {
+            KillOutcome::Ended
+        } else {
+            KillOutcome::ProcessRemains
+        })
     }
 
-    fn remove_leftovers(&self) {
-        let mut warn = |text: String| self.progress.warn(&text);
-        self.record.remove_leftovers(self.host, &mut warn);
+    /// Waits until `deadline` (`None` is no limit) for macOS's process for the VM of this helper, which has exited; whether
+    /// that has ended. The leftovers then go.
+    fn await_process_end(&self, deadline: Option<Instant>) -> Result<bool> {
+        let serial_log = &self.record.serial_log;
+        let ended = match deadline {
+            None => wait_for_vm_end(self.host, &*self.progress, serial_log).map(|()| true)?,
+            Some(deadline) => wait_for_vm_end_by(self.host, &*self.progress, serial_log, deadline)?,
+        };
+        if ended {
+            self.record
+                .remove_leftovers(self.host, &mut |text: String| self.progress.warn(&text));
+        }
+        Ok(ended)
     }
 }
 
@@ -329,13 +342,13 @@ impl VzInstall {
     }
 
     /// Lets the helper run and installs, telling `report` each fraction done; returns once the install has finished and
-    /// the helper and its VM's process have exited. An install the helper fails is its error; a helper that exits first
-    /// fails with its output.
+    /// the helper and its VM's process have exited, the process within [`MACOS_PROCESS_END_BOUND`]. An install the helper
+    /// fails is its error; a helper that exits first fails with its output.
     pub(crate) fn run(&mut self, report: &mut dyn FnMut(f64)) -> Result<()> {
         let mut session = self.helper.resume_with(&self.start)?;
         installed(&mut || session.next(), report).map_err(|e| self.helper.explain(e))?;
         drop(session);
-        self.helper.await_end()
+        self.helper.await_end_within(MACOS_PROCESS_END_BOUND)
     }
 
     /// [`Helper::kill`].

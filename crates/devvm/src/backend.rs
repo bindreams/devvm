@@ -47,9 +47,8 @@ pub(crate) trait Backend: Send + Sync {
     /// [`Backend::await_gone`] given up on at `deadline`; one that has passed already still looks once.
     fn await_gone_by(&self, rec: &MachineRecord, deadline: Instant) -> Result<AwaitGoneOutcome>;
 
-    /// How the VM of the machine `rec`, which no longer runs, failed, and forgets it: the caller reports the failure, and
-    /// no later command finds it again. `None` when the VM ended well, when this backend cannot tell and once the failure
-    /// was taken. The host's own process for the VM may remain ([`AwaitGoneOutcome::ProcessRemains`]). Only the holder of
+    /// How the VM of the machine `rec` failed, and forgets it: the caller reports the failure, and no later command finds
+    /// it again. `None` when the VM runs or ended well, when this backend cannot tell and once the failure was taken. The host's own process for the VM may remain ([`AwaitGoneOutcome::ProcessRemains`]). Only the holder of
     /// the machine's lock calls it, before it clears the record: a later launch forgets the answer.
     fn take_failure(&self, rec: &MachineRecord) -> Option<Error>;
 
