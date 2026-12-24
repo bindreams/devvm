@@ -7,7 +7,7 @@ use secrecy::SecretString;
 
 use super::{
     Event, NsError, Provision, Request, TWO_VM_LIMIT, VZ_ERROR_DOMAIN, VZ_VM_LIMIT_EXCEEDED, installed, started,
-    usb_attached,
+    usb_attached, with_errors,
 };
 use crate::ErrorKind;
 
@@ -199,6 +199,31 @@ fn locked_keychain() -> Event {
             ns_error("NSOSStatusErrorDomain", -25308, "Failed to generate keypair"),
             ns_error("NSOSStatusErrorDomain", -25308, "unable to generate key"),
         ],
+    }
+}
+
+#[skuld::test]
+fn devvm_and_the_helpers_log_write_errors_alike() {
+    let chain = [
+        ("VZErrorDomain", 1, "failed to start"),
+        ("NSOSStatusErrorDomain", -25308, "no key"),
+        ("NSPOSIXErrorDomain", 28, "no space"),
+    ];
+    for count in 0..=chain.len() {
+        let read: Vec<_> = chain[..count]
+            .iter()
+            .map(|(domain, code, text)| ns_error(domain, *code, text))
+            .collect();
+        let sent: Vec<_> = chain[..count]
+            .iter()
+            .map(|(domain, code, text)| helper::NsError {
+                domain: (*domain).to_owned(),
+                code: *code,
+                text: (*text).to_owned(),
+            })
+            .collect();
+        let message = "failed to start; a note";
+        assert_eq!(with_errors(message, &read), helper::with_errors(message, &sent));
     }
 }
 

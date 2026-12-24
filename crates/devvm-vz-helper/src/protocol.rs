@@ -136,15 +136,17 @@ pub struct NsError {
     pub text: String,
 }
 
-/// `message` with `errors`, both as [`Event::Error`] has them, for a log.
+/// `message` with `errors`, both as [`Event::Error`] has them, for a log: `message [domain code; domain code: text; …]`.
+/// devvm writes them alike.
 pub fn with_errors(message: &str, errors: &[NsError]) -> String {
     let [first, beneath @ ..] = errors else {
         return message.to_owned();
     };
-    let mut described = format!("{message} ({} {})", first.domain, first.code);
+    let mut described = format!("{message} [{} {}", first.domain, first.code);
     for NsError { domain, code, text } in beneath {
         described += &format!("; {domain} {code}: {text}");
     }
+    described.push(']');
     described
 }
 

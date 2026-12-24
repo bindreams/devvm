@@ -171,6 +171,6 @@ fn an_error_is_logged_with_every_error_beneath_it() {
     assert_eq!(with_errors("the relay ended", &[]), "the relay ended");
     assert_eq!(
         with_errors("Internal error.", &[vm, disk]),
-        "Internal error. (VZErrorDomain 1); NSPOSIXErrorDomain 28: No space left on device"
+        "Internal error. [VZErrorDomain 1; NSPOSIXErrorDomain 28: No space left on device]"
     );
 }
