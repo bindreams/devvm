@@ -5,6 +5,7 @@ use std::path::Path;
 
 use block2::RcBlock;
 use devvm_vz_helper::args::{Disk, Run, Vm};
+use devvm_vz_helper::failure::Failure;
 use devvm_vz_helper::leases::LEASES;
 use devvm_vz_helper::protocol::{Event, Provision, Request, VmState};
 use devvm_vz_helper::relay::{LeaseBaseline, Relay, SSH_PORT};
@@ -20,7 +21,6 @@ use objc2_virtualization::{
 use super::bundle::{Bundle, file_url};
 use super::configuration::{Hardware, configuration};
 use super::control::{ConnectionId, Events, finish};
-use super::failure::Failure;
 use super::{Shared, sendable};
 
 pub(super) struct Machine {

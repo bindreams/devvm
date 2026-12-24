@@ -8,6 +8,7 @@ use std::os::fd::IntoRawFd;
 use std::path::Path;
 
 use devvm_vz_helper::args::{Disk, Vm};
+use devvm_vz_helper::failure::Failure;
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_foundation::{NSArray, NSFileHandle, NSString};
@@ -22,7 +23,6 @@ use objc2_virtualization::{
 };
 
 use super::bundle::{Bundle, MachineId, file_url, io_failure};
-use super::failure::Failure;
 
 /// What makes the machine itself, from the bundle.
 pub(super) struct Hardware<'a> {

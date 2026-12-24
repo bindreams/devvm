@@ -8,8 +8,6 @@ mod bundle;
 mod configuration;
 #[path = "macos/control.rs"]
 mod control;
-#[path = "macos/failure.rs"]
-mod failure;
 #[path = "macos/install.rs"]
 mod install;
 #[path = "macos/machine.rs"]
@@ -20,6 +18,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use devvm_vz_helper::args::{self, Args};
+use devvm_vz_helper::failure::Failure;
 use devvm_vz_helper::log;
 use devvm_vz_helper::protocol::Request;
 use dispatch2::{DispatchQueue, MainThreadBound};
@@ -27,7 +26,6 @@ use objc2::MainThreadMarker;
 use objc2_foundation::NSRunLoop;
 
 use control::{ConnectionId, Events, finish};
-use failure::Failure;
 use install::Install;
 use machine::Machine;
 

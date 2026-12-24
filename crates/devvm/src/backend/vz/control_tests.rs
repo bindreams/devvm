@@ -244,6 +244,15 @@ fn a_failure_says_its_cause_and_remedy_where_devvm_knows_them_and_all_of_apples_
         ),
         (
             Event::Error {
+                message: "no key".to_owned(),
+                errors: vec![ns_error("NSOSStatusErrorDomain", -25308, "no key")],
+            },
+            ErrorKind::Unavailable,
+            "macOS cannot use your login keychain because it is locked; log in at the Mac's screen, or run `security \
+             unlock-keychain login.keychain` over SSH (no key [NSOSStatusErrorDomain -25308])",
+        ),
+        (
+            Event::Error {
                 message: "failed to start; a note".to_owned(),
                 errors: vec![
                     ns_error("VZErrorDomain", 1, "failed to start"),

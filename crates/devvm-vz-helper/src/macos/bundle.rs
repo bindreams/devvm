@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use devvm_vz_helper::args::Disk;
+use devvm_vz_helper::failure::Failure;
 use devvm_vz_helper::file::create_new;
 use devvm_vz_helper::mac::MacAddress;
 use objc2::AnyThread;
@@ -17,8 +18,6 @@ use objc2_virtualization::{
     VZMacAuxiliaryStorage, VZMacAuxiliaryStorageInitializationOptions, VZMacHardwareModel, VZMacMachineIdentifier,
 };
 use serde::{Deserialize, Serialize};
-
-use super::failure::Failure;
 
 pub(super) struct Bundle(PathBuf);
 
