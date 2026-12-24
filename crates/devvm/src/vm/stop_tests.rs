@@ -296,7 +296,7 @@ fn what_a_stop_does_after_its_request_ended(#[fixture(unicode_home)] home: &Path
 struct Seen {
     exit: i32,
     says: Says,
-    /// Whether the machine was killed, or cleaned up after, which is the same call.
+    /// Whether `Machine::kill` was called, to kill or to clean up.
     killed: bool,
     /// The mark of the machine, if it is still recorded.
     marked: Option<bool>,
@@ -1048,7 +1048,7 @@ fn with_session<R>(
     (ended, stub)
 }
 
-/// The base of a macOS guest, and the guest that edits its disk, power off within the time of any other step's guest.
+/// A guest shut down over its session gets [`BUILD_SHUTDOWN_BOUND`] to power off.
 #[skuld::test]
 fn a_build_that_shuts_a_guest_down_over_its_session_bounds_the_power_off(#[fixture(unicode_home)] home: &Path) {
     let before = Instant::now();

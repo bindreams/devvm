@@ -140,7 +140,8 @@ impl Instance {
     /// inside the guest is not noticed: the VM counts as running until it has powered off.
     ///
     /// Returns once the guest has finished booting and answers over SSH, the instance record names the machine and the
-    /// machine has been released from this process. A guest that does not answer fails the start and is killed.
+    /// machine has been released from this process. A guest that does not answer fails the start and is killed; when the
+    /// VM of a macOS guest failed meanwhile, the error names how.
     /// VMs start on Windows and macOS hosts; on Linux this is `not-supported`.
     pub fn start(&self) -> Result<()> {
         let dir = self.dir();
@@ -182,9 +183,9 @@ impl Instance {
     /// [`StopWait::NoWait`](crate::StopWait::NoWait) that holds for a VM that had ended before this stop; one that ends
     /// after this stop asked its guest is `Ok`, whatever its process does.
     ///
-    /// A macOS guest's VM that failed, before this stop or during it, is the error of that, whatever `options` say, and
-    /// one whose helper ended during it without saying how is `io`. The next stop is `Ok`, unless macOS's
-    /// process for the VM remains.
+    /// If a macOS guest's VM failed, before or during this stop, the stop returns that error whatever `options` say; a
+    /// helper that ends during the stop without saying how is `io`. No later stop or start reports the failure again: the
+    /// next stop is `Ok` unless macOS's process for the VM remains.
     pub fn stop(&self, options: &StopOptions) -> Result<()> {
         if self.stop_machine(options)?.is_none() {
             self.engine

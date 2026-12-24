@@ -400,8 +400,7 @@ fn power_off(up: &Up) {
 }
 
 impl MacosEngine {
-    /// Has another process, as a `devvm` command is, `verb` the instance `name`; whether that succeeded, and what it
-    /// printed.
+    /// Runs `verb` on the instance `name` in another process, as a `devvm` command would; returns success and stderr.
     fn elsewhere(&self, verb: &str, name: &str) -> (bool, String) {
         let output = helper::command("vz-instance", &[verb, name])
             .envs(self.roots.xdg.vars.iter().map(|(name, dir)| (name, dir)))

@@ -474,8 +474,8 @@ fn a_killed_helper_is_found_dead_by_record_and_its_leftovers_removed(
 enum EndPath {
     /// `Machine::kill`.
     Kill,
-    /// The helper is killed by a signal, then `Machine::await_end` of a guest that shut down, as the file that a helper
-    /// leaves says.
+    /// The helper is killed by a signal and the test writes the ending file of a shut-down guest, then
+    /// `Machine::await_end`.
     AwaitEnd,
     /// The helper is killed by a signal, then [`end_machine`], which a holder of the instance's op lock calls, finds no
     /// machine.
@@ -590,8 +590,7 @@ fn end_machine_returns_once_the_vm_process_has_exited_so_another_vm_can_start(
     the_end_of_a_machine_waits_for_its_vm_process(inputs, home, EndPath::EndMachine);
 }
 
-/// Contract of both ways a `stop` finds a VM whose helper crashed: a wait for the end fails, and a machine that is gone
-/// says nothing.
+/// A `stop` of a VM whose helper crashed: a wait for the end fails, and a machine that is gone says nothing.
 #[skuld::test]
 fn a_helper_killed_by_a_signal_leaves_a_failed_wait_and_a_machine_whose_end_is_not_known(
     #[fixture(vz_slot)] _slot: &Slot,

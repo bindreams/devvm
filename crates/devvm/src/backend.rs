@@ -354,8 +354,8 @@ pub(crate) struct MachineExit {
 #[derive(Clone, Debug)]
 pub(crate) enum AwaitEndOutcome {
     Ended,
-    /// The VM failed, by the failure status of its process ([`check_status`]) or by what the process left (a macOS VM's
-    /// helper). It has ended.
+    /// The VM ended and failed: its process exited with a failure status ([`check_status`]), or, on macOS, its helper's
+    /// last event says so or is missing.
     Failed(Error),
     /// The deadline passed first; the guest still runs.
     StillRunning,

@@ -446,7 +446,7 @@ impl<'a> Build<'a> {
         }
     }
 
-    /// Has the guest of `session` shut itself down and waits for the end of `machine`, its VM ([`shut_down_by_command`]).
+    /// [`shut_down_by_command`] for a macOS guest, with this build's boot bound.
     fn shut_down(&self, session: &SshSession, machine: &mut dyn Machine) -> Result<()> {
         shut_down_by_command(
             &MacosGuest,
@@ -458,8 +458,8 @@ impl<'a> Build<'a> {
         )
     }
 
-    /// `error` of a machine, which `kill` then kills, leaving a process of macOS's that outlasts
-    /// [`MACOS_PROCESS_END_BOUND`] ([`after_kill`]); a copy of its serial log `log` is kept.
+    /// Kills the machine with `kill`, waiting up to [`MACOS_PROCESS_END_BOUND`] for macOS's process, and returns `error`
+    /// as [`after_kill`] words it, keeping a copy of the serial log `log`.
     fn failed(&self, error: Error, kill: impl FnOnce(Option<Instant>) -> Result<KillOutcome>, log: &Path) -> Error {
         let killed = kill(Some(Instant::now() + MACOS_PROCESS_END_BOUND));
         self.ctx.keep_serial_log(log, after_kill(error, killed, log))

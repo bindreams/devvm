@@ -126,7 +126,9 @@ devvm rm dev
   `start` waits for that process.
 - When the VM of a macOS guest ends with an error, also while the guest shuts down, the next `stop` exits 125 with that
   error, with or without `--kill`, and the instance is then stopped. A `start` warns of the error and boots the guest.
-  What the guest had not yet written to its disk may be lost.
+  What the guest had not yet written to its disk may be lost. The error is reported once. If macOS's process for the VM is
+  still left then, the error of that `stop` names it too, and the next `stop` reports only the process. When the VM ends
+  with an error while the guest boots, `start` fails and names the error.
 - A command that waits for another process on the same instance says
   `waiting for <program> (PID <pid>) on instance <name>`, where `<program>` is the name of the holder's executable.
   Only a holder of the exclusive lock is named (`start`, `stop`, `reboot`, `rm`, and devvm's own cleanup of abandoned
@@ -187,7 +189,8 @@ Each step's result is cached as a layer: a rerun rebuilds from the first step th
 After a step, its temporary guest is shut down. If devvm cannot reach the guest within 10 minutes to ask, or the guest is
 not off within 2 hours, its VM is killed, the step is not cached and the build exits 124. The step is cached only if the
 guest flushed its disk and the VM's process then ended without a failure; if not, the build fails. The same times hold for
-the guests that prepare a macOS base.
+the guests that prepare a macOS base. After macOS is installed for such a base, macOS gets up to 30 seconds to end its
+process for the VM; if it does not, the build fails.
 
 What a recipe file takes (an unknown key is an error):
 

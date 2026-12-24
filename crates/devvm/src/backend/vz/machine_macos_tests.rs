@@ -63,7 +63,7 @@ fn leaves(line: &str) -> String {
     format!("printf '%s\\n' '{line}' > vz-ending.json")
 }
 
-/// What the guest still had to write may be lost, however the helper that does not say `stopped` ends.
+/// Any helper exit without `stopped` fails the wait, whatever its status: the guest's last writes may be lost.
 #[skuld::test(requires = [macos_27_host])]
 fn a_vm_that_fails_while_its_guest_shuts_down_fails_the_wait_for_its_end(#[fixture(unicode_home)] home: &Path) {
     let failed = leaves(r#"{"event":"error","message":"the VM failed","errors":[]}"#);
@@ -110,7 +110,6 @@ fn a_vm_whose_guest_shut_down_has_ended_well(#[fixture(unicode_home)] home: &Pat
     machine.await_end().unwrap();
 }
 
-/// Two helpers in a row in one directory: the first one's ending is not taken for the second's.
 #[skuld::test(requires = [macos_27_host])]
 fn a_launch_forgets_how_the_last_helper_of_its_directory_ended(#[fixture(unicode_home)] home: &Path) {
     let run = scratch_run();

@@ -255,7 +255,7 @@ const BUILD_SHUTDOWN_BOUND: Duration = Duration::from_secs(2 * 60 * 60);
 /// refused or not sent is final: the step fails even if the VM has ended by itself, and a VM that still runs is killed at
 /// once. After any other the guest may be going down, and gets its time.
 ///
-/// The disk becomes a layer, so a VM whose process ends with a failure status fails the step ([`Machine::await_end`]).
+/// The disk becomes a layer, so a VM that failed fails the step ([`Machine::await_end`]).
 ///
 /// The record keeps no mark of the request: no `start` follows. `task` is the step's, which shows what is waited for.
 pub(super) fn shut_down(

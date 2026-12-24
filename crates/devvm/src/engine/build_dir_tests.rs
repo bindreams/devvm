@@ -472,7 +472,7 @@ fn a_sweep_leaves_a_build_whose_vm_has_ended_but_not_its_process(#[fixture(unico
     assert!(!is_there(&dir));
 }
 
-/// So a build that fails returns its error even if macOS never ends the process.
+/// A build that fails returns its error even if macOS never ends the process.
 #[skuld::test]
 fn a_build_that_ends_gives_macos_a_limited_time_to_end_the_process_of_its_vm(#[fixture(unicode_home)] home: &Path) {
     let stub = StubBackend::new(Attach::Gone);

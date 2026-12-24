@@ -414,7 +414,7 @@ fn stop_kills_a_machine_whose_launch_did_not_finish(#[fixture(unicode_home)] hom
     assert!(dir.record().unwrap().machine.is_none());
 }
 
-/// Who removes an instance, or clears up after a launch that did not finish, is not told how its VM ended.
+/// Removing an instance, or stopping an unfinished launch, does not report how its VM ended.
 #[skuld::test]
 fn a_remove_and_an_unfinished_launch_do_not_ask_how_the_vm_ended(#[fixture(unicode_home)] home: &Path) {
     type End = fn(Instance) -> crate::Result<()>;
