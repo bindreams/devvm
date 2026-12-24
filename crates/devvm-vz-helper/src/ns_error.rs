@@ -1,6 +1,8 @@
 //! What an `NSError` says.
 
-use objc2_foundation::{NSError, NSString, ns_string};
+use objc2::msg_send;
+use objc2::rc::Retained;
+use objc2_foundation::{NSError, NSLocalizedFailureErrorKey, NSString, ns_string};
 
 use crate::protocol::NsError;
 
@@ -24,16 +26,30 @@ pub fn chain(error: &NSError) -> (NsError, Vec<NsError>) {
     (first, beneath)
 }
 
-/// The description, with the reason and the debug description where it leaves them out. Security.framework can name what
-/// failed only in the latter.
+/// The description, with what it leaves out of the failure, the reason, the recovery suggestion and the debug
+/// description. Security.framework can name what failed only in the latter.
 fn text(error: &NSError) -> String {
+    let info = error.userInfo();
+    let described = |key: &NSString| {
+        info.objectForKey(key).map(|value| {
+            // SAFETY: every object has `description`, a string; a string's is itself.
+            let description: Retained<NSString> = unsafe { msg_send![&*value, description] };
+            description
+        })
+    };
+    // SAFETY: an immutable constant of the framework.
+    let failure = described(unsafe { NSLocalizedFailureErrorKey });
+    let debug = described(ns_string!("NSDebugDescription"));
     let mut text = error.localizedDescription().to_string();
-    let reason = error.localizedFailureReason();
-    let debug = error
-        .userInfo()
-        .objectForKey(ns_string!("NSDebugDescription"))
-        .and_then(|value| value.downcast::<NSString>().ok());
-    for more in [reason, debug].into_iter().flatten() {
+    for more in [
+        failure,
+        error.localizedFailureReason(),
+        error.localizedRecoverySuggestion(),
+        debug,
+    ]
+    .into_iter()
+    .flatten()
+    {
         let more = more.to_string();
         if !text.contains(&more) {
             text.push(' ');

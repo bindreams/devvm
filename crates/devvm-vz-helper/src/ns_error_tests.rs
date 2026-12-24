@@ -2,7 +2,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_foundation::{
     NSArray, NSDictionary, NSError, NSLocalizedDescriptionKey, NSLocalizedFailureErrorKey,
-    NSLocalizedFailureReasonErrorKey, NSMultipleUnderlyingErrorsKey, NSString, NSUnderlyingErrorKey, ns_string,
+    NSLocalizedFailureReasonErrorKey, NSLocalizedRecoverySuggestionErrorKey, NSMultipleUnderlyingErrorsKey, NSNumber,
+    NSString, NSUnderlyingErrorKey, ns_string,
 };
 
 use crate::ns_error::chain;
@@ -86,22 +87,36 @@ fn a_chain_is_the_error_and_every_error_beneath_it_with_all_their_text() {
 }
 
 #[skuld::test]
-fn a_reason_that_the_description_leaves_out_is_in_the_text() {
+fn what_the_description_leaves_out_is_in_the_text() {
     // SAFETY: immutable constants of the framework.
-    let (description, reason) = unsafe { (NSLocalizedDescriptionKey, NSLocalizedFailureReasonErrorKey) };
+    let (description, failure, reason, suggestion) = unsafe {
+        (
+            NSLocalizedDescriptionKey,
+            NSLocalizedFailureErrorKey,
+            NSLocalizedFailureReasonErrorKey,
+            NSLocalizedRecoverySuggestionErrorKey,
+        )
+    };
     let refused = error(
         "VZErrorDomain",
         2,
         &[
             (description, ns_string!("Invalid configuration.")),
+            (failure, ns_string!("The VM cannot be made.")),
             (reason, ns_string!("The disk is bad.")),
+            (suggestion, ns_string!("Use another disk.")),
+            (ns_string!("NSDebugDescription"), &NSNumber::new_i32(42)),
         ],
     );
 
     assert_eq!(
         chain(&refused),
         (
-            entry("VZErrorDomain", 2, "Invalid configuration. The disk is bad."),
+            entry(
+                "VZErrorDomain",
+                2,
+                "Invalid configuration. The VM cannot be made. The disk is bad. Use another disk. 42"
+            ),
             vec![]
         )
     );
