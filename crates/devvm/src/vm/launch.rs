@@ -61,20 +61,22 @@ pub(super) fn launch(
         running,
         keys,
         guest,
+        backend,
     }) = launch_machine(engine, dir, op, lifetime)?
     else {
         return Ok(None);
     };
+    let backend = Some(&*backend);
     let session = match await_ready(engine, dir, &keys, &*guest, &running) {
         Ok(session) => session,
         Err(e) => {
             let error = boot_failed(e, &running.serial_log);
-            return Err(abandon(engine, dir, op, &mut *machine, error));
+            return Err(abandon(engine, dir, op, backend, &mut *machine, error));
         }
     };
     engine.hooks().reached(LaunchStep::Answered, &running);
     if let Err(e) = hand_over(&mut *machine) {
-        return Err(abandon(engine, dir, op, &mut *machine, e));
+        return Err(abandon(engine, dir, op, backend, &mut *machine, e));
     }
     // A machine may learn its endpoints only by running, so its record is written once more.
     let launched = RecordedMachine {
@@ -83,7 +85,7 @@ pub(super) fn launch(
         shutdown_requested: false,
     };
     if let Err(e) = dir.update(op, &mut |record| record.machine = Some(launched.clone())) {
-        return Err(abandon(engine, dir, op, &mut *machine, e));
+        return Err(abandon(engine, dir, op, backend, &mut *machine, e));
     }
     Ok(Some(Started { machine, session }))
 }
@@ -95,6 +97,7 @@ struct Launched {
     running: MachineRecord,
     keys: InstanceKeys,
     guest: Arc<dyn GuestOs>,
+    backend: Arc<dyn Backend>,
 }
 
 /// `launch` up to and including the resume; the guest is not yet awaited, and the record still marks the launch
@@ -196,7 +199,8 @@ fn launch_machine(
     }
     engine.hooks().reached(LaunchStep::Recorded, &machine_record);
     if let Err(e) = machine.resume() {
-        return Err(abandon(engine, dir, op, &mut *machine, e));
+        // `e` is what the backend knows of the failure.
+        return Err(abandon(engine, dir, op, None, &mut *machine, e));
     }
     let running = machine.record();
     engine.hooks().reached(LaunchStep::Resumed, &running);
@@ -205,6 +209,7 @@ fn launch_machine(
         running,
         keys,
         guest,
+        backend: backend.clone(),
     }))
 }
 
@@ -288,9 +293,22 @@ fn await_ready(
 
 /// A recorded machine that must not run after all: kills it and clears the record that names it. `cause` is why the
 /// start failed and comes back as the error. A machine that cannot be killed may still run, so its record stays and the
-/// next stop or remove of the instance ends it; the returned error then names both failures.
-fn abandon(engine: &Engine, dir: &InstanceDir, op: &OpExclusive, machine: &mut dyn Machine, cause: Error) -> Error {
-    match machine.kill(None) {
+/// next stop or remove of the instance ends it; the returned error then names both failures. A VM that failed by itself
+/// may be why: `backend` is asked how, and the error names that too. `None` when `cause` says it already.
+fn abandon(
+    engine: &Engine,
+    dir: &InstanceDir,
+    op: &OpExclusive,
+    backend: Option<&dyn Backend>,
+    machine: &mut dyn Machine,
+    cause: Error,
+) -> Error {
+    let killed = machine.kill(None);
+    let cause = match backend.and_then(|backend| backend.take_failure(&machine.record())) {
+        Some(failure) => cause.with_step(failure.without_serial_log().message()),
+        None => cause,
+    };
+    match killed {
         Ok(KillOutcome::Ended) => {}
         Ok(KillOutcome::ProcessRemains) => return left_process(cause, &machine.record()),
         Err(kill) => {

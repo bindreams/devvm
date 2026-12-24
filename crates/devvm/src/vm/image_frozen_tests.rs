@@ -27,7 +27,7 @@ use crate::test_support::fixtures::{MemoryProgress, unicode_home};
 use crate::test_support::helper;
 use crate::test_support::host::TestHost;
 use crate::test_support::sshd::TestSshd;
-use crate::{Command, ErrorKind, Guest, Instance, InstanceState, ListFilter, StartOptions};
+use crate::{Command, Error, ErrorKind, Guest, Instance, InstanceState, ListFilter, StartOptions};
 
 pub(super) fn memory_fixture(home: &Path) -> (EngineFixture, Arc<MemoryProgress>) {
     let progress = Arc::new(MemoryProgress::default());
@@ -512,6 +512,34 @@ fn a_first_start_whose_guest_never_shows_its_host_key_until_the_boot_bound_leave
     );
 
     assert_first_starts_leave_their_serial_logs(&fx, &engine);
+}
+
+/// How a VM ended is known to the backend alone: the wait for the guest sees only that it is gone.
+#[skuld::test]
+fn a_start_whose_vm_fails_while_its_guest_boots_says_how_it_failed(#[fixture(unicode_home)] home: &Path) {
+    const FAILURE: &str = "the VM ended with an error: the VZ helper failed: x";
+    let crashes: GuestScript = Arc::new(|_, spec, power| {
+        std::fs::write(&spec.serial_log, "booting\n").unwrap();
+        power.crash();
+    });
+    let fake = || FakeBackend::new(&TestHost).with_failed_vm(Error::new(ErrorKind::Io, FAILURE));
+    // A resume that fails has said already what the backend knows.
+    for (name, fake, told) in [
+        ("boot", fake().with_guest(crashes), 1),
+        ("resume", fake().with_failing_resume(), 0),
+    ] {
+        let home = &home.join(name);
+        std::fs::create_dir_all(home).unwrap();
+        let progress = Arc::new(MemoryProgress::default());
+        let fx = engine_fixture_from(home, progress, Arc::new(NoHooks), fake, |fake| fake);
+        let instance = image_of(&fx.engine).create("foo", &StartOptions::default()).unwrap();
+
+        let error = instance.start().unwrap_err();
+
+        assert_eq!(error.message().matches(FAILURE).count(), told, "{name}: {error}");
+        assert!(!error.message().starts_with(FAILURE), "{name}: {error}");
+        assert!(instance.dir().record().unwrap().machine.is_none(), "{name}");
+    }
 }
 
 /// Writes to a machine's console before its resume, as a VM does that runs although its resume is reported to fail.
