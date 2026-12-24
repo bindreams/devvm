@@ -3,7 +3,7 @@
 //!
 //! The ISO stays where the recipe says; devvm never copies it. A build holds it open from keying until its root layer
 //! is found or built ([`HeldIso`]) and reads it through its UDF tree. Only a Windows host can deny other programs the
-//! file; devvm's host is Windows.
+//! file; on a Mac, the ISO can change while a build reads it.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};

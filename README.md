@@ -1,20 +1,36 @@
 # devvm
 
-Disposable virtual machines for tests: recipes, a layer cache, and QEMU.
+Disposable virtual machines for tests: recipes, a layer cache, and QEMU (Apple's Virtualization.framework for macOS
+guests).
 
 ## Install
 
-Windows x86_64.
+devvm runs these guests with hardware acceleration:
 
-Prerequisites:
+| Host                                 | Linux guests | Windows guests           | macOS guests |
+| ------------------------------------ | ------------ | ------------------------ | ------------ |
+| Windows x86_64                       | amd64        | amd64, from an x64 ISO   | no           |
+| Apple-silicon Mac, macOS 27 or later | arm64        | arm64, from an arm64 ISO | arm64        |
+| Apple-silicon Mac, macOS 26          | arm64        | arm64, from an arm64 ISO | no           |
 
-- Rust 1.89 or newer with the MSVC toolchain (`stable-x86_64-pc-windows-msvc`) as the default (QEMU is published for
-  that target only), and the Visual Studio Build Tools (C++ workload) it needs to link and to compile its C
-  dependencies. No CMake or NASM is needed.
+### Prerequisites on Windows
+
+- Rust 1.89 or newer with the MSVC toolchain (`stable-x86_64-pc-windows-msvc`) as the default (on Windows, QEMU
+  is published for that target only), and the Visual Studio Build Tools (C++ workload) it needs to link and to compile
+  its C dependencies. No CMake or NASM is needed.
 - Hardware virtualization turned on in the firmware (or nested virtualization, if the PC is itself a VM).
 - The Windows Hypervisor Platform: in an elevated PowerShell,
   `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`, then restart.
 - `git` and OpenSSH's `ssh` on `PATH`.
+
+### Prerequisites on a Mac
+
+- Apple's Command Line Tools, which bring the linker, the C compiler and `git`: `xcode-select --install`. `ssh` comes
+  with macOS.
+- Rust 1.89 or newer from [rustup](https://rustup.rs), with `aarch64-apple-darwin` as the default host (on a Mac,
+  QEMU and devvm's macOS VM helper are published for that target only).
+
+### Installing and checking devvm
 
 Install from `main`:
 
@@ -22,7 +38,7 @@ Install from `main`:
 cargo install --git https://github.com/bindreams/devvm --locked devvm-cli
 ```
 
-This puts `devvm.exe` in `~/.cargo/bin`. A cold build takes about one minute on a 32-core machine.
+This puts `devvm` (`devvm.exe` on Windows) in `~/.cargo/bin`. A cold build takes about one minute on a 32-core machine.
 Running the same command again installs the newer `main`.
 
 Check the host:
@@ -31,11 +47,28 @@ Check the host:
 devvm doctor
 ```
 
-`doctor` prints one `pass` or `fail` line per check (accelerator, free space, `ssh`, `git`, QEMU) and exits 125 if any
-failed, or prints an error and exits 125 if it cannot find devvm's directories. It downloads nothing: QEMU is
-downloaded on first use.
+`doctor` prints one `pass` or `fail` line per check (accelerator, free space, `ssh`, `git`, QEMU, and on a Mac the
+macOS VM helper) and exits 125 if any failed, or prints an error and exits 125 if it cannot find devvm's directories. It
+downloads nothing: QEMU and the helper are downloaded on first use.
+
+On a Mac, the `macos guests` line always passes and says which macOS the host runs. Below macOS 27 it says that macOS
+guests need macOS 27.
 
 `devvm --help` lists the commands.
+
+### Older versions of macOS
+
+devvm's QEMU needs macOS 26 or later. On an older macOS, `devvm doctor` fails its `qemu` line, and `build`, `up` and
+`run` of a Linux or Windows guest refuse before they download anything, unless `~/.config/devvm/config.yaml` names a
+QEMU of your own:
+
+```yaml
+qemu:
+  path: /Users/you/qemu/bin
+```
+
+`path` is the absolute path of the directory that holds `qemu-img` and `qemu-system-aarch64`. QEMU's firmware must be in
+a directory named `share`, inside that directory or beside it.
 
 ## Usage
 
@@ -48,8 +81,9 @@ HOSTNAME), not the name. It is set at first boot and kept across `stop`/`start`;
 it. Two instances collide with chance 2^-32; devvm does not check. A Windows instance made before this version does not
 start: `rm` it and `up` again.
 
-Examples are for Git Bash. Git Bash rewrites arguments that look like paths (`/tmp/x`, `/c`), also after `--`: set
-`MSYS_NO_PATHCONV=1` for such a command, and write its local paths as `C:/x` or relative ones.
+The examples work in Terminal on a Mac and in Git Bash on Windows; `blob.bin` stands for any file of yours. Git Bash
+rewrites arguments that look like paths (`/tmp/x`, `/c`), also after `--`: set `MSYS_NO_PATHCONV=1` for such a command,
+and write its local paths as `C:/x` or relative ones.
 
 ### A Linux guest
 
@@ -69,7 +103,8 @@ devvm rm dev
 
 - A command that needs a guest (`up`, `run` or `build`) downloads QEMU and the guest image the first time, with
   progress on stderr. For `up` and `run`, `--cpus` and `--memory` size the guest and `--network none` cuts it off from
-  the internet; `--arch arm64` (also for `build`) runs under software emulation, slowly.
+  the internet. The guest has the host's architecture unless `--arch` (also for `build`) names the other one: `arm64`
+  on a PC and `amd64` on a Mac run under software emulation, slowly.
 - `ssh` with no command opens a login shell. `devvm ssh dev -- <command>` runs one command and exits with its status.
 - The words after `--` are one argv, not a shell string, and nothing in them is expanded by the guest: `-- 'a; b'`
   looks for a program named `a; b` and exits 127. For a pipeline, `~` or `$HOME`, run a shell:
@@ -101,6 +136,8 @@ devvm rm dev
   directory and the umask also removes the write or execute bit, or the source directory lacks one of them.
 - `ls` lists the instances created from the current directory; `ls --all` lists every one.
 - `stop` keeps the disk; `start` boots it again. The guest's `/tmp` is empty after a restart: keep files under `~`.
+- On a Mac, when `devvm run` or `devvm build` is killed, interrupted with Ctrl-C or loses its terminal, its guest runs
+  on until the next devvm command, which ends it first.
 - `stop` asks the guest to shut down and waits up to 30 seconds for it to power off. `--timeout 2m30s` (or a number of
   seconds, `--timeout 1.5`) sets another limit and `--no-timeout` none; a request that cannot be sent is then still given
   up on after 10 minutes. The time starts once other devvm commands on the instance (a `run`, a `cp`) are done; waiting
@@ -148,8 +185,8 @@ devvm rm dev
   days are removed when a new one is made, unless their command is still running.
 - When a failed command also removes the guest (`run`, `build`, or an `up` that was creating the instance), the serial
   log its error names is a copy, `devvm-...serial.log` in the same `logs` directory, kept as long as a log is.
-- `up`, `start` and `reboot` wait for the guest until it is ready. They fail when QEMU exits or ten minutes have passed,
-  and the error names the serial log and ends with its last lines.
+- `up`, `start` and `reboot` wait for the guest until it is ready. They fail when the VM exits or ten minutes have
+  passed, and the error names the serial log and ends with its last lines.
 - `up` and `start` also fail as soon as the guest's serial console shows that the boot cannot finish: the firmware is at
   the UEFI shell (nothing to boot: devvm boots UEFI only), or a Linux kernel has panicked and stopped. The error then
   names that cause.
@@ -162,8 +199,8 @@ devvm rm dev
 
 ### A project in a recipe
 
-A recipe file ends in `.devvm.yaml`. Put this one in a git repository: it starts from the embedded recipe and copies
-the files git tracks there into the guest (an untracked or ignored file stays behind).
+A recipe file ends in `.devvm.yaml`. Save this one as `proj.devvm.yaml` in a git repository: it starts from the embedded
+recipe and copies the files git tracks there into the guest (an untracked or ignored file stays behind).
 
 ```yaml
 from: ubuntu-24.04
@@ -188,14 +225,12 @@ guest flushed its disk and the VM's process then ended without a failure; if not
 What a recipe file takes (an unknown key is an error):
 
 - `from:` (required) is one of:
-  - `ubuntu-24.04`, `macos-27`, `macos-26` or `macos-15`, the embedded recipes ([macOS guests](#macos-guests) has the
-    limits of the macOS ones);
+  - `ubuntu-24.04`, `macos-27`, `macos-26` or `macos-15`, the embedded recipes;
   - another recipe file, `../base.devvm.yaml`, relative to this file;
   - `{ iso, edition, product-key }`, a Windows ISO (see [Windows ISOs](#windows-isos));
   - `{ url, sha256 }` or `{ url, sha512 }` (exactly one of the two), a Linux cloud image with cloud-init (qcow2 or
     another format `qemu-img` converts); `amd64:` and `arm64:` each take one.
-  - `{ ipsw: { url, sha256 } }`, Apple's macOS restore image, on a macOS 27 host. The base's disk is the recipe's
-    `resources.disk`, 64 GiB by default and at least 32 GiB.
+  - `{ ipsw: { url, sha256 } }`, Apple's macOS restore image (see [macOS guests](#macos-guests)).
 - `name:` names the recipe; the default is the file name without `.devvm.yaml`.
 - `resources:` takes `cpus`, `memory` and `disk`, as `8GiB` or a byte count.
 - `steps:` run in order. A step is exactly one of:
@@ -207,6 +242,40 @@ What a recipe file takes (an unknown key is an error):
     user's home.
   - `set: { uac: auto-approve }`, on Windows only.
 
+### A macOS guest
+
+A macOS guest needs a Mac with macOS 27 or later. The guest account is `user`, with passwordless `sudo`.
+
+```sh
+devvm up macos-27 --name mac
+devvm ssh mac
+devvm ssh mac -- sw_vers
+devvm cp blob.bin mac:blob.bin
+devvm cp mac:blob.bin blob.back
+devvm stop mac
+devvm start mac
+devvm rm mac
+```
+
+`macos-26` and `macos-15` are the other macOS recipes. The first command that needs a release downloads it from Apple
+(16 to 24 GiB) and installs it; later commands reuse the installed base.
+
+A project's recipe, `proj-mac.devvm.yaml` in its git repository, starts from a macOS release as it does from
+`ubuntu-24.04`:
+
+```yaml
+from: macos-27
+steps:
+  - copy: { from: git-tracked, to: ~/proj }
+```
+
+```sh
+devvm run proj-mac.devvm.yaml -- bash -c 'cd ~/proj && ls -R'
+```
+
+[macOS guests](#macos-guests) has the download sizes, the limit of two running guests and what differs between the
+releases.
+
 ### A Windows guest
 
 `win/windows.devvm.yaml`, from an installer ISO you downloaded ([Windows ISOs](#windows-isos) has the rules for
@@ -217,6 +286,8 @@ from:
   iso: C:/isos/windows.iso
   edition: Windows 11 IoT Enterprise LTSC 2024
 ```
+
+On a Mac, `iso` names an arm64 ISO, for example `/Users/you/isos/windows-arm64.iso`.
 
 ```sh
 devvm up win/windows.devvm.yaml --name win
@@ -275,10 +346,17 @@ from: { iso: ../isos/windows.iso, edition: Windows 11 Enterprise Evaluation }
 - Windows installs unactivated; activate it however you are licensed.
 - The image must be of the guest's architecture (`--arch`, the host's by default): x64 for amd64, arm64 for arm64. The
   install language is the image's default language.
+- On a Mac, devvm is tested with one arm64 ISO, that of Windows 11 IoT Enterprise LTSC 2024. Its base took 13 minutes to
+  build on an M5 Pro. Microsoft offers a
+  [90-day evaluation of that edition](https://www.microsoft.com/en-us/evalcenter/evaluate-windows-11-iot-enterprise-ltsc)
+  as an arm64 ISO, after registration; devvm is not tested with it. If the ISO has no image named as your `edition`, the
+  error lists the names it has.
 - Keep the ISO at the recipe's path. devvm never copies it, and a rebuild before the base expires reads it again.
   The layer is keyed by the ISO's content, so moving or renaming it does not rebuild.
 - On Windows, a build holds the ISO open while it makes the base layer: other programs can read it, but cannot change,
   move or delete it. An ISO that a program has open for writing is refused, naming the ISO.
+- On a Mac, nothing stops another program from changing the ISO while a build reads it: leave it alone until the build
+  ends.
 - `devvm doctor` hashes every ISO a build has keyed again and fails on one that changed. One that is not found is listed
   as information: a moved ISO shows up so until a build names it at its new path.
 
@@ -287,8 +365,8 @@ from: { iso: ../isos/windows.iso, edition: Windows 11 Enterprise Evaluation }
 The guest account is `user`, a member of Administrators with UAC on, logged in automatically. Commands run as that
 user, not elevated, through ssh-broker in the user's own session, so they see its profile and registry.
 The base has no Windows Recovery Environment.
-A Windows guest can run VMs of its own (nested virtualization) under the QEMU build devvm downloads. Measured: devvm in
-the guest booting a Linux guest, on an AMD host. An Intel host is untested
+On a Windows host, a Windows guest can run VMs of its own (nested virtualization) under the QEMU build devvm downloads.
+Measured: devvm in the guest booting a Linux guest, on an AMD host. An Intel host is untested
 ([#215](https://github.com/bindreams/devvm/issues/215)).
 
 - **Programs.** `argv[0]` is looked up as a program on the guest's `PATH`, never as a PowerShell cmdlet or alias. A name
@@ -346,8 +424,38 @@ Limits:
 
 ## macOS guests
 
+Each embedded recipe installs one macOS release from Apple's restore image (IPSW). devvm is tested with these three:
+
+| Recipe     | macOS  | Download |
+| ---------- | ------ | -------- |
+| `macos-27` | 27.2.1 | 23.8 GiB |
+| `macos-26` | 26.6.2 | 18.4 GiB |
+| `macos-15` | 15.6.1 | 15.7 GiB |
+
 - A macOS 26 or 15 base is set up by a macOS 27 guest, so building `macos-26` or `macos-15` also downloads and builds
-  `macos-27`, unless it is built already.
+  `macos-27`, unless it is built already. With nothing downloaded yet, that is 42.3 GiB for `macos-26` and 39.5 GiB for
+  `macos-15`.
+- On an M5 Pro, the first `devvm up macos-27` took 64 minutes, download included. A `macos-26` or `macos-15` base took 3
+  to 5 minutes once its image was downloaded and the `macos-27` base was built.
+- An interrupted download continues where it stopped. The images stay in `~/.cache/devvm/downloads`. You can delete one
+  once its base is built; building that base again downloads it again.
+- macOS runs at most two macOS VMs at a time on one Mac, and those of every other program count. Building a macOS base
+  or a step on it takes one of the two places while it runs. At the limit, `up`, `run`, `start` and `build` exit 125
+  with an error that says:
+
+  ```
+  macOS allows two running macOS VMs; stop one of them
+  ```
+
+  If the guest's base is not built yet, the refusal comes only after its restore image is downloaded; the image is kept.
+  A refused `up` leaves no instance, and an instance whose `start` is refused stays stopped. Linux and Windows guests do
+  not count.
+
+- `devvm up` and `devvm run` of a macOS guest with `--network none` are refused before anything is downloaded
+  ([#251](https://github.com/bindreams/devvm/issues/251)).
+- The base has no Command Line Tools: a step that needs `git` or a compiler has to install them first.
+- An instance's disk is an APFS clone of its base's, so devvm's data and state directories (`~/.local/share/devvm` and
+  `~/.local/state/devvm`) must be on one APFS volume. They are unless you moved one.
 - In a macOS 27 guest, the account `user` is logged in at the console. In macOS 26 and 15 guests nobody is, so a program
   that needs a graphical session does not work there.
 - In macOS 26 and 15 guests, macOS's privacy protection stops programs run over SSH, root's included, from listing
@@ -363,10 +471,26 @@ Limits:
   Mac over SSH and are not logged in at its screen, both can fail, and the error may not name the keychain. Log in at
   the Mac's screen, or run `security unlock-keychain login.keychain` over SSH.
 
+<!-- t11: how devvm keeps reaching a macOS guest after the SSH session that started it ends; the approach is open. -->
+
+A recipe can name another restore image, and the guest's size:
+
+```yaml
+from:
+  ipsw:
+    url: https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/UniversalMac_27.2.1_26B131_Restore.ipsw
+    sha256: 233e85a09887579d47d0b195e7db72be7f204261059c6946f719acf6b300814f
+resources: { cpus: 4, memory: 8GiB, disk: 100GiB }
+```
+
+Apple publishes no SHA-256 for these images: compute it from your own download with `shasum -a 256`. macOS is installed
+on a disk of `resources.disk`, 64 GiB by default and at least 32 GiB; a recipe that asks for another size gets a base of
+its own.
+
 ## Developing devvm
 
-`dev.devvm.yaml` makes a Windows guest with devvm's source, Rust, the MSVC build tools and hardware acceleration, in
-which devvm's own VM suites run. It starts from `../win/windows.devvm.yaml`, the recipe of
+On a Windows x86_64 host, `dev.devvm.yaml` makes a Windows guest with devvm's source, Rust, the MSVC build tools and
+hardware acceleration, in which devvm's own VM suites run. It starts from `../win/windows.devvm.yaml`, the recipe of
 [A Windows guest](#a-windows-guest) beside the repository, so that recipe has to exist first.
 
 ```sh
