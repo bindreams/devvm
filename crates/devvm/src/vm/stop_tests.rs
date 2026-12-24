@@ -1075,7 +1075,7 @@ fn a_build_that_shuts_a_guest_down_over_its_session_bounds_the_power_off(#[fixtu
 fn a_build_that_shuts_a_guest_down_over_its_session_says_why_it_failed(#[fixture(unicode_home)] home: &Path) {
     /// Its kind, and what it names.
     type Failure = (ErrorKind, &'static [&'static str]);
-    const REFUSED: &str = "the request to shut down was REFUSED";
+    const REFUSED: &str = "the request to shut down was refused";
     let rows: [(&str, Then, Option<Failure>); 8] = [
         ("exit 0", Then::PowersOff, None),
         ("drop-connection", Then::PowersOff, None),
