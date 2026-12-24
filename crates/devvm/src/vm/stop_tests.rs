@@ -1162,7 +1162,27 @@ fn a_build_waits_for_the_answer_of_the_shutdown_command_until_the_guest_is_to_be
     assert_eq!(stub.calls(), ["attach", "await_end"]);
 }
 
-/// Nothing is run once the time to send the command is over. A VM that failed is why.
+/// The time to send the command is the boot bound that the caller names, not the time for the power-off.
+#[skuld::test]
+fn a_build_that_shuts_a_guest_down_over_its_session_bounds_the_sending_by_the_boot_bound(
+    #[fixture(unicode_home)] home: &Path,
+) {
+    let ((ended, commands), _stub) =
+        with_session(home, "exit 0", Then::StaysUp, |fx, session, command, machine, task| {
+            let guest = fx.engine.guests().os(crate::GuestKind::Linux).unwrap();
+            // The command is wrapped once its time runs, so that has passed by the time the channel is asked for.
+            fx.guests.on_wrap(|| drop(passed()));
+            let ended = shut_down_by_command(&*guest, session, command, machine, Duration::ZERO, task);
+            (ended, fx.server.commands())
+        });
+
+    let error = ended.expect_err("the command is not sent");
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert!(error.message().contains(NOT_ASKED), "{error}");
+    assert_eq!(commands, Vec::<String>::new());
+}
+
+/// Nothing is run once the time to send the command is over. If the VM has failed, the error is its failure.
 #[skuld::test]
 fn a_build_does_not_send_a_shutdown_command_past_its_time(#[fixture(unicode_home)] home: &Path) {
     for (then, kind, why) in [
