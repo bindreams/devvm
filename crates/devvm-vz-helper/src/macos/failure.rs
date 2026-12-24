@@ -3,7 +3,7 @@
 use devvm_vz_helper::args::Disk;
 use devvm_vz_helper::ns_error;
 use devvm_vz_helper::protocol::{
-    Event, NsError, VZ_ERROR_DOMAIN, VZ_INVALID_CONFIGURATION, VZ_VM_LIMIT_EXCEEDED, extra_disks_note,
+    Event, NsError, VZ_ERROR_DOMAIN, VZ_INVALID_CONFIGURATION, VZ_VM_LIMIT_EXCEEDED, extra_disks_note, with_errors,
 };
 use objc2_foundation::NSError;
 use objc2_virtualization::VZErrorCode;
@@ -76,13 +76,7 @@ impl Failure {
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Failure::Ns { message, errors } => {
-                write!(f, "{message} ({} {})", errors[0].domain, errors[0].code)?;
-                for NsError { domain, code, text } in &errors[1..] {
-                    write!(f, "; {domain} {code}: {text}")?;
-                }
-                Ok(())
-            }
+            Failure::Ns { message, errors } => f.write_str(&with_errors(message, errors)),
             Failure::Helper(message) => f.write_str(message),
         }
     }

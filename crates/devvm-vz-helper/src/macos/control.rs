@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use devvm_vz_helper::accept::next_connection;
 use devvm_vz_helper::connection::Connection;
 use devvm_vz_helper::log;
-use devvm_vz_helper::protocol::{CONNECTION_BOUND, Event, Fraction, Request};
+use devvm_vz_helper::protocol::{CONNECTION_BOUND, Event, Fraction, Request, with_errors};
 
 /// Where events go.
 #[derive(Clone)]
@@ -314,7 +314,7 @@ pub(super) fn finish(events: &Events, event: &Event, code: i32) -> ! {
     control.report_removal(removed);
     outcome.report();
     match event {
-        Event::Error { message, .. } => log!("devvm-vz-helper: {message}"),
+        Event::Error { message, errors } => log!("devvm-vz-helper: {}", with_errors(message, errors)),
         _ if outcome != QueueOutcome::Queued => {
             log!("devvm-vz-helper: undelivered: {}", event.to_line().trim_end())
         }
