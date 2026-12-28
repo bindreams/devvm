@@ -57,7 +57,7 @@ jobs:
         env:
           SKIP: cargo-clippy
         with:
-          prek-version: 0.6.1
+          prek-version: 0.6.2
 
   test:
     name: Test (${{ matrix.os }})
