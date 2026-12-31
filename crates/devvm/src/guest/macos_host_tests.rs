@@ -224,9 +224,21 @@ printf user > "$HOME/finder""#,
 
 // The edit of an installed disk =======================================================================================
 
-/// An installed system's Data volume as the directory `volume` below `dir`, with the user template of a release, and the
-/// commands the edit runs on it. `diskutil`, `mount`, `dscl` and `chown` are stubs, and so is the read of this Mac's
-/// account database: they need a disk or root. `dscl` and the `chmod` that names the account it makes write their
+/// The statements that a `tccd` makes its privacy database with, shortened to the tables and columns the edit needs.
+const STATEMENTS: &str = "CREATE TABLE IF NOT EXISTS admin (key TEXT PRIMARY KEY NOT NULL, value INTEGER NOT NULL);\
+    INSERT OR IGNORE INTO admin VALUES ('version', 32);\
+    CREATE TABLE IF NOT EXISTS active_policy (client TEXT NOT NULL, policy_id INTEGER NOT NULL);\
+    CREATE TABLE IF NOT EXISTS access (service TEXT NOT NULL, client TEXT NOT NULL, client_type INTEGER NOT NULL, \
+    auth_value INTEGER NOT NULL, auth_reason INTEGER NOT NULL, auth_version INTEGER NOT NULL, csreq BLOB, \
+    indirect_object_identifier_type INTEGER, flags INTEGER);";
+
+/// Statements that a `tccd` upgrades an older database with.
+const OLDER_STATEMENTS: &str = "CREATE TABLE IF NOT EXISTS admin (key TEXT PRIMARY KEY NOT NULL, value INTEGER NOT \
+    NULL);INSERT OR IGNORE INTO admin VALUES ('version', 7);";
+
+/// An installed system's Data volume as the directory `volume` below `dir`, with the user template of a release, its
+/// System volume as the directory `system`, with a `tccd`, and the commands the edit runs on them. `diskutil`, `mount`,
+/// `dscl` and `chown` are stubs, and so is the read of this Mac's account database: they need a disk or root. `dscl` and the `chmod` that names the account it makes write their
 /// arguments to `calls`, in order; this Mac has no such account, so that entry is written for the user who runs the
 /// test. The rest is this Mac's own.
 struct InstalledDisk {
@@ -276,6 +288,9 @@ impl InstalledDisk {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         }
+        // A universal binary holds its strings once per architecture.
+        disk.tccd_holds(&[OLDER_STATEMENTS, STATEMENTS, OLDER_STATEMENTS, STATEMENTS]);
+        disk.volumes(&["disk9s1 (System)", "disk9s2 (Preboot)", "disk9s5 (Data)"]);
         disk.mounted("apfs, local, nodev, nosuid, journaled, nobrowse");
         std::fs::write(dir.join("password"), "the-build-password\n").unwrap();
         std::fs::write(
@@ -286,9 +301,11 @@ impl InstalledDisk {
         stub(
             dir,
             "diskutil",
-            r#"case $1 in
-list) echo "   5:                APFS Volume Data                    20.0 GB    disk9s5" ;;
-info) echo "   Mount Point:              $(dirname "$0")/volume" ;;
+            r#"case $* in
+"list external") echo "   5:                APFS Volume Data                    20.0 GB    disk9s5" ;;
+"apfs list disk9") cat "$(dirname "$0")/volumes" ;;
+"info disk9s1") echo "   Mount Point:              $(dirname "$0")/system" ;;
+"info disk9s5") echo "   Mount Point:              $(dirname "$0")/volume" ;;
 esac"#,
         );
         stub(dir, "mount", r#"[ $# -gt 0 ] || cat "$(dirname "$0")/mounts""#);
@@ -321,6 +338,33 @@ exec /usr/bin/plutil "$@""#,
 
     fn template(&self, file: &str) -> PathBuf {
         self.volume.join("Library/User Template").join(file)
+    }
+
+    fn privacy_database(&self) -> PathBuf {
+        self.volume.join("Library/Application Support/com.apple.TCC/TCC.db")
+    }
+
+    /// The installed system's `tccd` holds `strings`, among bytes that are not text.
+    fn tccd_holds(&self, strings: &[&str]) {
+        let mut binary = b"\xcf\xfa\xed\xfe\0".to_vec();
+        for string in strings {
+            binary.extend_from_slice(string.as_bytes());
+            binary.extend_from_slice(b"\0\xff\n");
+        }
+        let support = self
+            .dir
+            .join("system/System/Library/PrivateFrameworks/TCC.framework/Support");
+        std::fs::create_dir_all(&support).unwrap();
+        std::fs::write(support.join("tccd"), binary).unwrap();
+    }
+
+    /// `diskutil` lists the disk's container with `volumes`.
+    fn volumes(&self, volumes: &[&str]) {
+        let listed: String = volumes
+            .iter()
+            .map(|volume| format!("    |   APFS Volume Disk (Role):   {volume}\n"))
+            .collect();
+        std::fs::write(self.dir.join("volumes"), listed).unwrap();
     }
 
     /// `mount` lists the volume with `options`.
@@ -422,13 +466,99 @@ fn the_edit_fills_the_home_from_the_installed_systems_own_template(#[fixture(uni
     assert_eq!(
         std::fs::read_to_string(dir.join("chowned")).unwrap(),
         format!(
-            "root:wheel {}\n-R 501:20 {}\nroot:wheel {}\n",
+            "root:wheel {}\n-R 501:20 {}\nroot:wheel {}\nroot:wheel {}\nroot:wheel {}\n",
             private.join("dslocal/nodes/Default/users/user.plist").display(),
             home.display(),
+            disk.privacy_database().parent().unwrap().display(),
+            disk.privacy_database().display(),
             private.join("com.apple.xpc.launchd/disabled.plist").display(),
         )
     );
     assert_eq!(std::fs::read_to_string(home.join("Library/words")).unwrap(), "English");
+}
+
+/// The rows of `query` on `database`, one a line.
+fn rows(database: &Path, query: &str) -> String {
+    let output = std::process::Command::new("sqlite3")
+        .args(["-readonly", "-bail"])
+        .arg(database)
+        .arg(query)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{query}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// sshd's Full Disk Access as macOS 27 has it, in a database of the installed release's own layout.
+#[skuld::test]
+fn the_edit_gives_sshd_full_disk_access_in_the_installed_releases_own_privacy_database(
+    #[fixture(unicode_home)] dir: &Path,
+) {
+    let disk = InstalledDisk::new(dir);
+
+    let output = disk.edit();
+
+    assert!(output.status.success(), "{output:?}");
+    let database = disk.privacy_database();
+    assert_eq!(
+        rows(
+            &database,
+            "SELECT service, client, client_type, auth_value, auth_reason, auth_version, hex(csreq), \
+             indirect_object_identifier_type, flags FROM access"
+        ),
+        "kTCCServiceSystemPolicyAllFiles|/usr/libexec/sshd-keygen-wrapper|1|2|4|1|\
+         FADE0C000000003C0000000100000006000000020000001D636F6D2E6170706C652E737368642D6B657967656E2D777261707065720000\
+         0000000003|0|0\n"
+    );
+    assert_eq!(rows(&database, "SELECT * FROM admin"), "version|32\n");
+    assert_eq!(mode(&database), Some(0o644));
+    let owned = format!("root:wheel {}", database.display());
+    let chowned = std::fs::read_to_string(dir.join("chowned")).unwrap();
+    assert!(chowned.lines().any(|line| line == owned), "{chowned}");
+    // No journal of an unfinished write beside it.
+    let files: Vec<_> = std::fs::read_dir(database.parent().unwrap())
+        .unwrap()
+        .map(|file| file.unwrap().file_name())
+        .collect();
+    assert_eq!(files, ["TCC.db"]);
+}
+
+/// Any restore image can be installed. A release whose privacy database cannot be made fails the build: its guests would
+/// refuse SSH the protected folders.
+#[skuld::test]
+fn an_edit_of_a_system_without_one_way_to_make_its_privacy_database_fails_and_makes_none(
+    #[fixture(unicode_home)] dir: &Path,
+) {
+    let other = STATEMENTS.replace("32", "33");
+    let not_one_set = "does not hold exactly one set of statements that make its privacy database";
+    for (case, volumes, statements, says) in [
+        (
+            "no System volume",
+            &["disk9s2 (Preboot)", "disk9s5 (Data)"][..],
+            &[STATEMENTS][..],
+            "container disk9 has no System volume",
+        ),
+        ("no statements", &["disk9s1 (System)"], &[OLDER_STATEMENTS], not_one_set),
+        (
+            "two different sets",
+            &["disk9s1 (System)"],
+            &[STATEMENTS, other.as_str()],
+            not_one_set,
+        ),
+    ] {
+        let dir = dir.join(case);
+        std::fs::create_dir(&dir).unwrap();
+        let disk = InstalledDisk::new(&dir);
+        disk.volumes(volumes);
+        disk.tccd_holds(statements);
+
+        let output = disk.edit();
+
+        assert_eq!(output.status.code(), Some(1), "{case}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(says), "{case}: {stderr}");
+        assert!(!disk.privacy_database().exists(), "{case}: a database was made");
+    }
 }
 
 /// An access control entry holds a UUID, and `chmod` takes only the name of an account of the guest it runs in, one with

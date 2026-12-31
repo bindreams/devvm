@@ -20,7 +20,7 @@ use crate::recipe::{Recipe, Source};
 use crate::store::fetch::{Artifact, Fetcher, HttpTransport};
 use crate::store::layers::SystemClock;
 use crate::test_groups::{Group, MACOS_15_IPSW_VAR, MACOS_26_IPSW_VAR, MACOS_IPSW_VAR, vz_group};
-use crate::test_support::fixtures::{TO_THE_END, stderr_progress};
+use crate::test_support::fixtures::{TO_THE_END, stderr_progress, unicode_home};
 use crate::test_support::qemu::{socket_dir, write_config};
 use crate::vm_suite::fixture::{Roots, Up, run_ok, run_ok_as};
 use crate::{BuildOptions, Command, ErrorKind, Guest, Image, ListFilter, RunAs, StartOptions, host};
@@ -226,6 +226,58 @@ fn assert_home_is_whole(up: &Up, what: &str) {
     }
 }
 
+/// The folders of the home that macOS keeps from programs without Full Disk Access.
+const PROTECTED_FOLDERS: [&str; 4] = ["Desktop", "Documents", "Downloads", "Library/Autosave Information"];
+
+/// Makes a file over SSH and one with a copy in each of [`PROTECTED_FOLDERS`].
+fn fill_protected_folders(up: &Up, dir: &Path) {
+    let copied = dir.join("copied");
+    std::fs::write(&copied, "copied\n").unwrap();
+    for folder in PROTECTED_FOLDERS {
+        up.copy_in(&copied, &format!("~/{folder}/copied")).unwrap();
+        let made = format!("/Users/user/{folder}/made");
+        run_ok(&**up, &["sh", "-c", r#"echo made > "$1""#, "sh", &made]);
+    }
+}
+
+/// The user and root list [`PROTECTED_FOLDERS`], `find` walks the home, a copy takes each out whole, and the files that
+/// [`fill_protected_folders`] made there can be read, appended to, renamed and deleted. `dir` takes the copies.
+fn assert_protected_folders_are_usable(up: &Up, dir: &Path, what: &str) {
+    for (n, folder) in PROTECTED_FOLDERS.into_iter().enumerate() {
+        eprintln!("{what}: ~/{folder}");
+        let path = format!("/Users/user/{folder}");
+        for run_as in [RunAs::User, RunAs::Elevated] {
+            let listed = run_ok_as(&**up, run_as, &["ls", &path]);
+            // Root's `ls` lists hidden files too, and the template puts one in most of the folders.
+            let listed: Vec<&str> = listed.lines().filter(|name| *name != ".localized").collect();
+            assert_eq!(listed, ["copied", "made"], "{what}: {run_as:?}: ls {path}");
+        }
+        let out = dir.join(format!("{what} {n}"));
+        up.copy_out(&format!("~/{folder}"), &out)
+            .unwrap_or_else(|e| panic!("{what}: cannot copy {path} out: {e}"));
+        for name in ["copied", "made"] {
+            let text = format!("{name}\n");
+            assert_eq!(std::fs::read_to_string(out.join(name)).unwrap(), text, "{what}: {path}");
+            let file = format!("{path}/{name}");
+            assert_eq!(run_ok_as(&**up, RunAs::Elevated, &["cat", &file]), text, "{what}");
+            let changed = run_ok(
+                &**up,
+                &[
+                    "sh",
+                    "-ec",
+                    r#"echo more >> "$1"; mv "$1" "$1.new"; cat "$1.new"; rm "$1.new""#,
+                    "sh",
+                    &file,
+                ],
+            );
+            assert_eq!(changed, format!("{text}more\n"), "{what}: {file}");
+        }
+        assert_eq!(run_ok(&**up, &["ls", &path]), "", "{what}: {path}");
+        eprintln!("{what}: ~/{folder}: listed, copied out, read, appended to, renamed, deleted");
+    }
+    run_ok(&**up, &["find", "/Users/user"]);
+}
+
 fn options() -> StartOptions {
     StartOptions {
         cpus: Some(2),
@@ -417,13 +469,14 @@ fn vm_a_third_macos_instance_is_refused_with_the_two_vm_message_and_leaves_no_in
 }
 
 /// An instance of `macos-26` or `macos-15` runs that release, answers SSH as the user and as root, and does again once
-/// stopped and started,
-/// with the home macOS gives a new account. Whether the account is logged in at the console is not promised.
+/// stopped and started, with the home macOS gives a new account and its protected folders open to SSH, files made right
+/// before the stop included. Whether the account is logged in at the console is not promised.
 #[skuld::test]
 fn vm_macos_26_and_15_bases_build_and_answer_ssh_after_a_reboot(
     #[fixture(vz_slot)] _slot: &Slot,
     #[fixture(macos_engine)] vm: &MacosEngine,
     #[fixture(older_ipsws)] _ipsws: &OlderIpsws,
+    #[fixture(unicode_home)] dir: &Path,
 ) {
     for (recipe, release) in [("macos-26", "26.6.2\n"), ("macos-15", "15.6.1\n")] {
         let image = vm.image(recipe);
@@ -432,10 +485,14 @@ fn vm_macos_26_and_15_bases_build_and_answer_ssh_after_a_reboot(
         assert_eq!(run_ok(&*up, &["sw_vers", "-productVersion"]), release, "{recipe}");
         assert_eq!(run_ok(&*up, &["whoami"]), "user\n", "{recipe}");
         assert_eq!(run_ok_as(&*up, RunAs::Elevated, &["whoami"]), "root\n", "{recipe}");
+        fill_protected_folders(&up, dir);
+        assert_protected_folders_are_usable(&up, dir, &format!("{recipe} first boot"));
+        fill_protected_folders(&up, dir);
         up.stop(&TO_THE_END).unwrap();
         up.start().unwrap();
         assert_eq!(run_ok(&*up, &["whoami"]), "user\n", "{recipe}");
         assert_eq!(run_ok_as(&*up, RunAs::Elevated, &["whoami"]), "root\n", "{recipe}");
         assert_home_is_whole(&up, recipe);
+        assert_protected_folders_are_usable(&up, dir, &format!("{recipe} after a restart"));
     }
 }
